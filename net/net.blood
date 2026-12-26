@@ -79,6 +79,8 @@ struct State {
     trusts_here: bool = false
     hurdles: Vec<Hurdle> = []
     watch: Watch = Watch {}
+    /// Whose storage a server wants gone: the user and the origin.
+    clearings: Vec<(u32, str)> = []
 }
 
 /// What somebody who tests a page wants of requests to addresses with `part` in them: answers that come so many milliseconds later, or none.
@@ -537,6 +539,30 @@ pub fn Net.forget_answers(n: Net) needs { std.sys.Fs } {
 
 /// Keeps answers in this folder, too, and has those that are there. Nobody else may look into it.
 pub fn Net.keep_answers(n: Net, folder: str) { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.folder = folder.clone() }) }
+
+/// Whose storage servers wanted gone since the last time: the user and the origin.
+pub fn Net.take_clearings(n: Net) -> Vec<(u32, str)> { std.sync.Shared.with_mutex(n.state, { mut s => std.mem.take(mut s.clearings) }) }
+
+/// Whether `Clear-Site-Data` says so.
+priv fn clears(said: str, kind: str) -> bool { said.split(",").any({ x => x.trim() == "\"$kind\"" || x.trim() == "\"*\"" }) }
+
+/// `Clear-Site-Data`: the server wants gone what is here of it. Answers whether that goes for its answers, too.
+/// https://w3c.github.io/webappsec-clear-site-data/
+fn Net.clear_site(n: Net, q: Quest, a: Answer, owner: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let said = header(a.headers, "clear-site-data") ?? return false
+    if !is_safe(q.to) { return false }
+    let origin = q.to.origin()
+    if clears(said, "cookies") { n.change_cookies(q.who.user, wall_seconds(), { mut j => j.clear(registered(q.to.host ?? "")) }) }
+    if clears(said, "storage") { std.sync.Shared.with_mutex(n.state, { mut s => s.clearings.push((q.who.user, origin.clone())) }) }
+    if !clears(said, "cache") { return false }
+    let folder = std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.cache.drop_origin(owner, origin)
+        s.cache.folder.clone()
+    })
+    let start = files_of(owner, origin)
+    for e in if folder == "" { [] } else { std.sys.Fs.list(folder) ?? [] } { if e.name.starts_with(start) { std.sys.Fs.remove("$folder/${e.name}") ?? () } }
+    true
+}
 
 /// The cookies that outlive the browser, to be put in a file.
 pub fn Net.save_cookies(n: Net) -> Vec<u8> { std.sync.Shared.with_mutex(n.state, { mut s => s.jars[s.jar(0)].1.save() }) }
