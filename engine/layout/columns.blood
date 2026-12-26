@@ -180,7 +180,7 @@ priv fn Work.fill_columns(mut w: Work, b: BoxId, s: css.Style, inner: Inner, aro
     let most_rounds = std.num.max(MOST_ROUNDS >> std.num.min(w.strips * 3, 6), 2)
     w.strips += 1
     for round in 0..most_rounds {
-        let (_, end) = w.break_inside(b, At { pane: 0, y: 0.0 }, At { pane: 0, y: top }, top + long, 0.0)
+        let (_, end) = w.break_inside(b, At { pane: 0, y: 0.0 }, At { pane: 0, y: top }, top + long, Tail {})
         for x in w.floated { end = later(end, x.end) }
         if w.strip.low is .Some(x) { end = later(end, x) }
         if (!fills || around.is_none()) && w.strip.spill is .Some(x) { end = later(end, x) }
@@ -233,6 +233,8 @@ fn Work.break_columns(mut w: Work, b: BoxId, top: At) -> At {
     w.info[b.i].last = .None
     w.place(b, free)
     w.hung = .None
+    // An item with a height from its flex box still ends where its columns do, if something in there had to go further down.
+    if space.fixed_height.is_some() && !w.is_high(b) { w.t.boxes[b.i].height = w.t.boxes[b.i].height.max(w.info[b.i].content + w.around(b).1) }
     w.strip.ends(top, w.t.boxes[b.i].height)
 }
 
@@ -425,7 +427,7 @@ priv fn Work.stand_panes(mut w: Work, s: css.Style, plan: Vec<Vec<f32>>, mut out
                 let known: Map<u64, f32> = Map.new()
                 let spot = w.strip.seat(w.strip.at(from.y + y, from.pane), gap, w.need_inside(p.across, 0.0, mut known), x.height)
                 let _ = w.note_place(p.across, LARGEST, mut before)
-                let whole = !w.goes_on(p.across) || (w.break_up(p.across, spot, 0.0).y - spot.y - x.height).abs() > SLACK
+                let whole = !w.goes_on(p.across) || (w.break_up(p.across, spot, Tail {}).y - spot.y - x.height).abs() > SLACK
                 w.put_back(before)
                 w.floated.truncate(floated)
                 w.repeats.truncate(repeats)
@@ -536,6 +538,7 @@ priv fn Work.note_place(mut w: Work, c: BoxId, high: f32, mut out: Before) -> bo
     if w.t.gaps.len() > 0 && w.t.gaps.get_cloned(w.lines_key(c)) is .Some(all) { out.gaps.push((w.lines_key(c), move all)) }
     w.info[c.i].pane = NOWHERE_YET
     w.info[c.i].last_pane = NOWHERE_YET
+    w.info[c.i].far_pane = 0
     w.t.boxes[c.i].cuts = NOTHING
     // Captions stand beside the table, as far as the panes are concerned.
     // With `text-box-trim` the first and the last line of each pane may lose something.
@@ -553,6 +556,7 @@ fn Work.put_back(mut w: Work, x: Before) {
         w.t.boxes[b.i].cuts = NOTHING
         w.info[b.i].pane = NOWHERE_YET
         w.info[b.i].last_pane = NOWHERE_YET
+        w.info[b.i].far_pane = 0
     }
     for (i, y) in x.lines {
         w.t.lines[i].y = y
@@ -676,7 +680,14 @@ priv fn Work.break_hung(mut w: Work, a: BoxId, b: BoxId, counts: bool, mut moved
         let _ = w.strip.fits(start, high)
         w.strip.asked[start.pane] = w.strip.asked[start.pane].max(start.y - w.strip.edges[start.pane] + high)
     }
-    let end = w.lay(a, start, top, 0.0)
+    // Nobody sees it further on than a box around it that cuts it off.
+    at = up
+    while at != b {
+        if cuts(w.t, w.d, w.c, at).1 && w.info[at.i].last_pane != NOWHERE_YET { w.strip.stop = std.num.min(w.strip.stop, std.num.max(w.info[at.i].last_pane, start.pane)) }
+        at = w.t.boxes[at.i].parent
+    }
+    let end = w.lay(a, start, top, Tail {})
+    w.strip.stop = std.u32.MAX
     w.strip.found_in = .None
     w.strip.start = .None
     // Nobody sees it below a box that cuts it off.
@@ -687,6 +698,7 @@ priv fn Work.break_hung(mut w: Work, a: BoxId, b: BoxId, counts: bool, mut moved
             end = limit
             w.strip.seen = std.num.max(seen, end.pane)
         }
+        w.info[at.i].far_pane = std.num.max(w.info[at.i].far_pane, end.pane)
         at = w.t.boxes[at.i].parent
     }
     w.strip.fill(end)
@@ -825,6 +837,13 @@ priv fn Work.spread(mut w: Work, b: BoxId, old: (f32, f32), new: (f32, f32), way
             a = w.info[a.i].after
         }
     }
+    // A legend stays with the upper border, and that of the box with the columns is in none of them.
+    let legend = w.info[b.i].legend
+    if legend.is_some() && (deep || !w.in_columns(b)) {
+        let (x, y) = way(ways, if deep || w.info[b.i].pane == NOWHERE_YET { w.strip.at(old.1 + w.t.boxes[legend.i].y, 0).pane } else { w.info[b.i].pane })
+        w.t.boxes[legend.i].x += old.0 + x - new.0
+        w.t.boxes[legend.i].y += old.1 + y - new.1
+    }
     let head = w.t.boxes[b.i].first
     let (above, below) = (w.strip.above, w.strip.below)
     if is_table(w.info[b.i].role) { for c in w.items(b) { if w.info[c.i].again {
@@ -879,6 +898,13 @@ priv fn Work.spread_pieces(mut w: Work, b: BoxId, c: BoxId, old: (f32, f32), new
             if ends { break }
             k += 1
         }
+        // Where only what sticks out of it goes on there is one without any height.
+        while !whole && !deep && k < w.info[c.i].far_pane && k.to_u64() + 2 < w.strip.edges.len() {
+            k += 1
+            if w.strip.is_past(k) { continue }
+            let ((by_x, by_y), upper, lower) = (way(ways, k), w.strip.edges[k] + w.strip.above, (w.strip.stop_in(k) ?? w.strip.edges[k + 1]) - w.strip.below)
+            cuts.push(Cut { x: left + cut.x + by_x, y: upper + by_y, width: cut.width, height: 0.0, shown: Area { left: left + cut.shown.left + by_x, top: upper + by_y, right: left + cut.shown.right + by_x, bottom: lower + by_y } })
+        }
     }
     w.t.boxes[c.i].x = all.left - new.0
     w.t.boxes[c.i].y = all.top - new.1
@@ -887,7 +913,8 @@ priv fn Work.spread_pieces(mut w: Work, b: BoxId, c: BoxId, old: (f32, f32), new
         w.info[c.i].cut = true
         w.t.boxes[c.i].width = all.right - all.left
         w.t.boxes[c.i].height = all.bottom - all.top
-        if !w.is_plain(c) {
+        // What a row shows is in its cells, also in those that nobody wrote.
+        if !w.is_plain(c) || w.info[c.i].role == .TableCell {
             w.t.boxes[c.i].cuts = Range { from: w.t.cuts.len().to_u32(), len: cuts.len().to_u32() }
             for x in cuts { w.t.cuts.push(Cut { x: x.x - all.left, y: x.y - all.top, shown: x.shown.moved(-all.left, -all.top), ..x }) }
         }
