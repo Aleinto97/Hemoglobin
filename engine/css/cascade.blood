@@ -160,7 +160,7 @@ pub struct Cascade {
     scope: VarScope = VarScope {}
     priv m: Matcher
     /// By `Pseudo.index`.
-    found: [Vec<u64>; 17]
+    found: [Vec<u64>; 27]
     /// The name of the highlight that `match_node` is asked about, and what came out, by element and name.
     lit: dom.Word
     known_lit: Map<(dom.NodeId, dom.Word), u32>
@@ -274,7 +274,7 @@ priv const LEGEND: u16 = CHECK
 @derive(Copy, Eq)
 priv struct Matched {
     /// Where the ranks for each `Pseudo` start in `Cascade.ranks`, and where the last end.
-    at: [u32; 17]
+    at: [u32; 27]
     flags: u16
 }
 
@@ -306,9 +306,10 @@ pub const NOTHING: u32 = 0xFFFF_FFFF
 
 /// The sheet for `style` attributes.
 priv const ATTRS: u32 = 2
-/// And the browser's own for MathML, and for a `<select>` that the page styles, once there is one.
+/// And the browser's own for MathML, and once there is one for a `<select>` that the page styles, and for markers and buttons that scroll.
 priv const MATHS: u32 = 3
 priv const SELECTS: u32 = 4
+priv const SCROLLS: u32 = 5
 
 // A rank, from the highest bits down: the level, the tree, whether it is a `style` attribute, the
 // layer, the specificity, how near the root of its scope is, the order.
@@ -358,7 +359,7 @@ pub fn Cascade.new() -> Cascade {
         tree_version: 0, content_version: 0, fresh_size: 0, fresh_selectors: 0, effect: .None, buckets: Map.new(), blocks: [], attr_blocks: [], known_attrs: Map.new(), poses: Map.new(), tries: Map.new(), schemes: [], no_poses: [], forced: [], forced_em: .None, typed_by_script: [], movers: [], mover_at: Map.new(), races: Map.new(), spare_entries: [], mixing: Own {}, scripted: Map.new(), uses_starts: false, starts: false, timers: Set.new(), pinned: Map.new(), plain_poses: Map.new(),
         events: [], next_run: 0, cap: 0, next_pose: 0, made_poses: Map.new(), pose: .None, stirred: false, shares: false, faces: Set.new(), ranks: [], lists: [], known_lists: Map.new(),
         known_styles: Map.new(), made: Map.new(), seen: [], rows: [], root_size: 16.0, root_line: 19.2, view: .None, fonts: 0,
-        m: Matcher.new(), found: [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []], lit: dom.NO_WORD, known_lit: Map.new(), marks: NO_MARKS, fits: [],
+        m: Matcher.new(), found: [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []], lit: dom.NO_WORD, known_lit: Map.new(), marks: NO_MARKS, fits: [],
     }
 }
 
@@ -387,6 +388,7 @@ pub fn Cascade.start(mut k: Cascade, mut c: Css, mut d: dom.Dom) {
     // Only a page with formulas has to look at it again when a font comes: see `by_font`.
     maths.uses_font = false
     k.sheets.push(move maths)
+    k.sheets.push(Sheet.new(""))
     k.sheets.push(Sheet.new(""))
     k.changed = true
 }
@@ -609,6 +611,7 @@ fn Cascade.probe(mut k: Cascade, d: dom.Dom, n: dom.NodeId, names: Around, key: 
         if !names.has_all(k.names_around[i]) { continue }
         let slot = k.slots[i]
         if slot.pseudo == .Highlight && !is_lit_by(d, slot.name, k.lit) { continue }
+        k.m.part = slot.pseudo.index().to_u32()
         let (hops, part) = (NOT_SCOPED, 0u64)
         if slot.scope != 0 {
             k.m.place = BY_ANY
@@ -642,7 +645,9 @@ priv fn Cascade.mark_inside(mut k: Cascade, mark: u64) {
 }
 
 /// How many lists of rules an element has: one for itself and for each `Pseudo` but the last.
-const LISTS: u64 = 16
+const LISTS: u64 = 26
+/// The first ones of them, without those for scrolling.
+const COMMON_LISTS: u64 = 16
 
 pub fn Pseudo.index(p: Pseudo) -> u64 {
     match p {
@@ -662,8 +667,39 @@ pub fn Pseudo.index(p: Pseudo) -> u64 {
         .DetailsContent => 13
         .Button => 14
         .Sign => 15
-        .Highlight => 16
+        .ScrollMarkerGroup => 16
+        .ScrollMarker => 17
+        .ScrollUp => 18
+        .ScrollLeft => 19
+        .ScrollRight => 20
+        .ScrollDown => 21
+        .ScrollBlockStart => 22
+        .ScrollInlineStart => 23
+        .ScrollInlineEnd => 24
+        .ScrollBlockEnd => 25
+        .Highlight => 26
     }
+}
+
+/// Whether it is a `::scroll-button()`.
+pub fn Pseudo.is_button(p: Pseudo) -> bool { p is .ScrollUp | .ScrollLeft | .ScrollRight | .ScrollDown }
+
+/// Whether it leads through a box that scrolls. None of these is in its element, but for those of the root.
+pub fn Pseudo.is_lead(p: Pseudo) -> bool { p is .ScrollMarker | .ScrollMarkerGroup || p.is_button() }
+
+/// What a button on one side of a box with this style is called by the lines in there.
+pub fn Pseudo.by_lines(p: Pseudo, s: Style) -> Pseudo {
+    let (across, backs) = (p is .ScrollLeft | .ScrollRight, s.ways().backs())
+    let starts = (p is .ScrollUp | .ScrollLeft) != (if across { backs.0 } else { backs.1 })
+    if across == s.writing_mode.is_vertical() { if starts { .ScrollBlockStart } else { .ScrollBlockEnd } } else if starts { .ScrollInlineStart } else { .ScrollInlineEnd }
+}
+
+/// The buttons of a box with this style, in the order that they stand in: that for where blocks begin, for where lines begin and end, and
+/// for where blocks end.
+pub fn Style.buttons(s: Style) -> [Pseudo; 4] {
+    let out: [Pseudo; 4] = [.ScrollUp; 4]
+    for p in [Pseudo.ScrollUp, .ScrollLeft, .ScrollRight, .ScrollDown] { out[p.by_lines(s).index() - Pseudo.ScrollBlockStart.index()] = p }
+    out
 }
 
 /// Whether the page says something about a property of `n`, or only the browser does. `None` when nobody does.
@@ -793,13 +829,21 @@ fn Cascade.attr_block(mut k: Cascade, mut c: Css, text: str) -> u32 {
 /// Sorts what was found, and answers the number of the list.
 fn Cascade.keep_list(mut k: Cascade, flags: u16) -> u32 {
     let start = k.ranks.len()
-    let made = Matched { at: [start.to_u32(); 17], flags }
-    for i in 0..LISTS {
+    let made = Matched { at: [start.to_u32(); 27], flags }
+    let (marker, first, buttons) = (Pseudo.ScrollMarker.index(), Pseudo.ScrollUp.index(), false)
+    for i in 0..if k.sel.scrolls { LISTS } else { COMMON_LISTS } {
         let from = k.ranks.len()
         let flags = k.keep_ranks(i)
         // These don't exist without `content`.
-        if (i == 1 || i == 2) && flags & CONTENT == 0 { k.ranks.truncate(from) } else { made.flags |= flags }
+        if (i == 1 || i == 2 || i == marker) && flags & CONTENT == 0 { k.ranks.truncate(from) } else { made.flags |= flags }
         made.at[i + 1] = k.ranks.len().to_u32()
+        buttons = buttons || i >= first && flags & CONTENT != 0
+    }
+    // Nor do buttons for scrolling, but those have two lists each, and one may say what the other needs.
+    if !buttons {
+        let from = if k.sel.scrolls { first } else { COMMON_LISTS }
+        k.ranks.truncate(made.at[from].to_u64())
+        for i in from..LISTS { made.at[i + 1] = made.at[from] }
     }
     let hash = list_hash(k.ranks.view_of()[start..], made, start.to_u32())
     if k.known_lists.get_cloned(hash) is .Some(i) && k.is_same_list(k.lists[i], made) {
@@ -809,6 +853,16 @@ fn Cascade.keep_list(mut k: Cascade, flags: u16) -> u32 {
     k.lists.push(made)
     k.known_lists.insert(hash, (k.lists.len() - 1).to_u32())
     (k.lists.len() - 1).to_u32()
+}
+
+/// The ranks of a pseudo-element of something whose children take after `around`. A button has some for each of its two names: all of them
+/// are added behind the others then, and the caller takes them away.
+fn Cascade.ranks_of(mut k: Cascade, m: Matched, p: Pseudo, around: Style) -> Span {
+    let (from, i) = (k.ranks.len(), if p.is_button() { p.by_lines(around).index() } else { 0 })
+    if i == 0 || m.at[i] == m.at[i + 1] { return Span { from: m.at[p.index()], to: m.at[p.index() + 1] } }
+    for x in [p.index(), i] { for j in m.at[x]..m.at[x + 1] { k.ranks.push(k.ranks[j]) } }
+    sort_ranks(mut k.ranks, from)
+    span(from, k.ranks.len())
 }
 
 /// Appends the ranks of what was found for a `Pseudo`, sorted, and answers the flags of their blocks.
