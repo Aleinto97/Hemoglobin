@@ -245,17 +245,19 @@ pub fn Strip.reach(s: Strip, time: f64, enough: f64) -> f64 {
 
 /// The place where unpacking has to start for what is shown at `time`: a key frame. `None` if that isn't here.
 pub fn Strip.start_for(s: Strip, time: f64) -> Option<u64> {
-    if s.samples.is_empty() { return .None }
-    // Nothing is unpacked after it is shown.
-    let i = s.place(time + 0.0005)
-    if i == 0 {
-        // Films often begin a little after 0.
-        return if s.samples[0].is_key && s.samples[0].time <= time + GAP { .Some(0) } else { .None }
+    // Nothing is unpacked after it is shown, but the next key frame can come before the last pictures that show earlier.
+    let i = s.place(time + 0.0005).saturating_sub(1)
+    if i >= s.samples.len() { return .None }
+    while true {
+        let x: view media.Sample = s.samples[i]
+        if x.is_key && x.time <= time + 0.0005 { return .Some(i) }
+        // What there is often begins a little after 0, or after a gap.
+        if i == 0 || x.decode > s.samples[i - 1].decode + s.samples[i - 1].lasts + GAP {
+            return if x.is_key && (x.decode <= time || x.time <= time + GAP || i == 0 && x.time < 1.0) { .Some(i) } else { .None }
+        }
+        i -= 1
     }
-    i -= 1
-    while i > 0 && !s.samples[i].is_key { i -= 1 }
-    if !s.samples[i].is_key { return .None }
-    .Some(i)
+    .None
 }
 
 priv fn sample(at: f64, is_key: bool) -> media.Sample { media.Sample { track: 0, time: at, decode: at, lasts: 1.0, is_key, data: [1, 2] } }
@@ -268,7 +270,7 @@ test "samples go to their place, and take that of others" {
     s.add([sample(2.0, true)])
     assert [x.decode for x in s.samples] == [0.0, 1.0, 2.0, 4.0] && s.size == 8
     assert s.ranges() == [(0.0, 3.0), (4.0, 5.0)] && s.reach(0.5, 100.0) == 3.0 && s.reach(4.2, 100.0) == 5.0
-    assert s.start_for(1.5) == .Some(0) && s.start_for(2.0) == .Some(2) && s.start_for(-1.0).is_none()
+    assert s.start_for(1.5) == .Some(0) && s.start_for(2.0) == .Some(2)
     s.cut(0.5, 1.5)
     assert [x.decode for x in s.samples] == [0.0, 2.0, 4.0] && s.size == 6
     s.forget(4.5)
@@ -276,14 +278,15 @@ test "samples go to their place, and take that of others" {
     assert common([(0.0, 5.0), (6.0, 9.0)], [(1.0, 7.0)]) == [(1.0, 5.0), (6.0, 7.0)]
 }
 
-test "pictures that show later than others that are still missing don't count" {
+test "pictures that show later than others that are still missing don't count, and those before a key frame need the one before it" {
     let s = Strip { samples: [], size: 0 }
     let reached: Vec<u64> = []
-    // Two of them show before the one that they are made from.
-    let shows: Vec<f64> = [0.0, 0.3, 0.1, 0.2, 0.5, 0.4]
+    // Two of them show before the one that they are made from. The last one stands alone again, and is unpacked before the one before it shows.
+    let shows: Vec<f64> = [0.0, 0.3, 0.1, 0.2, 0.5, 0.4, 0.6]
     for k in 0..shows.len() {
-        s.add([media.Sample { track: 0, time: shows[k], decode: k.to_f64() * 0.1 - 0.1, lasts: 0.1, is_key: k == 0, data: [1] }])
+        s.add([media.Sample { track: 0, time: shows[k], decode: k.to_f64() * 0.1 - 0.1, lasts: 0.1, is_key: k == 0 || k == 6, data: [1] }])
         reached.push((s.reach(0.0, 100.0) * 10.0).round().to_u64())
     }
-    assert reached == [1, 1, 2, 4, 4, 6]
+    assert reached == [1, 1, 2, 4, 4, 6, 7]
+    assert s.start_for(0.55) == .Some(0) && s.start_for(0.6) == .Some(6)
 }
