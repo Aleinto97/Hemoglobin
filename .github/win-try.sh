@@ -33,12 +33,12 @@ nothing_left() { sleep 1; processes > out/left.txt; if grep hemo out/left.txt; t
 { ./hemo.exe --page < /dev/null 2>&1 || true; } | grep "isn't locked in"
 sleep 1
 rm -rf "$LOCALAPPDATA/Hemoglobin"
-time ./hemo.exe --once open data:text/html,hello
+for i in 1 2 3; do time ./hemo.exe --once open data:text/html,hello; done
 ./hemo.exe --once open http://127.0.0.1:8765/ then fill '#n' 'Buy bread' then press Enter then screenshot out/once.png | tee out/once.txt
 grep -q '+ Buy bread' out/once.txt
 for i in 1 2 3; do time ./hemo.exe --once open http://127.0.0.1:8765/ > /dev/null; done
 for i in 1 2 3; do time ./hemo.exe --once open "$(cygpath -w "$PWD/site/index.html")" > /dev/null; done
-./hemo.exe --once open 'site/Grüße å 日本/ü 1.html' | tee out/file.txt
+./hemo.exe --once open './site/Grüße å 日本/ü 1.html' | tee out/file.txt
 grep -q 'Schöne Grüße' out/file.txt
 ./hemo.exe --once open http://127.0.0.1:8765/deep.html | head -c 300 | tee out/deep.txt
 grep -q 'Deep and well' out/deep.txt
