@@ -262,20 +262,52 @@ priv fn Trial.look(mut t: Trial) -> str {
 /// What in a `Stage` isn't as it would be in a new one: the first thing.
 priv fn Stage.difference(a: Stage, b: Stack) -> str {
     if a.panes.len() != b.panes.len() || a.seats.len() != b.seats.len() { return "${a.panes.len()} panes for ${a.seats.len()} boxes, not ${b.panes.len()} for ${b.seats.len()}" }
+    // Those of what `mend` made come last.
+    let same = Vec.filled<u32>(a.panes.len(), std.u32.MAX)
+    same[0] = 0
+    for i in 1..a.seats.len() { for x in [(a.seats[i].pane, b.seats[i].pane), (a.seats[i].inner, b.seats[i].inner)] {
+        let (p, q) = x
+        while same[p] == std.u32.MAX {
+            same[p] = q
+            p = a.panes[p].up
+            q = b.panes[q].up
+        }
+        if same[p] != q { return "Box $i is in another pane" }
+    } }
     for i in 1..a.panes.len() {
-        let (x, y) = (a.panes[i], b.panes[i])
+        if same[i] == std.u32.MAX { return "Pane $i has nothing in it" }
+        let (x, y) = (a.panes[i], b.panes[same[i]])
         let (m, n) = (x.to_view, y.to_view)
         let is_near = near(m.a, n.a) && near(m.b, n.b) && near(m.c, n.c) && near(m.d, n.d) && near(m.e, n.e) && near(m.f, n.f)
-        if !is_near || x.up != y.up || !same_area(x.clip, y.clip) { return "Pane $i isn't the same" }
+        if !is_near || same[x.up] != y.up || !same_area(x.clip, y.clip) { return "Pane $i isn't the same" }
     }
     for i in 1..a.seats.len() {
         let (x, y, s, z) = (a.marks[i], b.marks[i], a.seats[i], b.seats[i])
-        if !near(s.x, z.x) || !near(s.y, z.y) || !near(s.left, z.left) || !near(s.top, z.top) || s.pane != z.pane || s.inner != z.inner { return "Box $i is somewhere else" }
+        if !near(s.x, z.x) || !near(s.y, z.y) || !near(s.left, z.left) || !near(s.top, z.top) { return "Box $i is somewhere else" }
         if !same_area(x.reach, y.reach) { return "Box $i reaches ${x.reach.left} ${x.reach.top} ${x.reach.right} ${x.reach.bottom}, not ${y.reach.left} ${y.reach.top} ${y.reach.right} ${y.reach.bottom}" }
-        if [x.context, x.whole, x.lifted, x.next, x.lined] != [y.context, y.whole, y.lifted, y.next, y.lined] { return "Box $i belongs to others" }
+        if [x.context, x.whole, x.lined] != [y.context, y.whole, y.lined] || lifted_by(a.marks, BoxId { i: i.to_u32() }) != lifted_by(b.marks, BoxId { i: i.to_u32() }) { return "Box $i belongs to others" }
         if x.z != y.z || x.role != y.role || [x.has_floats, x.has_blocks, x.has_outline, x.items] != [y.has_floats, y.has_blocks, y.has_outline, y.items] { return "Box $i has another role" }
     }
-    if a.contexts != b.contexts || a.loose != b.loose || a.glass != b.glass { "Other boxes stand out" } else { "" }
+    if in_order(a.contexts) != in_order(b.contexts) || in_order(a.loose) != in_order(b.loose) || in_order(a.glass) != in_order(b.glass) { return "Other boxes stand out" }
+    // The ones around others come first.
+    for i in 0..a.contexts.len() { if a.contexts.slice(0, i).any({ x => x != a.contexts[i] && is_box_in(b.t, x, a.contexts[i]) }) { return "A stacking context comes after one in it" } }
+    ""
+}
+
+priv fn in_order(all: Vec<BoxId>) -> Vec<u32> {
+    let out = [b.i for b in all]
+    out.sort()
+    out
+}
+
+/// What a stacking context lifts, in order.
+priv fn lifted_by(marks: Vec<Mark>, b: BoxId) -> Vec<u32> {
+    let (out, at): (Vec<BoxId>, BoxId) = ([], marks[b.i].lifted)
+    while at.is_some() {
+        out.push(at)
+        at = marks[at.i].next
+    }
+    in_order(out)
 }
 
 priv fn same_area(a: Area, b: Area) -> bool { near(a.left, b.left) && near(a.top, b.top) && near(a.right, b.right) && near(a.bottom, b.bottom) || a.right < a.left && b.right < b.left }
@@ -719,6 +751,16 @@ test "columns in columns keep their gaps to themselves" {
     t.d.remove(t.d.by_id("a", dom.DOCUMENT))
     assert t.look() == ""
 }
+
+test "after a small change only what it is about is looked at again before painting" {
+    let t = shown_page("<div style='height: 40px; position: sticky; top: 0'><b id=b>1</b><i style='position: absolute; opacity: 0.5'>x</i></div><p>text</p>")
+    assert t.look() == ""
+    t.d.replace_children_with_text(t.d.by_id("b", dom.DOCUMENT), "2")
+    t.c.update(mut t.d, mut t.fonts, PAGE_VIEW)
+    t.t.update(mut t.m, mut t.d, t.c, mut t.fonts, t.images, PAGE_VIEW)
+    assert t.t.stage is .Some(g) && g.difference(Stack.arranged(t.t, t.d, t.c)) == ""
+}
+
 /// A random change that few boxes should mind.
 priv fn Trial.small_turn(mut t: Trial) -> Turn {
     let body = t.d.body()
