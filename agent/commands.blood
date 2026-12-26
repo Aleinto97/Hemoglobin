@@ -30,15 +30,15 @@ pub const COMMANDS: [Spec; 43] = [
     Spec { name: "choose", params: "target values*", help: "Chooses options of a <select>, by what they are called; \"\" chooses none where several can be" },
     Spec { name: "check", params: "target", help: "Ticks a checkbox or a radio button" },
     Spec { name: "uncheck", params: "target", help: "Unticks a checkbox" },
-    Spec { name: "upload", params: "target files*", help: "Gives files to a file field" },
+    Spec { name: "upload", params: "target files*", help: "Gives files to a file field, or drops them on what takes files" },
     Spec { name: "scroll", params: "target? x? y?", help: "Scrolls to a target, by x and y pixels, or \"down\", also \"e5 down\", and says what is in view then" },
     Spec { name: "drag", params: "from to", help: "Drags one element onto another, or from point to point; on a phone a finger does that, and swipes and scrolls: \"drag 300,400 50,400\"" },
     Spec { name: "mouse", params: "do target? button?", help: "For what click and drag can't do: \"down\" presses a button at a target, \"move\" goes to one, \"up\" lets the button go" },
     Spec { name: "key", params: "do key", help: "\"down\" holds a key until \"up\"" },
     Spec { name: "eval", params: "script frame?", help: "Runs JavaScript in the page, or in a frame of it such as f5, and shows the result" },
-    Spec { name: "wait", params: "for? timeout?", help: "Tells what is new once a text or a target shows, also hidden=TARGET or script=..: \"wait Saved 20000\" gives up after 20 s, \"wait 8000\" waits 8 s for whatever comes, and \"wait\" until nothing happens any more. All other commands wait for that, too, but for 5 s at most" },
+    Spec { name: "wait", params: "for? timeout?", help: "Tells what is new once a text or a target shows, also hidden=TARGET or script=..: \"wait Saved 20000\" gives up after 20 s, \"wait 8000\" waits for 8 s, and \"wait\" until nothing happens any more. All other commands wait for that, too, but for 5 s at most" },
     Spec { name: "console", params: "last?", help: "What the page wrote to its console, the last 100 messages or more" },
-    Spec { name: "network", params: "find? ms? part?", help: "The requests of scripts, and all that failed. \"network /api\": what was sent there and what came back, \"network all\": pictures, scripts and all others too. \"network slow 8000 /api\" has answers from addresses with /api come 8 s later: commands wait 5 s at most, so one can look at the page meanwhile. \"network fail /api\" has none come and cuts open connections, until \"network ok\"" },
+    Spec { name: "network", params: "find? ms? address?", help: "The requests of scripts, and all that failed. \"network /api\": what was sent there and what came back, \"network all\": pictures, scripts and all others too. \"network slow 8000 /api\" has answers from addresses with /api come 8 s later: commands wait 5 s at most, so one can look at the page meanwhile. \"network fail /api\" has none come and cuts open connections, until \"network ok\"" },
     Spec { name: "profile", params: "frame?", help: "Where the time of the page went, or of a frame of it such as f5, since it was opened or since the last profile, and the functions that took it" },
     Spec { name: "cookies", params: "do? name? value? domain?", help: "Lists the cookies; \"set\" adds one, \"clear\" removes them" },
     Spec { name: "login", params: "name password", help: "For a website whose server asks who is there (401), and loads the page again" },
@@ -505,7 +505,7 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
         "network" => {
             let all = b.requests_of(b.tabs[t].live)
             for e in all { let _ = b.tabs[t].told.insert("sent ${e.key}") }
-            b.finish(id, tab, network_text(all, p.text("find") ?? ""), [], false)
+            b.finish(id, tab, network_text(all, p.text("find") ?? p.text("target") ?? "", p.text("ms") == .Some("full")), [], false)
         }
         _ => {
             let frame = b.resolve(t, mut p)?
@@ -643,12 +643,13 @@ priv fn has_failed(e: net.Entry) -> bool { !(e.purpose is .Other && e.url.ends_w
 /// back for the addresses with a text in them.
 /// So many requests are told with what was in them, and so many before those without.
 const MOST_IN_FULL: u64 = 5
+const MOST_OF_BODY: u64 = 2000
 const MOST_OLDER: u64 = 30
 
 /// `network slow 2000 /api`, `network fail /api`, and `network ok` for none of that.
 priv fn Browser.hinder(mut b: Browser, p: Params) fails { Wrong } {
     let (how, ms) = (p.text("find") ?? "", p.text("ms") ?? "")
-    let part = if how == "slow" { p.text("part") ?? "" } else { ms.clone() }
+    let part = if how == "slow" { p.text("address") ?? "" } else { ms.clone() }
     let late: Option<u32> = if how != "slow" { .None } else {
         let n = std.num.parse_u64(ms) ?? 0
         if n == 0 || n > MOST_LATE { fail Wrong { why: "Say how many milliseconds later, up to $MOST_LATE, and for which addresses if not all: network slow 2000 /api" } }
@@ -671,7 +672,8 @@ priv fn Browser.hindered(b: Browser) -> str {
     "$ON_PURPOSE${std.text.join(all, ", ")}. \"network ok\" ends that"
 }
 
-priv fn network_text(all: Vec<net.Entry>, find: str) -> str {
+/// `full`: with all that was kept of what is in them.
+priv fn network_text(all: Vec<net.Entry>, find: str, full: bool = false) -> str {
     if all.is_empty() { return "No requests" }
     let last: Option<u64> = try std.num.parse_u64(find)
     // A port is no count.
@@ -691,10 +693,13 @@ priv fn network_text(all: Vec<net.Entry>, find: str) -> str {
     let older = found.len().saturating_sub(MOST_IN_FULL)
     if older > MOST_OLDER { lines.push("(${older - MOST_OLDER} more before these: \"network all\" lists them)") }
     for e in found[older.saturating_sub(MOST_OLDER)..older] { lines.push(request_line(e)) }
+    if older > 0 { lines.push("(only the last $MOST_IN_FULL with what was in them)") }
     for e in found[older..] {
         lines.push(request_line(e))
-        if e.sent != "" { lines.push("  sent: ${one_line(e.sent)}") }
-        if e.got != "" { lines.push("  got: ${one_line(e.got)}") }
+        for (what, text) in [("sent", e.sent.clone()), ("got", e.got.clone())] {
+            if text == "" { continue }
+            lines.push(if full || text.len() <= MOST_OF_BODY { "  $what: ${one_line(text)}" } else { "  $what: ${one_line(cut(text, MOST_OF_BODY))}… (${text.len()} characters: \"network ${one_line(find)} full\" has more)" })
+        }
         for m in e.messages { lines.push("  ${one_line(m)}") }
     }
     std.text.join(lines, "\n")
@@ -1099,7 +1104,7 @@ fn Browser.hear_reply(mut b: Browser, number: u32, id: u32, move reply: page.Rep
                         let head = if earlier == title || earlier.starts_with("$title\n") { title } else { "" }
                         earlier = earlier[head.len()..].trim_start().clone()
                         let passing = if meanwhile == "" { "" } else { b.passing(number, meanwhile, sight.lines) }
-                        text = b.tell_news(number, sight, if focus == page.IN_FRAME { "" } else { focus })
+                        text = b.tell_news(number, sight, if focus == page.IN_FRAME { "" } else { focus }, b.runs[r].command is .Some(.Press { .. } | .Key { .. }))
                         b.runs[r].keys = b.runs[r].command is .Some(.Press { .. } | .Key { .. })
                         // What comes into a frame takes a moment, what happens in one can be for the page around it, and before
                         // nothing seems to have changed they are worth a look.
@@ -1363,6 +1368,8 @@ test "requests are told by what matters of them" {
     let all: Vec<net.Entry> = [own.clone(), file.clone(), socket.clone()]
     assert network_text(all, "") == "POST http://a/api/people  500 application/json 20 B 3 ms\nws://a/live  open, 1 messages\n(and 1 files that came as they should: \"network all\" lists them)"
     assert network_text(all, "api") == "POST http://a/api/people  500 application/json 20 B 3 ms\n  sent: {\"name\":\"Ada\"}\n  got: {\"error\":   \"no\"}"
+    let long: Vec<net.Entry> = [net.Entry { got: "x".repeat(3000), ..own.clone() }]
+    assert network_text(long, "api").ends_with("x… (3000 characters: \"network api full\" has more)") && network_text(long, "api", true).ends_with("xxx")
     assert network_text(all, "live") == "ws://a/live  open, 1 messages\n  < hi ! no" && network_text(all, "1") == "ws://a/live  open, 1 messages" && network_text(all, "nope").starts_with("No request has")
     assert trouble_of(own) == "500: {\"error\": \"no\"}" && trouble_of(net.Entry { kind: "text/html", got: "<h1>x</h1><title>No such thing</title>", status: 404, ..file.clone() }) == "404: No such thing"
     // In lower case these letters have another length.

@@ -61,7 +61,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
     ~ textbox "What needs doing?" e1 = "Buy bread"
 
     > press Enter
-    ~ textbox "What needs doing?" e1
+    ~ textbox "What needs doing?" e1 (focused)
     + checkbox "Buy bread" e3
     ~ 3 left (was 2)
     sent: POST /api/todos 201

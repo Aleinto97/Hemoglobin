@@ -34,11 +34,16 @@ pub struct Agent {
     held: f64 = 0.0
     /// Scripts moved something step by step before it did anything.
     was_moving: bool = false
-    /// The version of the document that the browser was told of last, and what was there before the action if it is another.
+    /// The version of the document that the browser was told of last, that at the start of the command, and what was there before the action if
+    /// it is another.
     told: u64 = 0
+    start: u64 = 0
     before: Option<Sight> = .None
     /// What was there while the action waited for an answer.
     meanwhile: Option<str> = .None
+    /// When what somebody waits for was there, and how often it was looked for.
+    hit: f64 = 0.0
+    looks: u32 = 0
     /// The same for a wait: all lines so far, those that nobody heard of, and when it looked last, at which version of the document.
     met: Set<str>
     passed: Vec<str> = []
@@ -191,9 +196,15 @@ priv fn Page.start_command(mut p: Page) {
     match p.agent.command {
         .Snapshot { target } => {
             let all = target == ""
+            let _ = web.take_note(mut p)
             let r = try p.target_or_page(target.clone())
             if all { p.agent.told = p.dom.version }
-            p.reply(match r { .Ok(n) => .Shows(p.sight(if all { dom.DOCUMENT } else { n })), .Err(e) => .Failed(p.message_of(e.value)) })
+            if r is .Err(e) { return p.reply(.Failed(p.message_of(e.value))) }
+            let sight = p.sight(if r is .Ok(n) && !all { n } else { dom.DOCUMENT })
+            // Whether there are several of these.
+            let note = web.take_note(mut p)
+            if note != "" { sight.lines = "$note\n${sight.lines}" }
+            p.reply(.Shows(sight))
         }
         .Profile => p.reply(.Text(p.profile_text()))
         .Audit => p.reply(.Shows(Sight { lines: p.audit() }))
@@ -225,11 +236,14 @@ priv fn Page.start_command(mut p: Page) {
             p.agent.passed = []
             p.agent.sampled = 0
             p.agent.sampled_at = 0.0
+            p.agent.hit = 0.0
+            p.agent.looks = 0
             p.agent.doing = .Waits
         }
         _ => {
             p.agent.focus = p.focus_mark()
             p.agent.was_lost = p.has_lost_focus()
+            p.agent.start = p.dom.version
             p.agent.before = if p.agent.told == p.dom.version { .None } else { .Some(p.sight(dom.DOCUMENT)) }
             p.agent.meanwhile = .None
             p.web.input.aims = []
@@ -306,6 +320,8 @@ fn Page.tell_left(mut p: Page) { if p.agent.busy && p.agent.doing == .Settles &&
 /// Says what there is after an action. The browser knows what was there before.
 priv fn Page.tell_sight(mut p: Page) {
     let note = p.agent.note.clone()
+    // That is why, if nothing came of it. Otherwise the page did something instead.
+    if note.starts_with("The page prevented what ") { note = if p.dom.version == p.agent.start && p.loader.leaving.is_none() { "$note, and nothing came of it that can be read." } else { "" } }
     if p.loader.leaving is .Some(to) { return p.reply(.Left { note, to: to.clone() }) }
     p.update_layout()
     let at = p.dom.focus
@@ -436,6 +452,9 @@ priv fn Page.check_condition(mut p: Page) -> bool {
     // Whoever waited in vain hears whether the page still does something.
     if !(condition is .Settled | .Answered) { let _ = p.has_settled(limit) }
     let what = condition.clone()
+    p.agent.looks += 1
+    // What came just now may not take clicks yet: the page has a moment to rest.
+    if p.agent.hit != 0.0 { return (p.has_settled(limit) || p.now >= p.agent.hit + MOMENT) && p.condition_holds() }
     match what {
         .Late => { return late && p.condition_holds() }
         .Settled | .Answered => {
@@ -445,9 +464,9 @@ priv fn Page.check_condition(mut p: Page) -> bool {
             return true
         }
         // Words are meant as a text, if nothing goes by them.
-        .Visible(target) => { if shows && (p.is_shown(target) || is_plain(target) && p.says(target)) { return p.condition_holds() } }
-        .Hidden(target) => { if shows && !p.is_shown(target) { return p.condition_holds() } }
-        .Text(text) => { if shows && p.says(text) { return p.condition_holds() } }
+        .Visible(target) => { if shows && (p.is_shown(target) || is_plain(target) && p.says(target)) { return p.condition_met() } }
+        .Hidden(target) => { if shows && !p.is_shown(target) { return p.condition_met() } }
+        .Text(text) => { if shows && p.says(text) { return p.condition_met() } }
         .Script(source) => {
             let r = try { js.call(mut p, js.compile_script(mut p, source, "wait", 1)?, js.UNDEFINED, [])? }
             if r is .Ok(v) && p.vm.to_bool(v) { return p.condition_holds() }
@@ -475,6 +494,14 @@ priv fn Page.may_change(p: Page) -> bool { !p.timers.is_empty() || !p.requests.i
 
 priv fn Page.condition_holds(mut p: Page) -> bool {
     p.reply(p.waited(""))
+    true
+}
+
+/// What somebody waits for is there. If it was from the start, that was no good word to wait for.
+priv fn Page.condition_met(mut p: Page) -> bool {
+    p.agent.hit = p.now
+    if p.agent.looks > 1 { return false }
+    p.reply(p.waited("That was so already."))
     true
 }
 
