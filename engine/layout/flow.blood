@@ -53,8 +53,10 @@ priv struct Since {
     /// Something asked for a place below floats, and something floats itself.
     priv clears: bool
     priv floats: bool
-    /// `Flow.low` is from in here, and what it was from outside where a line asked for it before.
-    priv touched: bool
+    /// The same as `Flow.low` for what is in here. The least of that which a line went by, and how far down things outside had come where
+    /// a line went by those.
+    priv low: f32
+    priv under: f32
     priv leans: Option<f32>
 }
 
@@ -69,8 +71,10 @@ priv struct Flowed {
     priv bottom: Margins
     priv peak: f32
     priv clears: bool
-    /// How much was free above it, if that made a difference, and how much is below its last letters.
+    /// How much was free above it, if that made a difference, how far down letters from outside may come before they do, and how much
+    /// is below its last letters.
     priv leans: Option<f32>
+    priv under: f32
     priv low: Option<f32>
 }
 
@@ -109,25 +113,28 @@ pub fn Flow.new() -> Flow {
     }
 }
 
-const NOTHING_YET: Since = Since { top: NO_MARGINS, solid: false, y: 0.0, peak: FAR_AWAY, clears: false, floats: false, touched: false, leans: .None }
+const NOTHING_YET: Since = Since { top: NO_MARGINS, solid: false, y: 0.0, peak: FAR_AWAY, clears: false, floats: false, low: -FAR_AWAY, under: FAR_AWAY, leans: .None }
 
 /// Everything that happened, when `b` came after `a`.
 priv fn Since.and(a: Since, b: Since) -> Since {
     Since {
         top: if a.solid { a.top } else { a.top.join(b.top) }, solid: a.solid || b.solid, y: if a.solid { a.y } else { b.y }, peak: a.peak.min(b.peak),
-        clears: a.clears || b.clears, floats: a.floats || b.floats, touched: a.touched || b.touched,
-        leans: if a.touched || a.leans.is_some() { a.leans } else { b.leans },
+        clears: a.clears || b.clears, floats: a.floats || b.floats, low: a.low.max(b.low),
+        under: a.under.min(b.under).min(if b.leans is .Some(low) && low <= a.low { low } else { FAR_AWAY }),
+        leans: if a.leans.is_none() && b.leans is .Some(low) && low > a.low { b.leans } else { a.leans },
     }
 }
 
 /// Letters, a border or a box reach down to `y`.
 fn Flow.touch(mut f: Flow, y: f32) {
     f.low = f.low.max(y)
-    f.since.touched = true
+    f.since.low = f.since.low.max(y)
 }
 
 /// A line asks how much is free above it.
-fn Flow.lean(mut f: Flow) { if !f.since.touched && f.since.leans.is_none() { f.since.leans = .Some(f.low) } }
+fn Flow.lean(mut f: Flow) {
+    if f.since.low >= f.low { f.since.under = f.since.under.min(f.low) } else if f.since.leans.is_none() { f.since.leans = .Some(f.low) }
+}
 
 /// The height at which something solid would stand now.
 fn Flow.here(f: Flow) -> f32 { f.floor ?? f.y + f.above.sum() }
@@ -455,8 +462,9 @@ priv fn Flow.done_since(f: Flow, room: Inner) -> Option<Flowed> {
     if x.floats || f.cleared || !f.waiting.is_empty() || f.lines_left > 0 || f.last_line.is_some() || !f.is_free(x.peak, x.clears) { return .None }
     .Some(if x.solid {
         let leans: Option<f32> = if x.leans is .Some(low) { .Some(x.y - low) } else { .None }
-        Flowed { room, top: x.top, solid: true, height: f.y - x.y, bottom: f.above, peak: x.peak - x.y, clears: x.clears, leans, low: if x.touched { .Some(f.y - f.low) } else { .None } }
-    } else { Flowed { room, top: x.top, solid: false, height: 0.0, bottom: NO_MARGINS, peak: 0.0, clears: x.clears, leans: .None, low: .None } })
+        let low: Option<f32> = if x.low > -FAR_AWAY { .Some(f.y - x.low) } else { .None }
+        Flowed { room, top: x.top, solid: true, height: f.y - x.y, bottom: f.above, peak: x.peak - x.y, clears: x.clears, leans, under: x.under - x.y, low }
+    } else { Flowed { room, top: x.top, solid: false, height: 0.0, bottom: NO_MARGINS, peak: 0.0, clears: x.clears, leans: .None, under: FAR_AWAY, low: .None } })
 }
 
 /// Whether no float reaches down to `y`. What `clears` wants to know it precisely.
@@ -474,10 +482,8 @@ priv fn Work.flow_again(mut w: Work, c: BoxId, mut f: Flow, room: Inner) -> bool
     // What is cleared before anything solid came depends on how far the margins had come by then.
     let from = f.floor ?? if x.clears { f.highest() + x.top.least } else { f.y + f.with(x.top).sum() }
     if (x.solid || x.clears) && !f.is_free(from + x.peak, x.clears) { return false }
-    if x.leans is .Some(free) {
-        if (from - f.low - free).abs() > SLACK { return false }
-        f.lean()
-    }
+    if x.leans is .Some(free) && (from - f.low - free).abs() > SLACK || x.solid && f.low > from + x.under + SLACK { return false }
+    if x.leans.is_some() { f.lean() }
     f.add(x.top)
     if x.clears {
         f.since.clears = true
@@ -486,6 +492,7 @@ priv fn Work.flow_again(mut w: Work, c: BoxId, mut f: Flow, room: Inner) -> bool
     if x.solid {
         w.settle(mut f)
         f.since.peak = f.since.peak.min(f.y + x.peak)
+        f.since.under = f.since.under.min(f.y + x.under)
         f.y += x.height
         f.above = x.bottom
         if x.low is .Some(below) { f.touch(f.y - below) }
