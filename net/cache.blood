@@ -61,15 +61,18 @@ priv fn is_usual(a: Answer) -> bool { a.status is 200 | 203 | 204 | 300 | 301 | 
 /// Whether the server says how long it is good.
 priv fn is_dated(a: Answer) -> bool { has_directive(a, "max-age") || header(a.headers, "expires").is_some() }
 
+/// Whether the server wants to be asked each time.
+priv fn is_asked(a: Answer) -> bool { has_directive(a, "no-cache") || std.text.lower(header(a.headers, "pragma") ?? "").contains("no-cache") }
+
 /// Until when we don't ask again.
 priv fn good_until(a: Answer, space: Space, now: i64, is_page: bool) -> i64 {
-    // A server on this computer or near it is one that somebody works on: there we don't guess.
-    now + if is_usual(a) && !is_dated(a) && space is .Public && !is_page { guess(a, now) } else { lifetime(a, now) }
+    // We don't guess for a server on this computer or near it, which is one that somebody works on, nor for pages, but for where they went.
+    now + if is_usual(a) && !is_dated(a) && space is .Public && (!is_page || a.status is 301 | 308) { guess(a, now) } else { lifetime(a, now) }
 }
 
 /// How many seconds the answer is good by what the server says.
 priv fn lifetime(a: Answer, now: i64) -> i64 {
-    if has_directive(a, "no-cache") { return 0 }
+    if is_asked(a) { return 0 }
     let age = seconds(header(a.headers, "age") ?? "")
     if directive(a, "max-age") is .Some(text) { return std.num.max(seconds(text) - age, 0) }
     let expires = moment(header(a.headers, "expires") ?? return 0) ?? return 0
@@ -79,7 +82,7 @@ priv fn lifetime(a: Answer, now: i64) -> i64 {
 
 /// The same when the server says nothing, as others guess: a tenth of the time since the last change, but a week at most.
 priv fn guess(a: Answer, now: i64) -> i64 {
-    if has_directive(a, "no-cache") || has_directive(a, "must-revalidate") || header(a.headers, "pragma").is_some() { return 0 }
+    if is_asked(a) || has_directive(a, "must-revalidate") { return 0 }
     if a.status is 301 | 308 { return DAY }
     let changed = moment(header(a.headers, "last-modified") ?? return 0) ?? return 0
     let date = moment(header(a.headers, "date") ?? "") ?? now
@@ -119,7 +122,7 @@ fn Stored.will_do(s: Stored, says: str, now: i64) -> bool {
     if directive_in(says, "no-cache").is_some() { return false }
     if directive_in(says, "max-age") is .Some(most) && now - s.came + seconds(header(s.answer.headers, "age") ?? "") >= seconds(most) { return false }
     if directive_in(says, "min-fresh") is .Some(least) && left < seconds(least) { return false }
-    if directive_in(says, "max-stale") is .Some(most) && !has_directive(s.answer, "must-revalidate") && !has_directive(s.answer, "no-cache") { left += if most == "" { YEAR } else { seconds(most) } }
+    if directive_in(says, "max-stale") is .Some(most) && !has_directive(s.answer, "must-revalidate") && !is_asked(s.answer) { left += if most == "" { YEAR } else { seconds(most) } }
     left > 0
 }
 
