@@ -248,18 +248,26 @@ fn Strip.fits(mut s: Strip, a: At, need: f32) -> bool {
     if need <= s.most { s.parts[g].tallest = s.parts[g].tallest.max(need + s.above + s.below) }
     let left = s.left(a)
     if need <= left + SLACK { return true }
-    if s.is_first(a) {
-        s.asked[a.pane] = s.asked[a.pane].max(need + s.above + s.below)
+    if s.is_first(a) && !s.gets_higher(a) {
+        s.asked[a.pane] = s.asked[a.pane].max(need + s.more + s.above + s.below)
         return true
     }
     s.miss(need + s.more - left)
     false
 }
 
+/// Whether the columns of the next row are higher than this one, so that what doesn't fit here waits for them.
+priv fn Strip.gets_higher(s: Strip, a: At) -> bool {
+    let p: view Section = s.parts[s.found_in ?? s.part]
+    if s.paper || a.pane < p.from { return false }
+    let row = (a.pane - p.from) / s.count + 1
+    row.to_u64() < p.rows.len() && p.rows[row] > s.edges[a.pane + 1] - s.edges[a.pane] + SLACK
+}
+
 /// The next pane for something of this height, which may ask for more than that has.
 priv fn Strip.go_on(mut s: Strip, a: At, need: f32) -> At {
     let out = s.next(a)
-    let _ = s.fits(out, need)
+    while !s.fits(out, need) && out.pane + 2 < MOST_PANES { out = s.next(out) }
     out
 }
 
@@ -356,6 +364,8 @@ fn Work.wish(w: Work, b: BoxId, after: bool) -> (bool, bool) {
     // Those in columns ask that of these, but what goes across them doesn't.
     if all.is_empty() || w.in_columns(b) && !w.info[all[if after { all.len() - 1 } else { 0 }].i].across { return out }
     for line in w.lines_down(b, all) {
+        // Nothing is in the first row of a grid.
+        if !after && w.info[b.i].role is .Grid | .InlineGrid && w.info[line[0].i].row > 0 { continue }
         let from = if after && !w.has_rows(b) { line.len() - 1 } else { 0u64 }
         let to = if w.has_rows(b) { w.row_end(line, 0) } else { from + 1 }
         while after && to < line.len() {
@@ -1004,10 +1014,11 @@ priv fn Work.break_blocks(mut w: Work, b: BoxId, top: At, start: At, room: f32, 
         if w.strip.lax && !w.strip.paper {
             w.strip.lax = false
             let known: Map<u64, f32> = Map.new()
-            w.strip.want(At { y: from.y + gap, ..from }, w.need_of(b, flow, i, below, mut known).0)
+            let wish = w.need_of(b, flow, i, below, mut known).0
+            w.strip.want(At { y: from.y + gap, ..from }, if wish > w.strip.rest + SLACK { w.need_in_full(b, flow, i, below) } else { wish })
         }
         w.strip.lax = false
-        w.strip.more = if need > w.strip.rest + SLACK { w.need_in_full(b, flow, i, below) - need } else { 0.0 }
+        w.strip.more = if need > w.strip.rest + SLACK { (w.need_in_full(b, flow, i, below) - need).max(0.0) } else { 0.0 }
         let name = if w.strip.rooms.len() > 1 { w.sheet_name(c, false) } else { dom.NO_WORD }
         let renamed = last.is_some() && w.strip.rooms.len() > 1 && w.sheet_name(last, true) != name
         if renamed { w.strip.rename(at, name) }
@@ -1141,7 +1152,7 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
             w.strip.full = false
         }
         // What the first item of a line that runs down asks for is a wish of the box around them, but in further lines also one before its margin.
-        let asks = (i > 0 || !is_first && r == 0 && from - old > SLACK) && all[i..next].any({ c => w.wish(c, false).0 })
+        let asks = (i + r > 0 || !is_first && from - old > SLACK) && all[i..next].any({ c => w.wish(c, false).0 })
         asks = asks || wishes.any({ z => z <= from + SLACK && z >= old - SLACK })
         for c in all[i..next] { if w.wish(c, true).0 { wishes.push(w.reach_of(c).1) } }
         if asks { w.strip.note(at) }
