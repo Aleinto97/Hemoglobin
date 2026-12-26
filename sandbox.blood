@@ -20,54 +20,54 @@ priv struct Limit {
 
 /// What a page process may still ask of the kernel once it is locked in: talk over the socket it
 /// was born with, wait, manage its own memory and threads, and stop. It can't open or name anything: no files,
-/// no connections, no other processes. Numbers are x86-64's.
-const ALLOWED: [u32; 29] = [
-    0,   // read
-    7,   // poll
-    11,  // munmap
-    12,  // brk
-    13,  // rt_sigaction
-    14,  // rt_sigprocmask
-    15,  // rt_sigreturn
-    19,  // readv
-    24,  // sched_yield
-    25,  // mremap
-    28,  // madvise
-    35,  // nanosleep
-    39,  // getpid
-    45,  // recvfrom
-    60,  // exit
-    131, // sigaltstack
-    186, // gettid
-    202, // futex
-    219, // restart_syscall
-    228, // clock_gettime
-    230, // clock_nanosleep
-    231, // exit_group
-    232, // epoll_wait
-    271, // ppoll
-    273, // set_robust_list
-    281, // epoll_pwait
-    318, // getrandom
-    334, // rseq
-    441, // epoll_pwait2
+/// no connections, no other processes. The numbers are those of x86-64 and of arm64, which has `ppoll` for `poll` and `epoll_pwait` for `epoll_wait`.
+const ALLOWED: [(u32, u32); 29] = [
+    (0, 63),    // read
+    (7, 73),    // poll
+    (11, 215),  // munmap
+    (12, 214),  // brk
+    (13, 134),  // rt_sigaction
+    (14, 135),  // rt_sigprocmask
+    (15, 139),  // rt_sigreturn
+    (19, 65),   // readv
+    (24, 124),  // sched_yield
+    (25, 216),  // mremap
+    (28, 233),  // madvise
+    (35, 101),  // nanosleep
+    (39, 172),  // getpid
+    (45, 207),  // recvfrom
+    (60, 93),   // exit
+    (131, 132), // sigaltstack
+    (186, 178), // gettid
+    (202, 98),  // futex
+    (219, 128), // restart_syscall
+    (228, 113), // clock_gettime
+    (230, 115), // clock_nanosleep
+    (231, 94),  // exit_group
+    (232, 22),  // epoll_wait
+    (271, 73),  // ppoll
+    (273, 99),  // set_robust_list
+    (281, 22),  // epoll_pwait
+    (318, 278), // getrandom
+    (334, 293), // rseq
+    (441, 441), // epoll_pwait2
 ]
 
 /// Allowed too, but never for memory that can run as code.
-const MMAP: u32 = 9
-const MPROTECT: u32 = 10
+const MMAP: (u32, u32) = (9, 222)
+const MPROTECT: (u32, u32) = (10, 226)
 /// The page only maps the sheet it shares with the browser, which is descriptor 3 of its process: it is written through
 /// the mapping, never with a system call. pwrite, ftruncate, fallocate, dup and fcntl (so F_DUPFD) are not allowed at all.
 /// write, writev and sendto are allowed for every descriptor but 3: the socket, the error pipe and the threads' eventfd.
 const SHEET_FD: u32 = 3
-const WRITE: u32 = 1
-const WRITEV: u32 = 20
-const SENDTO: u32 = 44
+const WRITE: (u32, u32) = (1, 64)
+const WRITEV: (u32, u32) = (20, 66)
+const SENDTO: (u32, u32) = (44, 206)
 
 /// Another thread of this process, asked for in exactly these words of the C library, is allowed too. It is locked in like the first. What
 /// asks for one in the newer way hears that there is none (`ENOSYS`), and then takes this one.
-const CLONE: u32 = 56
-const CLONE3: u32 = 435
+const CLONE: (u32, u32) = (56, 220)
+const CLONE3: (u32, u32) = (435, 435)
 const A_THREAD: u32 = 0x3D_0F00
 
 /// A page may use this much address space. Past it, allocation fails and the page is gone; the
@@ -79,7 +79,7 @@ priv fn bpf(code: u64, yes: u64, no: u64, value: u32) -> u64 {
     code | (yes << 16) | (no << 24) | (value.to_u64() << 32)
 }
 
-/// The filter the kernel runs on every system call. `machine` is the ELF number of x86-64 with the
+/// The filter the kernel runs on every system call. `machine` is the ELF number of the processor with the
 /// 64-bit marks; other calling conventions, such as the old 32-bit one, are refused.
 priv fn filter() -> Vec<u64> {
     let load: u64 = 0x20
@@ -90,7 +90,9 @@ priv fn filter() -> Vec<u64> {
     let refuse: u32 = 0x0005_0001
     let is_missing: u32 = 0x0005_0026
     let kill: u32 = 0x8000_0000
-    let machine: u32 = 0xC000_003E
+    let is_arm = std.os.host_cpu() is .Aarch64
+    let machine: u32 = if is_arm { 0xC000_00B7 } else { 0xC000_003E }
+    let number = { x: (u32, u32) => if is_arm { x.1 } else { x.0 } }
     let rules: Vec<u64> = [
         bpf(load, 0, 0, 4),
         bpf(equals, 1, 0, machine),
@@ -99,29 +101,29 @@ priv fn filter() -> Vec<u64> {
     ]
     for call in [MMAP, MPROTECT] {
         // The third argument says what the memory is for; bit 2 is "execute".
-        rules.push(bpf(equals, 0, 4, call))
+        rules.push(bpf(equals, 0, 4, number(call)))
         rules.push(bpf(load, 0, 0, 32))
         rules.push(bpf(has_bits, 1, 0, 4))
         rules.push(bpf(answer, 0, 0, allow))
         rules.push(bpf(answer, 0, 0, kill))
     }
     for call in [WRITE, WRITEV, SENDTO] {
-        rules.push(bpf(equals, 0, 4, call))
+        rules.push(bpf(equals, 0, 4, number(call)))
         rules.push(bpf(load, 0, 0, 16))
         rules.push(bpf(equals, 1, 0, SHEET_FD))
         rules.push(bpf(answer, 0, 0, allow))
         rules.push(bpf(answer, 0, 0, refuse))
     }
     // The first argument. shortcut: a page taken over can clone threads without end; it only slows the scheduler while its tab lasts.
-    rules.push(bpf(equals, 0, 4, CLONE))
+    rules.push(bpf(equals, 0, 4, number(CLONE)))
     rules.push(bpf(load, 0, 0, 16))
     rules.push(bpf(equals, 1, 0, A_THREAD))
     rules.push(bpf(answer, 0, 0, refuse))
     rules.push(bpf(answer, 0, 0, allow))
-    rules.push(bpf(equals, 0, 1, CLONE3))
+    rules.push(bpf(equals, 0, 1, number(CLONE3)))
     rules.push(bpf(answer, 0, 0, is_missing))
     for call in ALLOWED {
-        rules.push(bpf(equals, 0, 1, call))
+        rules.push(bpf(equals, 0, 1, number(call)))
         rules.push(bpf(answer, 0, 0, allow))
     }
     rules.push(bpf(answer, 0, 0, refuse))
