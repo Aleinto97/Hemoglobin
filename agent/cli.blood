@@ -10,6 +10,8 @@ struct Way {
     json: bool = false
     /// A window that keeps nothing.
     private: bool = false
+    /// In the window that the user has open, where they have to agree: `joins.blood`.
+    window: bool = false
     profile: str = ""
     plugins: Vec<str> = []
     view: page.View
@@ -39,6 +41,7 @@ fn help() -> str {
         or with "hemo quit".
 
           --session NAME   another browser of its own (or $$HEMO_SESSION). With a window, commands work in it
+          --window         commands go to the tab in front of you in your window, once you allow it there
           --once           do everything in this process and leave nothing running
           --profile NAME   keep cookies and storage under this name
           --size 390x844   size of the pages, or 390x844@3 with three pixels of the screen in each; --dark
@@ -84,6 +87,7 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, Jail, std.sys.Unix, std.sys.
                 "--once" => { way.once = true; continue }
                 "--json" => { way.json = true; continue }
                 "--private" => { way.private = true; continue }
+                "--window" => { way.window = true; continue }
                 "--dark" => { way.view.dark = true; continue }
                 "--touch" => { way.view.touch = true; continue }
                 "--session" | "--profile" | "--size" | "--plugin" => {
@@ -124,7 +128,7 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, Jail, std.sys.Unix, std.sys.
     let resizes = !way.once && way.view != DEFAULT_VIEW
     if resizes { steps.insert(0, way.resize()) ?? () }
     let r = try {
-        if way.once { run_once(way, steps, { i, t => ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many) && ok })? }
+        if way.once && !way.window { run_once(way, steps, { i, t => ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many) && ok })? }
         else { let _ = run_in_session(way, steps, false, { i, t => if t.failed || !resizes || i > 0 { ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many) && ok } })? }
     }
     if r is .Err(e) { return complain(e.why) }
@@ -134,6 +138,7 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, Jail, std.sys.Unix, std.sys.
 
 /// Ends the browser of a session. `many`: other commands were in front of this one.
 priv fn quit(way: Way, many: bool) -> u8 needs { ui.Desk, Jail, std.sys.Unix, std.sys.Stdio, std.sys.FsSys, std.tasks.Tasks } {
+    if way.window { return complain("Only the user closes their window") }
     let was_there = run_in_session(way, [], true, { _, _ => () }) catch { Wrong { why } => return complain(why) }
     let _ = show_told(Step { name: "quit", params: "" }, Told { text: if was_there { "The browser has ended." } else { "No browser was running." }, data: [], failed: false }, way.json, 0, many)
     0
@@ -149,7 +154,7 @@ priv fn last_command(words: [str]) -> str {
 /// Whether an option behind a command is about the browser: that command has none of this name.
 priv fn is_for_browser(words: [str], option: str) -> bool {
     let i = spec_of(last_command(words)) ?? return false
-    option is "--session" | "--profile" | "--size" | "--plugin" | "--once" | "--json" | "--dark" | "--touch" && !has_param(i, option[2..])
+    option is "--session" | "--window" | "--profile" | "--size" | "--plugin" | "--once" | "--json" | "--dark" | "--touch" && !has_param(i, option[2..])
 }
 
 /// How the last command in a line goes.
@@ -162,7 +167,7 @@ priv fn usage_of(words: [str]) -> str {
 priv fn show_window(mut way: Way, words: [str]) -> u8 needs { ui.Desk, Jail, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } {
     if way.profile == "" { way.profile = "default" }
     let is_alone = way.private && way.session == ""
-    let path = if is_alone { "" } else { socket_path(if way.session == "" { "window-${way.profile}" } else { way.session.clone() }) ?? return complain("The folder of sessions is not private to this user") }
+    let path = if is_alone { "" } else { socket_path(Way { window: way.session == "", ..way.clone() }.session_name()) ?? return complain("The folder of sessions is not private to this user") }
     let search = search_in(profile_folder(way.profile))
     let addresses = [address_of(w, search) for w in words]
     if !way.private && open_there(path, addresses) { return 0 }
@@ -252,7 +257,8 @@ priv fn run_once(way: Way, steps: Vec<Step>, tell: (u64, Told) -> ()) needs { Ma
     }) catch { std.sys.IoError { kind, .. } => fail Wrong { why: "The browser could not start: ${kind.message()}" } }
 }
 
-fn Way.session_name(w: Way) -> str { if w.session == "" { "default" } else { w.session.clone() } }
+/// The window that somebody opens without a name goes by its profile.
+fn Way.session_name(w: Way) -> str { if w.window { "window-${if w.profile == "" { "default" } else { w.profile }}" } else if w.session == "" { "default" } else { w.session.clone() } }
 
 fn Way.options(w: Way) -> Options { Options { program: OWN_PROGRAM, view: w.view, profile: w.profile.clone(), plugins: w.plugins.clone() } }
 

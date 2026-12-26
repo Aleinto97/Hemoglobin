@@ -371,7 +371,8 @@ fn Browser.run_as(mut b: Browser, id: u32, name: str, params: str) needs { Machi
 priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs { Machine } fails { Wrong } {
     let all = std.json.Value.parse(if params.trim() == "" { "{}" } else { params }) catch { std.json.Bad { .. } => fail Wrong { why: "The parameters are no JSON" } }
     let p = Params { all }
-    let tab = if p.number("tab")? is .Some(n) { n.to_u32() } else { b.active }
+    let is_joined = id == b.host.joined.run
+    let tab = if p.number("tab")? is .Some(n) { n.to_u32() } else if is_joined { b.host.joined.tab } else { b.active }
     let now = std.sys.Clock.now()
     let follows = std.mem.replace(mut b.answers_go_on, false)
     match name {
@@ -379,7 +380,7 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
             let address = address_of(p.need("url")?, "")
             let is_new = name == "new" || p.flag("new_tab") || b.tab(tab).is_none()
             // As when a person types it, another place behind the # needs no new page.
-            if is_new { tab = b.open_tab(address, true) } else if b.tab(tab) is .Some(t) && b.tabs[t].url == address { b.load(tab, .None, typed(address), .Push) } else { b.visit(tab, address) }
+            if is_new { tab = b.open_tab(address, true) } else if is_joined { b.open_joined(tab, address) } else if b.tab(tab) is .Some(t) && b.tabs[t].url == address { b.load(tab, .None, typed(address), .Push) } else { b.visit(tab, address) }
             b.wait_load(id, tab, false)
             if b.run_at(id) is .Some(r) {
                 if is_new && b.tabs.len() > 1 { b.runs[r].text = "Tab $tab:" }
@@ -763,9 +764,11 @@ priv fn Browser.page_of(b: Browser, r: u64) -> u32 {
 priv fn Browser.ask(mut b: Browser, id: u32, number: u32, move command: page.Command) needs { Machine } {
     let r = b.run_at(id) ?? return
     let i = b.page(number) ?? return b.finish(id, b.runs[r].tab, "There is no page in this tab", [], true)
+    let is_joined = id == b.host.joined.run
+    if is_joined && !b.may_join(number) { return b.finish(id, b.runs[r].tab, "That is not in the tab that the user lets you use", [], true) }
     b.runs[r].asked.push(number)
-    // What an agent does counts as much as what a person does.
-    if !(command is .Snapshot { .. } | .Text { .. } | .Html { .. } | .Screenshot { .. } | .Pdf { .. } | .Wait { .. } | .Profile | .Audit) { b.pages[i].touched = std.sys.Clock.now() }
+    // What an agent does in its own browser counts as much as what a person does.
+    if !is_joined && !(command is .Snapshot { .. } | .Text { .. } | .Html { .. } | .Screenshot { .. } | .Pdf { .. } | .Wait { .. } | .Profile | .Audit) { b.pages[i].touched = std.sys.Clock.now() }
     b.pages[i].deeds = deeds_in(command)
     b.pages[i].send(.Do { id, command })
 }
@@ -785,7 +788,7 @@ fn Browser.drive(mut b: Browser, number: u32, name: str, params: str) -> u32 nee
 priv fn Browser.start_run(mut b: Browser, id: u32, move command: page.Command) needs { Machine } {
     let r = b.run_at(id) ?? return
     let number = b.page_of(r)
-    if command is .Snapshot { target } && target == "" {
+    if command is .Snapshot { target, .. } && target == "" {
         b.runs[r].is_brief = false
         return b.look(id)
     }
@@ -826,7 +829,7 @@ fn Browser.runs_frame(mut b: Browser, number: u32) needs { Machine } {
 priv fn can_be_in_frame(c: page.Condition) -> bool { c is .Text(_) | .Visible(_) | .Hidden(_) }
 
 /// Lets those go that a run still asks.
-priv fn Browser.ask_no_more(mut b: Browser, r: u64) {
+fn Browser.ask_no_more(mut b: Browser, r: u64) {
     let id = b.runs[r].id
     for n in std.mem.take(mut b.runs[r].asked) { if b.page(n) is .Some(i) { b.pages[i].send(.Undo(id)) } }
 }
@@ -889,7 +892,7 @@ priv fn Browser.look(mut b: Browser, id: u32) needs { Machine } {
     let pages: Vec<u32> = [b.page_of(r)]
     pages.append_move(b.frames_in(b.page_of(r)))
     pages.retain({ n => !b.runs[r].silent.contains(n) })
-    for n in pages { b.ask(id, n, .Snapshot { target: "" }) }
+    for n in pages { b.ask(id, n, .Snapshot { target: "", mouse: if b.page(n) is .Some(i) && b.pages[i].has_mouse { .Some((b.pages[i].mouse_x, b.pages[i].mouse_y)) } else { .None } }) }
 }
 
 /// The page of a run answered. From now on it waits only for frames.
@@ -920,6 +923,7 @@ priv fn Browser.end_look(mut b: Browser, id: u32) needs { Machine } {
     let parts: Vec<(u32, str)> = []
     let is_other = !b.knows(number)
     let (seen, passed) = (std.mem.take(mut b.runs[r].seen), std.mem.take(mut b.runs[r].passed))
+    let meant = if id == b.host.joined.run && b.host.joined.step.name == "snapshot" { b.meant_in(seen) } else { "" }
     if passed != "" && is_news && seen.find_index({ x => x.0 == number }) is .Some(k) { passed = b.passing(number, passed, seen[k].1.lines) } else { passed = "" }
     for (n, sight) in b.in_order(number, move seen) { parts.push((n, if is_news { b.tell_news(n, sight, if keys && n != told { focused_in(sight.lines) } else { "" }) } else { b.tell_all(n, sight, is_brief && n == number) })) }
     if is_news {
@@ -939,7 +943,7 @@ priv fn Browser.end_look(mut b: Browser, id: u32) needs { Machine } {
         return b.finish(id, tab, lines_of(text, passed), [], has_failed)
     }
     let shown = b.with_frames(number, mut parts)
-    if !b.runs[r].is_arrival { return b.finish(id, tab, if is_other { "${b.title_line(tab)}\n\n$shown" } else { shown }, [], false) }
+    if !b.runs[r].is_arrival { return b.finish(id, tab, "${if is_other { "${b.title_line(tab)}\n\n" } else { "" }}$shown$meant", [], false) }
     let t = b.tab(tab) ?? return
     let failed = b.tabs[t].status == 0 && b.tabs[t].origin_failed
     b.finish(id, tab, "${lines_of(b.runs[r].text, b.title_line(tab))}\n\n$shown", [], failed)
@@ -1152,7 +1156,8 @@ fn Browser.hear_reply(mut b: Browser, number: u32, id: u32, move reply: page.Rep
 /// A page opened a tab. Whoever did something in the page goes on there; others hear of it.
 fn Browser.follow_tab(mut b: Browser, tab: u32, opened: u32) {
     let is_known = false
-    for r in mut b.runs { if r.tab == tab && r.stage is .Doing { r.opened = opened; is_known = true } }
+    let joined = b.host.joined.run
+    for r in mut b.runs { if r.tab == tab && r.stage is .Doing && r.id != joined { r.opened = opened; is_known = true } }
     if !is_known && b.tab(tab) is .Some(t) { b.tabs[t].note("The page opened tab $opened, which shows now") }
 }
 
@@ -1258,7 +1263,7 @@ fn Browser.next_due(b: Browser) -> u64 {
     for j in b.judged { due = std.num.min(due, j.due) }
     for t in b.tabs { if t.stale_until != 0 { due = std.num.min(due, t.stale_until) } }
     if b.driver is .Some(d) { due = std.num.min(due, d.next_due()) }
-    for x in [b.service_due(), b.save_at, b.trim_at, b.next_leave(), b.next_waking(), b.stuck_at()] { due = std.num.min(due, x) }
+    for x in [b.service_due(), b.save_at, b.trim_at, b.next_leave(), b.next_waking(), b.stuck_at(), b.host.joined.wake] { due = std.num.min(due, x) }
     due
 }
 
@@ -1279,6 +1284,7 @@ fn Browser.tick(mut b: Browser) needs { Machine } {
         b.finish(id, tab, why, [], true)
     }
     b.wait_no_more(now)
+    b.work_joined()
     for (id, live) in [(t.id, t.live) for t in b.tabs if t.stale_until != 0 && t.stale_until <= now] { b.show_new(id, live) }
     b.end_rests(now)
     if b.save_at <= now { b.save() }
@@ -1302,6 +1308,10 @@ fn Browser.tick(mut b: Browser) needs { Machine } {
 /// Ends a run. Its answer closes with what went wrong in the tab meanwhile.
 fn Browser.finish(mut b: Browser, id: u32, tab: u32, text: str, move data: Vec<u8>, failed: bool) {
     b.runs.retain({ r => r.id != id })
+    if id != 0 && id == b.host.joined.run {
+        b.end_step()
+        if b.why_out() is .Some(why) { return b.news.push(.Answer(Answer { id, text: why, failed: true })) }
+    }
     let out = harmless(text)
     if b.tab(tab) is .Some(t) {
         // Its first page may never have come.
