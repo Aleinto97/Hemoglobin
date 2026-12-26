@@ -20,6 +20,12 @@ This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/
 
 On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. The window is new there, and VoiceOver can't read it yet.
 
+On Windows 10 and 11 there is no window yet, but all that works without one: the commands, MCP, and suites for Playwright, Puppeteer and WebDriver. In PowerShell, and again for an update:
+
+    irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
+
+This puts `hemo.exe` into `%LOCALAPPDATA%\Programs\Hemoglobin` and that folder into your `Path`, without administrator rights. It is for x86-64 with AVX2, and was tried on Windows Server 2022 and 2025, which are Windows 10 and 11 underneath. To remove it, delete that folder, `%LOCALAPPDATA%\Hemoglobin` with what it kept, and its line in "Edit environment variables for your account".
+
 ## Share a tab with your agent
 
 Tell Claude Code and Codex about it once:
@@ -119,7 +125,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 
 ## Plugins
 
-A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
+A plugin is a folder in `~/.config/hemo/plugins`, on Windows in `%LOCALAPPDATA%\Hemoglobin\plugins`, with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
 
 One to use and to learn from is `plugin/examples/blocker`: copied there, it keeps out ads and trackers.
 
@@ -133,7 +139,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
 - The interface of the window is itself a page, drawn by the engine.
-- The user agent starts like Chrome's and ends with `Hemoglobin/0.1`: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name. Nothing else pretends to be Chrome.
+- The user agent is that of Chrome with `Hemoglobin/0.1` in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name. Nothing else pretends to be Chrome.
 
 ## What it lacks
 
@@ -150,7 +156,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.24; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once.
+Needs [Blood](https://blood-lang.org) 0.0.24; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once, and Windows Clang and the C++ workload of the Visual Studio Build Tools.
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo
