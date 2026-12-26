@@ -304,7 +304,7 @@ pub fn Tree.rects(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId) -> Vec<paint.R
         if cuts.len == 0 { out.push(t.rect_of(d, c, b)) } else {
             let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
             let seat = find_seat(t, d, c, mut panes, b)
-            for x in t.cuts.slice(cuts.from.to_u64(), (cuts.from + cuts.len).to_u64()) { out.push(on_page(t, d, panes[seat.pane], x.area().moved(seat.x, seat.y).rect())) }
+            for x in t.cuts.slice(cuts.from.to_u64(), (cuts.from + cuts.len).to_u64()) { if !x.hung { out.push(on_page(t, d, panes[seat.pane], x.area().moved(seat.x, seat.y).rect())) } }
         }
         b = t.boxes[b.i].more
     }
@@ -366,12 +366,12 @@ pub fn Tree.text_rects(t: Tree, d: dom.Dom, c: css.Css, text: dom.NodeId, from: 
         let run = t.runs[i]
         if run.node != text || to < run.from || from > run.to || from < to && (to == run.from || from == run.to) { continue }
         let holds = line_holder(t, run.parent)
-        let Some(line) = line_of(t, holds, i) else { continue }
+        let Some(line) = line_near(t, holds, i) else { continue }
         let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
         let seat = find_seat(t, d, c, mut panes, holds)
         let area = run_area(t, seat, line, i)
-        let (a, b) = (x_in_run(t, run, shown_at(run, from)), x_in_run(t, run, shown_at(run, to)))
-        area = area.stretch(t.lines[line].turn, a.min(b), a.max(b))
+        let (a, b) = reach_in_run(t, run, shown_at(run, from), shown_at(run, to))
+        area = area.stretch(t.lines[line].turn, a, b)
         let r = on_page(t, d, panes[seat.inner], area.rect())
         if last is .Some(before) && before == line {
             let k = out.len() - 1
@@ -381,6 +381,23 @@ pub fn Tree.text_rects(t: Tree, d: dom.Dom, c: css.Css, text: dom.NodeId, from: 
         out.push(r)
         if from == to { return out }
         last = .Some(line)
+    }
+    out
+}
+
+/// Where the text between two byte offsets would be, which doesn't show: where what shows before it ends, and where what follows begins.
+pub fn Tree.unseen_rects(t: Tree, d: dom.Dom, c: css.Css, text: dom.NodeId, from: u32, to: u32) -> Vec<paint.Rect> {
+    let (before, after): (Option<u32>, Option<u32>) = (.None, .None)
+    for run in t.runs {
+        if run.node != text { continue }
+        if run.to <= from { before = .Some(std.num.max(before ?? 0, run.to)) }
+        if run.from >= to { after = .Some(std.num.min(after ?? run.from, run.from)) }
+    }
+    // Only the first of several spaces stands at the end of the line before.
+    if after.is_some() && before != .Some(from) { before = .None }
+    let out: Vec<paint.Rect> = []
+    for at in [before, after] {
+        if at is .Some(i) { for r in t.text_rects(d, c, text, i, i) { if !out.contains(r) { out.push(r) } } }
     }
     out
 }
@@ -410,6 +427,8 @@ pub fn Tree.hits(mut t: Tree, d: dom.Dom, c: css.Css, x: f32, y: f32, all: bool)
 /// The steps that paint something at the point that the steps were made for, `(x, y)` on the page: the topmost, or `all`.
 priv fn Stack.hits(s: Stack, x: f32, y: f32, all: bool) -> Vec<Hit> {
     let out: Vec<Hit> = []
+    // What was found so far. What a style puts in an element counts apart from that, and so does its text.
+    let known: Vec<(dom.NodeId, css.Pseudo, bool)> = []
     let is_found = false
     let i = s.steps.len()
     while i > 0 && (all || !is_found) {
@@ -420,7 +439,9 @@ priv fn Stack.hits(s: Stack, x: f32, y: f32, all: bool) -> Vec<Hit> {
             continue
         }
         let found = s.beyond_curtain(s.hit_step(step) ?? continue) ?? continue
-        if !s.is_deaf(found, step) && !out.any({ h => h.node == found.node }) {
+        let key = if step.does == .Text { (found.node, part_around(s.t, s.t.runs[step.run].parent), true) } else { (found.node, s.t.boxes[step.b.i].pseudo, false) }
+        if !s.is_deaf(found, step) && !known.contains(key) {
+            known.push(key)
             is_found = !found.parts_only
             out.push(found)
         }
@@ -451,6 +472,8 @@ fn Stack.hit_step(s: Stack, step: Step) -> Option<Hit> {
     let style = s.c.styles[if on_text { t.runs[step.run].style } else { style_number(t, s.c, step.b) }]
     let is_drawing = step.does == .Content && x.kind == .Replaced && d.is_tag(x.node, .Svg)
     if style.visibility != .Visible || style.pointer_events == .None && !is_drawing || !s.lets_through(pane) { return .None }
+    // Between the cells of a table there is nothing but the table, as in Chrome.
+    if !on_text && (is_group(style.display) || style.display is .TableRow | .TableColumn | .TableColumnGroup) { return .None }
     if on_text {
         let run = t.runs[step.run]
         let area = run_area(t, seat, step.line, step.run)

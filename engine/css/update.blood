@@ -17,13 +17,15 @@ pub struct Pointed {
     hover: Vec<dom.NodeId>
     active: Vec<dom.NodeId>
     focus: Vec<dom.NodeId>
+    /// `Dom.focus_inside`
+    within: Vec<dom.NodeId>
     focus_visible: bool
     target: dom.NodeId
     /// What shows above the page.
     top: Vec<dom.Top>
 }
 
-pub fn Pointed.none() -> Pointed { Pointed { hover: [], active: [], focus: [], focus_visible: false, target: dom.NONE, top: [] } }
+pub fn Pointed.none() -> Pointed { Pointed { hover: [], active: [], focus: [], within: [], focus_visible: false, target: dom.NONE, top: [] } }
 
 /// What has to happen to the children of an element.
 @derive(Copy, Eq, Ord)
@@ -552,6 +554,12 @@ priv fn Cascade.letter(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.F
     k.put_led(mut c, key, made)
 }
 
+/// Whether what a pseudo-element with this style adds to the text begins with words.
+priv fn Css.says_something(c: Css, style: u32) -> bool {
+    let s: view Style = c.styles[style]
+    s.display == .Inline && s.flows() && s.content is .Some(i) && !c.contents[i].is_empty() && c.contents[i][0] is .Text(x) && x.trim() != ""
+}
+
 /// Whether the first line of `up` is that of `n` in it: nothing stands before that.
 priv fn Css.begins_with(c: Css, d: dom.Dom, up: dom.NodeId, n: dom.NodeId) -> bool {
     if !(c.style(n).display is .Inline | .Block | .ListItem | .FlowRoot) || !c.style(n).flows() { return false }
@@ -610,8 +618,10 @@ priv fn Cascade.put_pseudos(
             .FirstLetter => c.styles[style].display.has_lines()
             _ => true
         }
+        // The first letter can be in `::before`, and takes after that then.
+        let from = if fits && p == .FirstLetter && c.pseudo(n, .Before) is .Some(s) && c.says_something(s) { k.seen_by_children(mut c, s) } else { around }
         if fits {
-            made = k.style_for(mut c, d, mut fonts, n, list, p, around)
+            made = k.style_for(mut c, d, mut fonts, n, list, p, from)
             if (p is .Before | .After | .ScrollMarker || p.is_button()) && c.styles[made].content.is_none() { made = 0 }
             if p is .Groove | .Handle { made = k.inner_part(mut c, made, p == .Handle && d.is_tag(n, .Input) && d.input_type(n) == .Range && !(c.styles[style].plain && c.styles[made].plain)) }
             if p == .Handle && d.is_tag(n, .Input) && d.input_type(n) == .Color {
@@ -627,7 +637,7 @@ priv fn Cascade.put_pseudos(
         let hidden = at.hidden || made == 0 || c.styles[style].display == .None
         // shortcut: what moves around it counts as a change of its own, keep a calm style here too if that shows
         made = k.move_on(mut c, d, mut fonts, Spot {
-            n, pseudo: p, list, from: around, calm: around, base: made, plain: made, was: NOTHING, shown: old, fresh: at.fresh || at.turns, hidden,
+            n, pseudo: p, list, from, calm: from, base: made, plain: made, was: NOTHING, shown: old, fresh: at.fresh || at.turns, hidden,
         })
         if made == 0 { let _ = c.of_pseudo.remove(key) } else { c.of_pseudo.insert(key, made) }
         if old != made { k.note(c, old, made) }
@@ -715,13 +725,13 @@ pub fn Style.draws_aside(s: Style) -> bool { s.opacity < 1.0 || s.filter != 0 ||
 /// Marks the elements whose states changed since the last time.
 priv fn Cascade.mark_pointed(mut k: Cascade, mut d: dom.Dom) {
     let now = Pointed {
-        hover: path_from(d, d.hover), active: path_from(d, d.active), focus: path_from(d, d.focus),
+        hover: path_from(d, d.hover), active: path_from(d, d.active), focus: path_from(d, d.focus), within: path_from(d, d.focus_inside()),
         focus_visible: d.focus_visible, target: d.target, top: d.top.clone(),
     }
     let was = std.mem.replace(mut k.pointed, Pointed.none())
     if k.mentions(.Hover) { mark_changed(mut d, was.hover, now.hover) }
     if k.mentions(.Active) { mark_changed(mut d, was.active, now.active) }
-    if k.mentions(.FocusWithin) { mark_changed(mut d, was.focus, now.focus) }
+    if k.mentions(.FocusWithin) { mark_changed(mut d, was.within, now.within) }
     let old = was.focus.get_cloned(0) ?? dom.NONE
     if (old != d.focus || was.focus_visible != d.focus_visible) && (k.mentions(.Focus) || k.mentions(.FocusVisible)) {
         // Hosts have the focus along with what is inside.

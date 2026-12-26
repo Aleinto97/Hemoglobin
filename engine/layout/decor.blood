@@ -293,23 +293,15 @@ priv fn Painter.rules(mut p: Painter, at: Area, f: Area, all: Rules) {
     for k in 0..4u32 { if all.joints[k].wide > 0.0 && !is_clear(all.joints[k].color) { p.joint(at, f, all, k) } }
 }
 
-/// Where lines of other cells meet at corner `k`: the part of that inside of this cell, and those outside that nobody else has.
+/// Where lines meet at corner `k`: the part of that inside of this cell, and those outside that nobody else has.
 priv fn Painter.joint(mut p: Painter, at: Area, f: Area, all: Rules, k: u32) {
     let (j, is_left, is_top) = (all.joints[k], k == 0 || k == 3, k < 2)
     let (beside, above) = (all.sides[if is_left { 3u32 } else { 1 }], all.sides[if is_top { 0u32 } else { 2 }])
     let (from, x, to) = p.halves(if is_left { at.left } else { at.right }, if is_left { f.left } else { f.right }, j.wide, true)
     let (up, y, down) = p.halves(if is_top { at.top } else { at.bottom }, if is_top { f.top } else { f.bottom }, j.high, false)
-    // As far as its own lines go.
-    let (a, _, b) = p.halves(if is_left { at.left } else { at.right }, x, beside.width, true)
-    let (c, _, d) = p.halves(if is_top { at.top } else { at.bottom }, y, above.width, false)
-    let (inner_x, outer_x) = if is_left { ((b, to), (from, a)) } else { ((from, a), (b, to)) }
-    let (inner_y, outer_y) = if is_top { ((d, down), (up, c)) } else { ((up, c), (d, down)) }
-    let all_y = if is_top { (y, down) } else { (up, y) }
-    let all_x = if is_left { (x, to) } else { (from, x) }
-    let parts: Vec<((f32, f32), (f32, f32))> = [(inner_x, inner_y)]
-    if beside.alone { parts.push((outer_x, all_y)) }
-    if above.alone { parts.push((all_x, outer_y)) }
-    for ((left, right), (top, bottom)) in parts { if right > left && bottom > top { p.canvas.fill_rect(Area { left, top, right, bottom }.rect(), .Color(j.color)) } }
+    let (left, right) = if is_left { (if beside.alone { from } else { x }, to) } else { (from, if beside.alone { to } else { x }) }
+    let (top, bottom) = if is_top { (if above.alone { up } else { y }, down) } else { (up, if above.alone { down } else { y }) }
+    if right > left && bottom > top { p.canvas.fill_rect(Area { left, top, right, bottom }.rect(), .Color(j.color)) }
 }
 
 /// From where to where a line on whole pixels goes whose middle is at `exact`, and the edge between its halves, which is `edge` as long as there is a line.
@@ -830,8 +822,27 @@ priv fn Painter.border(mut p: Painter, f: Shape, sides: Sides) {
             if !is_clear(one.color) { p.stripe(f, one, group, all) }
         }
     }
+    let drawn = [false; 4]
     for i in 0..4u32 {
-        if w[i] > 0.0 && sides.style[i] is .Dashed | .Dotted && !is_clear(sides.color[i]) { p.dashes(f, sides, w, i, scale) }
+        let (style, color) = (sides.style[i], sides.color[i])
+        if drawn[i] || w[i] == 0.0 || !(style is .Dashed | .Dotted) { continue }
+        let group = [false; 4]
+        let all = true
+        for j in 0..4u32 {
+            group[j] = w[j] > 0.0 && sides.style[j] == style && sides.color[j] == color
+            if group[j] { drawn[j] = true } else if w[j] > 0.0 { all = false }
+        }
+        if is_clear(color) { continue }
+        // Beside a side of the same colour no corner is cut, or a seam would show there.
+        let to = group
+        if color.rgba & 255 == 255 {
+            all = true
+            for j in 0..4u32 {
+                to[j] = w[j] > 0.0 && sides.color[j] == color
+                all = all && (to[j] || w[j] == 0.0)
+            }
+        }
+        p.dashes(f, w, style == .Dotted, color, group, to, all)
     }
 }
 
@@ -943,69 +954,108 @@ priv fn sides_path(outer: Area, inner: Area, radii: paint.Radii, group: [bool; 4
     out
 }
 
-/// A dashed or dotted side. `scale` is how many pixels of the canvas make one here.
-priv fn Painter.dashes(mut p: Painter, f: Shape, sides: Sides, w: [f32; 4], i: u32, scale: f32) {
-    let (color, width) = (sides.color[i], w[i])
-    let dotted = sides.style[i] == .Dotted
-    // Dots are round where there is room for a shape.
-    let round_dots = dotted && width * scale >= 2.5
-    let thin = width * scale < 3.0
-    let dash = if dotted { width } else if thin { width * 3.0 } else { width * 2.0 }
-    // The gap is about this wide: as many dashes as fit, from end to end.
-    let gap = if !dotted && thin { width * 2.0 } else { width }
-    let brush: paint.Brush = .Color(color)
-    if radii_some(f.radii) {
-        let same = true
-        for j in 0..4u32 { same = same && sides.style[j] == sides.style[i] && sides.color[j] == color && w[j] == width }
-        if same && i > 0 { return }
-        let half = scaled(f.border, 0.5)
-        let middle = inset(f.outer, half)
-        let radii = inner_radii(f.radii, half)
-        let path = paint.Path.new()
-        path.add_rounded(middle.rect(), paint.fit(middle.rect(), radii))
-        let round = 0.0f32
-        for j in 0..4u32 { round += radii.x[j] + radii.y[j] - (radii.x[j].hypot(radii.y[j]) * 1.1107) }
-        let long = if radii.is_shaped() { path.length() } else { 2.0 * (middle.right - middle.left + middle.bottom - middle.top) - round }
-        let n = (long / (dash + gap)).round().max(1.0)
-        let step = long / n
-        // shortcut: a line of more dashes than anyone counts is drawn solid, cut it where it is seen
-        // when a large round box needs them.
-        let dashes: Vec<f32> = if !(n < MOST_DASHES) { [] } else if round_dots { [0.0, step] } else { [dash, step - dash] }
-        p.canvas.save()
-        if !same {
-            let only = [false; 4]
-            only[i] = true
-            p.canvas.clip_path(sides_path(f.outer, f.inner, f.radii, only), .NonZero)
+/// Draws the sides in `group`, which are dashed or dotted and look the same, as far as the regions of those in `to` go; `all` when no other
+/// side has a border.
+priv fn Painter.dashes(mut p: Painter, f: Shape, w: [f32; 4], dotted: bool, color: css.Color, group: [bool; 4], to: [bool; 4], all: bool) {
+    p.canvas.save()
+    if radii_some(f.inner_radii) {
+        let alike = group == [true; 4] && w == [w[0]; 4]
+        for i in 0..4u32 {
+            if !group[i] || alike && i > 0 { continue }
+            p.canvas.save()
+            if !alike {
+                let only = [false; 4]
+                only[i] = true
+                p.canvas.clip_path(sides_path(f.outer, f.inner, f.radii, only), .NonZero)
+            }
+            p.dashed_ring(f, dotted, w[i], color)
+            p.canvas.restore()
         }
-        p.canvas.stroke_path(path, paint.Stroke {
-            width, cap: if round_dots { .Round } else { .Butt }, join: .Miter, miter_limit: 4.0, dashes: move dashes, dash_offset: 0.0,
-        }, brush)
-        p.canvas.restore()
-        return
+    } else {
+        // Corners no rounder than the border is wide only cut off what is outside of them.
+        if radii_some(f.radii) { p.canvas.clip_rounded(f.outer.rect(), f.radii) }
+        if !all { p.canvas.clip_path(sides_path(f.outer, f.inner, f.radii, to), .NonZero) }
+        let path = paint.Path.new()
+        for i in 0..4u32 { if group[i] { p.dashed_side(mut path, f, dotted, w[i], i) } }
+        p.canvas.fill_path(path, .NonZero, .Color(color))
     }
-    // Along the side from corner to corner, with a dash at both ends, and only those in view.
+    p.canvas.restore()
+}
+
+/// How long a dash is and the gap after it, for a side that is `pen` pixels wide.
+priv fn dash_sizes(dotted: bool, pen: f32) -> (f32, f32) {
+    if dotted { (pen, pen) } else if pen < 3.0 { (3.0 * pen, 2.0 * pen) } else { (2.0 * pen, pen) }
+}
+
+/// Dashes or dots along the middle of a border with round corners.
+priv fn Painter.dashed_ring(mut p: Painter, f: Shape, dotted: bool, width: f32, color: css.Color) {
+    let scale = p.device.scale().max(1.0e-6)
+    let (dash, gap) = dash_sizes(dotted, width * scale)
+    let half = scaled(f.border, 0.5)
+    let middle = inset(f.outer, half)
+    let path = paint.Path.new()
+    path.add_rounded(middle.rect(), paint.fit(middle.rect(), inner_radii(f.radii, half)))
+    let long = path.length()
+    let n = (long * scale / (dash + gap)).round().max(1.0)
+    let round_dots = dotted && width * scale > 3.0
+    // Small dots stay on whole pixels along straight lines, wherever the last one is then.
+    let step = if dotted && !round_dots { 2.0 * width } else { long / n }
+    // shortcut: a line of more dashes than anyone counts is drawn solid, cut it where it is seen
+    // when a large round box needs them.
+    let dashes: Vec<f32> = if !(n < MOST_DASHES) { [] } else if round_dots { [0.0, step] } else { [dash / scale, step - dash / scale] }
+    p.canvas.stroke_path(path, paint.Stroke {
+        width, cap: if round_dots { .Round } else { .Butt }, join: .Miter, miter_limit: 4.0, dashes: move dashes, dash_offset: 0.0,
+    }, .Color(color))
+}
+
+/// Adds the dashes or dots of side `i` that show to a path. They go from corner to corner, with one at both ends.
+priv fn Painter.dashed_side(p: Painter, mut path: paint.Path, f: Shape, dotted: bool, width: f32, i: u32) {
     let flat = i == 0 || i == 2
     let (from, to) = if flat { (f.outer.left, f.outer.right) } else { (f.outer.top, f.outer.bottom) }
     let (lo, hi) = if flat { (p.seen.left, p.seen.right) } else { (p.seen.top, p.seen.bottom) }
     let across = if i == 0 { f.outer.top } else if i == 1 { f.inner.right } else if i == 2 { f.inner.bottom } else { f.outer.left }
-    let step = ((to - from - dash) / ((to - from - dash) / (dash + gap)).round().max(1.0)).max(dash)
-    let places = repeats(from, step, lo.max(from), hi.min(to))
-    let path = paint.Path.new()
+    // Counted in pixels of the screen, whatever transforms make of them.
+    let scale = p.device.scale().max(1.0e-6)
+    let (long, pen) = ((to - from) * scale, width * scale)
+    let (dash, gap) = dash_sizes(dotted, pen)
+    let square = dotted && pen <= 3.0
+    let (first, step, last) = if square {
+        // Dots this small are squares on whole pixels. All but those at the ends are evenly apart in the middle, and half a pixel goes to an odd place, as in Chrome.
+        let n = (long / (2.0 * pen) + 0.001).floor() - 1.0
+        let spare = (long - (2.0 * n - 1.0) * pen).round()
+        let at = (spare * 0.5).floor()
+        if spare % 2.0 == 1.0 && at % 2.0 == 0.0 { at += 1.0 }
+        (at, 2.0 * pen, at + (2.0 * n - 1.0) * pen)
+    } else {
+        if !dotted {
+            // Short lines have a dash, a gap and a dash, all of them shorter, and the shortest one dash only.
+            let k = if long > 2.0 * dash { (long / (2.0 * dash + gap)).min(1.0) } else { long / dash }
+            dash *= k
+            gap *= k
+        }
+        let step = even_step(long, dash, gap)
+        (step, step, long - dash)
+    }
+    let pieces: Vec<(f32, f32)> = [(from, from + dash / scale)]
+    if long >= 2.0 * dash { pieces.push((to - dash / scale, to)) }
+    let places = repeats(from + first / scale, step / scale, lo.max(from + first / scale), hi.min(from + last / scale))
     for k in 0..places.count {
-        let at = places.start + k.to_f32() * step
-        let end = if places.solid { to.min(hi) } else { (at + dash).min(to) }
+        let at = places.start + k.to_f32() * step / scale
+        pieces.push((at, if places.solid { hi.min(from + last / scale) } else { at + dash / scale }))
+    }
+    for (at, end) in pieces {
+        if end < lo || at > hi { continue }
         let one = if flat {
             Area { left: at, top: across, right: end, bottom: across + width }
         } else {
             Area { left: across, top: at, right: across + width, bottom: end }
         }
-        if round_dots && !places.solid {
+        if dotted && !square && !places.solid {
             path.add_rounded(one.rect(), paint.Radii { x: [width * 0.5; 4], y: [width * 0.5; 4] })
         } else {
-            path.add_rect(snapped(one, p.m).rect())
+            path.add_rect(one.rect())
         }
     }
-    p.canvas.fill_path(path, .NonZero, brush)
 }
 
 /// Where the pieces of a pattern start that show.

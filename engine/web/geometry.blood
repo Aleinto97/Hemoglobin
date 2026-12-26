@@ -24,6 +24,21 @@ pub enum RectDo { @js.Builtins(name: "toJSON") ToJson }
 
 // --- Boxes --------------------------------------------------------------------------------------
 
+/// Lets something answer where it is although `content-visibility` or a closed `<details>` around it hides it. A layout with all of that takes the place of the
+/// page's until `hide_again`, and nobody may look at the page or change it before. Answers whether it did.
+fn show_hidden(mut p: page.Page, n: dom.NodeId) -> bool {
+    if n.is_none() || box_of(p, n).is_some() || !is_shown(p, n) || !is_skipped(p, n) { return false }
+    if p.behind.is_none() { p.behind = .Some(layout.layout(p.dom, p.css, mut p.fonts, p.images, p.viewport(), true)) }
+    hide_again(mut p)
+    true
+}
+
+/// Puts the layout of the page back, and keeps the other for the next question.
+fn hide_again(mut p: page.Page) {
+    let other = std.mem.replace(mut p.behind, .None)
+    if move other is .Some(tree) { p.behind = .Some(std.mem.replace(mut p.tree, move tree)) }
+}
+
 /// The first box of `n`. Layout must be up to date, as for the next few.
 priv fn box_of(p: page.Page, n: dom.NodeId) -> layout.BoxId {
     if n.i < p.tree.of_node.len() { p.tree.of_node[n.i] } else { layout.NO_BOX }
@@ -138,7 +153,7 @@ priv fn over_html(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) -> dom.NodeId
     let html = n
     while html.is_some() && p.dom.nodes[html.i].space != .Svg { html = p.dom.nodes[html.i].parent }
     if html.is_none() || html == n || !is_drawn(p.dom, html) { return dom.NONE }
-    let part = svg_part_at(mut p, css.outermost(p.dom, html), x, y)
+    let part = svg_parts_at(mut p, css.outermost(p.dom, html), x, y, false).get_cloned(0) ?? dom.NONE
     if part.is_none() || p.dom.is_inside(part, html) || !p.dom.is_before(html, part) { dom.NONE } else { part }
 }
 
@@ -149,7 +164,7 @@ priv fn row_at(p: page.Page, select: dom.NodeId, y: f32) -> dom.NodeId {
 
 /// What has no box of its own and lies in that of `n` at a point of the page, or `NONE`.
 priv fn part_at(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) -> dom.NodeId {
-    if p.dom.is_tag(n, .Svg) { return svg_part_at(mut p, n, x, y) }
+    if p.dom.is_tag(n, .Svg) { return svg_parts_at(mut p, n, x, y, false).get_cloned(0) ?? dom.NONE }
     if p.dom.is_tag(n, .Select) && p.dom.list_size(n) > 1 { return row_at(p, n, y) }
     if p.dom.is_tag(n, .Img) && p.dom.has_attr(n, "usemap") { area_at(p, n, x, y) } else { dom.NONE }
 }
@@ -158,8 +173,10 @@ priv fn part_at(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) -> dom.NodeId {
 priv fn hits_page(mut p: page.Page, x: f32, y: f32) -> Vec<dom.NodeId> {
     let out: Vec<dom.NodeId> = []
     for h in p.tree.hits(p.dom, p.css, x, y, true) {
-        let part = part_at(mut p, h.node, x, y)
-        if part.is_some() { out.push(part) }
+        if p.dom.is_tag(h.node, .Svg) { out.append_move(svg_parts_at(mut p, h.node, x, y, true)) } else {
+            let part = part_at(mut p, h.node, x, y)
+            if part.is_some() { out.push(part) }
+        }
         if !h.parts_only { out.push(asked_for(p.dom, h)) }
     }
     out
@@ -194,6 +211,13 @@ priv fn around(all: Vec<paint.Rect>) -> paint.Rect {
 /// `el.offsetParent` and what is measured from it.
 priv fn offset_get(mut p: page.Page, x: Extra, n: dom.NodeId) -> js.Value {
     if !read_layout(mut p) { return js.ZERO }
+    let hides = show_hidden(mut p, n)
+    let v = offset_of(mut p, x, n)
+    if hides { hide_again(mut p) }
+    v
+}
+
+priv fn offset_of(mut p: page.Page, x: Extra, n: dom.NodeId) -> js.Value {
     if box_of(p, n).is_none() { return if x is .OffsetParent { js.NULL } else { js.ZERO } }
     let parent = offset_parent(p, n)
     let v = match x {
@@ -251,14 +275,27 @@ priv fn offset_parent(p: page.Page, n: dom.NodeId) -> dom.NodeId {
 
 priv fn box_get(mut p: page.Page, x: BoxProp, n: dom.NodeId) -> js.Value {
     if !read_layout(mut p) { return js.ZERO }
+    let hides = show_hidden(mut p, n)
+    let v = box_value(p, x, n)
+    if hides { hide_again(mut p) }
+    v
+}
+
+priv fn box_value(p: page.Page, x: BoxProp, n: dom.NodeId) -> js.Value {
     let b = box_of(p, n)
+    // Only the line of a field scrolls, so what is before and after it counts as its border.
+    let ends = NO_MARGIN
+    if b.is_some() && p.dom.is_tag(n, .Input) && p.dom.is_text_field(n) {
+        let pad = p.tree.boxes[b.i].padding
+        ends = if p.css.style(n).writing_mode.is_vertical() { css.Edges { left: 0.0, right: 0.0, ..pad } } else { css.Edges { top: 0.0, bottom: 0.0, ..pad } }
+    }
     let v = match x {
-        .ClientTop => if b.is_none() || p.tree.boxes[b.i].kind == .Inline { 0.0 } else { p.tree.boxes[b.i].border.top }
-        .ClientLeft => if b.is_none() || p.tree.boxes[b.i].kind == .Inline { 0.0 } else { p.tree.boxes[b.i].border.left }
-        .ClientWidth => padding_size(p, n).0
-        .ClientHeight => padding_size(p, n).1
-        .ScrollWidth => scroll_size(p, n).0
-        .ScrollHeight => scroll_size(p, n).1
+        .ClientTop => if b.is_none() || p.tree.boxes[b.i].kind == .Inline { 0.0 } else { p.tree.boxes[b.i].border.top + ends.top }
+        .ClientLeft => if b.is_none() || p.tree.boxes[b.i].kind == .Inline { 0.0 } else { p.tree.boxes[b.i].border.left + ends.left }
+        .ClientWidth => padding_size(p, n).0 - ends.left - ends.right
+        .ClientHeight => padding_size(p, n).1 - ends.top - ends.bottom
+        .ScrollWidth => scroll_size(p, n).0 - ends.left - ends.right
+        .ScrollHeight => scroll_size(p, n).1 - ends.top - ends.bottom
         .CurrentCssZoom => { return js.Value.num(zoom_of(p, n).to_f64()) }
         // Positions, unlike sizes, can have a fraction.
         .ScrollLeft => { return js.Value.num((shown_scroll(p, n).0 / zoom_of(p, n)).to_f64()) }
@@ -347,8 +384,9 @@ priv fn put_scroll(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
 /// How much of what `n` scrolls over shows at once.
 priv fn port_size(p: page.Page, n: dom.NodeId) -> (f32, f32) { if is_page_scroller(p.dom, n) { (p.view.width, p.view.height) } else { padding_size(p, n) } }
 
-/// A scroll position of `n` as far as there is content.
+/// A scroll position of `n` as far as there is content. `overflow: clip` along one axis alone doesn't scroll there.
 priv fn held_scroll(p: page.Page, n: dom.NodeId, x: f32, across: bool) -> f32 {
+    if !is_page_scroller(p.dom, n) && n.is_some() && (if across { p.css.style(n).overflow_x } else { p.css.style(n).overflow_y }) == .Clip && !p.dom.is_text_field(n) { return 0.0 }
     whole_pixels(p, x, one_of(across, scroll_size(p, n)) - one_of(across, port_size(p, n)), one_of(across, scrolls_back(p, n)))
 }
 
@@ -659,11 +697,17 @@ priv fn box_do(mut p: page.Page, x: BoxDo, n: dom.NodeId, a: js.Args) -> js.Valu
     match x {
         .GetBoundingClientRect => {
             if !read_layout(mut p) { return js.UNDEFINED }
-            view_rect(mut p, bounds(mut p, n))
+            let hides = show_hidden(mut p, n)
+            let r = bounds(mut p, n)
+            if hides { hide_again(mut p) }
+            view_rect(mut p, r)
         }
         .GetClientRects => {
             if !read_layout(mut p) { return js.UNDEFINED }
-            rect_list(mut p, rects(mut p, n))
+            let hides = show_hidden(mut p, n)
+            let all = rects(mut p, n)
+            if hides { hide_again(mut p) }
+            rect_list(mut p, all)
         }
         .ScrollIntoView | .Scroll | .ScrollTo | .ScrollBy => if scrolls_too_early(mut p) { js.UNDEFINED } else { promised(mut p, x, n, a) }
         .ScrollIntoViewIfNeeded => {
