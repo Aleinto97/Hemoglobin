@@ -30,6 +30,8 @@ pub struct Reel {
 pub struct Strip {
     pub samples: Vec<media.Sample>
     pub size: u64
+    /// `media.Track.begins`: there is nothing before that, however long it takes.
+    begins: f64 = 0.0
 }
 
 /// Samples this far apart still follow each other, in seconds.
@@ -116,7 +118,13 @@ priv fn Reel.choose(mut r: Reel, tracks: Vec<media.Track>) {
     for i in r.chosen.len()..tracks.len() {
         let t: view media.Track = tracks[i]
         let good = if t.is_video { !seen && t.codec is .H264 | .Vp9 } else { !heard && t.codec is .Aac | .Mp3 | .Pcm | .Opus | .Vorbis }
-        if good && t.is_video { seen = true } else if good { heard = true }
+        if good && t.is_video {
+            seen = true
+            r.pictures.begins = t.begins
+        } else if good {
+            heard = true
+            r.sound.begins = t.begins
+        }
         r.chosen.push(good)
         r.tracks.push(tracks[i].clone())
     }
@@ -215,7 +223,7 @@ pub fn Strip.ranges(s: Strip) -> Vec<(f64, f64)> {
         let x: view media.Sample = s.samples[i]
         if i == 0 || x.decode > next + GAP {
             if i > 0 { out.push((from, to)) }
-            from = x.time
+            from = if i == 0 && x.time <= s.begins { 0.0 } else { x.time }
             to = x.time
         }
         from = from.min(x.time)
@@ -253,7 +261,7 @@ pub fn Strip.start_for(s: Strip, time: f64) -> Option<u64> {
         if x.is_key && x.time <= time + 0.0005 { return .Some(i) }
         // What there is often begins a little after 0, or after a gap.
         if i == 0 || x.decode > s.samples[i - 1].decode + s.samples[i - 1].lasts + GAP {
-            return if x.is_key && (x.decode <= time || x.time <= time + GAP || i == 0 && x.time < 1.0) { .Some(i) } else { .None }
+            return if x.is_key && (x.decode <= time || x.time <= time + GAP || i == 0 && x.time <= s.begins.max(1.0)) { .Some(i) } else { .None }
         }
         i -= 1
     }
@@ -276,6 +284,15 @@ test "samples go to their place, and take that of others" {
     s.forget(4.5)
     assert s.samples.len() == 1 && s.size == 2 && s.start_for(3.0).is_none()
     assert common([(0.0, 5.0), (6.0, 9.0)], [(1.0, 7.0)]) == [(1.0, 5.0), (6.0, 7.0)]
+}
+
+test "a track that begins later than the others is there from the start" {
+    let s = Strip { samples: [], size: 0, begins: 2.0 }
+    s.add([sample(2.0, true), sample(3.0, true)])
+    assert s.start_for(0.0) == .Some(0) && s.reach(0.0, 100.0) == 4.0 && s.ranges() == [(0.0, 4.0)]
+    // It isn't there yet.
+    s.cut(2.0, 3.0)
+    assert s.start_for(0.0).is_none() && s.ranges() == [(3.0, 4.0)]
 }
 
 test "pictures that show later than others that are still missing don't count, and those before a key frame need the one before it" {
