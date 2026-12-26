@@ -53,6 +53,8 @@ pub enum ActHelper {
     Scrolled
     /// What the agent should hear about its last action, once.
     TakeNote
+    /// `(element)`: what the line of it in a snapshot says.
+    Called
 }
 
 priv fn act_help(mut p: page.Page, f: ActHelper, a: js.Args) -> js.Value fails { js.Throw } {
@@ -66,6 +68,7 @@ priv fn act_help(mut p: page.Page, f: ActHelper, a: js.Args) -> js.Value fails {
             let found = find_target(mut p, text_arg(mut p, a, 0)?)?
             if !has_size(mut p, found) { fail not_visible(mut p, found) }
             scroll_into_view(mut p, found, "needed", "needed")
+            if way_to(mut p, found, found, true, 1) is .Err(_) { fail refuse(mut p, found, "is outside of the view and can't be scrolled into it") }
             js.UNDEFINED
         }
         .PlaceOf => {
@@ -176,6 +179,7 @@ priv fn act_help(mut p: page.Page, f: ActHelper, a: js.Args) -> js.Value fails {
             let note = std.mem.replace(mut p.web.input.note, "")
             if note == "" { js.UNDEFINED } else { text_value(mut p, move note) }
         }
+        .Called => text_value(mut p, p.called(n))
     }
 }
 
@@ -284,8 +288,11 @@ pub fn look_up(mut p: page.Page, target: str, field: bool = false) -> Option<dom
     // As answers have it: `button "Send"`.
     let quoted = wanted.find(" \"") ?? 0
     if quoted > 0 && wanted.ends_with("\"") && is_role(wanted[..quoted]) {
-        let all = p.said_so(wanted)
-        return if all.is_empty() { .None } else { .Some(first_shown(mut p, all, wanted)) }
+        let (all, is_part) = p.said_so(wanted)
+        if all.is_empty() { return .None }
+        let n = first_shown(mut p, all, wanted)
+        if is_part && p.web.input.note == "" { p.web.input.note = "$wanted is a part of ${describe(p, n)}." }
+        return .Some(n)
     }
     // Tags are written small, so this is a name or a text, if there is such a thing, or some words of one.
     let (text, first) = (one_line(wanted), wanted.byte(0))
@@ -309,9 +316,11 @@ pub fn look_up(mut p: page.Page, target: str, field: bool = false) -> Option<dom
             if shadow.is_some() { found.append_move(p.css.select(mut p.dom, shadow, wanted, false) catch { css.BadSelector { .. } => [] }) }
         }
     }
+    // `Title` is a field in some frame, and not the tag that nobody sees.
+    if std.text.is_ascii_upper(first) && !found.any({ n => is_visible(p, n) }) { found = [] }
     if found.is_empty() {
         // The parts of a page as answers call them: `banner`.
-        if is_role(wanted) { found = p.said_so(wanted) }
+        if is_role(wanted) { found = p.said_so(wanted).0 }
         if !found.is_empty() { return .Some(first_shown(mut p, found, wanted)) }
         // A name can look like a selector, too.
         if std.text.is_ascii_alnum(first) && find_text(mut p, text, field) is .Some(n) && says_just(p, n, text) && (is_useful(p, n) || text.contains(" ")) { return .Some(n) }
@@ -473,7 +482,8 @@ priv fn find_text(mut p: page.Page, text: str, field: bool) -> Option<dom.NodeId
         let fits = useful && if field { !(field_kind(p, n) is "" | "button" | "link") } else { own.contains(wanted) }
         // What is behind a dialog comes last.
         let rank = has + (if fits { 0u64 } else if useful { 1 } else { 2 }) + if front.is_some() && !p.dom.is_inside(n, front) { PARTLY * 3 } else { 0 }
-        let size = own.len()
+        // With the name itself, none is better than another.
+        let size = if has == 0 { 0 } else { own.len() }
         if rank > best.0 || rank == best.0 && size > best.1 { continue }
         // Of two that hold each other, the inner one is meant, unless only the outer one is of use.
         if (rank, size) == best && !holds_shown(p.dom, found[found.len() - 1], n) { found.push(n) } else if (rank, size) == best { found[found.len() - 1] = n } else { found = [n] }
@@ -481,6 +491,8 @@ priv fn find_text(mut p: page.Page, text: str, field: bool) -> Option<dom.NodeId
     }
     if found.is_empty() { return .None }
     let n = found[0]
+    // The field in a frame is meant, and not words that happen to be in a text.
+    if field && best.0 >= PARTLY && !p.children.all.is_empty() && field_kind(p, field_for(p, n)) == "" { return .None }
     if found.len() > 1 {
         // Behind a dialog there may be more that is called like something in it.
         for x in found[..std.num.min(found.len(), 50)] { if covered_by(mut p, x).is_none() { n = x; break } }
@@ -567,17 +579,17 @@ priv fn reachable(mut p: page.Page, n: dom.NodeId, anywhere: bool) -> (f32, f32)
     let targets: Vec<dom.NodeId> = []
     for x in [n, if p.dom.is_labelable(n) { label_of(p, n) } else { dom.NONE }] { if x.is_some() && has_size(mut p, x) { targets.push(x) } }
     if targets.is_empty() { fail not_visible(mut p, n) }
+    if css.is_inert(p.css, p.dom, n) {
+        let modal = p.dom.modal()
+        if modal.is_some() { fail refuse(mut p, n, "can't be used while ${tag_text(p, modal)} (${reference(p, modal)}) is open") }
+        fail refuse(mut p, n, "can't be used now: something around it is inert")
+    }
     let blocker = dom.NONE
     for target in targets {
         let above = match find_way(mut p, target, n, anywhere) { .Ok(at) => { return at }, .Err(x) => x }
         if blocker.is_none() { blocker = above }
     }
     if blocker.is_none() { fail refuse(mut p, n, "is outside of the view and can't be scrolled into it") }
-    if css.is_inert(p.css, p.dom, n) {
-        let modal = p.dom.modal()
-        if modal.is_some() { fail refuse(mut p, n, "can't be used while ${tag_text(p, modal)} (${reference(p, modal)}) is open") }
-        fail refuse(mut p, n, "can't be used now: something around it is inert")
-    }
     fail refuse(mut p, n, "is covered by ${tag_text(p, blocker)} (${reference(p, blocker)})")
 }
 
@@ -616,7 +628,7 @@ priv fn find_way(mut p: page.Page, target: dom.NodeId, n: dom.NodeId, anywhere: 
     // Something that is fixed to an edge of the view may not be on top of it elsewhere. What shows only in part should
     // show its middle, and only if that can't be, any other part will do.
     for (place, points) in [("center", 1u64), ("start", 1), ("end", 1), ("center", 9), ("start", 9), ("end", 9)] {
-        if way is .Ok(_) || css.is_inert(p.css, p.dom, n) { break }
+        if way is .Ok(_) { break }
         scroll_into_view(mut p, target, place, "nearest")
         way = way_to(mut p, target, n, anywhere, points)
         // At the edges other things cover it, too. What does so in the middle is the reason.
