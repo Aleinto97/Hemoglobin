@@ -50,7 +50,7 @@ hands key 51 alt key 14 ctrl key 51 cmd; title 'deleted'
 hands type 'e' hold 14 1200 wait 500; shot hold; hands key 19 wait 300; title 'an accent of a key that is held'
 hands key 49 cmd ctrl wait 2500; shot emoji; hands key 53 wait 500; title 'emoji and symbols'
 hands key 0 cmd key 51 writes com.apple.inputmethod.Kotoeri.RomajiTyping wait 1500 type 'nihongo' wait 700; title 'a draft in Japanese'; shot japanese
-hands key 49 wait 700 key 49 wait 1200; shot japanese-words; hands key 36 wait 700; title 'written in Japanese'; hands writes com.apple.keylayout.ABC wait 500
+hands key 49 wait 700 key 49 wait 1200; shot japanese-words; hands move $(at 500 500) wheel 0 -90 wait 500 wheel 0 90; title 'scrolled in the middle of that'; hands key 36 wait 500 key 36 wait 700; title 'written in Japanese'; hands writes com.apple.keylayout.ABC wait 500
 
 echo '--- The mouse'
 hands move $(at 500 500) wheel 0 -300 wait 600; title wheel; hands wheel 0 900 wait 600; title 'and back'
@@ -66,7 +66,7 @@ hands key 24 cmd key 24 cmd wait 500; title zoomed; hands key 29 cmd wait 300
 hands press $(at 495 230) cmd wait 800; title 'a link with Command'; hands key 48 ctrl wait 800; title 'the next tab'; hands key 13 cmd wait 500
 hands click $(at 495 230) wait 1000; title 'a link'; hands key 33 cmd wait 1000; title 'back'; hands key 30 cmd wait 1000; title 'forward'
 hands move $(at 500 500) fingers 12 0 8 wait 200; shot swipe; hands fingers 12 0 12 wait 200; shot 'swipe-far'; hands off wait 1200; title 'back by two fingers'
-for menu in Hemoglobin Edit View Window; do events "click menu bar item \"$menu\" of menu bar 1 of $US" > /dev/null & sleep 1; shot "menu-$menu"; hands key 53; wait $!; done
+for menu in Hemoglobin Edit View Window; do events "click menu bar item \"$menu\" of menu bar 1 of $US" > /dev/null & sleep 1; shot "menu-$menu"; hands key 53; wait $!; sleep 0.5; done
 events "click menu item \"New Window\" of menu \"File\" of menu bar 1 of $US" > /dev/null; sleep 2; shot 'two-windows'
 hands key 50 cmd wait 500; title 'the other window'; hands key 50 cmd wait 300 key 13 cmd wait 800; echo "windows: $(events "get name of every window of $US")"
 
@@ -81,16 +81,16 @@ hands key 4 cmd wait 800; echo "visible after Cmd+H: $(events "get visible of $U
 events 'tell appearance preferences to set dark mode to true'; sleep 2; shot dark; events 'tell appearance preferences to set dark mode to false'
 
 echo '--- A sharp screen'
-osascript -l JavaScript .github/mac-screen.js 25 & sleep 4
-events 'get {position, size} of every desktop' ; events "set position of window 1 of $US to {1100, 60}"; sleep 2; place; title 'on the sharp one'; shot sharp '-D 2'
+osascript -l JavaScript .github/mac-screen.js 25 2> out/screen.txt & sleep 6; cat out/screen.txt; read -r x y <<< "$(sed -n 's/^It is at //p' out/screen.txt)"
+events "set position of window 1 of $US to {$((x + 100)), $((y + 60))}"; sleep 2; place; title 'on the sharp one'; shot sharp '-D 2'
 hands move $(at 400 400) wheel 0 -120 wait 500; title 'scrolled there'; shot sharp-scrolled '-D 2'; wait $!; sleep 1; echo "the screen is gone: $(place)"; title 'on the other one'
 
 echo '--- A private window, and what all of it costs'
 events "click menu item \"New Private Window\" of menu \"File\" of menu bar 1 of $US" > /dev/null; sleep 4; shot private; ps -axo pid,ppid,command | grep '[h]emo'; hands key 13 cmd wait 1500
-top -l 2 -s 5 -stats pid,ppid,cpu,mem,command | grep hemo | tail -$(pgrep hemo | wc -l)
+top -l 2 -s 5 -stats pid,ppid,cpu,mem,command | grep hemo | tail -n $(($(pgrep hemo | wc -l)))
 
 echo '--- The end'
-hands key 12 cmd wait 2000
+events "set frontmost of $US to true"; hands wait 500 key 12 cmd wait 2000
 kill -0 $hemo 2> /dev/null && echo 'still there after Cmd+Q' || { wait $hemo; echo "ended by Cmd+Q with status $?"; }
 ps -axo pid,ppid,command | grep '[h]emo'
 # Each in a process group of its own, as at a terminal.
