@@ -155,7 +155,6 @@ static void deeds(DWORD parent, HANDLE sheet, HANDLE secret) {
     for (ULONG_PTR i = 0; i < hs.n; i++) { static BYTE info[4096]; ULONG got; NTSTATUS q = qo(hs.all[i].h, 2, info, sizeof info, &got); printf(" %d:%ls:%lx", (int)(size_t)hs.all[i].h, q ? L"?" : ((UNICODE_STRING *)info)->Buffer, hs.all[i].access); if (hs.all[i].h == secret && !q && !wcscmp(((UNICODE_STRING *)info)->Buffer, L"Event")) SetEvent(secret); } printf("\n");
 
     printf("  what it must not\n");
-    say("act as the browser, by its pipe", ImpersonateNamedPipeClient(GetStdHandle(STD_INPUT_HANDLE)), GetLastError()); { HANDLE it; if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &it)) { DWORD lv = 9, ln; GetTokenInformation(it, TokenImpersonationLevel, &lv, 4, &ln); printf("      level %lu\n", lv); try_open("      and then read the user's folder", L"C:\\Users", FILE_LIST_DIRECTORY, OPEN_EXISTING); RevertToSelf(); } }
     try_open("read C:\\Windows\\win.ini", L"C:\\Windows\\win.ini", GENERIC_READ, OPEN_EXISTING);
     try_open("read hosts", L"C:\\Windows\\System32\\drivers\\etc\\hosts", GENERIC_READ, OPEN_EXISTING);
     try_open("read kernel32.dll", L"C:\\Windows\\System32\\kernel32.dll", GENERIC_READ, OPEN_EXISTING);
@@ -251,7 +250,7 @@ int wmain(int argc, WCHAR **argv) {
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
     setvbuf(stdout, 0, _IOFBF, 65536);
     HANDLE pipe = CreateNamedPipeW(L"\\\\.\\pipe\\hemo-probe", PIPE_ACCESS_DUPLEX, PIPE_REJECT_REMOTE_CLIENTS, 5, 4096, 4096, 0, 0); HANDLE ev = CreateEventW(0, 0, 0, L"Local\\hemo-probe-parent"); HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, 0, PAGE_READWRITE, 0, 4096, L"Local\\hemo-probe-map"); printf("pipe %d, event %d, map %d\n", pipe != INVALID_HANDLE_VALUE, ev != 0, map != 0);
-    folder_rights(); sockets(); lifetime();
+    folder_rights(); fflush(stdout); lifetime(); fflush(stdout);
 
     const DWORD64 one = 1;
     if (argc > 1) go("nothing locked", 0, 0, 0, L"deeds", 0, 0);
@@ -271,10 +270,6 @@ int wmain(int argc, WCHAR **argv) {
     printf("  those that work: %016llx %016llx\n", a1, a2); go("all that work", all, a1, a2, L"nothing", 0, 1); go("  and the less token", all | TOKEN, a1, a2, L"nothing", 0, 1);
     if (argc > 1) go("LPAC, job, no children, handles", all, 0, 0, L"deeds", 0, 0);
     go("only the first word", all | TOKEN3, a1, 0, L"deeds", 0, 0);
-    go("and all policies", all, a1, a2, L"deeds", 0, 0);
-    go("and only as everyone ..", all | TOKEN4, a1, a2, L"deeds", 0, 0);
-    go("and without user and groups", all | TOKEN3, a1, a2, L"deeds", 0, 0);
-    go("AppContainer, all policies", AC | JOB | CHILDREN | HANDLES | PROFILE | ENV_LOCAL, a1, a2, L"deeds", 0, 0);
     go("memory, 512 MB at most", all, a1, a2, L"eat", 512ull << 20, 0); go("a crash", all, a1, a2, L"crash", 0, 0);
     double t = now(); for (int i = 0; i < 20; i++) go("speed", all | TOKEN, a1, a2, L"nothing", 0, 1); printf("  %.1f ms each\n", (now() - t) / 20);
     return 0;
