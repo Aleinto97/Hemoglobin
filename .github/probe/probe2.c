@@ -143,27 +143,31 @@ static void alive(const char *what, const char *rules) {
 
 static char *but(const char *start, const int *keep, int to) { char *s = malloc(20000); strcpy(s, start); strcat(s, "(deny syscall-unix (syscall-number"); for (int n = 1; n <= to; n++) { int k = 0; for (const int *x = keep; *x; x++) k |= *x == n; if (!k) sprintf(s + strlen(s), " %d", n); } strcat(s, "))"); return s; }
 
+
+static struct rusage_info_v0 held;
+static void on_prof(int s) { if (!proc_pid_rusage(getpid(), RUSAGE_INFO_V0, (rusage_info_t *)&held) && held.ri_phys_footprint > 600000000ull) { write(1, "    too much memory\n", 20); _exit(7); } }
+
+// Does the guard catch small pieces of memory, locked in as a page is?
+static void guard(const char *rules) {
+    fflush(stdout); pid_t p = fork(); if (p) { end(p); return; }
+    alarm(30); struct sigaction a = { .sa_handler = on_prof, .sa_flags = SA_RESTART }; sigaction(SIGPROF, &a, 0); struct itimerval t = { { 0, 100000 }, { 0, 100000 } }; setitimer(ITIMER_PROF, &t, 0);
+    char *why = 0; int r = sandbox_init(rules, 0, &why); double t0 = now(); size_t n = 0; while (n < 6000000) { char *m = malloc(1000); memset(m, 1, 1000); n++; if (now() - t0 > 15000) break; }
+    printf("  nobody stopped it at %zu pieces, %.0f MB, rules %d %s\n", n, footprint() / 1e6, r, why ? why : ""); fflush(stdout); _exit(0);
+}
+
 int main(void) {
-    printf("== memory\n"); memory(); timers();
-    printf("== code\n");
-    code("as it is", 0, 0);
-    code("(deny default)", "(version 1)(deny default)", 0);
-    code("(deny dynamic-code-generation)", "(version 1)(deny default)(deny dynamic-code-generation)", 0);
-    code("csops: enforcement, kill, hard", 0, 0x1000 | 0x200 | 0x100);
-    code("both", "(version 1)(deny default)(deny dynamic-code-generation)", 0x1000 | 0x200 | 0x100);
-    code("no call of mprotect", "(version 1)(deny default)(deny syscall-unix (syscall-number 74))", 0);
-    code("no Mach trap for it either", "(version 1)(deny default)(deny syscall-unix (syscall-number 74))(deny syscall-mach (machtrap-number 14))", 0);
-    printf("== operations\n"); find_ops(); if (count) { for (int i = 0; i < count; i++) printf("%s ", ops[i]); printf("\n"); }
-    open_ops("(allow default)", "(version 1)(allow default)"); open_ops("(deny default)", "(version 1)(deny default)");
-    printf("== our own needs\n");
-    const int keep[] = { 1, 3, 4, 6, 20, 29, 39, 46, 48, 53, 73, 75, 116, 120, 121, 133, 184, 197, 230, 301, 302, 303, 304, 305, 306, 307, 308, 309, 327, 328, 329, 331, 334, 360, 361, 363, 366, 367, 368, 369, 372, 373, 374, 396, 397, 417, 423, 448, 478, 500, 515, 516, 520, 521, 544, 0 };
-    const char *base = "(version 1)(deny default)";
-    alive("(deny default)", base);
-    alive("(deny process-info*)", "(version 1)(deny default)(deny process-info*)");
-    alive("(deny process-info*), its own allowed", "(version 1)(deny default)(deny process-info*)(allow process-info* (target self))");
-    alive("all calls known today but ours", but(base, keep, 557));
-    alive("no Mach traps at all", "(version 1)(deny default)(deny syscall-mach)");
-    alive("no kernel MIG at all", "(version 1)(deny default)(deny syscall-mig)");
-    for (int trap = 10; trap <= 100; trap++) { char s[200]; sprintf(s, "(version 1)(deny default)(deny syscall-mach (machtrap-number %d))", trap); char name[40]; sprintf(name, "no trap %d", trap); alive(name, s); }
+    find_ops();
+    const char *traps = " 11 13 16 17 18 19 20 21 22 23 24 25 40 41 42 44 45 46 48 49 50 51 52 53 70 71 72 73 74 75 76 77 78 91 92 93 94 95 100";
+    char ours[6000] = "1 3 4 6 20 29 39 46 48 53 73 75 116 120 121 133 184 197 230 301 302 303 304 305 306 307 308 309 327 328 329 331 334 336 360 361 363 366 367 368 369 372 373 374 396 397 417 423 448 478 500 515 516 520 521 544";
+    for (int v = 1; v <= 4; v++) { char r[200]; sprintf(r, "(version %d)(deny default)", v); printf("== version %d\n", v); open_ops(r, r); alive(r, r); }
+    printf("== calls\n");
+    char more[8000]; strcpy(more, ours); for (int n = 558; n < 700; n++) sprintf(more + strlen(more), " %d", n);
+    char r[9000];
+    sprintf(r, "(version 1)(deny default)(deny syscall-unix)(allow syscall-unix (syscall-number %s))", ours); alive("ours", r);
+    sprintf(r, "(version 1)(deny default)(deny syscall-unix)(allow syscall-unix (syscall-number %s))", more); alive("ours, and those to come", r); alive("ours, and those to come (again)", r);
+    sprintf(r, "(version 1)(deny default)(deny syscall-unix)(allow syscall-unix (syscall-number %s))(allow syscall-unix (syscall-number (>= 558)))", ours); alive("a range", r);
+    sprintf(r, "(version 1)(deny default)(deny syscall-mig)(deny syscall-mach (machtrap-number%s))", traps); alive("no MIG, few Mach traps", r);
+    sprintf(r, "(version 1)(deny default)(deny process-info* mach-task* mach-bootstrap iokit* nvram* necp* system* socket-ioctl darwin-notification-post file-map-executable dynamic-code-generation fs-quota* file-clone file-link file-lock)(allow process-info* (target self))"); alive("names with stars", r); open_ops("names with stars", r);
+    sprintf(r, "(version 1)(deny default)(deny process-info* dynamic-code-generation syscall-mig syscall-unix)(allow process-info-rusage (target self))(allow syscall-unix (syscall-number %s))(deny syscall-mach (machtrap-number%s))", more, traps); alive("all together", r); open_ops("all together", r); guard(r);
     return 0;
 }
