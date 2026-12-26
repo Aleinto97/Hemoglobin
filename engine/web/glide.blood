@@ -10,9 +10,10 @@ pub enum Pace {
     Smooth
 }
 
-/// What the user scrolls with. Fingers on a touchpad move things at once. `Throw`: a finger on the screen let go while it scrolled.
+/// What the user scrolls with. Fingers on a touchpad move things at once, and `Page` is a key that leads as far as one. `Throw`: a finger on the
+/// screen let go while it scrolled.
 @derive(Copy, Eq)
-priv enum Turner { Fingers, Wheel, Key, Throw }
+priv enum Turner { Fingers, Wheel, Key, Page, Throw }
 
 /// Something on its way to where it was scrolled to.
 @derive(Copy)
@@ -39,6 +40,8 @@ pub struct Glides {
     calls: u32
     call: u32
     awaited: Vec<Awaited>
+    /// What fingers on a touchpad moved last, and when.
+    hand: (dom.NodeId, f64)
 }
 
 @derive(Copy)
@@ -48,12 +51,18 @@ priv struct Awaited {
     interrupted: bool
 }
 
-pub fn Glides.new() -> Glides { Glides { all: [], calls: 0, call: 0, awaited: [] } }
+pub fn Glides.new() -> Glides { Glides { all: [], calls: 0, call: 0, awaited: [], hand: (dom.NONE, 0.0) } }
 
 pub fn Glides.trace(g: Glides, mut m: js.Marker) { for x in g.awaited { m.object(x.promise) } }
 
 /// Whether anything is still on its way.
 pub fn Glides.move_on(g: Glides) -> bool { !g.all.is_empty() || !g.awaited.is_empty() }
+
+/// Whether nothing moves what `node` scrolls any more: it is where it was to go, and no finger is on it.
+pub fn rests(p: page.Page, node: dom.NodeId) -> bool {
+    let (moved, at) = p.web.glides.hand
+    node.is_some() && !p.scrolled.contains(node) && !p.web.glides.all.any({ g => g.node == node }) && !(moved == node && p.vm.now < at + TURNING) && !(p.web.input.dragged.is_some() && scroller(p.dom, p.web.input.dragged) == node)
+}
 
 /// One axis: where it is before that is rounded, how fast it goes, in pixels for each millisecond, and where to.
 @derive(Copy)
@@ -97,8 +106,8 @@ priv fn send(mut p: page.Page, node: dom.NodeId, to: (f32, f32), turn: Option<Tu
     let g = if known is .Some(i) { p.web.glides.all[i] } else { Glide { node, x: resting(now.0), y: resting(now.1), pace: 0.0, put: now, since: p.vm.now - p.frame_time(), turn, call: 0 } }
     p.web.glides.interrupt(g.call)
     let far = (to.0 - g.x.at).abs().max((to.1 - g.y.at).abs())
-    // Where nobody sees it, it is there with the next frame.
-    let pace = if p.view.reduced_motion || p.css.still { 1.0 } else if turn.is_some() { QUICK } else { (40.0 + far / 100.0).min(SLOWEST) }
+    // Where nobody sees it, or an agent waits for something, it is there with the next frame, and not before: scripts notice the difference.
+    let pace = if p.view.reduced_motion || p.css.still || p.agent.busy { 1.0 } else if turn.is_some() { QUICK } else { (40.0 + far / 100.0).min(SLOWEST) }
     g = Glide { x: g.x.toward(to.0, pace), y: g.y.toward(to.1, pace), pace, turn, call: if turn.is_some() { 0 } else { p.web.glides.call }, ..g }
     if known is .Some(i) { p.web.glides.all[i] = g } else { p.web.glides.all.push(g) }
 }
@@ -157,10 +166,11 @@ priv fn turn(mut p: page.Page, n: dom.NodeId, by: (f32, f32), hand: Turner) -> b
     forget_aim(mut p, node)
     t.to = to
     if is_direct {
+        p.web.glides.hand = (node, p.vm.now)
         put_scroll(mut p, n, to.0, to.1)
         if !snaps { return true }
         p.web.glides.all.retain({ g => g.node != node })
-    } else if snaps { to = snapped(mut p, n, t.from, to, true, hand == .Wheel) }
+    } else if snaps { to = snapped(mut p, n, t.from, to, match hand { .Wheel => .Past, .Page => .Page, _ => .Onward }) }
     send(mut p, node, to, .Some(t))
     true
 }
@@ -174,7 +184,7 @@ priv fn throw(mut p: page.Page, n: dom.NodeId, from: (f32, f32), speed: (f32, f3
     let k = if fast > FASTEST { FASTEST / fast } else { 1.0f32 }
     let ms = fast * k / BRAKE
     let free = (now.0 + x * k * ms / 2.0, now.1 + y * k * ms / 2.0)
-    let to = snapped(mut p, n, from, free, onward)
+    let to = snapped(mut p, n, from, free, if onward { .Onward } else { .To })
     let far = (to.0 - now.0, to.1 - now.1)
     if far == (0.0, 0.0) { return }
     if to != free { ms = (2.0 * far.0.hypot(far.1) / (fast * k)).min(SETTLING) }
@@ -196,6 +206,7 @@ priv fn Glide.is_thrown(g: Glide) -> bool { g.turn is .Some(t) && t.hand == .Thr
 
 /// Takes all that is on its way a frame further.
 pub fn glide(mut p: page.Page) {
+    p.web.snaps_seen = 0
     for g in std.mem.take(mut p.web.glides.all) {
         let is_page = g.node == p.dom.html()
         let n = if is_page { page_scroller(p.dom) } else { g.node }
@@ -204,19 +215,22 @@ pub fn glide(mut p: page.Page) {
         if g.turn is .Some(t) && t.hand == .Fingers {
             if p.vm.now < t.last + TURNING { p.web.glides.all.push(g) } else {
                 p.update_layout()
-                let to = snapped(mut p, n, t.from, now, false)
+                let to = snapped(mut p, n, t.from, now, .To)
                 send(mut p, g.node, to, .Some(Turn { to, hand: .Wheel, ..t }))
             }
             continue
         }
+        // It has been there for a frame, so that a script that began this could listen for the end.
+        if now == g.put && (g.x.at, g.y.at) == (g.x.to, g.y.to) { continue }
         // What else moved it moved all of its way.
         let ms = (p.screen.time - g.since).max(0.0).to_f32()
         let (by_x, by_y, left) = (now.0 - g.put.0, now.1 - g.put.1, (1.0 - ms / g.pace).max(0.0))
         let (x, y) = if g.is_thrown() { (g.x.slower(by_x, left), g.y.slower(by_y, left)) } else { (g.x.after(by_x, ms, g.pace), g.y.after(by_y, ms, g.pace)) }
         // What a finger threw runs into the end of the box, and stops there.
         let is_there = is_at_end(p, n, x, true) && is_at_end(p, n, y, false)
-        put_scroll(mut p, n, if is_there { x.to } else { x.at }, if is_there { y.to } else { y.at })
-        if !is_there { p.web.glides.all.push(Glide { x, y, pace: if g.is_thrown() { g.pace - ms } else { g.pace }, put: scroll_of(p.dom, g.node), since: p.screen.time, ..g }) }
+        let (x, y) = if is_there { (resting(x.to), resting(y.to)) } else { (x, y) }
+        put_scroll(mut p, n, x.at, y.at)
+        p.web.glides.all.push(Glide { x, y, pace: if g.is_thrown() { g.pace - ms } else { g.pace }, put: scroll_of(p.dom, g.node), since: p.screen.time, ..g })
     }
     keep_promises(mut p)
 }
