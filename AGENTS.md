@@ -50,4 +50,5 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 - In a condition, a closure needs parentheses: `if xs.any({ x => x > 0 })`.
 - A struct has at most 255 fields. `css.Style` has nearly that many: put what belongs together into a struct of its own, like `css.Caret`.
 - `test`, `region`, `view`, `move`, `mut`, `scope`, `fork` and `provide` are keywords.
+- `if std.os.target() is .MacOs { .. }`, written out like that, keeps calls that only one system has out of builds for the other. `std.os.macos()` doesn't, and is for values.
 - Integer arithmetic traps on overflow, `a - b` on unsigned numbers included. Mark hashing and bit tricks `@overflow(wrap)`.
