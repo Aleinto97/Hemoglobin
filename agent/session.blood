@@ -39,8 +39,9 @@ struct Guest {
     waits: bool = false
 }
 
-/// Where the socket of a session is. Its folder is made if needed, and must be the user's alone.
-fn socket_path(session: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+/// Where the socket of a session is. Its folder is made if needed, and must be the user's alone. On Windows it is a pipe.
+fn socket_path(session: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, Sockets } {
+    if std.os.target() is .Windows { return pipe_of_session(session) }
     let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? cache_folder()
     make_private(base)
     make_private("$base/hemo")
@@ -59,8 +60,9 @@ fn private_to_user(path: str) -> bool needs { std.os.Libc } {
 }
 
 /// Makes the socket of a session. Nothing when another browser answers there.
-fn claim(path: str) -> Option<i32> needs { std.sys.Unix, std.sys.Fs, std.os.Libc } {
-    let there = try std.sys.Unix.connect(path)
+fn claim(path: str) -> Option<i32> needs { std.sys.Unix, std.sys.Fs, std.os.Libc, Sockets } {
+    if std.os.target() is .Windows { return claim_pipe(path) }
+    let there = try enter(path)
     if move there is .Ok(fd) {
         std.os.close_quiet(move fd)
         return .None
@@ -71,10 +73,13 @@ fn claim(path: str) -> Option<i32> needs { std.sys.Unix, std.sys.Fs, std.os.Libc
     if move made is .Ok(fd) { .Some(std.os.into_raw(move fd)) } else { .None }
 }
 
+/// Goes to a session by its path.
+priv fn enter(path: str) -> std.os.Fd from {} needs { std.sys.Unix, std.os.Libc, Sockets } fails { std.sys.IoError } { if std.os.target() is .Windows { enter_pipe(path)? } else { std.sys.Unix.connect(path)? } }
+
 /// Gives the steps to the background browser, and starts it if needed. Answers whether there was one to end.
 fn run_in_session(way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told) -> ()) -> bool needs { Machine, std.sys.Unix } fails { Wrong } {
     let path = socket_path(way.session_name()) ?? fail Wrong { why: "The folder of sessions is not private to this user" }
-    let fd = std.sys.Unix.connect(path) catch {
+    let fd = enter(path) catch {
         std.sys.IoError { .. } => {
             if way.window { fail Wrong { why: "No window of Hemoglobin is open${if way.profile == "" { ". \"hemo\" opens one." } else { " with the profile \"${way.profile}\". \"hemo --profile ${way.profile}\" opens one." }}" } }
             if ends { return false }
@@ -104,8 +109,8 @@ fn run_in_session(way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told) -> (
 fn start_token() -> str needs { std.sys.Env } { std.sys.Env.var("XDG_ACTIVATION_TOKEN") ?? std.sys.Env.var("DESKTOP_STARTUP_ID") ?? "" }
 
 /// Opens addresses in the browser that has the socket. Answers false if none has.
-fn open_there(path: str, addresses: [str]) -> bool needs { std.sys.Unix, std.os.Libc, std.sys.Env } {
-    let there = try std.sys.Unix.connect(path)
+fn open_there(path: str, addresses: [str]) -> bool needs { std.sys.Unix, std.os.Libc, std.sys.Env, Sockets } {
+    let there = try enter(path)
     let raw = if move there is .Ok(fd) { std.os.into_raw(move fd) } else { return false }
     let steps = [Step { name: "new", params: "{\"url\":${quoted(a)}}" } for a in addresses]
     let sent = try write_block(raw, pack(Order { steps, ends: false, profile: "", token: start_token() }))
@@ -114,10 +119,10 @@ fn open_there(path: str, addresses: [str]) -> bool needs { std.sys.Unix, std.os.
 }
 
 /// Waits until the new browser listens.
-priv fn wait_for_session(path: str) -> std.os.Fd from {} needs { std.sys.Unix, std.sys.Clock } fails { Wrong } {
+priv fn wait_for_session(path: str) -> std.os.Fd from {} needs { std.sys.Unix, std.sys.Clock, std.os.Libc, Sockets } fails { Wrong } {
     for _ in 0..200u64 {
         std.sys.Clock.sleep(std.time.millis(25))
-        match try std.sys.Unix.connect(path) {
+        match try enter(path) {
             .Ok(fd) => return fd
             .Err(_) => {}
         }
@@ -166,6 +171,10 @@ fn Browser.hears_guest(b: Browser, fd: i32) -> bool { fd == b.host.listener || b
 fn Browser.hear_guest(mut b: Browser, fd: i32) needs { Machine } {
     b.host.last = std.sys.Clock.now()
     if fd == b.host.listener {
+        if std.os.target() is .Windows {
+            if next_guest(fd) is .Some(guest) { b.host.guests.push(Guest { fd: guest }) }
+            return
+        }
         let door = std.os.from_raw(fd)
         let got = try std.sys.Net.accept(door)
         let _ = std.os.into_raw(move door)
@@ -248,10 +257,7 @@ fn Browser.answer_guests(mut b: Browser) needs { Machine } {
 
 /// Reads what a command line sent. Answers false when it's gone.
 priv fn Guest.hear(mut g: Guest) -> bool needs { std.os.Libc } {
-    let chunk: Vec<u8> = Vec.zeroed_u8(65536)
-    let n = std.sys.read_raw(g.fd, mut chunk) ?? return false
-    g.inbox.push_bytes(chunk[..n])
-    n > 0 && g.inbox.len() < MAX_MESSAGE
+    (read_more(g.fd, mut g.inbox) ?? return false) > 0 && g.inbox.len() < MAX_MESSAGE
 }
 
 // Blocks: a length of four bytes, and as many bytes.
@@ -260,6 +266,8 @@ fn write_block(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno 
     let all = std.bytes.Bytes.new()
     all.push_u32_le(bytes.len().to_u32())
     all.push_bytes(bytes)
+    // The output of a browser of the driver is a pipe there.
+    if std.os.target() is .Windows && fd == 1 { return std.os.write_raw_all(1, all.view_of())? }
     let whole = std.os.from_raw(fd)
     let r = try std.os.send_all(whole, all.view_of())
     let _ = std.os.into_raw(move whole)
@@ -301,11 +309,8 @@ test "the folder of a session belongs to the user alone" {
 }
 
 priv fn read_block(fd: i32, mut inbox: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.os.Libc } {
-    let chunk: Vec<u8> = Vec.zeroed_u8(65536)
     loop {
         if take_block(mut inbox) is .Some(b) { return .Some(b) }
-        let n = std.sys.read_raw(fd, mut chunk) ?? return .None
-        if n == 0 { return .None }
-        inbox.push_bytes(chunk[..n])
+        if (read_more(fd, mut inbox) ?? 0) == 0 { return .None }
     }
 }

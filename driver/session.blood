@@ -4,6 +4,8 @@
 namespace hemo.driver
 
 pub struct Driver {
+    /// Where the front says what it wants: our standard input, or on Windows a socket for it.
+    pub input: i32 = 0
     inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     orders: std.VecDeque<Order>
     job: Option<Job> = .None
@@ -84,6 +86,7 @@ const MS: u64 = 1_000_000
 /// Runs a session until it ends or the front hangs up. The answer is the exit status.
 pub fn run(program: str) -> u8 needs { hemo.ui.Desk, std.tasks.Tasks } {
     let d = Driver { orders: std.VecDeque.new(), wants: Wants {}, greeting: "", devices: Map.new(), normal: (Wants {}).view, talk: Talk {} }
+    if std.os.target() is .Windows { d.input = hemo.pipes_as_socket(0, 0) ?? return 1 }
     while d.orders.is_empty() { if !d.hear() { return 1 } }
     let first = d.orders.pop_front() ?? return 1
     let n = first.path.len()
@@ -101,7 +104,10 @@ pub fn run(program: str) -> u8 needs { hemo.ui.Desk, std.tasks.Tasks } {
     let (window, view) = (d.wants.window, d.wants.view)
     let options = hemo.Options { program: program.clone(), view, window, driver: .Some(move d) }
     let r = try {
-        if window { hemo.ui.open(options, ["about:blank"])? } else {
+        if window {
+            if std.os.target() is .Windows { fail hemo.window.NoDisplay { why: hemo.NO_WINDOW } }
+            hemo.ui.open(options, ["about:blank"])?
+        } else {
             hemo.with_browser(move options, { mut b =>
                 let _ = b.open_tab("about:blank", true)
                 while b.driver is .Some(d) && !d.is_over { let _ = b.wait([], .None) }
@@ -128,7 +134,7 @@ fn answer(id: u32, status: u16, body: str, over: bool) needs { std.os.Libc } {
 
 /// Reads what the front sent. Answers false when it is gone.
 priv fn Driver.hear(mut d: Driver) -> bool needs { std.os.Libc } {
-    let n = hemo.read_more(0, mut d.inbox) catch { std.os.Errno { code } => { if code == std.os.EINTR { return true } else { 0 } } }
+    let n = hemo.read_more(d.input, mut d.inbox) catch { std.os.Errno { code } => { if code == std.os.EINTR { return true } else { 0 } } }
     while hemo.take_block(mut d.inbox) is .Some(block) {
         let o: Order = hemo.unpack(block) ?? return false
         if o.method == "" && o.path.is_empty() { d.talk.inbox.push((o.id, o.body.clone())) } else { d.orders.push_back(o) }

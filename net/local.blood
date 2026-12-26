@@ -24,7 +24,8 @@ const MAX_FILE: u64 = 256 * 1024 * 1024
 priv fn read_file(q: Quest) -> Reply from {} needs { std.sys.Fs } fails { Error } {
     if q.from is .Some(d) && d.url.scheme != "file" { fail .Failed("Websites can't open files") }
     let path = std.bytes.to_str(url.percent_decode(q.to.path)) catch { std.Malformed { .. } => fail .Failed("This path is not UTF-8") }
-    if path.contains("\0") || (q.to.host ?? "") != "" { fail .Failed("There is no such file: $path") }
+    if std.os.windows() { path = drive_path(path) }
+    if path == "" || path.contains("\0") || (q.to.host ?? "") != "" { fail .Failed("There is no such file: ${q.to.path}") }
     try {
         // The name of the file itself counts. A link called `x.css` could lead to your keys.
         let real = std.sys.Fs.resolve(path)?
@@ -70,14 +71,41 @@ priv fn list_folder(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoErr
     out
 }
 
-/// `file:///a%20b` for `/a b`
-priv fn file_address(path: str) -> str {
+/// `file:///a%20b` for `/a b`, and on Windows `file:///C:/a%20b` for `C:/a b`.
+pub fn file_address(path: str) -> str {
     let out = "file://"
+    let path = slashed(path)
+    if is_on_drive(path) { path = "/$path" }
     let parts = path.split("/")
     for i in 0..parts.len() {
         if i > 0 { out.push("/") }
-        std.url.encode_component(mut out, parts[i])
+        if i == 1 && is_on_drive("${parts[1]}/") { out.push(parts[1]) } else { std.url.encode_component(mut out, parts[i]) }
     }
     out
+}
+
+/// A path with the slashes that addresses have, and without the mark that Windows puts in front of a full one.
+pub fn slashed(path: str) -> str {
+    if !std.os.windows() { return path.clone() }
+    let out = path.replace("\\", "/")
+    if out.starts_with("//?/") { out[4..].clone() } else { out }
+}
+
+/// Whether it is a path such as `C:/a`.
+pub fn is_on_drive(path: str) -> bool { std.os.windows() && path.len() > 2 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' && path.byte(2) == '/' }
+
+/// The file on a drive of this computer that `/C:/a` means, or nothing. Another computer (`//name/a`) would get to know who the user is, and what
+/// has a colon further on is no file of its own.
+priv fn drive_path(path: str) -> str {
+    let out = slashed(path)
+    if out.starts_with("/") { out = out[1..].clone() }
+    if is_on_drive(out) && !out[2..].contains(":") { out } else { "" }
+}
+
+test "files on Windows have addresses, and those of other computers have none" {
+    if !std.os.windows() { return }
+    assert file_address("C:\\a b\\c.html") == "file:///C:/a%20b/c.html" && file_address("\\\\?\\D:\\x") == "file:///D:/x"
+    assert drive_path("/C:/a b/c.html") == "C:/a b/c.html" && drive_path("/c:/") == "c:/"
+    for x in ["//server/share/a", "/a", "/C:", "/C:/a.txt:b", "\\\\server\\share", "//./C:/a", "/NUL", ""] { assert drive_path(x) == "" }
 }
 
