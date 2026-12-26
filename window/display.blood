@@ -71,6 +71,7 @@ pub struct Display {
     priv pasting: Option<Pasting>
     priv drag: Option<Drag>
     priv way: Way
+    priv mac: Mac = Mac {}
 }
 
 /// One of our windows.
@@ -165,7 +166,8 @@ const PATIENCE: i32 = 10_000
 
 /// Connects to the desktop: over Wayland if a compositor answers where $WAYLAND_DISPLAY says, and otherwise to the X server that
 /// $DISPLAY names. With HEMO_X11=1 only that counts.
-pub fn Display.open() -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc, Memory, hemo.Paper } fails { NoDisplay } {
+pub fn Display.open() -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc, Memory, hemo.Paper, std.sys.ProcSys, hemo.Sockets, std.Unsafe } fails { NoDisplay } {
+    if std.os.target() is .MacOs { return open_mac()? }
     let compositor = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     if compositor == "" || std.sys.Env.var("HEMO_X11") == .Some("1") { return open_x()? }
     open_way(compositor) catch { NoDisplay { why } => if (std.sys.Env.var("DISPLAY") ?? "") == "" { fail NoDisplay { why } } else { open_x()? } }
@@ -399,7 +401,7 @@ pub fn Display.read(mut d: Display) -> Vec<Event> needs { std.os.Libc, Memory, h
     let end = d.receive()
     digest(mut d, mut events)
     while load_keymap(mut d) { digest(mut d, mut events) }
-    if d.way.is_on { work(mut d, mut events) }
+    if !(std.os.target() is .MacOs) { if d.way.is_on { work(mut d, mut events) } }
     // Some answers can't wait for the rest of the main loop: a new keymap, a paste.
     if d.sent < d.outbox.len() { let _ = d.flush() }
     if end is .Some(why) { events.push(Event { window: Window { id: 0 }, kind: .Gone(why.clone()) }) }
@@ -419,7 +421,7 @@ priv fn Display.receive(mut d: Display) -> Option<str> needs { std.os.Libc, Memo
                 return .Some("The display went away: ${std.sys.io_of(code, "").kind.message()}.")
             }
         }
-        if n == 0 { return .Some("The display went away.") }
+        if n == 0 { return .Some("The display went away.${if d.mac.process is .Some(p) { " ${p.last_words()}" } else { "" }}") }
         d.inbox.push_bytes(chunk[..n])
         if n < chunk.len() { return .None }
     }
@@ -429,6 +431,7 @@ priv fn Display.receive(mut d: Display) -> Option<str> needs { std.os.Libc, Memo
 /// Sends what is queued, and says what to wait for now. Forget whatever isn't in there any more before you wait: it was closed.
 pub fn Display.watches(mut d: Display) -> Vec<hemo.Watch> needs { std.os.Libc, Memory } {
     if d.way.is_on { show(mut d) }
+    if std.os.target() is .MacOs { show_panes(mut d) }
     let all: Vec<hemo.Watch> = [hemo.Watch { fd: d.fd, write: d.flush() }]
     for fd in std.mem.take(mut d.way.seat.spent) { std.sys.close_raw(fd) }
     for p in d.way.seat.pipes { all.push(hemo.Watch { fd: p.fd, write: p.is_out }) }
