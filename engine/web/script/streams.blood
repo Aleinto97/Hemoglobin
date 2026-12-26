@@ -5,7 +5,7 @@ namespace web
 /// are thin and hold one of those.
 pub const SOURCE_STREAMS: str = r##"
 const {
-  List, ArrayBuffer, Uint8Array, TypeError, RangeError, Symbol, define, isObject, word, options, need,
+  List, WeakMap, ArrayBuffer, Uint8Array, TypeError, RangeError, Symbol, define, isObject, word, options, need,
   whole, KEY, illegal, resolved, rejected, then, transfer, isDetached, Number, Infinity, Math, Object,
 } = $.use('base')
 
@@ -579,7 +579,8 @@ const pipe = (s, w, { preventAbort, preventCancel, preventClose, signal }) => {
     const e = new TypeError('The destination stream closed before all the data could be piped to it')
     end(preventCancel ? null : () => s.cancel(e), true, e)
   }
-  const step = () => $.when(writer.ready, () => {
+  const step = () => w.wants > 0 ? read() : $.when(writer.ready, read, () => {})
+  const read = () => {
     if (ending) return
     s.read({
       // In a job of its own: whoever enqueues a chunk must not find itself in the sink's `write`.
@@ -594,7 +595,7 @@ const pipe = (s, w, { preventAbort, preventCancel, preventClose, signal }) => {
       close() {},
       error() {},
     })
-  }, () => {})
+  }
   step()
   return result
 }
@@ -1148,7 +1149,7 @@ const writeOnce = (stream, chunk) => {
   return out
 }
 
-let writableOf, wrapWritable
+let isWritable, writableOf, wrapWritable
 
 class WritableStream {
   #s
@@ -1185,8 +1186,9 @@ class WritableStream {
   getWriter() { return new WritableStreamDefaultWriter(this) }
 
   static {
+    isWritable = object => isObject(object) && #s in object
     writableOf = object => {
-      if (!isObject(object) || !(#s in object)) throw new TypeError('The value is not of type \'WritableStream\'.')
+      if (!isWritable(object)) throw new TypeError('The value is not of type \'WritableStream\'.')
       return object.#s
     }
     wrapWritable = s => new WritableStream(KEY, s)
@@ -1356,11 +1358,19 @@ class Transform {
 }
 const IDLE = { transform: () => resolved(), flush: () => resolved(), cancel: () => resolved() }
 
+let sidesOf
+
 class TransformStream {
   #readable
   #writable
+  static { sidesOf = x => isReadable(x) || isWritable(x) ? [x] : #readable in x ? [x.#readable, x.#writable] : undefined }
 
   constructor(transformer = undefined, writableStrategy = undefined, readableStrategy = undefined) {
+    if (transformer === KEY) {
+      this.#readable = readableStrategy
+      this.#writable = writableStrategy
+      return
+    }
     writableStrategy = strategyOf(writableStrategy)
     readableStrategy = strategyOf(readableStrategy)
     if (transformer !== undefined && !isObject(transformer)) throw new TypeError('Failed to construct \'TransformStream\': parameter 1 is not of type \'object\'.')
@@ -1408,6 +1418,88 @@ const makeTransform = (transform, flush) => {
   return { readable: wrapReadable(t.r), writable: wrapWritable(t.w) }
 }
 
+// --- To another window or a Worker ----------------------------------------------------------------
+
+// A stream that a message hands over is piped into a port, or out of one, and at the other end is a new stream. Through the ports go
+// objects `{ type, value }`: 'chunk', 'close' and 'error', and 'pull' from the end that reads, whenever it wants a chunk.
+
+// Tells `hear(type, value)` what comes through a port. Gives the function that sends something, after which the port is closed if `isLast`.
+const through = (port, hear) => {
+  $.use('messages').endOf(port).isHidden = true
+  const send = (type, value, isLast) => {
+    try { port.postMessage({ type, value }) } catch (e) {
+      isLast = true
+      try { port.postMessage({ type: 'error', value: e }) } catch {}
+      throw e
+    } finally { if (isLast) port.close() }
+  }
+  port.onmessage = ({ data: { type, value } }) => {
+    if (type === 'close' || type === 'error') port.close()
+    hear(type, value)
+  }
+  port.onmessageerror = () => {
+    const e = $.domError('DataCloneError', 'The chunk could not be read.')
+    send('error', e, true)
+    hear('error', e)
+  }
+  return send
+}
+
+const readableFrom = ([port]) => {
+  const send = through(port, (type, value) => {
+    if (type === 'error') s.fail(value)
+    else if (s.open) type === 'chunk' ? s.enqueue(value) : s.close()
+  })
+  const stream = makeReadable({ pull() { send('pull') }, cancel(reason) { send('error', reason, true) } }, 0), s = readableOf(stream)
+  return stream
+}
+
+const writableFrom = ([port]) => {
+  let pulled = $.promise()
+  const send = through(port, (type, value) => {
+    if (type === 'error') s.failIfOpen(value)
+    $.resolve(pulled)
+  })
+  const s = innerWritable({
+    write: chunk => then(pulled, () => {
+      pulled = $.promise()
+      send('chunk', chunk)
+    }),
+    close() { send('close', undefined, true) },
+    abort(reason) { send('error', reason, true) },
+  })
+  return wrapWritable(s)
+}
+
+// The two ends of the ports for the sides of streams that are about to go.
+const ways = new WeakMap
+const needFree = side => {
+  if (isReadable(side) ? readableOf(side).reader : writableOf(side).writer) $.fail('DataCloneError', 'A stream that is locked could not be transferred.')
+}
+const portsOf = x => {
+  const sides = sidesOf(x), ports = new List
+  if (!sides) return undefined
+  for (const side of sides) needFree(side)
+  for (const side of sides) {
+    const { port1, port2 } = new ($.use('messages').MessageChannel)
+    $.use('messages').endOf(port2).isHidden = true
+    ways.set(side, [port1, port2])
+    ports.push(port2)
+  }
+  return ports
+}
+const leave = (x, isGone) => {
+  if (isGone) for (const side of sidesOf(x)) {
+    needFree(side)
+    $.handled(isReadable(side) ? pipe(readableOf(side), writableOf(writableFrom(ways.get(side))), {}) : pipe(readableOf(readableFrom(ways.get(side))), writableOf(side), {}))
+  }
+}
+const streamParts = x => {
+  const ports = []
+  for (const side of sidesOf(x)) $.put(ports, ports.length, ways.get(side)?.[1] ?? $.fail('DataCloneError', 'A stream could not be cloned because it was not transferred.'))
+  return ports
+}
+
 // --- How much to hold ---------------------------------------------------------------------------
 
 const highIn = init => {
@@ -1449,6 +1541,7 @@ $.part({
   ReadableByteStreamController, ReadableStreamBYOBRequest, WritableStream, WritableStreamDefaultWriter,
   WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, CountQueuingStrategy,
   ByteLengthQueuingStrategy, makeReadable, innerWritable, writeOnce, makeTransform, isReadable, readableOf, writableOf, lock,
-  tee, pipe,
+  tee, pipe, wrapWritable, portsOf, leave, streamParts, readableFrom, writableFrom,
+  transformFrom: ([readable, writable]) => new TransformStream(KEY, writableFrom([writable]), readableFrom([readable])),
 })
 "##

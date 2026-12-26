@@ -134,6 +134,12 @@ test "the cache" {
                 let before = count(seen).0
                 assert field(ask(net, mut l, move r).body, "x-lang") == language && count(seen).0 == before + asks
             }
+            // Where the server sent us holds for as long as it says, too.
+            let lead = "$site${say([("status", "302"), ("location", "/there"), ("cache-control", "max-age=60")])}"
+            for asks in [2u64, 1] {
+                let before = count(seen).0
+                assert ask(net, mut l, request(8, lead)).head.url == "$site/there" && count(seen).0 == before + asks
+            }
             for bad in ["no-store, max-age=60", "max-age=0", "private"] {
                 let address = "$site${say([("cache-control", bad.clone())])}"
                 let _ = ask(net, mut l, request(9, address))
@@ -149,17 +155,93 @@ test "the cache" {
     }
 }
 
+/// Forgets what is in memory, as if the browser began anew.
+priv fn Net.restart(n: Net) { std.sync.Shared.with_mutex(n.state, { mut s => s.cache = Cache { folder: s.cache.folder.clone() } }) }
+
+test "answers outlast the browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let folder = "${std.sys.temp_dir()}/hemo-answers-${std.sync.next_unique_id()}-${std.sys.Clock.now()}"
+            std.sys.Fs.make_dir_all(folder) ?? ()
+            net.keep_answers(folder)
+            let now = wall_seconds()
+            let a = Answer { status: 200, reason: "OK", headers: [("cache-control", "max-age=60"), ("vary", "Cookie"), ("x-n", "1")], keeps: true }
+            let sent = [("Cookie", "who=me")]
+            // Those of the user stay. Those of other users, and of servers near it, don't.
+            for (owner, space) in [("0 a", Space.Public), ("1 a", .Public), ("0 b", .Local)] {
+                if Stored.of(owner, "https://a.example/x", a, sent, space, now) is .Some(s) { net.store(Stored { body: b"body".to_vec(), ..s.clone() }) }
+                assert net.stored(owner, "https://a.example/x", sent).is_some()
+            }
+            net.restart()
+            let files = [e.name.clone() for e in std.sys.Fs.list(folder) ?? []]
+            assert files.len() == 1 && net.stored("1 a", "https://a.example/x", sent).is_none() && net.stored("0 b", "https://a.example/x", sent).is_none()
+            if net.stored("0 a", "https://a.example/x", sent) is .Some(s) {
+                assert s.body == b"body" && header(s.answer.headers, "x-n") == .Some("1") && s.stale == now + 60
+            } else { assert false }
+            // It is only for the same cookies, which the file doesn't tell.
+            assert net.stored("0 a", "https://a.example/x", [("Cookie", "who=you")]).is_none()
+            let bytes = std.sys.Fs.read("$folder/${files[0]}") ?? []
+            assert !(std.text.from_utf8_lossy(bytes)).contains("who=me")
+            // A file that somebody broke is none, wherever it ends.
+            for n in 0..bytes.len() {
+                std.sys.Fs.write("$folder/${files[0]}", bytes[..n].to_vec()) ?? ()
+                net.restart()
+                assert net.stored("0 a", "https://a.example/x", sent).is_none()
+            }
+            std.sys.Fs.write("$folder/${files[0]}", bytes) ?? ()
+            assert net.stored("0 a", "https://a.example/x", sent).is_some()
+            net.forget_stored("0 a", "https://a.example/x")
+            net.restart()
+            assert net.stored("0 a", "https://a.example/x", sent).is_none() && (std.sys.Fs.list(folder) ?? []).is_empty()
+
+            // The oldest go when there is too much.
+            for i in 0..8 {
+                std.sys.Fs.write("$folder/$i", [0u8; 100].to_vec()) ?? ()
+                let _ = is_calm(net, mut l)
+            }
+            tidy_stored(folder, 800)
+            assert (std.sys.Fs.list(folder) ?? []).len() == 8
+            tidy_stored(folder, 400)
+            let left = [e.name.clone() for e in std.sys.Fs.list(folder) ?? []]
+            left.sort()
+            assert left == ["5", "6", "7"]
+            net.forget_answers()
+            assert (std.sys.Fs.list(folder) ?? []).is_empty()
+            std.sys.Fs.remove_tree(folder) ?? ()
+        }
+    }
+}
+
+priv fn answered(status: u16, headers: [(str, str)]) -> Answer { Answer { status, reason: "", headers: headers.to_vec(), keeps: true } }
+
 test "how long answers stay fresh" {
     let now = moment("Thu, 24 Dec 2026 10:00:00 GMT") ?? 0
     let hour = "Thu, 24 Dec 2026 11:00:00 GMT"
     let cases: Vec<(Vec<(str, str)>, i64)> = [
         ([("cache-control", "max-age=60")], 60), ([("cache-control", "public, MAX-AGE=\"60\"")], 60), ([("cache-control", "max-age=60"), ("age", "50")], 10),
-        ([("cache-control", "max-age=60"), ("age", "70")], 0), ([("cache-control", "no-cache, max-age=60")], 0), ([("cache-control", "max-age=x")], 0),
+        ([("cache-control", "max-age=60"), ("age", "70")], 0), ([("cache-control", "no-cache, max-age=60")], 0), ([("cache-control", "max-age=60"), ("pragma", "No-Cache")], 0), ([("cache-control", "max-age=x")], 0),
         ([("expires", hour.clone())], 3600), ([("expires", hour.clone()), ("date", "Thu, 24 Dec 2026 10:30:00 GMT")], 1800),
         ([("expires", hour.clone()), ("cache-control", "max-age=1")], 1), ([("expires", "0")], 0), ([], 0),
         ([("expires", hour), ("age", "-9223372036854775808")], 3600), ([("cache-control", "max-age=-9223372036854775808"), ("age", "9")], 0),
     ]
     for (headers, seconds) in cases { assert lifetime(Answer { status: 200, reason: "", headers: headers.clone(), keeps: true }, now) == seconds }
+
+    // When the server says nothing, a guess has to do, but not for pages, nor for servers near here.
+    let changed = ("last-modified", "Mon, 14 Dec 2026 10:00:00 GMT")
+    assert good_until(answered(200, [changed.clone()]), .Public, now, false) == now + DAY
+    assert good_until(answered(200, [changed.clone()]), .Public, now, true) == now && good_until(answered(200, [changed.clone()]), .Local, now, false) == now
+    assert good_until(answered(200, [("last-modified", "Mon, 14 Dec 2020 10:00:00 GMT")]), .Public, now, false) == now + 7 * DAY
+    assert good_until(answered(200, [changed.clone(), ("cache-control", "no-cache")]), .Public, now, false) == now
+    assert good_until(answered(200, [changed.clone(), ("cache-control", "max-age=5")]), .Public, now, false) == now + 5
+    assert good_until(answered(302, [changed.clone()]), .Public, now, false) == now && good_until(answered(301, []), .Public, now, true) == now + DAY
+
+    // The request has a word in it, too.
+    if Stored.of("me", "x", answered(200, [("cache-control", "max-age=60"), ("age", "20")]), [], .Public, now) is .Some(s) {
+        for (says, later, does) in [("", 39i64, true), ("", 40, false), ("no-cache", 0, false), ("max-age=0", 0, false), ("max-age=30", 9, true), ("max-age=30", 10, false),
+            ("min-fresh=20", 19, true), ("min-fresh=20", 21, false), ("max-stale=10", 45, true), ("max-stale=10", 51, false), ("max-stale", 9999, true)] {
+            assert s.will_do(says, now + later) == does
+        }
+    }
 
     // When there is no more room, what nobody used for the longest time goes.
     let c = Cache { size: MAX_CACHE - 40_000 }
