@@ -58,6 +58,8 @@ pub struct Exec {
     // --- What was compiled so far
     // shortcut: only the last scripts can go (`drop_scripts`), give each its own lists if pages grow where one in the middle is dead
     pub code: Vec<u64>
+    /// How long `code` is with what is parked in `naps`: where code compiled later goes.
+    pub code_len: u64 = 0
     pub codes: Vec<Code>
     /// What is packed of `code`, and how many of `codes` were looked at for that.
     pub naps: Vec<Nap> = []
@@ -171,7 +173,7 @@ fn new_stack(size: u64) -> Vec<Value> { Vec.filled<Value>(if size == 0 { 0 } els
 pub fn Exec.new(stack: u64) -> Exec {
     Exec {
         stack: new_stack(stack), top: 0, extra: 0, fuel: 0xFFFF_FFFF_FFFF, frames: [], pc: 0, base: 0,
-        callee: UNDEFINED, new_target: UNDEFINED, count: 0, result: UNDEFINED, heir: UNDEFINED, nesting: 0, paused_in: 0, settles: NO_OBJECT, code: [],
+        callee: UNDEFINED, new_target: UNDEFINED, count: 0, result: UNDEFINED, heir: UNDEFINED, nesting: 0, paused_in: 0, settles: NO_OBJECT, code: [], code_len: 0,
         codes: [], sources: [], positions: [], handlers: [], caches: [], consts: [], keys: [], templates: [], switches: [],
         literals: [], names: [ScopeNames { names: [] }], shared: [], builtins: [], hidden: Map.new(), imports: [], lexical: Map.new(),
         fields_key: NO_KEY, nothing: NO_OBJECT, from_sync: UNDEFINED, using: UNDEFINED,
@@ -202,7 +204,7 @@ pub fn Exec.trace(x: Exec, mut m: Marker) {
 
 fn Exec.extent(x: Exec) -> Extent {
     Extent {
-        code: x.code.len(), codes: x.codes.len(), positions: x.positions.len(), handlers: x.handlers.len(), caches: x.caches.len(), consts: x.consts.len(), keys: x.keys.len(),
+        code: x.code_len, codes: x.codes.len(), positions: x.positions.len(), handlers: x.handlers.len(), caches: x.caches.len(), consts: x.consts.len(), keys: x.keys.len(),
         templates: x.templates.len(), switches: x.switches.len(), literals: x.literals.len(), names: x.names.len(), shared: x.shared.len(),
     }
 }
@@ -210,6 +212,7 @@ fn Exec.extent(x: Exec) -> Extent {
 /// Drops all that was compiled after that.
 fn Exec.cut(mut x: Exec, to: Extent) {
     x.code.truncate(to.code)
+    x.code_len = std.num.min(x.code_len, to.code)
     x.codes.truncate(to.codes)
     x.positions.truncate(to.positions)
     x.handlers.truncate(to.handlers)
@@ -297,11 +300,63 @@ fn Exec.wake(mut x: Exec, code: u32) {
     let i = x.naps.find_index({ n => n.from <= at && at < n.to }) ?? return
     let Nap { from, to, packed } = x.naps.swap_remove(i) ?? return
     let bytes: Vec<u8> = std.compress.zstd.decompress(packed, (to - from) * 8) ?? []
+    x.make_code_room_to(to)
     for k in 0..std.num.min(to - from, bytes.len() / 8) { x.code[from + k] = std.bytes.load_u64_le(bytes, k * 8) }
 }
 
+/// Gives `code` room up to `to` words, with zeros in the holes.
+fn Exec.make_code_room_to(mut x: Exec, to: u64) {
+    if x.code.len() < to { x.code.append_move(Vec.filled<u64>(to - x.code.len(), 0)) }
+}
+
+/// Packs the range `from..to` of instructions into a nap.
+priv fn Exec.nap_range(mut x: Exec, from: u64, to: u64) {
+    let bytes: Vec<u8> = Vec.with_capacity((to - from) * 8)
+    for w in x.code[from..to] { bytes.push_u64_le(w) }
+    x.naps.push(Nap { from, to, packed: packed_bytes(bytes) })
+}
+
+/// Packs every instruction of the page into naps and lets go of the place that they took. Nothing may run.
+pub fn Exec.park(mut x: Exec) -> bool {
+    if x.codes.is_empty() { return false }
+    if x.code.is_empty() && !x.naps.is_empty() { return false }
+    // What was packed before has to be whole again, so that all can be packed together.
+    while x.naps.len() > 0 {
+        let nap = x.naps.try_remove(x.naps.len() - 1) ?? break
+        let bytes: Vec<u8> = std.compress.zstd.decompress(nap.packed, (nap.to - nap.from) * 8) ?? []
+        x.make_code_room_to(nap.to)
+        for k in 0..std.num.min(nap.to - nap.from, bytes.len() / 8) { x.code[nap.from + k] = std.bytes.load_u64_le(bytes, k * 8) }
+    }
+    if x.code.len() > x.code_len { x.code_len = x.code.len() }
+    if x.code_len == 0 { return false }
+    x.make_code_room_to(x.code_len)
+    let total = x.code_len
+    let group_from: u64 = 0
+    let group_to: u64 = 0
+    for i in 0..x.codes.len() {
+        let start = x.codes[i].start.to_u64()
+        let end = std.num.min(if i + 1 < x.codes.len() { x.codes[i + 1].start.to_u64() } else { total }, total)
+        if end <= start || start >= total { continue }
+        if group_to > group_from && end - group_from > MAX_NAP {
+            x.nap_range(group_from, group_to)
+            group_from = start
+            group_to = end
+        } else {
+            group_to = end
+        }
+    }
+    if group_to > group_from { x.nap_range(group_from, group_to) }
+    for i in 0..x.codes.len() { x.codes[i].flags |= CODE_UNUSED }
+    x.seen_unused = x.codes.len()
+    true
+}
+
 /// How many bytes the code takes.
-fn Exec.code_size(x: Exec) -> u64 { x.code.len() * 8 + x.positions.len() + x.caches.len() * 16 + x.consts.len() * 8 }
+fn Exec.code_size(x: Exec) -> u64 {
+    let packed: u64 = 0
+    for n in x.naps { packed += n.packed.len() }
+    x.code.len() * 8 + packed + x.positions.len() + x.caches.len() * 16 + x.consts.len() * 8
+}
 
 /// Drops every remembered lookup. The collector calls it when shape numbers get new meanings.
 pub fn Exec.forget_shapes(mut x: Exec) {
