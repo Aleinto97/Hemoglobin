@@ -493,7 +493,7 @@ priv fn Selectors.read_compound(
 ) -> bool {
     let (from, start) = (i, out.len())
     // A type selector goes first; only `&` may stand before it.
-    let (type_fits, has_type) = (true, i < to && q.v[i].is_delim('&'))
+    let (type_fits, has_type, is_any) = (true, i < to && q.v[i].is_delim('&'), false)
     while i < to {
         let t = q.v[i]
         if how.part != .None && t.kind != .Colon { return false }
@@ -505,6 +505,7 @@ priv fn Selectors.read_compound(
         if t.kind == .Name || t.is_delim('*') || t.is_delim('|') {
             if !type_fits || !s.read_type(mut d, q, mut i, to, how, mut out, mut end) { return false }
             has_type = true
+            is_any = q.v[i - 1].is_delim('*')
         } else if t.kind == .Hash {
             if t.flags & ID == 0 || end.tail != .None { return false }
             out.push(.Id(s.name_word(mut d, q, i)))
@@ -536,8 +537,14 @@ priv fn Selectors.read_compound(
         }
         type_fits = false
     }
-    // Without a type it is as if there were a `*`.
-    if !has_type && !how.inner && q.space("") is .Some(w) && !out[start..].any({ p => p is .Host(_) | .HostContext(_) | .Named(_) | .Cue { .. } | .Cast(_) }) { out.push(in_space(d, w)) }
+    // The host has no type for its tree, so not even `*` fits, and `:has()` alone doesn't mean it.
+    let of_host = false
+    for p in out[start..] { of_host = of_host || p is .Host(_) | .HostContext(_) || p is .Is(list) && s.lists[list].hosts }
+    if of_host && is_any { out.push(.Never) }
+    for k in start..out.len() { if out[k] is .Has(list) { s.lists[list].hosts = of_host } }
+    // Without a type it is as if there were a `*`, but not for what `:is()` and its kin are about in the end.
+    let is_last = skip_space(q.v, i, to) >= to
+    if !has_type && !(how.inner && is_last) && q.space("") is .Some(w) && !out[start..].any({ p => p is .Host(_) | .HostContext(_) | .Named(_) | .Cue { .. } | .Cast(_) }) { out.push(in_space(d, w)) }
     i > from
 }
 
@@ -1299,6 +1306,7 @@ priv fn Selectors.fits(s: Selectors, d: dom.Dom, mut m: Matcher, p: Part, n: dom
             place != 0 && (if a == 0 { past == 0 } else { past % a == 0 && past / a >= 0 })
         }
         .Has(list) => {
+            if n == m.host && !s.lists[list].hosts { return false }
             if s.looks_after(list) { m.goes_by(n, BY_THOSE_AFTER) }
             s.has(d, mut m, list, n)
         }
@@ -1406,13 +1414,13 @@ fn Selectors.place(s: Selectors, d: dom.Dom, mut m: Matcher, nth: Nth, i: u32, n
     let kind = if nth.list != NO_LIST { i + 4 } else { (if nth.from_end { 1 } else { 0 }) + (if nth.of_type { 2 } else { 0 }) }
     if m.places.get_cloned(pair(kind, n)) is .Some(known) { return known }
     // All siblings at once, since the others are asked about next.
-    let counts: Map<(dom.Word, bool), u32> = Map.new()
+    let counts: Map<(dom.Word, dom.Space, str), u32> = Map.new()
     let parent = d.nodes[n.i].parent
     let at = if parent.is_none() { n } else if nth.from_end { d.nodes[parent.i].last } else { d.nodes[parent.i].first }
     while at.is_some() {
         if d.is_element(at) {
             let e: view dom.Node = d.nodes[at.i]
-            let type = if nth.of_type { (s.name_of(d, e), e.space == .Html) } else { (dom.NO_WORD, true) }
+            let type = if nth.of_type { (s.name_of(d, e), e.space, if e.space == .Other { e.text.clone() } else { "" }) } else { (dom.NO_WORD, dom.Space.Html, "") }
             let place: u32 = 0
             if nth.list == NO_LIST || s.any(d, mut m, nth.list, at) {
                 place = (counts.get_cloned(type) ?? 0) + 1
