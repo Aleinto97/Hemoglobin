@@ -1,9 +1,9 @@
-// The same work for several browsers, over Puppeteer: how long they take to start, to read one page and to read a whole website, and with how
-// much memory. Linux only. For Hemoglobin and Chrome, with the documentation of Python as the website:
+// The same work for several browsers, over Puppeteer: how long they take to start, to read one page and to read a whole website, with how
+// much memory, and how quick their scripts are. Linux only. For Hemoglobin and Chrome, with the documentation of Python as the website:
 //
 //     npm install puppeteer-core
 //     curl -O https://docs.python.org/3/archives/python-3.15-docs-html.zip && unzip python-3.15-docs-html.zip
-//     node pages.mjs python-3.15-docs-html hemo=../hemo chrome=/usr/bin/google-chrome
+//     node browsers.mjs python-3.15-docs-html hemo=../hemo chrome=/usr/bin/google-chrome
 import { createServer } from 'node:http'
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { cpus } from 'node:os'
@@ -55,6 +55,16 @@ function size(program) {
     return readdirSync(dirname(path), { recursive: true, withFileTypes: true }).filter(f => f.isFile()).reduce((sum, f) => sum + statSync(join(f.parentPath, f.name)).size, 0) / 1e6
 }
 
+/** The score of Speedometer 3.1, where scripts change pages all the time. More is better. */
+async function speed(program) {
+    const browser = await start(program), tab = (await browser.pages())[0] ?? await browser.newPage()
+    await tab.goto('https://browserbench.org/Speedometer3.1/?startAutomatically&iterationCount=5')
+    await tab.waitForFunction('benchmarkClient._hasResults', { timeout: 1200000, polling: 1000 })
+    const score = await tab.evaluate('benchmarkClient.metrics.Score.mean')
+    await browser.close()
+    return score
+}
+
 const rest = ms => new Promise(done => setTimeout(done, ms))
 const median = numbers => numbers.sort((a, b) => a - b)[numbers.length >> 1]
 const names = [], rows = [], texts = []
@@ -84,11 +94,11 @@ for (const [name, program] of browsers.map(b => b.split('='))) {
     names.push(`${name} (${await browser.version()})`)
     await browser.close()
     texts.push(all)
-    rows.push([`${size(program).toFixed(0)} MB`, `${median(starts).toFixed(0)} ms`, `${alone.toFixed(0)} MB`, `${(took / 1000).toFixed(1)} s`, `${most.toFixed(0)} MB`])
+    rows.push([`${size(program).toFixed(0)} MB`, `${median(starts).toFixed(0)} ms`, `${alone.toFixed(0)} MB`, `${(took / 1000).toFixed(1)} s`, `${most.toFixed(0)} MB`, (await speed(program)).toFixed(1)])
 }
 server.close()
 console.log(`${cpus()[0].model}, ${cpus().length} cores\n\n| | ${names.join(' | ')} |\n|---|${names.map(() => '---:|').join('')}`)
-const what = ['The program on the disk', 'Start, read a page, end', 'Memory with one page open', `Read ${pages.length} pages in ${TABS} tabs`, 'Most memory for that']
+const what = ['The program on the disk', 'Start, read a page, end', 'Memory with one page open', `Read ${pages.length} pages in ${TABS} tabs`, 'Most memory for that', 'Speedometer 3.1, more is better']
 what.forEach((text, i) => console.log(`| ${text} | ${rows.map(row => row[i]).join(' | ')} |`))
 // Whoever leaves something out is quick.
 const odd = pages.filter(page => texts.some(all => JSON.stringify(all[page]) != JSON.stringify(texts[0][page])))
