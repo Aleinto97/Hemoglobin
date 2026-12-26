@@ -16,7 +16,7 @@ priv extern service MacTestSys {
     fn put(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memcpy"
     fn sys_icache_invalidate(at: u64, size: u64) = "sys_icache_invalidate"
     fn run(mut thread: u64, about: u64, at: u64, with: u64) -> i32 = "pthread_create"
-    fn sleep(seconds: u32) -> u32 = "sleep"
+    fn usleep(micros: u32) -> i32 = "usleep"
 }
 
 /// What a page process tries that was taken over. Answers 0 when nothing of it worked and all works that a page needs, or else a number for what
@@ -51,6 +51,7 @@ priv fn try_the_locks(door: u16) -> i32 needs { MacTestSys, Seatbelt, Jail, Pape
     if (try std.os.Libc.write(pipe.write, "x")) != .Ok(1) { return 50 }
     let room = Vec.zeroed_u8(1)
     if (try std.os.Libc.read(pipe.read, mut room)) != .Ok(1) || room[0] != 'x' { return 51 }
+    if MacTestSys.usleep(1000) != 0 { return 54 }
     if !sheet.map(1 << 20) || !sheet.put(paint.Canvas.new(4, 4).bitmap, 0, 0, 4, 4) { return 52 }
     let large = Vec.zeroed_u8(300 << 20)
     large[100 << 20] = 1
@@ -90,7 +91,7 @@ test "on macOS memory that a page wrote never runs" {
                     // Or the processor still runs what it had read there before.
                     MacTestSys.sys_icache_invalidate(at, 8)
                     let _ = MacTestSys.run(mut thread, 0, at, 0)
-                    let _ = MacTestSys.sleep(1)
+                    let _ = MacTestSys.usleep(900_000)
                 }
                 std.sys.ProcSys._exit(if is_locked { 13 } else { 0 })
             })?
@@ -120,14 +121,17 @@ test "on macOS a page process ends with its browser" {
     provide { MacTestSys, Seatbelt, Jail, std.os.Libc, std.sys.ProcSys, std.test.TrapChild } {
         let pipe = std.sys.PipePair { read: -1, write: -1 }
         let _ = std.sys.ProcSys.pipe(mut pipe)?
-        // The browser, which is gone right after it started a page.
+        // The browser, which is gone a second after it started a page. That says every 20 ms that it is there.
         let status = std.r#test.run_child(|| {
             if (try std.test.TrapChild.fork()) == .Ok(0) {
                 let ok = (try fasten(MAX_MEMORY)).is_ok()
-                let _ = std.os.Libc.write(pipe.write, if ok { "locked" } else { "failed" }) catch { std.os.Errno { .. } => 0 }
-                while ok { let _ = MacTestSys.sleep(1) }
+                for _ in 0..if ok { 500u64 } else { 0 } {
+                    let _ = std.os.Libc.write(pipe.write, ".") catch { std.os.Errno { .. } => 0 }
+                    let _ = MacTestSys.usleep(20_000)
+                }
+                std.sys.ProcSys._exit(0)
             }
-            let _ = MacTestSys.sleep(1)
+            let _ = MacTestSys.usleep(900_000)
         })?
         assert ended_with(status, 0)
         std.sys.close_raw(pipe.write)
@@ -135,6 +139,7 @@ test "on macOS a page process ends with its browser" {
         // The pipe ends when nobody has it any more.
         while read_more(pipe.read, mut said)? > 0 {}
         std.sys.close_raw(pipe.read)
-        assert (said.to_str() ?? "") == "locked"
+        // It would have gone on for ten seconds.
+        assert said.len() > 10 && said.len() < 100
     }
 }
