@@ -22,7 +22,7 @@ def ps(s): return subprocess.run(['powershell', '-NoProfile', '-Command', s], ca
 def remove(what): return ps("Get-ChildItem Cert:\\LocalMachine\\Root, Cert:\\LocalMachine\\AuthRoot | Where-Object Subject -match '%s' | ForEach-Object { Remove-Item $_.PSPath; 1 } | Measure-Object | ForEach-Object Count" % what)
 def there(what): return ps("(Get-ChildItem Cert:\\LocalMachine\\Root, Cert:\\LocalMachine\\AuthRoot, Cert:\\CurrentUser\\Root | Where-Object Subject -match '%s' | ForEach-Object { $_.PSParentPath.Split('\\\\')[-1] + ' ' + $_.Subject.Substring(0, 40) }) -join '; '" % what)
 
-print(subprocess.run('reg query HKLM\\SOFTWARE\\Policies\\Microsoft\\SystemCertificates /s & reg query HKLM\\SOFTWARE\\Microsoft\\SystemCertificates\\AuthRoot\\AutoUpdate', shell=True, capture_output=True, text=True).stdout[:1500])
+print(subprocess.run('reg delete HKLM\\SOFTWARE\\Policies\\Microsoft\\SystemCertificates\\AuthRoot /v DisableRootAutoUpdate /f', shell=True, capture_output=True, text=True))
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
 s = ctx.wrap_socket(socket.create_connection(('www.ssl.com', 443)), server_hostname='www.ssl.com')
 chain = [c.public_bytes(1) if hasattr(c, 'public_bytes') else c for c in (s.get_unverified_chain() if hasattr(s, 'get_unverified_chain') else s._sslobj.get_unverified_chain())]
