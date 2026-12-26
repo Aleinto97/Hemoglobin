@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Builds the browser and puts it into an AppImage: one file that runs on any Linux for x86-64 with glibc 2.34, from 2021, or later.
+"""Builds the browser and packs it for others: as an archive for ~/.local or /usr/local, and as an AppImage, one file that runs as it is.
+Both run on any Linux for x86-64 with glibc 2.34, from 2021, or later.
 
-    tools/appimage.py [-o Hemoglobin-x86_64.AppImage]
+    tools/pack.py [FOLDER]
 
-Needs blood, clang, and mksquashfs from the package squashfs-tools. The part that mounts the file and starts what is in it is the
-runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
+Needs blood, clang, and mksquashfs from the package squashfs-tools. The part of the AppImage that mounts the file and starts what is in
+it is the runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
 """
 import argparse
 import base64
@@ -106,17 +107,21 @@ def fill(app, hemo):
 
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    options.add_argument('-o', default='Hemoglobin-x86_64.AppImage', metavar='FILE')
-    out = pathlib.Path(options.parse_args().o).resolve()
+    options.add_argument('folder', nargs='?', default='.')
+    out = pathlib.Path(options.parse_args().folder).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    archive, image = out / 'hemoglobin-linux-x86_64.tar.gz', out / 'Hemoglobin-x86_64.AppImage'
     head = runtime()
     with tempfile.TemporaryDirectory() as folder:
         folder = pathlib.Path(folder)
         app, packed = folder / 'app', folder / 'packed'
         fill(app, built(folder))
+        subprocess.run(['tar', '--sort=name', '--owner=0', '--group=0', '--numeric-owner', '--mtime=@0', '-I', 'gzip -9n', '-C', app / 'usr', '-cf', archive, 'bin', 'share'], check=True)
         subprocess.run(['mksquashfs', app, packed, '-root-owned', '-noappend', '-comp', 'zstd', '-Xcompression-level', '19', '-all-time', '0', '-mkfs-time', '0', '-quiet', '-no-progress'], check=True)
-        out.write_bytes(head + packed.read_bytes())
-    out.chmod(0o755)
-    print(f'{out}: {out.stat().st_size / 1e6:.1f} MB')
+        image.write_bytes(head + packed.read_bytes())
+    image.chmod(0o755)
+    for file in archive, image:
+        print(f'{file}: {file.stat().st_size / 1e6:.1f} MB')
 
 
 main()
