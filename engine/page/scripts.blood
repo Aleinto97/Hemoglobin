@@ -124,6 +124,7 @@ pub fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
     // The parser is right behind it.
     let line = if by_parser { std.num.max(p.loader.parser.line().saturating_sub((text.split("\n").len() - 1).to_u32()), 1) } else { 1 }
     let terms = p.terms_of(n)
+    let is_own = by_parser
     if has_source {
         let address = if source_of(p.dom, n) is .Some(x) { x.trim() } else { "" }
         let found: Option<url.Url> = if address == "" { .None } else { web.resolve(p, address) }
@@ -135,6 +136,7 @@ pub fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
             p.tell(n, "error")
             return
         }
+        is_own = is_own && u.origin() == web.page_origin(p)
         if kind == .Module { p.wait_for(.Script(n), p.want_module(u.text(), "", .Some(n), "", terms), 0) }
         else { p.load(u.text(), .Script, .Script(n, terms), p.manner_of(n), p.dom.attr_or_empty(n, "integrity")) }
     } else if kind == .Module {
@@ -157,7 +159,7 @@ pub fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
             p.run_nested(n)
         }
     } else if is_async {
-        p.loader.any_order.push(AsyncScript { node: n, asked: p.now })
+        p.loader.any_order.push(AsyncScript { node: n, asked: p.now, is_own })
     } else if !by_parser {
         p.loader.in_order.push(n)
     } else if kind == .Module || p.dom.has_attr(n, "defer") {
@@ -179,6 +181,7 @@ priv fn Page.block_on(mut p: Page, n: dom.NodeId) {
     p.loader.parsing = .Blocked
     p.loader.waiting = n
     p.loader.blocked = p.now
+    p.loader.ready = std.f64.INFINITY
     p.look_ahead()
 }
 
@@ -196,14 +199,16 @@ struct AsyncScript {
     node: dom.NodeId
     asked: f64
     came: f64 = std.f64.INFINITY
+    /// It stands in the document and comes from the same server. Such pages count on what runs before what.
+    is_own: bool
 }
 
-/// When such a script may run. Chrome asks for it only once the document has a body, so that what holds up the head comes before it, and what
-/// comes later in the body mostly doesn't. Some pages need that order, so it waits as long here, but not much longer than for one other.
+/// When such a script may run. Others can take long, and so they wait a little for what holds up the document. Chrome asks for them only once
+/// it has a body: what holds up the head comes before them, and what comes later in the body mostly doesn't. The page's own wait as long here.
 fn Loader.due(l: Loader, x: AsyncScript) -> f64 {
     if x.came == std.f64.INFINITY { return x.came }
     if l.parsing != .Blocked { return 0.0 }
-    (l.blocked + 100.0).min(x.asked.max(l.opened) + x.came - x.asked)
+    (l.blocked + 100.0).min(if x.is_own { x.asked.max(l.opened) + x.came - x.asked } else { std.f64.INFINITY })
 }
 
 /// Runs a script whose turn it is, if there is one.
@@ -213,10 +218,13 @@ fn Page.run_next_script(mut p: Page) -> bool {
         let x = p.loader.any_order[i]
         if x.came == std.f64.INFINITY && p.loader.sources.contains(x.node.i) { p.loader.any_order[i].came = p.now }
     }
-    // First the one that holds up the document, if no stylesheet before it is missing: others can take long.
+    // First the one that holds up the document, if no stylesheet before it is missing, but not before the page's own whose time came earlier.
     let is_styled = p.loader.blocking.is_empty()
     let held = p.loader.waiting
-    if is_styled && p.loader.parsing == .Blocked && held.is_some() && p.loader.sources.contains(held.i) {
+    let is_ready = is_styled && p.loader.parsing == .Blocked && held.is_some() && p.loader.sources.contains(held.i)
+    if is_ready { p.loader.ready = p.loader.ready.min(p.now) }
+    let turn = p.loader.any_order.find_index({ x => p.now >= p.loader.due(x) && (!is_ready || x.is_own && p.loader.due(x) < p.loader.ready) })
+    if is_ready && turn.is_none() {
         p.loader.parser.resume()
         p.loader.waiting = dom.NONE
         p.loader.parsing = .Ready
@@ -234,7 +242,7 @@ fn Page.run_next_script(mut p: Page) -> bool {
         p.run_script(n)
         return true
     }
-    if p.loader.any_order.find_index({ x => p.now >= p.loader.due(x) }) is .Some(at) {
+    if turn is .Some(at) {
         let n = p.loader.any_order[at].node
         let _ = p.loader.any_order.try_remove(at)
         p.run_script(n)
