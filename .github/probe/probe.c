@@ -248,7 +248,7 @@ static void folder_rights(void) {
 int wmain(int argc, WCHAR **argv) {
     GetModuleFileNameW(0, self, MAX_PATH);
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
-    setvbuf(stdout, 0, _IOFBF, 65536);
+    setvbuf(stdout, 0, _IOFBF, 65536); SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     HANDLE pipe = CreateNamedPipeW(L"\\\\.\\pipe\\hemo-probe", PIPE_ACCESS_DUPLEX, PIPE_REJECT_REMOTE_CLIENTS, 5, 4096, 4096, 0, 0); HANDLE ev = CreateEventW(0, 0, 0, L"Local\\hemo-probe-parent"); HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, 0, PAGE_READWRITE, 0, 4096, L"Local\\hemo-probe-map"); printf("pipe %d, event %d, map %d\n", pipe != INVALID_HANDLE_VALUE, ev != 0, map != 0);
     folder_rights(); fflush(stdout); lifetime(); fflush(stdout);
 
