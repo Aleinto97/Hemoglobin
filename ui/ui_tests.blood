@@ -78,7 +78,7 @@ test "the state of the tabs is JSON, whatever a page calls itself" {
         id: 7, page: 1, live: 1, url: "https://a.b/?\"", title: "\"}]\n</script>", zoom: 1.5, session: Map.new(), told: Set.new(),
         dialog: .Some(hemo.Dialog { kind: .Prompt, message: "\\ \u{0}", initial: "" }),
     }
-    let v = std.json.Value.parse(describe([t], [7], 7, false, true, false))?
+    let v = std.json.Value.parse(describe([t], [7], 7, false, true, false, []))?
     let first = v.get("tabs")?.at(0)?
     assert first.get("title")?.as_str() == .Some("\"}]\n</script>")
     assert first.get("zoom")?.as_f64() == .Some(1.5) && first.get("dialog")?.get("kind")?.as_str() == .Some("prompt")
@@ -123,9 +123,9 @@ test "what the address bar does with a text" {
     }
 }
 
-/// The interface in a page of its own, which is told these states one after the other, and then has a finger that goes along these places:
-/// what it asks of the browser, and what goes wrong in its script.
-priv fn interface_with(states: [str], places: [(f32, f32)]) -> (Vec<str>, str) {
+/// The interface in a page of its own, which is told these states one after the other, and then, so many milliseconds after the last one, has a
+/// finger that goes along these places: what it asks of the browser, and what goes wrong in its script.
+priv fn interface_with(states: [str], places: [(f32, f32)], pause: f64 = 1000.0) -> (Vec<str>, str) {
     let (p, now): (page.Page, f64) = (page.Page.new(), 1.0e12)
     let (asked, wrong): (Vec<str>, str) = ([], "")
     let view = page.View { width: 900.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false }
@@ -145,7 +145,7 @@ priv fn interface_with(states: [str], places: [(f32, f32)]) -> (Vec<str>, str) {
             let kind: page.MouseKind = if k == 0 { .Down } else if k < places.len() { .Move } else { .Up }
             p.hear(.Mouse(page.Mouse { kind, x, y, button: 0, buttons: if kind == .Up { 0 } else { 1 }, clicks: 1, mods: 0, finger: 1 }), now)
         }
-        let end = now + if i > said { 30.0 } else { 1000.0 }
+        let end = now + if i > said { 30.0 } else if i == said { pause } else { 1000.0 }
         while now < end {
             let status = p.work(now)
             let is_calm = p.out.is_empty()
@@ -157,7 +157,7 @@ priv fn interface_with(states: [str], places: [(f32, f32)]) -> (Vec<str>, str) {
                     _ => {}
                 }
             }
-            now = if status is .Idle(at) && is_calm { (at ?? end).max(now + 0.05) } else { now + 0.05 }
+            now = if status is .Idle(at) && is_calm { std.num.clamp(at ?? end, now + 0.05, now.max(end) + 0.05) } else { now + 0.05 }
         }
     }
     (asked, wrong)
@@ -172,7 +172,7 @@ test "the interface starts, has its bar, and shows whatever a tab can be" {
         hemo.Tab { wish: .Some(hemo.Wish { page: 1, origin: "https://a.example", what: "notifications" }), ..plain.clone() },
         hemo.Tab { dialog: .Some(hemo.Dialog { kind: .Leave, message: "", initial: "" }), ..plain.clone() },
         hemo.Tab { print: .Some(hemo.Print { from: 1, title: "A" }), ..plain.clone() }, hemo.Tab { url: "about:blank", title: "", ..plain.clone() },
-    ] { states.push(describe([plain.clone(), t.clone()], [1], 1, false, false, false)) }
+    ] { states.push(describe([plain.clone(), t.clone()], [1], 1, false, false, false, [])) }
     for i in 0..states.len() { states[i] = states[i].replace("\"active\":1", "\"active\":2").replace("},{\"id\":1", "},{\"id\":2") }
     let (asked, wrong) = interface_with(states, [])
     assert wrong == ""
@@ -181,9 +181,24 @@ test "the interface starts, has its bar, and shows whatever a tab can be" {
     assert asked.any({ x => x.contains("ui.ready") }) && tops.any({ top => top >= 70.0 })
 }
 
+test "an agent comes in by a click on the question, but not by one that came for something else, and nobody loses the keyboard" {
+    let t = hemo.Tab { id: 1, page: 1, live: 1, url: "https://a.example/", title: "A", session: Map.new(), told: Set.new() }
+    let states: Vec<str> = [describe([t.clone()], [], 1, false, false, false, ["{\"is\":\"$is\",\"site\":\"https://a.example\",\"doing\":\"\"}"]) for is in ["out", "asks"]]
+    let (asked, wrong) = interface_with(states, [(1.0, 1.0)])
+    let covers = [x.clone() for x in asked if x.contains("ui.cover")]
+    let r = std.json.Value.parse(covers[covers.len() - 1])?.get("params")?.get("rects")?.at(1)?
+    let side: Vec<f32> = []
+    for k in 0u64..4 { side.push((r.at(k)?.as_f64() ?? 0.0).to_f32()) }
+    assert wrong == "" && !interface_with(states, []).0.any({ x => x.contains("ui.focus") })
+    for (pause, may) in [(100.0f64, false), (1000.0, true)] {
+        let (asked, wrong) = interface_with(states, [(side[0] + side[2] - 45.0, side[1] + side[3] - 34.0)], pause)
+        assert wrong == "" && asked.any({ x => x.contains("\"ui.let_in\"") && x.contains("\"may\":true") && x.contains("https://a.example") }) == may
+    }
+}
+
 test "a finger on the bar: a tap goes to a tab, and else it takes one along, scrolls many, or holds the window" {
-    let few: Vec<str> = [describe([hemo.Tab { id, page: 1, live: 1, url: "https://a.example/", title: "$id", session: Map.new(), told: Set.new() } for id in 1..=2u32], [], 1, false, false, false)]
-    let many: Vec<str> = [describe([hemo.Tab { id, page: 1, live: 1, url: "https://a.example/", title: "$id", session: Map.new(), told: Set.new() } for id in 1..=40u32], [], 1, false, false, false)]
+    let few: Vec<str> = [describe([hemo.Tab { id, page: 1, live: 1, url: "https://a.example/", title: "$id", session: Map.new(), told: Set.new() } for id in 1..=2u32], [], 1, false, false, false, [])]
+    let many: Vec<str> = [describe([hemo.Tab { id, page: 1, live: 1, url: "https://a.example/", title: "$id", session: Map.new(), told: Set.new() } for id in 1..=40u32], [], 1, false, false, false, [])]
     let cases: Vec<(Vec<str>, Vec<(f32, f32)>, str)> = [
         (few.clone(), [(300.0, 20.0)], "select {\"tab\":2}"), (few.clone(), [(100.0, 20.0), (110.0, 20.0), (250.0, 20.0), (400.0, 20.0)], "move {\"tab\":1,\"to\":1}"),
         (few.clone(), [(700.0, 20.0), (702.0, 20.0), (710.0, 25.0), (740.0, 40.0)], "ui.frame {\"do\":\"move\"}"), (many, [(300.0, 20.0), (280.0, 20.0), (200.0, 20.0), (100.0, 20.0)], ""),

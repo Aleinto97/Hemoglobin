@@ -12,11 +12,15 @@ stop() {
 # In a function, so that nothing runs of a script that arrived in part.
 main() {
     to=${PREFIX:-$HOME/.local}
-    [ "$(uname -sm)" = 'Linux x86_64' ] || stop 'So far there are only builds for Linux on x86-64.'
-    grep -qw avx2 /proc/cpuinfo || stop 'It needs a processor with AVX2, as those since 2015 have it.'
+    cpu=$(uname -m)
+    case "$(uname -s) $cpu" in
+        'Linux x86_64') grep -qw avx2 /proc/cpuinfo || stop 'It needs a processor with AVX2, as those since 2015 have it.' ;;
+        'Linux aarch64') ;;
+        *) stop 'So far there are only builds for Linux, on x86-64 and arm64.' ;;
+    esac
     new=$(mktemp -d)
     trap 'rm -rf "$new"' EXIT
-    curl -fL --progress-bar https://github.com/G-man3207/Hemoglobin/releases/latest/download/hemoglobin-linux-x86_64.tar.gz | tar -xz -C "$new" || stop 'The download failed.'
+    curl -fL --progress-bar "https://github.com/G-man3207/Hemoglobin/releases/latest/download/hemoglobin-linux-$cpu.tar.gz" | tar -xz -C "$new" || stop 'The download failed.'
     version=$("$new/bin/hemo" --version) || stop 'It does not run here. It needs glibc 2.34 or later.'
     mkdir -p "$to/bin"
     # A browser that is running keeps the file that it was started from.
