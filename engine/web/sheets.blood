@@ -57,6 +57,8 @@ pub enum SheetHelper {
     RuleHead
     /// `(sheet, rule, text)`: replaces that, if the text is valid, and answers whether it was.
     SetRuleHead
+    /// `(sheet, rule)`: what `@font-feature-values` says: a list, a name and its numbers for each, all in one list.
+    NamedFeatures
     /// `(sheet, rule, name, value)`: another value for a descriptor of `@counter-style`, if that is one.
     SetDescriptor
     /// `(sheet, rule, text)`: replaces what stands in its block.
@@ -72,14 +74,18 @@ pub enum SheetHelper {
     /// `(list, index, count, ...members)`: takes some out of it, and puts others in.
     SpliceList
     ListLength
-    /// `()`: number, family, weight, style and characters of each font that a rule declares, all in one list.
+    /// `()`: number and family of each font that a rule declares, all in one list.
     Fonts
+    /// `(number)`: the names and values of the descriptors in the rule for it, all in one list.
+    FontTexts
     /// `(font, text)`: the numbers of those that show the text. Nothing if `font` isn't one.
     FontsFor
     /// `(number, load)`: 0 for one that nobody needed yet, 1 on its way, 2 here, 3 missing.
     FontState
     /// `(number, family)`: that one is called something else from now on.
     NameFont
+    /// `(from, to)`: the file that came for one is that of the other, too.
+    SameFont
     /// `(name, text)`: the value of a descriptor of `@font-face` as it reads, or nothing if it isn't valid.
     FontDescriptor
     /// `()`: asks for the fonts that the page needs as it is now.
@@ -357,8 +363,16 @@ priv fn sheet_help(mut p: page.Page, f: SheetHelper, a: js.Args) -> js.Value fai
             let all: Vec<js.Value> = []
             for x in p.fonts.declared() {
                 all.push(js.Value.int(x.id.to_u64()))
-                let weight = if x.weights.1 == 0 { "normal" } else if x.weights.0 == x.weights.1 { "${x.weights.0}" } else { "${x.weights.0} ${x.weights.1}" }
-                for text in [x.family.clone(), weight, css.leans_text(x.italic, x.leans), css.ranges_text(x.ranges), css.stretches_text(x.stretches), css.keyword_text(x.display)] { all.push(text_value(mut p, text.clone())) }
+                all.push(text_value(mut p, x.family.replace(font.NAMED, "")))
+            }
+            p.vm.new_array(move all).value()
+        }
+        .FontTexts => {
+            let all: Vec<js.Value> = []
+            let id = js.to_uint32(mut p, x)?
+            for (name, value) in p.css.face_of(mut p.fonts, id) {
+                all.push(text_value(mut p, name.clone()))
+                all.push(text_value(mut p, value.clone()))
             }
             p.vm.new_array(move all).value()
         }
@@ -379,6 +393,10 @@ priv fn sheet_help(mut p: page.Page, f: SheetHelper, a: js.Args) -> js.Value fai
         }
         .NameFont => {
             p.fonts.rename(js.to_uint32(mut p, x)?, text_arg(mut p, a, 1)?)
+            js.UNDEFINED
+        }
+        .SameFont => {
+            p.fonts.share(js.to_uint32(mut p, x)?, js.to_uint32(mut p, p.vm.arg(a, 1))?)
             js.UNDEFINED
         }
         .FontDescriptor => {
@@ -418,10 +436,10 @@ priv fn sheet_help(mut p: page.Page, f: SheetHelper, a: js.Args) -> js.Value fai
     }
 }
 
-/// Tells the scripts that look at fonts how it went with one.
-pub fn font_came(mut p: page.Page, id: u32) {
+/// Tells the scripts that look at fonts how it went with one, or that some are on their way.
+pub fn font_came(mut p: page.Page, id: Option<u32>) {
     let f = p.web.hooks[Hook.index(.FontCame)]
-    if !f.is_undefined() { p.later(.Call { f, this: js.UNDEFINED, args: [js.Value.int(id.to_u64())] }) }
+    if !f.is_undefined() { p.later(.Call { f, this: js.UNDEFINED, args: if id is .Some(n) { [js.Value.int(n.to_u64())] } else { [] } }) }
 }
 
 /// The helpers that take a sheet and a rule. Where there is no such thing they answer `undefined`.
@@ -444,6 +462,13 @@ priv fn rule_help(mut p: page.Page, f: SheetHelper, a: js.Args) -> js.Value fail
             text_value(mut p, move text)
         }
         .RuleHead => text_value(mut p, rule_head(p.css.words, p.css.cascade.sheets[i], r))
+        .NamedFeatures => {
+            let parts: Vec<js.Value> = []
+            for (list, name, values) in p.css.cascade.sheets[i].named_features(p.css, p.css.cascade.sheets[i].rules[r].block) {
+                for text in [css.alternates_name(list), name.clone(), std.text.join(["$x" for x in values], " ")] { parts.push(text_value(mut p, text.clone())) }
+            }
+            p.vm.new_array(move parts).value()
+        }
         .ImportedSheet => {
             if p.css.cascade.sheets[i].rules[r].kind != .Import { return js.UNDEFINED }
             let import = p.css.cascade.sheets[i].rules[r].import
