@@ -34,6 +34,8 @@ pub struct Painter {
     pub seen: Area
     /// The step that it is at.
     pub at: u64 = 0
+    /// The panes that turn the pieces of a box one by one: how they do that for the one that is painted now, and where that is.
+    pub turned: Vec<(u32, paint.Matrix, Area)> = []
 }
 
 /// What is behind every page.
@@ -157,6 +159,14 @@ fn Painter.paint(mut p: Painter, w: Scene, mut fonts: font.Fonts, step: Step) {
             p.canvas.pop_mixed(mix_of(w.style(b).blend))
             p.canvas.restore()
         }
+        .Piece => {
+            p.enter(w, w.s.panes[seat.pane].up)
+            p.turned.retain { x => x.0 != seat.pane }
+            if step.run > 0 {
+                let (m, band) = w.s.piece(b, step.line)
+                p.turned.push((seat.pane, m, band))
+            }
+        }
         .Frame => p.frame(w, mut fonts, b)
         .Content => {
             let bend = if w.s.t.boxes[b.i].kind == .Replaced { w.s.t.bend(w.s.c, b, seat.x, seat.y) } else { Option<Bend>.None }
@@ -196,7 +206,7 @@ pub fn Painter.enter(mut p: Painter, w: Scene, to: u32) {
             // shortcut: what sticks out of a pane from inside a layer in it is still cut off there; open
             // the layer farther out when a page shows it.
             p.canvas.save()
-            p.canvas.transform((w.s.panes[last].to_view.inverse() ?? paint.IDENTITY).after(w.s.panes[at].to_view))
+            p.canvas.transform((p.pane_at(w, last).0.inverse() ?? paint.IDENTITY).after(p.pane_at(w, at).0))
             p.panes.push(at)
             break
         }
@@ -205,20 +215,37 @@ pub fn Painter.enter(mut p: Painter, w: Scene, to: u32) {
     }
     while path.try_pop() is .Some(i) {
         let pane = w.s.panes[i]
+        let to_view = p.device.after(p.pane_at(w, i).0)
         p.canvas.save()
-        if pane.moves is .Some(m) { p.canvas.transform(m) } else {
-            p.canvas.clip_rounded(snapped(pane.clip, p.device.after(pane.to_view)).rect(), if pane.pieces.is_some() { paint.SQUARE } else { pane.radii })
+        if p.turned.find({ x => x.0 == i }) is .Some(x) {
+            p.canvas.transform(x.1)
+            p.canvas.clip_rect(x.2.rect())
+        } else if pane.moves is .Some(m) { p.canvas.transform(m) } else {
+            p.canvas.clip_rounded(snapped(pane.clip, to_view).rect(), if pane.pieces.is_some() { paint.SQUARE } else { pane.radii })
             if pane.pieces is .Some((b, x, y)) {
                 let path = paint.Path.new()
-                for a in w.s.t.insides(w.s.d, w.s.c, b, x, y) { path.add_rounded(snapped(a, p.device.after(pane.to_view)).rect(), paint.SQUARE) }
+                for a in w.s.t.insides(w.s.d, w.s.c, b, x, y) { path.add_rounded(snapped(a, to_view).rect(), paint.SQUARE) }
                 p.canvas.clip_path(path, .NonZero)
             }
             if pane.bent is .Some((b, x, y)) && w.s.t.bend(w.s.c, b, x, y) is .Some(bend) { p.clip_edge(bend.inner, 0.0, false) }
         }
         p.panes.push(i)
     }
-    p.m = p.device.after(w.s.panes[to].to_view)
-    p.seen = w.s.panes[to].seen
+    let (m, seen) = p.pane_at(w, to)
+    p.m = p.device.after(m)
+    p.seen = seen
+}
+
+/// From the coordinates of pane `i` to the view, and what is seen of it, with the pieces of boxes as they are painted now.
+priv fn Painter.pane_at(p: Painter, w: Scene, i: u32) -> (paint.Matrix, Area) {
+    let x = w.s.panes[i]
+    if i == 0 || p.turned.is_empty() { return (x.to_view, x.seen) }
+    let (m, seen) = p.pane_at(w, x.up)
+    let turned = p.turned.find({ x => x.0 == i })
+    let moves: Option<paint.Matrix> = if turned is .Some(z) { .Some(z.1) } else { x.moves }
+    let .Some(own) = moves else { return (m, seen.meet(x.clip)) }
+    let inside = if own.inverse() is .Some(back) { seen.through(back) } else { NO_AREA }
+    (m.after(own), if turned is .Some(z) { inside.meet(z.2) } else { inside })
 }
 
 /// Moves the sides of an upright box, or one that lies on its side, to the nearest places between two pixels.
@@ -414,7 +441,7 @@ priv fn Stack.is_deaf(s: Stack, found: Hit, step: Step) -> bool {
 
 /// Whether the point that the steps were made for is on what this one paints.
 fn Stack.hit_step(s: Stack, step: Step) -> Option<Hit> {
-    if step.does is .Open | .Close | .Outline | .Scrollbars { return .None }
+    if step.does is .Open | .Close | .Outline | .Scrollbars | .Piece { return .None }
     let (t, d) = (s.t, s.d)
     let x = t.boxes[step.b.i]
     let seat = s.seats[step.b.i]

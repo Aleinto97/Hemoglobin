@@ -86,11 +86,12 @@ struct Section {
 }
 
 /// How much has to be on the same pane as the end of a box: what of the edges around it comes right after it, and what a style keeps with it. Lines and boxes that
-/// went on in another pane don't come along for the latter any more.
+/// went on in another pane don't come along for the latter any more. `least`: how much of that there has to be if nothing else a style says counts.
 @derive(Copy)
 struct Tail {
     edge: f32 = 0.0
     kept: f32 = 0.0
+    least: f32 = 0.0
 }
 
 fn Tail.sum(t: Tail) -> f32 { t.edge + t.kept }
@@ -603,13 +604,14 @@ priv fn Work.need_body(w: Work, b: BoxId, tail: f32, mut known: Map<u64, f32>) -
     let x = w.t.boxes[b.i]
     if w.info[b.i].passage.is_some() {
         let lines = w.real_lines(b)
-        let (first, _) = w.few_lines(b)
+        let (first, last) = w.few_lines(b)
         let n = lines.len()
         // There is a place to break where lines had to go below a float.
         if n > 0 && w.t.lines[lines[0]].y <= w.corner(b).1 + w.info[b.i].shifted.max(0.0) + SLACK {
             // What has too few lines for both sheets has them on the first one, as in other browsers.
-            let l = w.t.lines[lines[std.num.min(n, first) - 1]]
-            let after = if n <= first { w.glued(b, l.y + l.height, tail) } else { 0.0 }
+            let whole = n <= first || tail > 0.0 && n < first + last && x.height <= w.strip.rest + SLACK
+            let l = w.t.lines[lines[if whole { n } else { first } - 1]]
+            let after = if whole { w.glued(b, l.y + l.height, tail) } else { 0.0 }
             return l.y + l.height + if after > 0.0 { after } else { -w.trimmed(b, l).1 }
         }
     } else {
@@ -699,12 +701,19 @@ priv fn Work.need_of(w: Work, b: BoxId, all: Vec<BoxId>, i: u64, tail: f32, mut 
 }
 
 /// What has to stay with the end of number `i` of the blocks in `b`, if `tail` has to with that of `b`. `moved`: `b` began in another pane.
-priv fn Work.tail_in(w: Work, b: BoxId, all: Vec<BoxId>, i: u64, tail: Tail, moved: bool) -> Tail {
+priv fn Work.tail_in(mut w: Work, b: BoxId, all: Vec<BoxId>, i: u64, tail: Tail, moved: bool) -> Tail {
     let known: Map<u64, f32> = Map.new()
     let sum = w.tail_of(b, all, i, if moved { tail.edge } else { tail.sum() }, mut known)
-    if i + 1 < all.len() { return Tail { kept: sum } }
+    if i + 1 < all.len() {
+        if sum == 0.0 { return Tail {} }
+        let lax: Map<u64, f32> = Map.new()
+        w.strip.lax = true
+        let least = w.tail_of(b, all, i, 0.0, mut lax)
+        w.strip.lax = false
+        return Tail { kept: sum, least }
+    }
     let edge = w.tail_of(b, all, i, tail.edge, mut known)
-    Tail { edge, kept: sum - edge }
+    Tail { edge, kept: sum - edge, least: if moved { 0.0 } else { tail.least } }
 }
 
 /// What asks for more than a pane has begins with one at least.
@@ -802,7 +811,7 @@ priv fn Work.lay_captioned(mut w: Work, b: BoxId, at: At, from: f32, tail: Tail)
     let last = if x.height <= 0.0 && all[all.len() - 1] == b { all.len() - 2 } else { all.len() - 1 }
     let (old, spot, top) = (-w.captions(b).0, at, at)
     for i in 0..all.len() {
-        let (c, own) = (all[i], if i == last { Tail { kept: if spot.pane == at.pane { tail.kept } else { 0.0 }, ..tail } } else { Tail {} })
+        let (c, own) = (all[i], if i == last { if spot.pane == at.pane { tail } else { Tail { edge: tail.edge } } } else { Tail {} })
         w.strip.rest = w.strip.left(spot)
         if c != b {
             let (y, z) = w.reach_of(c)
@@ -893,6 +902,7 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
     if w.strip.part == part && cuts(w.t, w.d, w.c, b).1 { w.strip.seen = std.num.max(seen, end.pane) }
     w.t.boxes[b.i].height = (end.y - top.y).max(0.0)
     w.info[b.i].last_pane = end.pane
+    w.info[b.i].far_pane = if w.strip.part != part || w.strip.paper || cuts(w.t, w.d, w.c, b).1 { end.pane } else { std.num.max(content.pane, if w.strip.seen > seen { w.strip.seen } else { end.pane }) }
     w.info[b.i].cut = w.strip.turns != turns || (w.t.boxes[b.i].height - x.height).abs() > SLACK
     end
 }
@@ -971,7 +981,8 @@ priv fn Work.break_blocks(mut w: Work, b: BoxId, top: At, start: At, room: f32, 
         let known: Map<u64, f32> = Map.new()
         let (need, counts) = w.need_of(b, flow, i, below, mut known)
         need = need.max(w.need_edges(flow, i, w.strip.rest))
-        if w.strip.lax && !w.strip.paper {
+        // Columns get higher for that, but not for what is out of the flow.
+        if w.strip.lax && !w.strip.paper && w.strip.found_in.is_none() {
             w.strip.lax = false
             let known: Map<u64, f32> = Map.new()
             w.strip.want(At { y: from.y + gap, ..from }, w.need_of(b, flow, i, below, mut known).0)
@@ -1130,8 +1141,13 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
         }
         w.strip.more = 0.0
         // What the next row needs right below this one.
-        let hold = 0.0f32
-        if holds && role is .Flex | .InlineFlex { for c in all[next..w.row_end(all, next)] { hold = hold.max(w.reach_of(c).0 + w.need(c, 0.0)) } }
+        let (hold, least) = (0.0f32, 0.0f32)
+        if holds && role is .Flex | .InlineFlex { for c in all[next..w.row_end(all, next)] {
+            hold = hold.max(w.reach_of(c).0 + w.need(c, 0.0))
+            w.strip.lax = true
+            least = least.max(w.reach_of(c).0 + w.need(c, 0.0))
+            w.strip.lax = false
+        } }
         for k in i..next {
             let (c, (y, z)) = (all[k], w.reach_of(all[k]))
             let own = spot
@@ -1141,8 +1157,11 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
                 let need = w.need(c, 0.0)
                 own = if need <= w.strip.most - w.strip.above - w.strip.below { w.strip.seat(own, 0.0, need, z - y) } else { w.strip.begin(own, z - y) }
             }
-            let edge = if ends { w.glued(b, z, tail.edge) } else { 0.0 }
-            let end = w.lay(c, own, top.y, Tail { edge, kept: if !ends { (hold - z).max(0.0) } else if spot.pane > top.pane { 0.0 } else { w.glued(b, z, tail.sum()) - edge } })
+            let after = if !ends { Tail { kept: (hold - z).max(0.0), least: (least - z).max(0.0) } } else {
+                let edge = w.glued(b, z, tail.edge)
+                if spot.pane > top.pane { Tail { edge } } else { Tail { edge, kept: w.glued(b, z, tail.sum()) - edge, least: tail.least } }
+            }
+            let end = w.lay(c, own, top.y, after)
             // Below the last items of a flex box it ends with the pane.
             let far = if ends && role is .Flex | .InlineFlex { At { y: end.y + margin[k].min(w.strip.left(end)).max(0.0), ..end } } else { w.strip.down(end, margin[k]) }
             open.push(Tall { box: c, old: z + margin[k], end: far, top: own.y, margin: if far.pane == end.pane { far.y - end.y } else { margin[k] } })
@@ -1258,7 +1277,9 @@ priv fn Work.break_passage(mut w: Work, b: BoxId, top: At, start: At, tail: Tail
     let (k, begun) = (0u64, 0u64)
     let (old, at) = (w.corner(b).1, start)
     let far = if solid.is_empty() { 0.0 } else { was[solid[solid.len() - 1]] + w.t.lines[r.from + solid[solid.len() - 1].to_u32()].height }
-    let (edge, sum) = if solid.is_empty() { (0.0f32, 0.0f32) } else { (w.glued(b, far, tail.edge), w.glued(b, far, tail.sum())) }
+    // A paragraph with too few lines for both panes is only cut if what comes after it has no room at all.
+    let kept = if solid.len() < first + last { tail.least } else { tail.kept }
+    let (edge, sum) = if solid.is_empty() { (0.0f32, 0.0f32) } else { (w.glued(b, far, tail.edge), w.glued(b, far, tail.edge + kept)) }
     while k < solid.len() {
         let l = r.from + solid[k].to_u32()
         let high = w.t.lines[l].height

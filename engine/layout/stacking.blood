@@ -87,6 +87,8 @@ pub struct Step {
 
 @derive(Copy, Eq)
 pub enum StepKind {
+    /// What comes next is what is in piece `line` of `b`, which turns each of them by itself, or in all of it again if `run` is 0.
+    Piece
     /// Everything until `Close` is drawn aside and put down as one, with the opacity, filters and mask of `b`.
     Open
     Close
@@ -834,7 +836,11 @@ fn Stack.look(mut s: Stack, c: css.Css, first: u32) {
     for i in first..s.panes.len().to_u32() {
         let x = s.panes[i]
         let around = s.panes[x.up].seen
-        s.panes[i].seen = if x.hidden { NO_AREA } else if x.moves is .Some(m) { if m.inverse() is .Some(back) { around.through(back) } else { NO_AREA } } else { around.meet(x.clip) }
+        s.panes[i].seen = if x.hidden { NO_AREA } else if x.slides is .Turn(b) && turns_pieces(s.t, s.panes, s.seats[b.i], b) {
+            let all = NO_AREA
+            for k in 0..s.t.boxes[b.i].cuts.len { if s.piece(b, k).0.inverse() is .Some(back) { all = all.join(around.through(back)) } }
+            all
+        } else if x.moves is .Some(m) { if m.inverse() is .Some(back) { around.through(back) } else { NO_AREA } } else { around.meet(x.clip) }
         // The mouse is a point, and has to stay where it is: it isn't on the shadow of a box.
         if seen.left < seen.right { for f in c.filters[x.through] {
             if f is .Blur(r) { s.panes[i].seen = s.panes[i].seen.grow(3.0 * r) }
@@ -1499,7 +1505,7 @@ priv fn Stack.reach_of_step(s: Stack, step: Step) -> Area {
     let (area, pane) = (NO_AREA, seat.pane)
     match step.does {
         .Open => area = s.marks[step.b.i].reach
-        .Close | .Scrollbars => {}
+        .Close | .Scrollbars | .Piece => {}
         // Lines in the gaps can be farther out.
         .Frame => if shows_frame(s.t, x, style) { area = if frame_parts(s.t, x, style).2 { s.marks[step.b.i].reach } else { reach_of(s.c, style, x, seat, NO_AREA) } }
         .Outline => if style.visibility == .Visible { area = reach_of(s.c, s.c.styles[style_number(s.t, s.c, step.b)], x, seat, NO_AREA) }
@@ -1524,8 +1530,38 @@ fn Stack.in_view(s: Stack, b: BoxId) -> bool { s.marks[b.i].reach.touches(s.pane
 
 priv fn Stack.push(mut s: Stack, does: StepKind, b: BoxId) { s.steps.push(Step { does, b, line: 0, run: 0 }) }
 
+/// Whether each piece of `b`, which goes on in other columns, is turned by itself.
+fn turns_pieces(t: Tree, panes: Vec<Pane>, seat: Seat, b: BoxId) -> bool { t.boxes[b.i].cuts.len > 1 && panes[seat.pane].slides == .Turn(b) }
+
+/// The transform of piece `k` of such a box, and the part of its pane that this is for: up to the middle between it and the others.
+fn Stack.piece(s: Stack, b: BoxId, k: u32) -> (paint.Matrix, Area) {
+    let (x, seat): (view Box, Seat) = (s.t.boxes[b.i], s.seats[b.i])
+    let own = s.t.cuts[x.cuts.from + k]
+    let (a, band) = (own.area(), own.shown)
+    for i in x.cuts.from..x.cuts.from + x.cuts.len {
+        if i == x.cuts.from + k { continue }
+        let o = s.t.cuts[i].area()
+        if o.left >= a.right - SLACK { band.right = band.right.min((a.right + o.left) * 0.5) }
+        else if o.right <= a.left + SLACK { band.left = band.left.max((a.left + o.right) * 0.5) }
+        else if o.top >= a.bottom - SLACK { band.bottom = band.bottom.min((a.bottom + o.top) * 0.5) }
+        else { band.top = band.top.max((a.top + o.bottom) * 0.5) }
+    }
+    let r = a.moved(seat.x, seat.y).rect()
+    (transform_of(s.c, s.c.styles[x.style], r.x, r.y, r.w, r.h), band.moved(seat.x, seat.y))
+}
+
 /// Paints a box and everything in it that isn't lifted out by the stacking context around it.
 fn Stack.whole(mut s: Stack, b: BoxId, depth: u32) {
+    // shortcut: whoever asks what is at a point or what has to be painted anew takes them as one, until a page shows that
+    if !s.looks || !turns_pieces(s.t, s.panes, s.seats[b.i], b) { return s.all_of(b, depth) }
+    for k in 0..s.t.boxes[b.i].cuts.len {
+        s.steps.push(Step { does: .Piece, b, line: k, run: 1 })
+        s.all_of(b, depth)
+    }
+    s.steps.push(Step { does: .Piece, b, line: 0, run: 0 })
+}
+
+priv fn Stack.all_of(mut s: Stack, b: BoxId, depth: u32) {
     let style = s.t.boxes[b.i].style
     // One that stands on its edge or shows its back can have others in it that don't.
     let seen = s.in_view(b)
