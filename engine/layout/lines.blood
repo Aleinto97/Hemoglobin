@@ -632,7 +632,9 @@ priv fn Words.share_out(s: Words, first: u64, rooms: Vec<(f32, f32)>, last: f32,
     for back in 1..count {
         let line = count - 1 - back
         let from = begins[line][at - first].to_u64()
-        plan.push((s.spot(from), rooms[line].0 + s.width(from, at - 1)))
+        // Each piece of text in it rounds up, so it gets a little more room, but not enough for the next word.
+        let more = ((s.list[at].end - s.list[at - 1].end) / 2.0).max(0.0).min(1.0)
+        plan.push((s.spot(from), rooms[line].0 + s.width(from, at - 1) + more))
         at = from
     }
     plan.reverse()
@@ -702,6 +704,8 @@ fn Work.fill_line(
     // the next one, and so does what is out of the flow in them or after them.
     let mark = from
     let (mark_x, mark_tail) = (x, tail)
+    // How much wider the last letter before it is then.
+    let mark_free = 0.0f32
     // How much of that has to fit: no spaces, and no edges after them.
     let solid = x
     let begun = false
@@ -756,7 +760,7 @@ fn Work.fill_line(
                     known = i + 1
                     while p.items[known].kind == .Text && p.items[known].words.len == 0 || !(p.items[known].kind is .Text | .Reading) { known += 1 }
                     let before = p.items[known].kind == .Text && p.words[p.items[known].words.from].before
-                    if any && before { return Stop { to: mark, width: ended(mark_x, hang, trim, room) + mark_tail, trim, hyphen: false, forced: false, narrow: false, late } }
+                    if any && before { return Stop { to: mark, width: ended(mark_x + mark_free, hang, trim, room) + mark_tail, trim, hyphen: false, forced: false, narrow: false, late } }
                     known = p.reading_of(i.to_u64()).to_u32() + 1
                     x += c.least
                     any = true
@@ -766,6 +770,7 @@ fn Work.fill_line(
                     begun = false
                     mark = Spot { item: known, ..START }
                     mark_x = x
+                    mark_free = 0.0
                     near = FAR_AWAY
                     hover = (0.0, 0.0)
                     continue
@@ -855,18 +860,18 @@ fn Work.fill_line(
                     }
                     if any && word.before {
                         let extra = if hyphen { w.hyphen_width(sign) } else { 0.0 }
-                        let fits = solid + mark_tail + extra <= room + tail + LINE_SLACK
-                        if fits { best = .Some(Stop { to: mark, width: ended(mark_x, hang, trim, room) + mark_tail + extra, trim, hyphen, forced: false, narrow: false, late: NOWHERE }) }
+                        let fits = solid + mark_free + mark_tail + extra <= room + tail + LINE_SLACK
+                        if fits { best = .Some(Stop { to: mark, width: ended(mark_x + mark_free, hang, trim, room) + mark_tail + extra, trim, hyphen, forced: false, narrow: false, late: NOWHERE }) }
                         // Beside a float the word goes below that if only its hyphen has no room.
                         else if best.is_none() {
                             let narrow = moves && (l > left || r < right)
-                            best = .Some(Stop { to: if narrow { from } else { mark }, width: ended(mark_x, hang, trim, room) + mark_tail + extra, trim, hyphen, forced: false, narrow, late: NOWHERE })
+                            best = .Some(Stop { to: if narrow { from } else { mark }, width: ended(mark_x + mark_free, hang, trim, room) + mark_tail + extra, trim, hyphen, forced: false, narrow, late: NOWHERE })
                         }
                     }
                     if any && word.tied && tight == 0 {
                         let extra = if hyphen { w.hyphen_width(sign) } else { 0.0 }
-                        if split.is_none() || solid + mark_tail + extra <= room + tail + LINE_SLACK {
-                            split = .Some(Stop { to: mark, width: ended(mark_x, hang, trim, room) + mark_tail + extra, trim, hyphen, forced: false, narrow: false, late: NOWHERE })
+                        if split.is_none() || solid + mark_free + mark_tail + extra <= room + tail + LINE_SLACK {
+                            split = .Some(Stop { to: mark, width: ended(mark_x + mark_free, hang, trim, room) + mark_tail + extra, trim, hyphen, forced: false, narrow: false, late: NOWHERE })
                         }
                     }
                     // Spaces alone hang, however many there are. Only wide ones begin a line that they fit better.
@@ -887,11 +892,19 @@ fn Work.fill_line(
                         if goal == .Room && split is .Some(stop) { return Stop { late, ..stop } }
                         if text && goal != .Most && tight == 0 && w.breaks_anywhere(item.style, space, goal) {
                             // As many letters as fit, but at least one.
-                            let (g, part) = w.cut(begin, word.space, room - x, !any && !(moves && (l > left || r < right)))
-                            if g > begin && g < word.space {
-                                return Stop { to: Spot { item: i, word: k, glyph: g }, width: x + part + tail, trim: NOWHERE, hyphen: false, forced: false, narrow: false, late }
+                            let one = !any && !(moves && (l > left || r < right))
+                            let (g, part) = w.cut(begin, word.space, room - x, one)
+                            let free = if g > begin && g < word.space { w.let_go(p, item, g - 1) } else { 0.0 }
+                            if free > 0.0 && x + part + free > room + LINE_SLACK {
+                                let less = w.cut(begin, word.space, room - x - free, one)
+                                g = less.0
+                                part = less.1
+                                free = if g > begin { w.let_go(p, item, g - 1) } else { 0.0 }
                             }
-                            if any && g == begin { return Stop { to: mark, width: ended(mark_x, hang, trim, room) + mark_tail, trim, hyphen: false, forced: false, narrow: false, late } }
+                            if g > begin && g < word.space {
+                                return Stop { to: Spot { item: i, word: k, glyph: g }, width: up_to_64ths(x + part + free) + tail, trim: NOWHERE, hyphen: false, forced: false, narrow: false, late }
+                            }
+                            if any && g == begin { return Stop { to: mark, width: ended(mark_x + mark_free, hang, trim, room) + mark_tail, trim, hyphen: false, forced: false, narrow: false, late } }
                         }
                         if moves && (l > left || r < right) {
                             return Stop { to: from, width: 0.0, trim, hyphen: false, forced: false, narrow: true, late }
@@ -914,6 +927,7 @@ fn Work.fill_line(
                     mark = if k + 1 < count { Spot { item: i, word: k + 1, glyph: 0 } } else { Spot { item: i + 1, ..START } }
                     mark_x = x
                     mark_tail = tail
+                    mark_free = if word.gap == 0.0 { word.free } else { 0.0 }
                 }
                 if text && count > first && p.ends_piece(i, p.items.len()) {
                     let end = piece_x + up_to_64ths(x - piece_x)
@@ -998,9 +1012,9 @@ pub fn Work.tab_width(mut w: Work, item: Item, block: u32, x: f32) -> f32 {
 
 /// How wide the glyphs from `from` up to `to` are.
 pub fn Work.advance(w: Work, from: u32, to: u32) -> f32 {
-    let x = 0.0f32
-    for g in from..to { x += w.t.glyphs[g].advance }
-    x
+    let x = 0.0f64
+    for g in from..to { x += w.t.glyphs[g].advance.to_f64() }
+    x.to_f32()
 }
 
 /// How many of these glyphs fit into `room`, and their width. Letters aren't cut in pieces.
@@ -1199,7 +1213,7 @@ pub struct Level {
     pub strut: Strut
     /// How far its baseline is below that of its group; in the end, below that of the line.
     pub shift: f32
-    /// Group 0 stands on the baseline of the line. `top` and `bottom` begin others.
+    /// Group 0 stands on the baseline of the line. `top` and `bottom` begin others, and so do elements that stand by all that is in them.
     priv group: u32
     /// The level around it.
     pub up: u32
@@ -1210,6 +1224,8 @@ priv struct Group {
     priv top: bool
     priv above: f32
     priv below: f32
+    /// How it stands in the group around it, which it joins at the end of its element.
+    priv joins: Option<css.VerticalAlign> = .None
 }
 
 /// The font of a style, in lines that go by the baseline of letters or by their `middle`. Ascent and descent are whole pixels,
@@ -1225,15 +1241,20 @@ priv fn Work.plain_strut(mut w: Work, style: u32) -> Strut {
     let size = w.font_size(style) / w.fit
     let m = w.fonts.metrics(w.c.styles[style].font(), size)
     let (ascent, descent) = (m.ascent.round(), m.descent.round())
-    let line = match w.c.styles[style].line_height {
-        .Normal => ascent + descent + m.line_gap.round()
-        .Number(times) => in_64ths(bounded(times * (size * 64.0).round() / 64.0))
-        .Px(px) => bounded((px * 64.0).round() / 64.0)
-    }
+    let line = said_line(w.c.styles[style].line_height, size) ?? ascent + descent + m.line_gap.round()
     let above = ascent + ((line - ascent - descent) / 2.0).floor()
     let s = Strut { ascent, descent, drop: 0.0, above, below: line - above, middle: (m.x_height * 32.0).round() / 64.0, size, letters: letters_of(m.em, ascent, descent), face: m.face }
     w.struts[style] = .Some(s)
     s
+}
+
+/// The line height that a style says for letters of this size.
+fn said_line(h: css.LineHeight, size: f32) -> Option<f32> {
+    match h {
+        .Normal => .None
+        .Number(times) => .Some(in_64ths(bounded(times * (size * 64.0).round() / 64.0)))
+        .Px(px) => .Some(bounded((px * 64.0).round() / 64.0))
+    }
 }
 
 /// How far the baseline of letters is below their middle, which is on a whole pixel.
@@ -1278,11 +1299,11 @@ pub fn Work.align(mut w: Work, p: Passage, from: Spot, to: Spot, open: Vec<BoxId
         let item = p.items[i]
         match item.kind {
             .Open => { current = w.add_level(item.box, current, quirks, middle, p.leads) }
-            .Close => { current = w.levels[current].up }
+            .Close => { current = w.join_group(current) }
             .Atom => {
                 let (above, below) = w.atom_height(item.box)
                 let strut = Strut { above, below, letters: (above, below), ..w.strut(w.info[item.box.i].text_style, middle) }
-                let level = w.raise(w.t.boxes[item.box.i].style, strut, current)
+                let level = w.raise(w.t.boxes[item.box.i].style, strut, current, false)
                 w.levels.push(level)
                 w.grow((w.levels.len() - 1).to_u32(), above, below)
                 w.note_reach(level.group, above - level.shift, below + level.shift)
@@ -1303,6 +1324,7 @@ pub fn Work.align(mut w: Work, p: Passage, from: Spot, to: Spot, open: Vec<BoxId
         }
     }
     while w.reaches.try_pop() is .Some(x) { w.add_perch(p, x, current) }
+    while current > 0 { current = w.join_group(current) }
     let (above, below) = (w.groups[0].above, w.groups[0].below)
     if above <= -FAR_AWAY {
         above = 0.0
@@ -1362,7 +1384,7 @@ priv fn Work.grow_for_fonts(mut w: Work, p: Passage, i: u32, from: Spot, to: Spo
 
 priv fn Work.add_level(mut w: Work, b: BoxId, up: u32, quirks: bool, middle: bool, leads: bool) -> u32 {
     let style = if leads { w.line_style(b) } else { w.info[b.i].text_style }
-    let level = w.raise(style, w.strut(style, middle), up)
+    let level = w.raise(style, w.strut(style, middle), up, true)
     w.levels.push(level)
     let i = (w.levels.len() - 1).to_u32()
     let x = w.t.boxes[b.i]
@@ -1370,29 +1392,59 @@ priv fn Work.add_level(mut w: Work, b: BoxId, up: u32, quirks: bool, middle: boo
     i
 }
 
-/// Where `vertical-align` puts something in the element around it.
-priv fn Work.raise(mut w: Work, style: u32, s: Strut, up: u32) -> Level {
-    let around = w.levels[up]
+/// Where `vertical-align` puts something in the element around it. `opens`: more comes in it, which has a say in that as in Chrome.
+priv fn Work.raise(mut w: Work, style: u32, s: Strut, up: u32, opens: bool) -> Level {
+    let (around, how) = (w.levels[up], w.c.styles[style].vertical_align)
     let level = Level { strut: s, shift: around.shift, group: around.group, up }
-    match w.c.styles[style].vertical_align {
+    let joins = opens && how is .Middle | .WebkitBaselineMiddle | .TextTop | .TextBottom
+    match how {
         .Baseline => {}
         .Sub => { level.shift += in_64ths(around.strut.size / 5.0) + 1.0 }
         .Super => { level.shift -= in_64ths(around.strut.size / 3.0) + 1.0 }
-        .Middle => { level.shift += in_64ths((s.above - s.below) / 2.0) - around.strut.middle }
-        .WebkitBaselineMiddle => { level.shift += in_64ths((s.above - s.below) / 2.0) }
-        .TextTop => { level.shift += s.above - around.strut.ascent }
-        .TextBottom => { level.shift += around.strut.descent - s.below }
         .Length(l) => {
             let height = w.strut(style).height()
             level.shift -= w.px(l, height)
         }
-        .Top | .Bottom => {
+        _ if !joins && !(how is .Top | .Bottom) => { level.shift += stands_by(how, s.above, s.below, around.strut) }
+        _ => {
             level.shift = 0.0
             level.group = w.groups.len().to_u32()
-            w.groups.push(Group { top: w.c.styles[style].vertical_align is .Top, above: -FAR_AWAY, below: -FAR_AWAY })
+            w.groups.push(Group { top: how is .Top, above: -FAR_AWAY, below: -FAR_AWAY, joins: if joins { .Some(how) } else { .None } })
         }
     }
     level
+}
+
+/// How far down something goes that reaches so far above its baseline and below it, to stand by its middle or an edge beside the letters around.
+priv fn stands_by(how: css.VerticalAlign, above: f32, below: f32, around: Strut) -> f32 {
+    match how {
+        .Middle => in_64ths((above - below) / 2.0) - around.middle
+        .TextTop => above - around.ascent
+        .TextBottom => around.descent - below
+        _ => in_64ths((above - below) / 2.0)
+    }
+}
+
+/// An element ends. If it stands by all that is in it, that goes where it belongs now. Answers the level around it.
+priv fn Work.join_group(mut w: Work, l: u32) -> u32 {
+    let (x, g) = (w.levels[l], w.levels[l].group)
+    let around = w.levels[x.up]
+    if g == around.group { return x.up }
+    let .Some(how) = w.groups[g].joins else { return x.up }
+    let is_empty = w.groups[g].above <= -FAR_AWAY
+    let (above, below) = if is_empty { (0.0f32, 0.0f32) } else { (w.groups[g].above, w.groups[g].below) }
+    let down = around.shift + stands_by(how, above, below, around.strut)
+    for i in l.to_u64()..w.levels.len() {
+        if w.levels[i].group != g { continue }
+        w.levels[i].shift += down
+        w.levels[i].group = around.group
+        let (letters, shift) = (w.levels[i].strut.letters, w.levels[i].shift)
+        w.note_reach(around.group, letters.0 - shift, letters.1 + shift)
+    }
+    let out = w.groups[around.group]
+    if !is_empty { w.groups[around.group] = Group { above: out.above.max(above - down), below: out.below.max(below + down), ..out } }
+    w.groups[g] = Group { top: false, above: -FAR_AWAY, below: -FAR_AWAY }
+    x.up
 }
 
 /// How far the margin box of an atom reaches above and below the baseline of its line.
@@ -1419,7 +1471,8 @@ priv fn Work.atom_height(mut w: Work, b: BoxId) -> (f32, f32) {
     if x.kind == .Replaced && n.is_some() && w.d.is_tag(n, .Input) && own.1 == 0.0 {
         match w.d.input_type(n) {
             .Checkbox | .Radio | .Range => baseline = .Some(x.height)
-            .Color => baseline = .Some(x.height - x.border.bottom - x.padding.bottom - 4.0 * w.style(b).zoom)
+            // The colour in it has a border even where there is no room.
+            .Color => baseline = .Some((x.height - x.border.bottom - x.padding.bottom - 4.0 * w.style(b).zoom).max(x.border.top + x.padding.top + 2.0 * w.style(b).zoom))
             _ => {}
         }
     }
