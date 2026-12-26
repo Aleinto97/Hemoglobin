@@ -11,6 +11,8 @@ pub struct Input {
     pub x: f32
     pub y: f32
     priv inside: bool
+    /// What happens right now is by a finger, which is nowhere once it is gone.
+    priv by_finger: bool = false
     /// Where else it was since scripts heard of it the time before, for `getCoalescedEvents`.
     pub passed: Vec<(f32, f32)> = []
     /// Something in the page fills the screen, as far as the browser knows.
@@ -258,15 +260,22 @@ pub enum InputHelper {
     TakeCorner
     /// `(x, y)`: makes the box as large as its corner is moved.
     PullCorner
-    /// `(element, x, y)`: what scrolls when a finger on the element scrolls by this, `null` where that is up to scripts, or `true`
-    /// where it is the page around this frame.
+    /// `(element, x, y, zooms)`: what scrolls when a finger on the element scrolls by this, `null` where that is up to scripts, or `true`
+    /// where it is the page around this frame. `zooms`: with other fingers, for which `CanPinch` says that.
     DragScroller
+    /// `(element)`: whether `touch-action` leaves it to the browser what several fingers do there.
+    CanPinch
     /// `(element, x, y)`: scrolls it by this, wherever it would like to stop. Answers with where it was.
     DragScroll
     /// `(x, y)`: `Out.Dragged`
     DragAround
-    /// `(element, x, y, onward)`: the finger that scrolled it from there is gone, and now it goes to where it likes to stop.
+    /// `(element, x, y, onward, speedX, speedY)`: the finger that scrolled it from there is gone, and now it goes on, as fast as that at
+    /// first, and to where it likes to stop.
     DropScroll
+    /// `(speedX, speedY)`: a finger that was over a frame is gone. If the frame has just scrolled something here with it, that goes on.
+    ThrowAround
+    /// A finger comes down, and what others threw stops. Answers what that was, and from where they had scrolled it, or null.
+    CatchScroll
 }
 
 priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fails { js.Throw } {
@@ -283,8 +292,8 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .Hit => {
             p.web.input.x = number_arg(p, a, 0)
             p.web.input.y = number_arg(p, a, 1)
-            // That of an agent stays there too, for `page_moved`. But a finger is nowhere once it is gone.
-            p.web.input.inside = !p.view.touch
+            // That of an agent stays there too, for `page_moved`.
+            p.web.input.inside = !p.view.touch && !p.web.input.by_finger
             let found = hit_at(mut p, p.web.input.x, p.web.input.y)
             if found.part != p.dom.hover_part {
                 p.dom.hover_part = found.part
@@ -601,8 +610,12 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             js.UNDEFINED
         }
         .DragScroller => {
-            let box = drag_scroller(mut p, n, number_arg(p, a, 1), number_arg(p, a, 2))
+            let box = drag_scroller(mut p, n, number_arg(p, a, 1), number_arg(p, a, 2), p.vm.to_bool(p.vm.arg(a, 3)))
             if box == dom.DOCUMENT { js.TRUE } else { wrap(mut p, box) }
+        }
+        .CanPinch => {
+            p.update_layout()
+            js.Value.bool(chain(p.dom, n).all({ x => css.lets_pinch(p.css.style(x).touch) }))
         }
         .DragAround => {
             if p.opening.kind is .Frame { p.out.push(.Dragged { dx: number_arg(p, a, 0), dy: number_arg(p, a, 1) }) }
@@ -626,15 +639,34 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             p.web.input.dragged = dom.NONE
             let target = scroller(p.dom, n)
             if target.is_some() && p.dom.is_connected(n) {
+                let (from, onward) = ((number_arg(p, a, 1), number_arg(p, a, 2)), p.vm.to_bool(p.vm.arg(a, 3)))
+                if can_glide(p) {
+                    throw(mut p, n, from, (number_arg(p, a, 4), number_arg(p, a, 5)), onward)
+                    return js.UNDEFINED
+                }
                 let (now, c, told) = (scroll_of(p.dom, target), p.dom.control(target), p.scrolled.clone())
-                p.dom.controls[c].scroll_x = number_arg(p, a, 1)
-                p.dom.controls[c].scroll_y = number_arg(p, a, 2)
-                let _ = scroll_on(mut p, n, now.0, now.1, p.vm.to_bool(p.vm.arg(a, 3)))
+                p.dom.controls[c].scroll_x = from.0
+                p.dom.controls[c].scroll_y = from.1
+                let _ = scroll_on(mut p, n, now.0, now.1, onward)
                 // What stays where the finger left it hasn't scrolled once more. Headers hide or show by the way of the last event.
                 p.scrolled = move told
                 if scroll_of(p.dom, target) != now && !p.scrolled.contains(target) { p.scrolled.push(target) }
             }
             js.UNDEFINED
+        }
+        .ThrowAround => {
+            let (node, until) = p.web.input.rolling
+            if node.is_some() && p.vm.now < until - ROLLING + TURNING && can_glide(p) {
+                p.update_layout()
+                let from = scroll_of(p.dom, scroller(p.dom, node))
+                throw(mut p, node, from, (number_arg(p, a, 0), number_arg(p, a, 1)), true)
+            }
+            js.UNDEFINED
+        }
+        .CatchScroll => {
+            let (node, from) = catch_thrown(mut p) ?? return js.NULL
+            let box = wrap(mut p, if node == p.dom.html() { page_scroller(p.dom) } else { node })
+            p.vm.new_array([box, js.Value.num(from.0.to_f64()), js.Value.num(from.1.to_f64())]).value()
         }
     }
 }
@@ -732,10 +764,14 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
         .Mouse(e) => {
             let kind = page.MouseKind.index(e.kind)
             let (far_x, far_y) = if p.opening.kind == .Frame { (e.far_x, e.far_y) } else { (p.view.left, p.view.top) }
-            run_hook(mut p, .Mouse, [
+            p.web.input.by_finger = e.finger != 0
+            let done = run_hook(mut p, .Mouse, [
                 js.Value.int(kind), js.Value.num(e.x.to_f64()), js.Value.num(e.y.to_f64()), js.Value.int(e.button.to_u64()),
                 js.Value.int(e.buttons.to_u64()), js.Value.int(e.clicks.to_u64()), js.Value.int(e.mods.to_u64()), js.UNDEFINED, js.Value.num(far_x.to_f64()), js.Value.num(far_y.to_f64()),
+                js.Value.int(e.finger.to_u64()), js.Value.int(e.time.to_u64()),
             ])
+            if std.mem.replace(mut p.web.input.by_finger, false) { tell_under(mut p, "", "") }
+            done
         }
         .MouseRests { x, y } => {
             // `page_moved` sees what is there once something is.
@@ -1494,14 +1530,14 @@ priv fn keeps_scrolling(p: page.Page, n: dom.NodeId, across: bool) -> bool {
 }
 
 /// What a finger on `n` scrolls that goes on by this: the innermost box that can still go that way, or the page. `NONE` where
-/// `touch-action` leaves that to scripts, which only the nearest box that the user scrolls and what is in it can say. `DOCUMENT`
-/// stands for the page around a frame that has nothing more to show there.
-priv fn drag_scroller(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32) -> dom.NodeId {
+/// `touch-action` leaves that to scripts, which only the nearest box that the user scrolls and what is in it can say, unless several
+/// fingers do it. `DOCUMENT` stands for the page around a frame that has nothing more to show there.
+priv fn drag_scroller(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32, zooms: bool) -> dom.NodeId {
     p.update_layout()
     let page = page_scroller(p.dom)
     let across = dx.abs() > dy.abs()
     let by = if across { dx } else { dy }
-    let (is_near, is_out) = (true, false)
+    let (is_near, is_out) = (!zooms, false)
     for x in chain(p.dom, n) {
         let s: view css.Style = p.css.style(x)
         if is_near && !css.lets_pan(s.touch, across, by > 0.0) { return dom.NONE }

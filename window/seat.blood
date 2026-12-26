@@ -33,8 +33,6 @@ struct Seat {
     /// millisecond, by the clock of the last step.
     priv strokes: Vec<(u32, f32, f32)> = []
     priv swing: Option<(f32, f32, u64)> = .None
-    /// The finger that is a mouse now.
-    priv finger: Option<u32> = .None
     /// A keymap that nobody has read yet: its file, and its size.
     keymap: Option<(i32, u64)> = .None
     /// The key that is held down, when it comes again, and nanoseconds until it does that the first time and from then on.
@@ -129,7 +127,12 @@ priv fn hear_seat(mut d: Display, mut events: Vec<Event>, kind: Kind, id: u32, w
                 d.way.seat.entered = 0
             }
             d.way.seat.keyboard = device(mut d, d.way.seat.keyboard, a & 2 != 0, 1, 0, .Keyboard)
-            d.way.seat.touch = device(mut d, d.way.seat.touch, a & 4 != 0, 2, 0, .Touch)
+            let had = d.way.seat.touch
+            d.way.seat.touch = device(mut d, had, a & 4 != 0, 2, 0, .Touch)
+            if had != d.way.seat.touch {
+                lose_fingers(mut d, mut events)
+                add(d, mut events, d.way.surface, .Rescaled)
+            }
         }
         .Pointer => hear_pointer(mut d, mut events, what, m)
         .Pinch => if what == 0 { d.way.seat.apart = 1.0 } else if what == 1 { // update: the time, how far they moved, and how far apart they are
@@ -276,27 +279,34 @@ priv fn swing_on(mut d: Display, mut events: Vec<Event>, now: u64) -> u64 {
     if d.way.seat.swing.is_some() { now + 8_000_000 } else { std.u64.MAX }
 }
 
-/// Fingers are a mouse, as an X server has it: the first one that comes down.
+/// Fingers on the screen. One on the shadow makes the window larger, and the compositor sees to that.
 priv fn hear_touch(mut d: Display, mut events: Vec<Event>, what: u16, m: [u8]) {
-    let (a, b, old) = (word_at(m, 8), word_at(m, 12), d.way.seat.finger)
-    // Which finger, when, and where in the message its place is: down, up, motion, cancel.
-    let (finger, time, at): (u32, u32, u64) = match what { 0 => (word_at(m, 20), b, 24), 1 => (word_at(m, 16), b, 0), 2 => (b, a, 16), 4 => (old ?? 0, d.time, 0), _ => return }
-    if if what == 0 { old.is_some() } else { old != .Some(finger) } { return }
+    let (a, b) = (word_at(m, 8), word_at(m, 12))
+    // Which finger, when, and where in the message its place is: down, up, motion.
+    let (kind, id, time, at): (page.MouseKind, u32, u32, u64) = match what {
+        0 => (.Down, word_at(m, 20), b, 24)
+        1 => (.Up, word_at(m, 16), b, 0)
+        2 => (.Move, b, a, 16)
+        4 => return lose_fingers(mut d, mut events) // cancel
+        _ => return
+    }
+    let place = (fixed(word_at(m, at)), fixed(word_at(m, at + 4)))
     if what == 0 && d.way.shade.piece(word_at(m, 16)) is .Some(i) {
         let from = Shade.shift(d.way.size, i)
-        return say(mut d, d.way.top, 6, [global(d, "wl_seat"), a, edge_at((fixed(word_at(m, 24)) + from.0, fixed(word_at(m, 28)) + from.1), d.way.size)]) // resize
+        return say(mut d, d.way.top, 6, [global(d, "wl_seat"), a, edge_at((place.0 + from.0, place.1 + from.1), d.way.size)]) // resize
     }
     d.time = time
-    if at != 0 {
-        d.way.seat.mouse = (fixed(word_at(m, at)), fixed(word_at(m, at + 4)))
-        take_move(d, mut events, spot_of(d))
-        if what == 2 { return }
+    if what == 0 {
+        d.way.seat.serial = a
+        d.way.seat.swing = .None
     }
-    if what == 0 { d.way.seat.serial = a }
-    take_button(mut d, mut events, spot_of(d), 1, what == 0)
-    d.way.seat.finger = if what == 0 { .Some(finger) } else { .None }
-    d.way.seat.state = d.way.seat.state & ~0x100 | if what == 0 { 0x100 } else { 0 }
-    if what != 0 { add(d, mut events, d.way.surface, .MouseLeft) }
+    take_finger(mut d, mut events, kind, id, if at == 0 { .None } else { .Some(place) }, spot_of(d))
+}
+
+/// Nobody says any more what the fingers do: the desktop has them for a gesture of its own, or the screen is gone.
+priv fn lose_fingers(mut d: Display, mut events: Vec<Event>) {
+    let all = d.fingers
+    for f in all { if f is .Some((id, _, _)) { take_finger(mut d, mut events, .Gone, id, .None, spot_of(d)) } }
 }
 
 /// Gives the mouse to the window alone, wherever that goes, or gives it back.
