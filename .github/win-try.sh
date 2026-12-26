@@ -28,7 +28,8 @@ python -m http.server 8765 --directory site > /dev/null 2>&1 &
 server=$!
 trap 'kill $server; ./hemo.exe quit' EXIT
 processes() { powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='hemo.exe'\" | Format-Table -AutoSize ProcessId, ParentProcessId, @{n='private MB';e={[int](\$_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int](\$_.WorkingSetSize/1MB)}}, @{n='kernel ms';e={\$_.KernelModeTime/1e4}}, @{n='user ms';e={\$_.UserModeTime/1e4}}, ThreadCount, HandleCount, CommandLine | Out-String -Width 200" | sed '/^\s*$/d'; }
-nothing_left() { sleep 1; processes > out/left.txt; if grep hemo out/left.txt; then echo 'something stays behind'; exit 1; fi; }
+# Neither processes nor the folders of their containers.
+nothing_left() { sleep 1; { processes; ls "$LOCALAPPDATA/Packages"; } > out/left.txt; if grep hemo out/left.txt; then echo 'something stays behind'; exit 1; fi; }
 # What a page process says that nobody locked in.
 { ./hemo.exe --page < /dev/null 2>&1 || true; } | grep "isn't locked in"
 sleep 1
