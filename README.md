@@ -36,6 +36,8 @@ GNOME knows an app and its icon only by a desktop file. With `hemo` in the `PATH
 
 An empty tab lists where you often go, and after a start it can bring back the tabs of the last time. It is drawn by the window, so no website can open or read it. PDF files open like pages, and what you print shows as sheets first. Searches go to DuckDuckGo, or wherever you choose in the menu. A private window (`hemo --private`) keeps nothing but downloads and bookmarks. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask, and the same button takes that back. Files and text from other programs can be dropped on pages, and the middle button pastes what was selected last. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself: under Wayland it is sharp at any scale, also when it moves to another screen, and draws its own frame where the desktop draws none; `HEMO_X11=1` takes the X server all the same.
 
+Screen readers such as Orca read the pages and the window itself, over AT-SPI. Nothing of that runs until somebody has one. For the keys with which Orca goes through websites, and to hear what changes on them by itself, copy `packaging/Hemoglobin.py` to `~/.local/share/orca/orca-scripts`, or from version 49 on to `orca/scripts` where Python has Orca; 50 and later have most of the keys without.
+
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data.
 
 ## Test with it
@@ -113,6 +115,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
+- Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
 - The interface of the window is itself a page, drawn by the engine.
 - The user agent starts like Chrome's and ends with `Hemoglobin/0.1`: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name. Nothing else pretends to be Chrome.
 
@@ -128,7 +131,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
 - Dates before the time zones of today: `Temporal` and `Intl` know only the rules that hold now, and `Temporal` no calendars but `iso8601`, `gregory`, `buddhist` and `persian`.
 - In PDF files: filling in forms.
-- Dictionaries: `hyphens: auto` divides no words, and lines in Thai, Lao, Khmer and Burmese end between syllables, not always between words.
+- Dictionaries: `hyphens: auto` divides words of English and German only, and lines in Lao, Khmer and Burmese end between syllables, not always between words.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.
 - HTTP/3; requests go over HTTP/2 and HTTP/1.1.
 
@@ -136,4 +139,4 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 
 Hemoglobin is free software under the [GNU General Public License, version 3](LICENSE).
 
-Its data about characters and languages comes from Unicode, under the [Unicode License](UNICODE-LICENSE.txt).
+Its data about characters and languages comes from Unicode, under the [Unicode License](UNICODE-LICENSE.txt), and the patterns that divide words from TeX, under [licenses of their own](HYPHENS-LICENSE.txt).
