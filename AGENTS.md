@@ -1,6 +1,6 @@
 # Hemoglobin
 
-A web browser written from scratch in [Blood](https://blood-lang.org), for Linux. The command is `hemo`. It has to be small, secure, easy to build on, and as good for agents that test web apps as for people. Language docs: `blood guide list`, and the `references/` in the `share/skill` folder of the toolchain.
+A web browser written from scratch in [Blood](https://blood-lang.org), for Linux, and so far without a window for macOS. The command is `hemo`. It has to be small, secure, easy to build on, and as good for agents that test web apps as for people. Language docs: `blood guide list`, and the `references/` in the `share/skill` folder of the toolchain.
 
 ## Rules
 
