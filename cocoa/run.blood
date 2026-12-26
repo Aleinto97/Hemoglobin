@@ -1,0 +1,333 @@
+/// The process: it carries out what the browser wants, and AppKit calls the functions below.
+namespace cocoa
+
+/// What we keep with the one object that is there from the start.
+@derive(Copy)
+priv struct Head { sheet: u64 }
+
+/// Runs until the browser is gone. Descriptor 0 is the socket to it, and `SHEET` memory of so many bytes, from which this process only reads.
+pub fn run(room: u64) -> u8 needs { Kit, std.Unsafe } {
+    let (now, for_all) = (2i32, 8i32)
+    if Kit.dlopen(c"/System/Library/Frameworks/AppKit.framework/AppKit", now | for_all) == 0 { return 1 }
+    let pool = Kit.push()
+    let (only_read, shared, sheet_fd) = (1i32, 1i32, 3i32)
+    let sheet = Kit.mmap(0, room, only_read, shared, sheet_fd, 0)
+    if sheet == std.u64.MAX { return 1 }
+    make_classes()
+    let (app, head) = (app(), new(c"HemoHead"))
+    std.ffi.MutPtr.from_raw<Head>(room_of(head)).write(Head { sheet })
+    // One that is in the Dock and has a menu bar, although nobody started it from there.
+    let regular: u64 = 0
+    let _ = Kit.flag_number(app, Kit.sel(c"setActivationPolicy:"), regular)
+    set(app, c"setDelegate:", .Some(head))
+    make_menus(head)
+    tell(.Ready(about(.None, .None)))
+    // What the browser says counts also while a menu is open or somebody pulls a window larger: AppKit has a loop of its own then, and that serves
+    // the queue, too.
+    let orders = sure(Kit.source(Kit.readable(), 0, 0, Kit.main_queue()))
+    Kit.on_source(orders, Kit.on_orders())
+    Kit.resume(orders)
+    Kit.pop(pool)
+    send(app, c"run")
+    0
+}
+
+priv fn make_classes() needs { Kit } {
+    let (event, note, over, by_method) = (Kit.on_event(), Kit.on_note(), Kit.on_over(), c"v@:@")
+    make_class(c"HemoHead", c"NSObject", std.mem.size_of<Head>(), [c"NSApplicationDelegate"], [
+        (c"applicationShouldTerminate:", Kit.on_quit(), c"Q@:@"), (c"hemoPick:", Kit.on_pick(), by_method),
+        (c"applicationSupportsSecureRestorableState:", Kit.yes(), c"B@:@"),
+    ])
+    make_class(c"HemoView", c"NSView", std.mem.size_of<Pane>(), [c"NSTextInputClient", c"NSWindowDelegate"], [
+        (c"mouseDown:", event, by_method), (c"mouseUp:", event, by_method), (c"mouseMoved:", event, by_method), (c"mouseDragged:", event, by_method),
+        (c"mouseEntered:", event, by_method), (c"mouseExited:", event, by_method),
+        (c"rightMouseDown:", event, by_method), (c"rightMouseUp:", event, by_method), (c"rightMouseDragged:", event, by_method),
+        (c"otherMouseDown:", event, by_method), (c"otherMouseUp:", event, by_method), (c"otherMouseDragged:", event, by_method),
+        (c"scrollWheel:", event, by_method), (c"magnifyWithEvent:", event, by_method),
+        (c"keyDown:", event, by_method), (c"keyUp:", event, by_method), (c"flagsChanged:", event, by_method),
+        (c"performKeyEquivalent:", Kit.on_equivalent(), c"B@:@"),
+        (c"isFlipped", Kit.no(), c"B@:"), (c"isOpaque", Kit.yes(), c"B@:"), (c"acceptsFirstResponder", Kit.yes(), c"B@:"), (c"acceptsFirstMouse:", Kit.yes(), c"B@:@"),
+        // Our bar says itself when somebody takes the window by it.
+        (c"mouseDownCanMoveWindow", Kit.no(), c"B@:"),
+        (c"resetCursorRects", Kit.on_cursors(), c"v@:"), (c"hemoBeat:", Kit.on_beat(), by_method),
+        (c"viewDidChangeEffectiveAppearance", note, c"v@:"), (c"windowDidResize:", note, by_method), (c"windowDidMove:", note, by_method),
+        (c"windowDidBecomeKey:", note, by_method), (c"windowDidResignKey:", note, by_method), (c"windowDidChangeOcclusionState:", note, by_method),
+        (c"windowDidChangeScreen:", note, by_method), (c"windowDidChangeBackingProperties:", note, by_method),
+        (c"windowDidEnterFullScreen:", note, by_method), (c"windowDidExitFullScreen:", note, by_method),
+        (c"windowShouldClose:", Kit.on_close(), c"B@:@"),
+        (c"insertText:replacementRange:", Kit.on_insert(), c"v@:@{_NSRange=QQ}"),
+        (c"setMarkedText:selectedRange:replacementRange:", Kit.on_mark(), c"v@:@{_NSRange=QQ}{_NSRange=QQ}"), (c"unmarkText", Kit.on_unmark(), c"v@:"),
+        (c"selectedRange", Kit.selected(), c"{_NSRange=QQ}@:"), (c"markedRange", Kit.marked(), c"{_NSRange=QQ}@:"), (c"hasMarkedText", Kit.has_marked(), c"B@:"),
+        (c"attributedSubstringForProposedRange:actualRange:", Kit.none(), c"@@:{_NSRange=QQ}^{_NSRange=QQ}"), (c"validAttributesForMarkedText", Kit.attributes(), c"@@:"),
+        (c"firstRectForCharacterRange:actualRange:", Kit.first_rect(), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}"),
+        (c"characterIndexForPoint:", Kit.index(), c"Q@:{CGPoint=dd}"), (c"doCommandBySelector:", Kit.on_command(), c"v@::"),
+        (c"draggingEntered:", over, c"Q@:@"), (c"draggingUpdated:", over, c"Q@:@"), (c"draggingExited:", Kit.on_gone(), by_method), (c"performDragOperation:", Kit.on_drop(), c"B@:@"),
+    ])
+}
+
+// --- What the browser wants ---------------------------------------------------------------------
+
+/// Tells the browser something, and waits until it takes that.
+fn tell(n: News) needs { Kit } {
+    let out = std.buf.new<u8>()
+    std.buf.push_le(mut out, 0, 4)
+    n.pack(mut out)
+    let size = out.len() - 4
+    for i in 0..4u64 { std.buf.set(mut out, i, (size >> (8 * i) & 0xFF).to_u8()) }
+    let at: u64 = 0
+    while at < out.len() {
+        let n = Kit.write(0, std.buf.slice_u8(out, at, out.len())) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        // Without a browser there is nothing left to do.
+        if n <= 0 { Kit._exit(0) }
+        at += n.to_u64()
+    }
+}
+
+/// The next so many bytes, as soon as they are there.
+priv fn read_all(size: u64) -> Vec<u8> needs { Kit } {
+    let out = Vec.zeroed_u8(size)
+    let at: u64 = 0
+    while at < size {
+        let n = Kit.read(0, mut out.slice_mut(at, size)) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if n <= 0 { Kit._exit(0) }
+        at += n.to_u64()
+    }
+    out
+}
+
+/// Whether the browser says something within so many milliseconds.
+priv fn hears(milliseconds: i32) -> bool needs { Kit } {
+    let wait = Wait { fd: 0, events: 1, came: 0 }
+    (Kit.poll(mut wait, 1, milliseconds) catch { std.os.Errno { .. } => 0 }) > 0
+}
+
+priv fn read_order(bytes: [u8]) -> Order fails { std.Malformed } {
+    let r = bind.reader_with_limit(bytes, bytes.len()) catch { bind.TooLarge { .. } => fail std.Malformed { at: 0 } }
+    let o: Order = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    o
+}
+
+/// Carries out one order.
+priv fn obey() needs { Kit, std.Unsafe } {
+    let size = std.bytes.load_u32_le(read_all(4), 0).to_u64()
+    let order = read_order(read_all(size)) catch { std.Malformed { .. } => return }
+    let id = match order {
+        .Open { id, title, width, height, dark } => {
+            let sheet = std.ffi.Ptr.from_raw<Head>(room_of(sure(get(app(), c"delegate")))).read().sheet
+            return open_window(id, title, width, height, dark, sheet)
+        }
+        .Copy { text, html, image, secret } => return copy(text, html, image, secret)
+        .Paste(id) => return paste(id)
+        .Close(id) | .Show(id) | .Beat(id) | .Leave(id) | .Zoom(id) | .Press(id) | .PutAway(id) | .Raise(id) | .Drag(id) => id
+        .Title { id, .. } | .Least { id, .. } | .Begin { id, .. } | .Put { id, .. } | .Slide { id, .. } | .Cursor { id, .. } | .Caret { id, .. } | .Fill { id, .. } | .Move { id, .. } => id
+    }
+    let (w, view) = find(id) ?? return
+    match order {
+        .Close(_) => close_window(w, view)
+        .Title { text: title, .. } => set(w, c"setTitle:", .Some(text(title)))
+        .Least { width, height, .. } => Kit.send_point(w, Kit.sel(c"setContentMinSize:"), Point { x: width.to_f64(), y: height.to_f64() })
+        .Begin { width, height, scale, .. } => begin(view, width, height, scale)
+        .Put { area, from, .. } => put(view, area, from)
+        .Slide { right, down, parts, .. } => slide(view, right, down, parts)
+        .Show(_) => show(w, view)
+        .Beat(_) => {
+            keep(view, Pane { wants_beat: true, idle: 0, ..pane(view) })
+            if object(pane(view).link) is .Some(link) { set_flag(link, c"setPaused:", false) }
+        }
+        .Cursor { name, edge, .. } => {
+            let p = pane(view)
+            swap(mut p.cursor, cursor(name, edge.to_u64()))
+            keep(view, p)
+            set(w, c"invalidateCursorRectsForView:", .Some(view))
+        }
+        .Caret { at, .. } => {
+            let (x, y, height) = at ?? (0.0, 0.0, 0.0)
+            keep(view, Pane { caret: Rect { x: x.to_f64(), y: y.to_f64(), width: 0.0, height: height.to_f64() }, ..pane(view) })
+            if get(view, c"inputContext") is .Some(method) { send(method, c"invalidateCharacterCoordinates") }
+        }
+        .Leave(_) => leave_draft(view)
+        .Fill { on, .. } => if about(.Some(w), .Some(view)).full != on { set(w, c"toggleFullScreen:", .None) }
+        .Zoom(_) => set(w, c"performZoom:", .None)
+        .Press(_) => {
+            let wish = words(get_one(sure(get(class(c"NSUserDefaults"), c"standardUserDefaults")), c"stringForKey:", .Some(text("AppleActionOnDoubleClick"))))
+            if wish == "Minimize" { set(w, c"performMiniaturize:", .None) } else if wish != "None" { set(w, c"performZoom:", .None) }
+        }
+        .PutAway(_) => set(w, c"miniaturize:", .None)
+        .Raise(_) => bring(w)
+        .Move { left, top, width, height, .. } => {
+            let high = rect(sure(get(sure(get(class(c"NSScreen"), c"screens")), c"firstObject")), c"frame").height
+            let place = Rect { x: left.to_f64(), y: high - (top + height).to_f64(), width: width.to_f64(), height: height.to_f64() }
+            Kit.send_rect_flag(w, Kit.sel(c"setFrame:display:"), place, true)
+        }
+        .Drag(_) => if object(pane(view).press) is .Some(event) { set(w, c"performWindowDragWithEvent:", .Some(event)) }
+        _ => {}
+    }
+}
+
+/// A mouse pointer by its name in `NSCursor`, one for this edge of a frame, or none that anybody sees.
+priv fn cursor(name: str, edge: u64) -> Option<Obj> needs { Kit } {
+    let all = class(c"NSCursor")
+    let both_ways: u64 = 3
+    if edge != 0 { return Kit.get_edge(all, Kit.sel(c"frameResizeCursorFromPosition:inDirections:"), edge, both_ways) }
+    if name == "" {
+        let empty = Kit.get_image(alloc(c"NSImage"), Kit.sel(c"initWithSize:"), Point { x: 16.0, y: 16.0 }) ?? return .None
+        let made = Kit.get_cursor(alloc(c"NSCursor"), Kit.sel(c"initWithImage:hotSpot:"), .Some(empty), Point { x: 0.0, y: 0.0 }) ?? return .None
+        Kit.release(empty)
+        return get(made, c"autorelease")
+    }
+    provide { std.mem.Arena } { get(all, std.ffi.CStr.from_str(name) ?? c"arrowCursor") }
+}
+
+// --- What AppKit calls --------------------------------------------------------------------------
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_hear")
+priv fn on_orders(_with: Option<std.ffi.Ptr<u8>>) {
+    provide { Kit, std.Unsafe } {
+        let pool = Kit.push()
+        obey()
+        while hears(0) { obey() }
+        Kit.pop(pool)
+    }
+}
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_event")
+priv fn on_event(me: Obj, _name: Sel, event: Obj) { provide { Kit, std.Unsafe } { take_event(me, event) } }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_equivalent")
+priv fn on_equivalent(me: Obj, _name: Sel, event: Obj) -> bool { provide { Kit, std.Unsafe } { take_equivalent(me, event) } }
+
+/// Something about the window is another now. If that is its size, the picture in that size comes to the screen together with it, so that nothing
+/// flickers and nothing trembles while somebody pulls it larger. A page that takes longer than that gets its picture later.
+@target(os: "macos")
+@c_fn("hemo_cocoa_note")
+priv fn on_note(me: Obj, _name: Sel, _note: Option<Obj>) {
+    provide { Kit, std.Unsafe } {
+        let w = get(me, c"window") ?? return
+        tell_about(w, me)
+        if !pane(me).is_out { return }
+        let (size, scale) = (rect(me, c"bounds"), real(w, c"backingScaleFactor"))
+        let wanted = ((size.width * scale).round().to_u32(), (size.height * scale).round().to_u32())
+        for _ in 0..12 {
+            loop {
+                let l = pane(me).leaves[pane(me).front]
+                if (l.width, l.height) == wanted { return }
+                if !hears(0) { break }
+                obey()
+            }
+            let _ = hears(10)
+        }
+    }
+}
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_beat")
+priv fn on_beat(me: Obj, _name: Sel, link: Obj) {
+    provide { Kit, std.Unsafe } {
+        let p = pane(me)
+        if p.wants_beat { tell(.Beat { id: p.id, at: (real(link, c"timestamp") * 1.0e9).to_u64() }) }
+        p.idle = if p.wants_beat { 0 } else { p.idle + 1 }
+        p.wants_beat = false
+        keep(me, p)
+        // To stop and to go on again costs a picture.
+        if p.idle > 5 { set_flag(link, c"setPaused:", true) }
+    }
+}
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_yes")
+priv fn yes(_me: Obj, _name: Sel) -> bool { true }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_no")
+priv fn no(_me: Obj, _name: Sel) -> bool { false }
+
+/// The browser closes it, if its pages agree.
+@target(os: "macos")
+@c_fn("hemo_cocoa_close")
+priv fn on_close(me: Obj, _name: Sel, _window: Option<Obj>) -> bool {
+    provide { Kit, std.Unsafe } { tell(.Close(pane(me).id)) }
+    false
+}
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_quit")
+priv fn on_quit(_me: Obj, _name: Sel, _app: Option<Obj>) -> u64 {
+    provide { Kit } { tell(.Quit) }
+    let not_now: u64 = 0
+    not_now
+}
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_pick")
+priv fn on_pick(_me: Obj, _name: Sel, item: Obj) { provide { Kit } { tell(.Pick(words(get(item, c"representedObject")))) } }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_cursors")
+priv fn on_cursors(me: Obj, _name: Sel) {
+    provide { Kit, std.Unsafe } { if object(pane(me).cursor) is .Some(c) { Kit.send_rect(me, Kit.sel(c"addCursorRect:cursor:"), rect(me, c"bounds"), .Some(c)) } }
+}
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_insert")
+priv fn on_insert(me: Obj, _name: Sel, new: Option<Obj>, move range: Span) { provide { Kit, std.Unsafe } { insert(me, new, range) } }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_mark")
+priv fn on_mark(me: Obj, _name: Sel, new: Option<Obj>, move selected: Span, move _range: Span) { provide { Kit, std.Unsafe } { mark(me, new, selected) } }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_unmark")
+priv fn on_unmark(me: Obj, _name: Sel) { provide { Kit, std.Unsafe } { unmark(me) } }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_selected")
+priv fn selected(me: Obj, _name: Sel) -> Span { provide { Kit, std.Unsafe } { Span { at: BEFORE + if pane(me).drafted > 0 { pane(me).at } else { 0 }, length: 0 } } }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_marked")
+priv fn marked(me: Obj, _name: Sel) -> Span { provide { Kit, std.Unsafe } { if pane(me).drafted > 0 { Span { at: BEFORE, length: pane(me).drafted } } else { Span { at: NOWHERE, length: 0 } } } }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_has_marked")
+priv fn has_marked(me: Obj, _name: Sel) -> bool { provide { Kit, std.Unsafe } { pane(me).drafted > 0 } }
+
+/// The page doesn't show its text to input methods.
+@target(os: "macos")
+@c_fn("hemo_cocoa_none")
+priv fn none(_me: Obj, _name: Sel, move _range: Span, _actual: Option<std.ffi.Ptr<u8>>) -> Option<Obj> { .None }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_attributes")
+priv fn attributes(_me: Obj, _name: Sel) -> Option<Obj> { provide { Kit } { get(class(c"NSArray"), c"array") } }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_first_rect")
+priv fn first_rect(me: Obj, _name: Sel, move _range: Span, _actual: Option<std.ffi.Ptr<u8>>) -> Rect { provide { Kit, std.Unsafe } { place_of_caret(me) } }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_index")
+priv fn index(_me: Obj, _name: Sel, move _at: Point) -> u64 { NOWHERE }
+
+/// Keys that move the caret and the like: the page knows itself what they do.
+@target(os: "macos")
+@c_fn("hemo_cocoa_command")
+priv fn on_command(me: Obj, _name: Sel, _command: Option<Obj>) { provide { Kit, std.Unsafe } { keep(me, Pane { has_command: true, ..pane(me) }) } }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_over")
+priv fn on_over(me: Obj, _name: Sel, about: Obj) -> u64 {
+    let copy: u64 = 1
+    provide { Kit, std.Unsafe } { if take_files(me, about, false) { copy } else { 0 } }
+}
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_drop")
+priv fn on_drop(me: Obj, _name: Sel, about: Obj) -> bool { provide { Kit, std.Unsafe } { take_files(me, about, true) } }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_gone")
+priv fn on_gone(me: Obj, _name: Sel, _about: Option<Obj>) { provide { Kit, std.Unsafe } { tell(.MouseLeft(pane(me).id)) } }

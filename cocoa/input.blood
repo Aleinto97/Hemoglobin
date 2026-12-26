@@ -1,0 +1,177 @@
+/// What mouse, fingers and keys do in a window, and what an input method writes there: `NSTextInputClient`.
+namespace cocoa
+
+/// Bits of `NSEvent.modifierFlags`.
+pub const CAPS: u32 = 1 << 16
+pub const SHIFT: u32 = 1 << 17
+pub const CONTROL: u32 = 1 << 18
+pub const OPTION: u32 = 1 << 19
+pub const COMMAND: u32 = 1 << 20
+
+/// `NSNotFound`.
+const NOWHERE: u64 = 0x7FFF_FFFF_FFFF_FFFF
+/// The caret stands behind so many units, as far as an input method knows: what is before them it may ask to replace, but not to read.
+const BEFORE: u64 = 1000
+
+/// The numbers of the keys that are held together with others, and which bit says that they are down: control, shift, command and option at
+/// the left, the same at the right, and caps lock.
+const HOLDS: [(u16, u32); 9] = [(59, 0x1), (56, 0x2), (55, 0x8), (58, 0x20), (62, 0x2000), (60, 0x4), (54, 0x10), (61, 0x40), (57, CAPS)]
+
+/// Every event of a view. `NSEvent.type` says which.
+fn take_event(view: Obj, event: Obj) needs { Kit, std.Unsafe } {
+    let (id, kind, flags) = (pane(view).id, number(event, c"type"), number(event, c"modifierFlags").to_u32())
+    if kind is 10 | 11 | 12 { return take_key(view, event, kind, flags) }
+    let (at, high) = (point(event, c"locationInWindow"), rect(view, c"bounds").height)
+    let (x, y) = (at.x.to_f32(), (high - at.y).to_f32())
+    let held = (number(class(c"NSEvent"), c"pressedMouseButtons") & 0xFF).to_u8()
+    match kind {
+        1 | 2 | 3 | 4 | 25 | 26 => {
+            let down = kind is 1 | 3 | 25
+            if kind == 1 {
+                // `Order.Drag` needs it.
+                let p = pane(view)
+                swap(mut p.press, .Some(event))
+                keep(view, p)
+            }
+            tell(.Mouse { id, kind: if down { .Down } else { .Up }, x, y, button: std.num.min(number(event, c"buttonNumber"), 9).to_u8(), clicks: std.num.min(number(event, c"clickCount"), 99).to_u8(), held, flags })
+        }
+        5 | 6 | 7 | 8 | 27 => tell(.Mouse { id, kind: .Move, x, y, button: 0, clicks: 0, held, flags })
+        9 => tell(.MouseLeft(id))
+        22 => {
+            let (dx, dy) = (real(event, c"scrollingDeltaX").to_f32(), real(event, c"scrollingDeltaY").to_f32())
+            if dx != 0.0 || dy != 0.0 { tell(.Wheel { id, x, y, dx, dy, exact: flag(event, c"hasPreciseScrollingDeltas"), flags }) }
+        }
+        30 => tell(.Pinch { id, x, y, by: real(event, c"magnification").to_f32(), flags })
+        _ => {}
+    }
+}
+
+priv fn take_key(view: Obj, event: Obj, kind: u64, flags: u32) needs { Kit, std.Unsafe } {
+    let (p, code) = (pane(view), (number(event, c"keyCode") & 0xFFFF).to_u16())
+    if kind == 12 {
+        let i = HOLDS[..].find_index({ h => h.0 == code }) ?? return
+        return tell(.Key { id: p.id, key: Key { down: flags & HOLDS[i].1 != 0, code, flags } })
+    }
+    let plain = words(get_at(event, c"charactersByApplyingModifiers:", (flags & (SHIFT | OPTION | CAPS)).to_u64()))
+    let k = Key { down: kind == 10, repeat: flag(event, c"isARepeat"), code, flags, text: words(get(event, c"characters")), plain }
+    // Shortcuts are none of its business, unless it is writing something.
+    if !k.down || flags & (CONTROL | COMMAND) != 0 && p.drafted == 0 { return tell(.Key { id: p.id, key: k }) }
+    keep(view, Pane { has_key: true, has_drafted: false, has_command: false, ..p })
+    let took = if get(view, c"inputContext") is .Some(method) { Kit.flag_one(method, Kit.sel(c"handleEvent:"), .Some(event)) } else { false }
+    let p = pane(view)
+    k.typed = words(object(p.typed))
+    if p.has_drafted { k.draft = .Some((if p.drafted == 0 { "" } else { words(object(p.draft)) }, p.at.to_u32())) }
+    k.taken = took && k.typed == "" && !p.has_drafted && !p.has_command
+    p.has_key = false
+    swap(mut p.typed, .None)
+    keep(view, p)
+    tell(.Key { id: p.id, key: k })
+}
+
+/// Keys that the system has its own use for, or the menu bar without us: to hide the program, minimize its window, go to the next one, quit,
+/// fill the screen, and the signs that no key has.
+fn is_of_system(key: str, flags: u32) -> bool {
+    match key {
+        "h" | "m" | "q" | "`" => flags & CONTROL == 0
+        "f" | " " => flags & CONTROL != 0
+        _ => false
+    }
+}
+
+/// A key with Command comes here before the menu bar has it. Answers whether that is all.
+fn take_equivalent(view: Obj, event: Obj) -> bool needs { Kit, std.Unsafe } {
+    let flags = number(event, c"modifierFlags").to_u32()
+    if flags & COMMAND != 0 && is_of_system(words(get(event, c"charactersIgnoringModifiers")).lower(), flags) { return false }
+    take_event(view, event)
+    true
+}
+
+// --- The input method ---------------------------------------------------------------------------
+
+/// Text that is final. While a key is on its way it goes along with that.
+fn insert(view: Obj, new: Option<Obj>, range: Span) needs { Kit, std.Unsafe } {
+    let p = pane(view)
+    let back = if p.drafted == 0 && range.at < BEFORE { std.num.min(BEFORE - range.at, range.length) } else { 0 }
+    p.drafted = 0
+    if !p.has_key || back > 0 {
+        keep(view, p)
+        return tell(.Text { id: p.id, text: words(new), back: back.to_u32() })
+    }
+    let all = "${words(object(p.typed))}${words(new)}"
+    swap(mut p.typed, .Some(text(all)))
+    keep(view, p)
+}
+
+/// A draft, with the caret behind what is `selected` in it.
+fn mark(view: Obj, new: Option<Obj>, selected: Span) needs { Kit, std.Unsafe } {
+    let (p, draft) = (pane(view), text(words(new)))
+    swap(mut p.draft, .Some(draft))
+    p.drafted = number(draft, c"length")
+    p.at = std.num.min(selected.at.saturating_add(selected.length), p.drafted)
+    p.has_drafted = p.has_key
+    keep(view, p)
+    if !p.has_key { tell(.Draft { id: p.id, text: words(.Some(draft)), at: p.at.to_u32() }) }
+}
+
+/// The draft stays as it is.
+fn unmark(view: Obj) needs { Kit, std.Unsafe } {
+    let p = pane(view)
+    if p.drafted > 0 { insert(view, object(p.draft), Span { at: NOWHERE, length: 0 }) }
+}
+
+/// The user went elsewhere, and what was written so far stays there.
+fn leave_draft(view: Obj) needs { Kit, std.Unsafe } {
+    keep(view, Pane { drafted: 0, ..pane(view) })
+    if get(view, c"inputContext") is .Some(method) { send(method, c"discardMarkedText") }
+}
+
+/// Where the caret is on the screen, for the window of an input method.
+fn place_of_caret(view: Obj) -> Rect needs { Kit, std.Unsafe } {
+    let (at, high) = (pane(view).caret, rect(view, c"bounds").height)
+    let w = get(view, c"window") ?? return at
+    Kit.rect_to(w, Kit.sel(c"convertRectToScreen:"), Rect { y: high - at.y - at.height, ..at })
+}
+
+// --- The clipboard, and what is dragged here ----------------------------------------------------
+
+const PLAIN: str = "public.utf8-plain-text"
+const HTML: str = "public.html"
+const PNG: str = "public.png"
+/// Programs that write down what was copied leave out what has this: http://nspasteboard.org.
+const SECRET: str = "org.nspasteboard.ConcealedType"
+
+fn copy(plain: str, html: str, image: Vec<u8>, secret: bool) needs { Kit } {
+    let board = sure(get(class(c"NSPasteboard"), c"generalPasteboard"))
+    send(board, c"clearContents")
+    let texts: Vec<(str, str)> = [(plain.clone(), PLAIN), (html.clone(), HTML)]
+    if secret { texts.push(("", SECRET)) }
+    for (what, kind) in texts { if what != "" || kind == SECRET { set2(board, c"setString:forType:", .Some(text(what)), .Some(text(kind))) } }
+    if !image.is_empty() { set2(board, c"setData:forType:", Kit.get_bytes(class(c"NSData"), Kit.sel(c"dataWithBytes:length:"), image), .Some(text(PNG))) }
+}
+
+fn paste(id: u32) needs { Kit } {
+    let board = sure(get(class(c"NSPasteboard"), c"generalPasteboard"))
+    let (plain, html) = (words(get_one(board, c"stringForType:", .Some(text(PLAIN)))), words(get_one(board, c"stringForType:", .Some(text(HTML)))))
+    let image: Vec<u8> = []
+    if plain == "" && html == "" {
+        image = bytes_of(get_one(board, c"dataForType:", .Some(text(PNG))))
+        // Pictures of the screen come as TIFF.
+        if image.is_empty() && get_one(board, c"dataForType:", .Some(text("public.tiff"))) is .Some(tiff) && get_one(class(c"NSBitmapImageRep"), c"imageRepWithData:", .Some(tiff)) is .Some(picture) {
+            let png: u64 = 4
+            image = bytes_of(Kit.get_at_with(picture, Kit.sel(c"representationUsingType:properties:"), png, get(class(c"NSDictionary"), c"dictionary")))
+        }
+    }
+    tell(.Pasted { id, text: plain, html, image })
+}
+
+/// Tells of files that somebody holds over the window or drops there, or else of a text. Answers whether there is any.
+fn take_files(view: Obj, about: Obj, dropped: bool) -> bool needs { Kit, std.Unsafe } {
+    let board = get(about, c"draggingPasteboard") ?? return false
+    let (at, high) = (point(about, c"draggingLocation"), rect(view, c"bounds").height)
+    let paths: Vec<str> = []
+    for x in all_of(Kit.get_two(board, Kit.sel(c"readObjectsForClasses:options:"), .Some(array([class(c"NSURL")])), .None)) { if flag(x, c"isFileURL") { paths.push(words(get(x, c"path"))) } }
+    let plain = if paths.is_empty() { words(get_one(board, c"stringForType:", .Some(text(PLAIN)))) } else { "" }
+    if paths.is_empty() && plain == "" { return false }
+    tell(.Files { id: pane(view).id, x: at.x.to_f32(), y: (high - at.y).to_f32(), paths, text: plain, dropped })
+    true
+}
