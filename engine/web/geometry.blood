@@ -24,6 +24,21 @@ pub enum RectDo { @js.Builtins(name: "toJSON") ToJson }
 
 // --- Boxes --------------------------------------------------------------------------------------
 
+/// Lets something answer where it is although `content-visibility` or a closed `<details>` around it hides it. A layout with all of that takes the place of the
+/// page's until `hide_again`, and nobody may look at the page or change it before. Answers whether it did.
+fn show_hidden(mut p: page.Page, n: dom.NodeId) -> bool {
+    if n.is_none() || box_of(p, n).is_some() || !is_shown(p, n) || !is_skipped(p, n) { return false }
+    if p.behind.is_none() { p.behind = .Some(layout.layout(p.dom, p.css, mut p.fonts, p.images, p.viewport(), true)) }
+    hide_again(mut p)
+    true
+}
+
+/// Puts the layout of the page back, and keeps the other for the next question.
+fn hide_again(mut p: page.Page) {
+    let other = std.mem.replace(mut p.behind, .None)
+    if move other is .Some(tree) { p.behind = .Some(std.mem.replace(mut p.tree, move tree)) }
+}
+
 /// The first box of `n`. Layout must be up to date, as for the next few.
 priv fn box_of(p: page.Page, n: dom.NodeId) -> layout.BoxId {
     if n.i < p.tree.of_node.len() { p.tree.of_node[n.i] } else { layout.NO_BOX }
@@ -196,6 +211,13 @@ priv fn around(all: Vec<paint.Rect>) -> paint.Rect {
 /// `el.offsetParent` and what is measured from it.
 priv fn offset_get(mut p: page.Page, x: Extra, n: dom.NodeId) -> js.Value {
     if !read_layout(mut p) { return js.ZERO }
+    let hides = show_hidden(mut p, n)
+    let v = offset_of(mut p, x, n)
+    if hides { hide_again(mut p) }
+    v
+}
+
+priv fn offset_of(mut p: page.Page, x: Extra, n: dom.NodeId) -> js.Value {
     if box_of(p, n).is_none() { return if x is .OffsetParent { js.NULL } else { js.ZERO } }
     let parent = offset_parent(p, n)
     let v = match x {
@@ -253,6 +275,13 @@ priv fn offset_parent(p: page.Page, n: dom.NodeId) -> dom.NodeId {
 
 priv fn box_get(mut p: page.Page, x: BoxProp, n: dom.NodeId) -> js.Value {
     if !read_layout(mut p) { return js.ZERO }
+    let hides = show_hidden(mut p, n)
+    let v = box_value(p, x, n)
+    if hides { hide_again(mut p) }
+    v
+}
+
+priv fn box_value(p: page.Page, x: BoxProp, n: dom.NodeId) -> js.Value {
     let b = box_of(p, n)
     // Only the line of a field scrolls, so what is before and after it counts as its border.
     let ends = NO_MARGIN
@@ -668,11 +697,17 @@ priv fn box_do(mut p: page.Page, x: BoxDo, n: dom.NodeId, a: js.Args) -> js.Valu
     match x {
         .GetBoundingClientRect => {
             if !read_layout(mut p) { return js.UNDEFINED }
-            view_rect(mut p, bounds(mut p, n))
+            let hides = show_hidden(mut p, n)
+            let r = bounds(mut p, n)
+            if hides { hide_again(mut p) }
+            view_rect(mut p, r)
         }
         .GetClientRects => {
             if !read_layout(mut p) { return js.UNDEFINED }
-            rect_list(mut p, rects(mut p, n))
+            let hides = show_hidden(mut p, n)
+            let all = rects(mut p, n)
+            if hides { hide_again(mut p) }
+            rect_list(mut p, all)
         }
         .ScrollIntoView | .Scroll | .ScrollTo | .ScrollBy => if scrolls_too_early(mut p) { js.UNDEFINED } else { promised(mut p, x, n, a) }
         .ScrollIntoViewIfNeeded => {
