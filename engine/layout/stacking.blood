@@ -355,8 +355,12 @@ priv fn seat_in(t: Tree, d: dom.Dom, c: css.Css, mut panes: Vec<Pane>, up: Seat,
         }
     }
     let around = panes[pane]
+    if box.cuts.len > 1 {
+        clip = NO_AREA
+        for x in t.insides(d, c, b, x, y) { clip = clip.join(x.0) }
+    }
     panes.push(Pane {
-        up: pane, moves: .None, clip, radii: if across && down { cut_radii(inner_radii(radii_of(c, s, box, box.width, box.height), box.border), edges, box.border, inset(whole, box.border)) } else { paint.SQUARE },
+        up: pane, moves: .None, clip, radii: if across && down && box.cuts.len < 2 { cut_radii(inner_radii(radii_of(c, s, box, box.width, box.height), box.border), edges, box.border, inset(whole, box.border)) } else { paint.SQUARE },
         scrolls: can_scroll(s) || box.kind == .Replaced && kind_of(d, box.node) == .List,
         gap: box.padding, to_view: around.to_view, seen: around.seen.meet(clip), pieces: if box.cuts.len > 1 { .Some((b, x, y)) } else { .None },
         bent: if s.shape != 0 && c.shapes[s.shape].edge.is_some() { .Some((b, x, y)) } else { .None },
@@ -366,12 +370,28 @@ priv fn seat_in(t: Tree, d: dom.Dom, c: css.Css, mut panes: Vec<Pane>, up: Seat,
     Seat { x, y, left, top, pane, inner }
 }
 
-/// What shows of the content of a box in several pieces, which has its corner at `x` and `y`: the inside of each of them.
-fn Tree.insides(t: Tree, d: dom.Dom, c: css.Css, b: BoxId, x: f32, y: f32) -> Vec<Area> {
-    let box: view Box = t.boxes[b.i]
-    let (edge, (_, down)) = (cut_edges(c.styles[box.style], box), cuts(t, d, c, b))
-    let far = if down { 0.0 } else { BEYOND }
-    [Area { left: z.x + edge.left, top: z.y + edge.top - far, right: z.x + z.width - edge.right, bottom: z.y + z.height - edge.bottom + far }.meet(z.shown).moved(x, y) for z in t.cuts.slice(box.cuts.from.to_u64(), (box.cuts.from + box.cuts.len).to_u64())]
+/// What shows of the content of a box in several pieces, which has its corner at `x` and `y`: the inside of each of them, and how round that is.
+fn Tree.insides(t: Tree, d: dom.Dom, c: css.Css, b: BoxId, x: f32, y: f32) -> Vec<(Area, paint.Radii)> {
+    let (box, out): (view Box, Vec<(Area, paint.Radii)>) = (t.boxes[b.i], [])
+    let s: view css.Style = c.styles[box.style]
+    let (edge, (across, down)) = (cut_edges(s, box), cuts(t, d, c, b))
+    for i in box.cuts.from..box.cuts.from + box.cuts.len {
+        let z = t.cuts[i]
+        let whole = Area { left: z.x, top: z.y, right: z.x + z.width, bottom: z.y + z.height }
+        let port = inset(whole, edge)
+        if !across { port = Area { left: -BEYOND, right: BEYOND, ..port } }
+        if !down { port = Area { top: -BEYOND, bottom: BEYOND, ..port } }
+        let area = port.meet(z.shown)
+        let radii = if across && down { cut_radii(inner_radii(radii_of(c, s, box, z.width, z.height), box.border), edge, box.border, inset(whole, box.border)) } else { paint.SQUARE }
+        // Where it goes on in another column it has no corners.
+        let ends = [area.top > port.top + SLACK, area.right < port.right - SLACK, area.bottom < port.bottom - SLACK, area.left > port.left + SLACK]
+        for k in 0..4u32 { if ends[k] || ends[(k + 3) % 4] {
+            radii.x[k] = 0.0
+            radii.y[k] = 0.0
+        } }
+        out.push((area.moved(x, y), radii))
+    }
+    out
 }
 
 /// How far inside of its border box a box cuts off what is in it. One that doesn't scroll can do that anywhere, even outside.
@@ -836,7 +856,7 @@ fn Stack.look(mut s: Stack, c: css.Css, first: u32) {
     for i in first..s.panes.len().to_u32() {
         let x = s.panes[i]
         let around = s.panes[x.up].seen
-        s.panes[i].seen = if x.hidden { NO_AREA } else if x.slides is .Turn(b) && turns_pieces(s.t, s.panes, s.seats[b.i], b) {
+        s.panes[i].seen = if x.hidden { NO_AREA } else if x.slides is .Turn(b) && s.turns_pieces(b) {
             let all = NO_AREA
             for k in 0..s.t.boxes[b.i].cuts.len { if s.piece(b, k).0.inverse() is .Some(back) { all = all.join(around.through(back)) } }
             all
@@ -1530,21 +1550,30 @@ fn Stack.in_view(s: Stack, b: BoxId) -> bool { s.marks[b.i].reach.touches(s.pane
 
 priv fn Stack.push(mut s: Stack, does: StepKind, b: BoxId) { s.steps.push(Step { does, b, line: 0, run: 0 }) }
 
-/// Whether each piece of `b`, which goes on in other columns, is turned by itself.
-fn turns_pieces(t: Tree, panes: Vec<Pane>, seat: Seat, b: BoxId) -> bool { t.boxes[b.i].cuts.len > 1 && panes[seat.pane].slides == .Turn(b) }
+/// Whether each piece of `b`, which goes on in other columns, is turned by itself. If all only move the same way they are one.
+fn Stack.turns_pieces(s: Stack, b: BoxId) -> bool {
+    let n = s.t.boxes[b.i].cuts.len
+    if n < 2 || s.panes[s.seats[b.i].pane].slides != .Turn(b) { return false }
+    let first = s.piece(b, 0).0
+    if !only_moves(first) { return true }
+    for k in 1..n {
+        let m = s.piece(b, k).0
+        if m.e != first.e || m.f != first.f { return true }
+    }
+    false
+}
 
 /// The transform of piece `k` of such a box, and the part of its pane that this is for: up to the middle between it and the others.
 fn Stack.piece(s: Stack, b: BoxId, k: u32) -> (paint.Matrix, Area) {
     let (x, seat): (view Box, Seat) = (s.t.boxes[b.i], s.seats[b.i])
     let own = s.t.cuts[x.cuts.from + k]
-    let (a, band) = (own.area(), own.shown)
+    let (a, band, down) = (own.area(), own.shown, s.c.styles[x.style].writing_mode.is_vertical())
     for i in x.cuts.from..x.cuts.from + x.cuts.len {
-        if i == x.cuts.from + k { continue }
-        let o = s.t.cuts[i].area()
-        if o.left >= a.right - SLACK { band.right = band.right.min((a.right + o.left) * 0.5) }
-        else if o.right <= a.left + SLACK { band.left = band.left.max((a.left + o.right) * 0.5) }
-        else if o.top >= a.bottom - SLACK { band.bottom = band.bottom.min((a.bottom + o.top) * 0.5) }
-        else { band.top = band.top.max((a.top + o.bottom) * 0.5) }
+        let o = s.t.cuts[i]
+        // Columns are below each other where lines run down.
+        if down {
+            if o.y >= own.y + own.height - SLACK { band.bottom = band.bottom.min((own.y + own.height + o.y) * 0.5) } else if o.y + o.height <= own.y + SLACK { band.top = band.top.max((own.y + o.y + o.height) * 0.5) }
+        } else if o.x >= own.x + own.width - SLACK { band.right = band.right.min((own.x + own.width + o.x) * 0.5) } else if o.x + o.width <= own.x + SLACK { band.left = band.left.max((own.x + o.x + o.width) * 0.5) }
     }
     let r = a.moved(seat.x, seat.y).rect()
     (transform_of(s.c, s.c.styles[x.style], r.x, r.y, r.w, r.h), band.moved(seat.x, seat.y))
@@ -1553,7 +1582,7 @@ fn Stack.piece(s: Stack, b: BoxId, k: u32) -> (paint.Matrix, Area) {
 /// Paints a box and everything in it that isn't lifted out by the stacking context around it.
 fn Stack.whole(mut s: Stack, b: BoxId, depth: u32) {
     // shortcut: whoever asks what is at a point or what has to be painted anew takes them as one, until a page shows that
-    if !s.looks || !turns_pieces(s.t, s.panes, s.seats[b.i], b) { return s.all_of(b, depth) }
+    if !s.looks || !s.turns_pieces(b) { return s.all_of(b, depth) }
     for k in 0..s.t.boxes[b.i].cuts.len {
         s.steps.push(Step { does: .Piece, b, line: k, run: 1 })
         s.all_of(b, depth)
