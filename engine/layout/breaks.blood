@@ -352,7 +352,10 @@ fn Work.wish(w: Work, b: BoxId, after: bool) -> (bool, bool) {
     let all = w.in_flow(b)
     // Those in columns ask that of these, but what goes across them doesn't.
     if all.is_empty() || w.in_columns(b) && !w.info[all[if after { all.len() - 1 } else { 0 }].i].across { return out }
-    for line in w.lines_down(b, all) {
+    let lines = w.lines_down(b, all)
+    // Before a box only what is first in it counts.
+    if !after { lines.truncate(1) }
+    for line in lines {
         let from = if after && !w.has_rows(b) { line.len() - 1 } else { 0u64 }
         let to = if w.has_rows(b) { w.row_end(line, 0) } else { from + 1 }
         while after && to < line.len() {
@@ -368,10 +371,10 @@ fn Work.wish(w: Work, b: BoxId, after: bool) -> (bool, bool) {
 }
 
 /// Whether the items of `b` are in lines that run down, each of which goes on by itself.
-priv fn Work.has_lines_down(w: Work, b: BoxId) -> bool {
-    let s: view css.Style = w.c.styles[w.t.boxes[b.i].style]
-    w.info[b.i].role is .Flex | .InlineFlex && s.flex_wrap != .Nowrap && s.flex_direction is .Column | .ColumnReverse != (w.turns && w.info[b.i].mode.is_vertical())
-}
+priv fn Work.has_lines_down(w: Work, b: BoxId) -> bool { w.info[b.i].role is .Flex | .InlineFlex && w.c.styles[w.t.boxes[b.i].style].flex_wrap != .Nowrap && w.runs_down(b) }
+
+/// Whether the items of a flex box follow each other down.
+priv fn Work.runs_down(w: Work, b: BoxId) -> bool { w.c.styles[w.t.boxes[b.i].style].flex_direction is .Column | .ColumnReverse != (w.turns && w.info[b.i].mode.is_vertical()) }
 
 /// Those in such lines, line by line, and otherwise all of them together.
 priv fn Work.lines_down(w: Work, b: BoxId, all: Vec<BoxId>) -> Vec<Vec<BoxId>> {
@@ -901,6 +904,14 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
     if w.strip.paper && w.strip.left(end) < -SLACK { end = w.strip.at(end.y, end.pane) }
     if w.strip.part == part && cuts(w.t, w.d, w.c, b).1 { w.strip.seen = std.num.max(seen, end.pane) }
     w.t.boxes[b.i].height = (end.y - top.y).max(0.0)
+    // What would stand in the middle of a flex box or at its end still does.
+    if w.info[b.i].role is .Flex | .InlineFlex {
+        let a = w.info[b.i].found
+        while a.is_some() {
+            w.info[a.i].static_y += (w.t.boxes[b.i].height - x.height) * w.info[a.i].pull.1
+            a = w.info[a.i].after
+        }
+    }
     w.info[b.i].last_pane = end.pane
     w.info[b.i].far_pane = if w.strip.part != part || w.strip.paper || cuts(w.t, w.d, w.c, b).1 { end.pane } else { std.num.max(content.pane, if w.strip.seen > seen { w.strip.seen } else { end.pane }) }
     w.info[b.i].cut = w.strip.turns != turns || (w.t.boxes[b.i].height - x.height).abs() > SLACK
@@ -915,8 +926,9 @@ fn Work.break_inside(mut w: Work, b: BoxId, top: At, start: At, room: f32, tail:
     let all = w.in_order(b)
     // Lines that run down go on by themselves.
     let (old, end) = (w.corner(b).1, start)
-    for line in w.lines_down(b, all) {
-        let (o, e) = w.break_rows(b, line, top, start, tail)
+    let lines = w.lines_down(b, all)
+    for i in 0..lines.len() {
+        let (o, e) = w.break_rows(b, lines[i], top, start, tail, i == 0)
         old = old.max(o)
         end = later(end, e)
     }
@@ -1084,7 +1096,8 @@ priv fn Work.grid_rows(w: Work, b: BoxId) -> Vec<(f32, f32)> {
 }
 
 /// Some beside each other, and more of them below. Each goes on by itself, and a row ends when all that end there do.
-priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: At, tail: Tail) -> (f32, At) {
+// `is_first`: they aren't in a further line of a flex box whose lines run down.
+priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: At, tail: Tail, is_first: bool) -> (f32, At) {
     let role = w.info[b.i].role
     let high = w.t.boxes[b.i].height
     let (old, at) = (w.corner(b).1, start)
@@ -1093,8 +1106,9 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
     // Where each row was and where it is now, if there are lines between them.
     let ruled = role != .TableRow && w.t.gaps.contains(w.lines_key(b))
     let moves: Vec<(f32, f32, At, At)> = []
-    // Those that reach into rows further down.
-    let open: Vec<Tall> = []
+    let spots: Vec<(f32, f32, f32, f32)> = []
+    // Those that reach into rows further down, and where those ended that want a new pane after them.
+    let (open, wishes): (Vec<Tall>, Vec<f32>) = ([], [])
     let tracks = w.grid_rows(b)
     // The next item, the first one of the row before it, and the number of the row.
     let (i, before, r): (u64, u64, u64) = (0, 0, 0)
@@ -1119,13 +1133,19 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
             w.strip.more = w.need_row(b, all, i, at, old, below, kept || i + r == 0, holds && !kept && i + r > 0) - need
             w.strip.full = false
         }
-        let asks = i > 0 && all[i..next].any({ c => w.wish(c, false).0 })
-        if i > 0 && !asks { for c in all[..i] { asks = asks || w.reach_of(c).1 <= from + SLACK && w.reach_of(c).1 >= old - SLACK && w.wish(c, true).0 } }
+        // A new pane before one of the first items of a line that isn't the first is no wish of the box around them.
+        let asks = (i > 0 || !is_first && r == 0) && all[i..next].any({ c => w.wish(c, false).0 })
+        asks = asks || wishes.any({ z => z <= from + SLACK && z >= old - SLACK })
+        for c in all[i..next] { if w.wish(c, true).0 { wishes.push(w.reach_of(c).1) } }
         if asks { w.strip.note(at) }
         // Margins of items don't end with the pane, as those of blocks do, but go on in the next one. In a grid they stay with their row.
         let above = if role == .TableRow || bare { 0.0f32 } else { (from - old).max(0.0) }
         for c in all[i..next] { above = above.min(w.t.boxes[c.i].margin.top.max(0.0)) }
-        let spot = if asks {
+        let spot = if asks && above > 0.0 && role is .Flex | .InlineFlex && !w.runs_down(b) {
+            // The margin above a line of items comes before the new pane.
+            let place = w.strip.down(at, from - old)
+            if w.strip.left(place) > SLACK && place.pane > at.pane && w.strip.is_first(place) { place } else { w.strip.next(place) }
+        } else if asks {
             // The gap ends with this pane.
             let edge = w.strip.next(at)
             if from < old { At { y: edge.y + from - old, ..edge } } else { w.strip.begin(w.strip.down(edge, above), line - from) }
@@ -1176,6 +1196,7 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
             if (t.old - line).abs() < SLACK && !w.is_high(t.box) && w.t.boxes[t.box.i].kind != .Replaced { w.end_at(t.box, end, end.y - t.top - t.margin - w.captions(t.box).0 - w.captions(t.box).1) }
         }
         open.retain { t => t.old > line + SLACK }
+        if role is .Grid | .InlineGrid { spots.push((from, line, spot.y - top.y, end.y - top.y)) }
         if ruled {
             // Lines begin with the row, not with what is in it.
             let by = if r < tracks.len() { (from - tracks[r].0).max(0.0).min(spot.y - w.strip.edges[spot.pane] - w.strip.above) } else { 0.0 }
@@ -1201,6 +1222,13 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
         w.move_lines(b, moves, top, within)
     }
     if role == .TableRow { w.tall.append_move(move open) }
+    // What is out of the flow would stand in its row, from the top of that or from its end.
+    let a = if spots.is_empty() { NO_BOX } else { w.info[b.i].found }
+    while a.is_some() {
+        let y = w.info[a.i].static_y
+        if spots.find({ x => y >= x.0 - SLACK && y <= x.1 + SLACK }) is .Some(x) { w.info[a.i].static_y = if w.info[a.i].pull.1 > 0.5 { x.3 - x.1 + y } else { x.2 - x.0 + y } }
+        a = w.info[a.i].after
+    }
     (old, at)
 }
 
