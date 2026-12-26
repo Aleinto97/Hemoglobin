@@ -34,7 +34,15 @@ PAGE
 ./hemo open http://127.0.0.1:8765/film.html then wait 'there is something to see' 15000 then screenshot out/film.png | tail -3
 ./hemo quit
 sleep 1
-if ps -axo command | grep '[h]emo --'; then echo 'something stays behind'; exit 1; fi
+nothing_left() { if ps -axo pid,ppid,command | grep '[h]emo --'; then echo 'something stays behind'; exit 1; fi; }
+nothing_left
+# A page that never listens again ends all the same when its browser dies.
+echo '<title>Busy</title><script>setTimeout(() => { for (;;); }, 300)</script>' > site/busy.html
+./hemo open http://127.0.0.1:8765/busy.html || true
+ps -axo pid,ppid,%cpu,command | grep '[h]emo --'
+pkill -9 -f 'hemo --serve'
+sleep 2
+nothing_left
 { echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"try","version":"1"}}}'; echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
   echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open","arguments":{"url":"http://127.0.0.1:8765/"}}}'; sleep 5; } | ./hemo mcp | cut -c1-600 | tee out/mcp.txt
 grep -q 'Tasks' out/mcp.txt
