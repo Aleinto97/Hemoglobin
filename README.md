@@ -18,18 +18,44 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
 This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is. A version for macOS is in the works.
 
+## Share a tab with your agent
+
+Tell Claude Code and Codex about it once:
+
+    claude mcp add --scope user hemo -- hemo mcp
+    codex mcp add hemo -- hemo mcp
+
+Then open a page with `hemo`, and say something like "I'm on this page, and the total is wrong. Could you look?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
+
+    The user has selected "NaN" in e6 <span id="total">
+    The user has the mouse on button "Pay now" e5
+    ! error: cart: the total is no number ['49.00', '129.00', '1,20'] (http://shop.localhost/cart:10:99)
+
+- What you allow is this one tab, at this one website. If it goes elsewhere, whoever led it there, the agent only hears where that is, and you are asked again. Your other tabs, your cookies for other websites and the settings of your browser are out of its reach.
+- The toolbar says what it does right now, a ring shows where it clicks and types, and `End` sends it away. So does closing the tab. Until then every program that runs as you could use your yes, as the window can't tell them apart.
+- It can do on that website what you can do there. It waits while you type or click in the page, never takes the keyboard from the address bar, and doesn't hear what forms sent, as your password may be in there.
+- At a terminal, `hemo --window snapshot` does the same, and so do most of the commands below.
+
 ## Next to Chrome
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
 | The program on the disk | 26 MB | 481 MB |
-| Start, read a page, end | 75 ms | 327 ms |
-| Memory with one page open | 40 MB | 335 MB |
-| Read a website of 597 pages in 4 tabs | 14.5 s | 25.6 s |
-| Most memory for that | 749 MB | 1,659 MB |
-| Speedometer 3.1, more is better | 11.6 | 23.8 |
+| Start, read a page, end | 65 ms | 357 ms |
+| Memory with one page open | 41 MB | 341 MB |
+| Read a website of 597 pages in 4 tabs | 15.7 s | 31.7 s |
+| Most memory for that | 750 MB | 1,725 MB |
+| Speedometer 3.1, more is better | 11.5 | 22.8 |
 
-Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT, and with many large websites at once: twelve news sites in tabs took 2.0 GB here and 1.5 GB there.
+
+| For agents | `hemo mcp` | Playwright MCP |
+|---|---:|---:|
+| A first look at 17 well-known pages | 77,000 tokens | 191,000 tokens |
+| How many of their words that has | 94% | 100% |
+| The description of the tools | 700 tokens | 4,700 tokens |
+
+[`bench/`](bench) has the scripts, the pages one by one, and how we chose them.
 
 ## Browse
 
@@ -41,33 +67,13 @@ Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/b
     <img src="docs/assets/window-light.png" alt="An empty tab in the Hemoglobin window: the logo, the address bar in the middle, and below it five sites that the user often goes to.">
 </picture>
 
-An empty tab lists where you often go, and after a start it can bring back the tabs of the last time. It is drawn by the window, so no website can open or read it. PDF files open like pages, and what you print shows as sheets first. Searches go to DuckDuckGo, or wherever you choose in the menu. What websites sent stays on the disk to have it at hand the next time, 256 MB at most, and goes with the history. A private window (`hemo --private`) keeps nothing but downloads and bookmarks. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask, and the same button takes that back. Files and text from other programs can be dropped on pages, and the middle button pastes what was selected last. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself: under Wayland it is sharp at any scale, also when it moves to another screen, and draws its own frame where the desktop draws none; `HEMO_X11=1` takes the X server all the same.
+An empty tab lists where you often go, and after a start it can bring back the tabs of the last time. It is drawn by the window, so no website can open or read it. PDF files open like pages, and what you print shows as sheets first. Searches go to DuckDuckGo, or wherever you choose in the menu. What websites sent stays on the disk to have it at hand the next time, 256 MB at most, and goes with the history. A private window (`hemo --private`) keeps nothing but downloads and bookmarks. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask, and the same button takes that back. Files and text from other programs can be dropped on pages, and the middle button pastes what was selected last. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself: under Wayland it is sharp at any scale, also when it moves to another screen, and draws its own frame where the desktop draws none; `HEMO_X11=1` takes the X server all the same. Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
 
 Screen readers such as Orca read the pages and the window itself, over AT-SPI. Nothing of that runs until somebody has one. For the keys with which Orca goes through websites, and to hear what changes on them by itself, copy `packaging/Hemoglobin.py` to `~/.local/share/orca/orca-scripts`, or from version 49 on to `orca/scripts` where Python has Orca; 50 and later have most of the keys without.
 
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data.
 
 On a touch screen a finger scrolls and taps, one that stays opens the menu, and two zoom. Pages find out that there is one, and hear of all fingers.
-
-## An agent on the page that you are on
-
-Something is wrong on the page in front of you, and you tell your agent: "I'm on this page and the total is wrong, could you look?" It doesn't start a browser of its own for that, but asks to come into yours. Your window says so, and once you allow it both of you are on the same page, signed in as you are:
-
-    The user has selected "NaN" in e6 <span id="total">
-    The user has the mouse on button "Pay now" e5
-    ! error: cart: the total is no number ['49.00', '129.00', '1,20'] (http://shop.localhost/cart:10:99)
-
-With Claude Code and Codex it is set up once:
-
-    claude mcp add hemo -- hemo mcp
-    codex mcp add hemo -- hemo mcp
-
-At a terminal, `hemo --window snapshot` does the same, and so do most of the commands below.
-
-- What you allow is this one tab, at this one website. If it goes elsewhere, whoever led it there, the agent only hears where that is, and you are asked again. Your other tabs, your other cookies and the settings of your browser are out of its reach.
-- The toolbar says what it does right now, a ring shows where it clicks and types, and `End` sends it away. So does closing the tab. Nothing of that is written down.
-- It can do on that website what you can do there. It waits while you type or click in the page, and never takes the keyboard from the address bar.
-- `Let an agent into this tab` in the menu does it without the question.
 
 ## Test with it
 

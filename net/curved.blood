@@ -1,6 +1,6 @@
-/// TLS 1.3 for servers that take no other curve than P-384 (RFC 8446). `ssl_ecdh_curve secp384r1` was advice for a safe server for
-/// years, and the package `tls` only offers X25519 and P-256. Certificates, signatures, keys and records are those of the package.
-// shortcut: HTTP/1.1 only, offer `h2` as well once such a server is slow without it
+/// TLS 1.3 (RFC 8446) for servers that only take the curve P-384, or only X25519MLKEM768, which holds against quantum computers, too.
+/// `ssl_ecdh_curve secp384r1` was advice for a safe server for years, and the package `tls` only offers X25519 and P-256. Certificates,
+/// signatures, keys and records are those of the package.
 namespace hemo.net
 
 /// A connection that is open.
@@ -13,6 +13,8 @@ struct Curved {
     rx: std.bytes.Bytes
     inbox: std.bytes.Bytes
     over: bool = false
+    /// It carries many requests: HTTP/2.
+    many: bool = false
 }
 
 /// One direction: its secret, and the keys that come from it.
@@ -30,15 +32,21 @@ const AGAIN: [u8; 32] = [
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ]
 
+/// X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem): what `kem.blood` has comes first, and X25519 behind it.
+priv const HYBRID: u16 = 0x11EC
+
 /// So many records without any data in a row, and it is over.
 priv const MAX_IDLE: u32 = 1000
 
 // --- The handshake ------------------------------------------------------------------------------
 
+/// How many random bytes that takes.
+const CURVED_RANDOM: u64 = 208
+
 /// The handshake. It only gets and gives bytes, so that tests can replay a server.
 struct CurvedShake {
     host: tls.ServerName
-    /// Random bytes: 32 for the server, 32 to name the session, 48 for our half of the key.
+    /// Random bytes: 32 for the server, 32 to name the session, and for our halves of a key 48 on P-384, 32 on X25519 and 64 of ML-KEM.
     random: Vec<u8>
     now: std.time.Timestamp
     /// All messages so far, as both sides see them.
@@ -58,6 +66,9 @@ struct CurvedShake {
     records: u32 = 0
     /// Any certificate will do.
     any: bool = false
+    /// Offers HTTP/2, and the server takes that.
+    shared: bool = false
+    many: bool = false
 }
 
 fn CurvedShake.new(move host: tls.ServerName, move random: Vec<u8>, now: std.time.Timestamp) -> CurvedShake {
@@ -123,7 +134,33 @@ priv fn CurvedShake.scalar(s: CurvedShake) -> [u8; 48] {
     d
 }
 
-/// Says hello, with our half of the key.
+priv fn CurvedShake.short_scalar(s: CurvedShake) -> [u8; 32] {
+    let d: [u8; 32] = [0; 32]
+    for i in 0..32u64 { d[i] = s.random[112 + i] }
+    d
+}
+
+/// What both halves of a key make, with that of the server.
+priv fn CurvedShake.agree(s: CurvedShake, group: u64, share: [u8]) -> Vec<u8> fails { Error } {
+    if group == P384.to_u64() {
+        let shared = tls.p384_shared(s.scalar(), share) catch { tls.BadKeyShare { .. } => fail wrong("a wrong half of the key") }
+        let out = shared.expose().to_vec()
+        shared.wipe()
+        return out
+    }
+    if group != HYBRID.to_u64() { fail wrong("a curve that nobody offered") }
+    if share.len != KEM_SEALED + 32 { fail wrong("a wrong half of the key") }
+    let theirs: [u8; 32] = [0; 32]
+    for i in 0..32u64 { theirs[i] = share[KEM_SEALED + i] }
+    let short = std.crypto.x25519_shared(s.short_scalar(), theirs) catch { _ => fail wrong("a wrong half of the key") }
+    let (_, secret) = kem_key(s.random[144..])
+    let out = kem_open(secret, share[..KEM_SEALED])
+    secret.zeroize()
+    out.push_bytes(short)
+    out
+}
+
+/// Says hello, with our halves of a key.
 fn CurvedShake.begin(mut s: CurvedShake, mut tx: std.bytes.Bytes) {
     let m = std.bytes.Bytes.new()
     m.push_u16_be(0x0303)
@@ -138,11 +175,16 @@ fn CurvedShake.begin(mut s: CurvedShake, mut tx: std.bytes.Bytes) {
     let signatures = [x.code() for x in tls.SIG_SCHEMES]
     for x in tls.SIG_CERT_ONLY { signatures.push(x) }
     let share = std.bytes.Bytes.new()
-    share.push_u16_be(P384)
     let ours = std.bytes.Bytes.new()
-    tls.p384_public(s.scalar(), mut ours)
+    ours.push_bytes(kem_key(s.random[144..]).0)
+    ours.push_bytes(std.crypto.x25519_public(s.short_scalar()))
+    share.push_u16_be(HYBRID)
     put_block(mut share, 2, ours.view_of())
-    for (id, list) in [(10u16, u16s([P384])), (13, u16s(signatures)), (16, std.bytes.of_str("\u{8}http/1.1")), (51, share.view_of().to_vec())] {
+    ours.clear()
+    tls.p384_public(s.scalar(), mut ours)
+    share.push_u16_be(P384)
+    put_block(mut share, 2, ours.view_of())
+    for (id, list) in [(10u16, u16s([HYBRID, P384])), (13, u16s(signatures)), (16, std.bytes.of_str(if s.shared { "\u{2}h2\u{8}http/1.1" } else { "\u{8}http/1.1" })), (51, share.view_of().to_vec())] {
         let body = std.bytes.Bytes.new()
         put_block(mut body, 2, list)
         put_extension(mut e, id, body.view_of())
@@ -212,7 +254,10 @@ priv fn CurvedShake.message(mut s: CurvedShake, roots: tls.TrustStore, message: 
                 let id = all.number(2)?
                 let body = all.block(2)?
                 match id {
-                    16 => if body != std.bytes.of_str("\0\u{9}\u{8}http/1.1") { fail wrong("a protocol that nobody offered") }
+                    16 => {
+                        s.many = s.shared && body == std.bytes.of_str("\0\u{3}\u{2}h2")
+                        if !s.many && body != std.bytes.of_str("\0\u{9}\u{8}http/1.1") { fail wrong("a protocol that nobody offered") }
+                    }
                     // The name, and the curves it likes.
                     0 | 10 => {}
                     _ => fail wrong("an extension that nobody asked for")
@@ -254,14 +299,14 @@ priv fn CurvedShake.hello(mut s: CurvedShake, mut c: Cut) fails { Error } {
     if c.number(1)? != 0 { fail wrong("compression") }
     let all = Cut { bytes: c.block(2)? }
     let version: Vec<u8> = []
-    let share: Vec<u8> = []
+    let (group, share): (u64, Vec<u8>) = (0, [])
     while all.at < all.bytes.len() {
         let id = all.number(2)?
         let body = Cut { bytes: all.block(2)? }
         match id {
             43 if version.is_empty() => version = body.take(2)?
             51 if share.is_empty() => {
-                if body.number(2)? != P384.to_u64() { fail wrong("a curve that nobody offered") }
+                group = body.number(2)?
                 share = body.block(2)?
             }
             _ => fail wrong("an extension that nobody asked for")
@@ -273,9 +318,9 @@ priv fn CurvedShake.hello(mut s: CurvedShake, mut c: Cut) fails { Error } {
     let nothing: Vec<u8> = Vec.zeroed_u8(hash.len())
     let first: Vec<u8> = Vec.zeroed_u8(hash.len())
     tls.hkdf_extract(hash, [], nothing, mut first)
-    let shared = tls.p384_shared(s.scalar(), share) catch { tls.BadKeyShare { .. } => fail wrong("a wrong half of the key") }
-    s.secret = next_secret(hash, first, shared.expose())
-    shared.wipe()
+    let shared = s.agree(group, share)?
+    s.secret = next_secret(hash, first, shared)
+    shared.zeroize()
     let said = s.digest()
     s.read.turn(s.suite, derived(hash, s.secret, "s hs traffic", said))
     s.write.turn(s.suite, derived(hash, s.secret, "c hs traffic", said))
@@ -328,15 +373,15 @@ fn CurvedShake.wipe(move s: CurvedShake) {
 
 // --- On the wire --------------------------------------------------------------------------------
 
-/// The handshake with a server that wants the curve P-384. `any`: whatever its certificate says.
-fn Net.encrypt_curved(n: Net, mut h: Hand, move fd: std.os.Fd, host: str, until: u64, any: bool) -> Curved from {} needs { Outside } fails { Error } {
+/// The handshake with such a server. `any`: whatever its certificate says.
+fn Net.encrypt_curved(n: Net, mut h: Hand, move fd: std.os.Fd, host: str, until: u64, shared: bool, any: bool) -> Curved from {} needs { Outside } fails { Error } {
     let wire = tls.io.Wire.new(move fd)
-    let r = try n.shake_curved(mut h, mut wire, host, until, any)
+    let r = try n.shake_curved(mut h, mut wire, host, until, shared, any)
     match move r {
         .Ok(s) => {
-            let CurvedShake { read, write, suite, rx, random, .. } = move s
+            let CurvedShake { read, write, suite, rx, random, many, .. } = move s
             random.zeroize()
-            Curved { wire, suite, read, write, rx, inbox: std.bytes.Bytes.new() }
+            Curved { wire, suite, read, write, rx, inbox: std.bytes.Bytes.new(), many }
         }
         .Err(e) => {
             wire.close()
@@ -345,11 +390,12 @@ fn Net.encrypt_curved(n: Net, mut h: Hand, move fd: std.os.Fd, host: str, until:
     }
 }
 
-priv fn Net.shake_curved(n: Net, mut h: Hand, mut wire: tls.io.Wire, host: str, until: u64, any: bool) -> CurvedShake needs { Outside } fails { Error } {
+priv fn Net.shake_curved(n: Net, mut h: Hand, mut wire: tls.io.Wire, host: str, until: u64, shared: bool, any: bool) -> CurvedShake needs { Outside } fails { Error } {
     let name = tls.ServerName.parse(host) catch { tls.BadServerName { .. } => fail .Failed("$host is not a name a server can have") }
-    let random = std.sys.Random.bytes(112) ?? []
-    if random.len() != 112 { fail .Failed("The system gives no random numbers") }
+    let random = std.sys.Random.bytes(CURVED_RANDOM) ?? []
+    if random.len() != CURVED_RANDOM { fail .Failed("The system gives no random numbers") }
     let s = CurvedShake.new(move name, move random, std.sys.Clock.wall())
+    s.shared = shared
     s.any = any
     let r = try {
         if !tls.p384_scalar_valid(s.scalar()) { fail Error.Failed("the random numbers were no good; try again") }
