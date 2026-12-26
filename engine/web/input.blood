@@ -220,6 +220,8 @@ pub enum InputHelper {
     KeyCode
     /// `(key, code)`: `page.shortcut_key`.
     ShortcutKey
+    /// `page.View.mac`
+    IsMac
     KeyLocation
     CodePoint
     IsArrow
@@ -546,6 +548,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             js.UNDEFINED
         }
         .KeyCode => js.Value.int(key_code(text_arg(mut p, a, 0)?, text_arg(mut p, a, 1)?))
+        .IsMac => js.Value.bool(p.view.mac)
         .ShortcutKey => text_value(mut p, page.shortcut_key(text_arg(mut p, a, 0)?, text_arg(mut p, a, 1)?))
         .KeyLocation => {
             let code = text_arg(mut p, a, 0)?
@@ -747,7 +750,7 @@ pub fn drop_focus(mut p: page.Page) -> js.Outcome { run_hook(mut p, .WindowFocus
 /// What follows when the page looks different though the user did nothing: something else may be under
 /// the mouse. The page calls it after each layout for a frame.
 pub fn page_moved(mut p: page.Page) -> js.Outcome {
-    tell_login(mut p, false)
+    tell_fields(mut p, false)
     if p.web.input.fills && p.dom.full().is_none() {
         p.web.input.fills = false
         p.out.push(.FullScreen(false))
@@ -771,14 +774,14 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             let (far_x, far_y) = if p.opening.kind == .Frame { (e.far_x, e.far_y) } else { (p.view.left, p.view.top) }
             p.web.input.by_finger = e.finger != 0
             let is_click = e.kind == .Up && e.button == 0
-            if is_click { note_login(mut p) }
+            if is_click { note_fields(mut p) }
             let done = run_hook(mut p, .Mouse, [
                 js.Value.int(kind), js.Value.num(e.x.to_f64()), js.Value.num(e.y.to_f64()), js.Value.int(e.button.to_u64()),
                 js.Value.int(e.buttons.to_u64()), js.Value.int(e.clicks.to_u64()), js.Value.int(e.mods.to_u64()), js.UNDEFINED, js.Value.num(far_x.to_f64()), js.Value.num(far_y.to_f64()),
                 js.Value.int(e.finger.to_u64()), js.Value.int(e.time.to_u64()),
             ])
             if std.mem.replace(mut p.web.input.by_finger, false) { tell_under(mut p, "", "") }
-            if is_click && e.clicks < 2 { offer_login(mut p, .Some((e.x, e.y))) }
+            if is_click && e.clicks < 2 { offer_fields(mut p, .Some((e.x, e.y))) }
             done
         }
         .MouseRests { x, y } => {
@@ -806,8 +809,8 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             ])
         }
         .Key(k) => {
-            if k.down && k.key is "Enter" | " " { note_login(mut p) }
-            if k.down && k.key == "ArrowDown" && k.mods == 0 { offer_login(mut p, .None) }
+            if k.down && k.key is "Enter" | " " { note_fields(mut p) }
+            if k.down && k.key == "ArrowDown" && k.mods == 0 { offer_fields(mut p, .None) }
             let (key, code, text) = (text_value(mut p, k.key.clone()), text_value(mut p, k.code.clone()), text_value(mut p, k.text.clone()))
             run_hook(mut p, .Key, [js.Value.bool(k.down), key, code, text, js.Value.int(k.mods.to_u64()), js.Value.bool(k.repeat), js.Value.int(k.ask.to_u64())])
         }
@@ -830,6 +833,10 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
         }
         .Login { name, password } => {
             let all = login_texts(mut p, name, password)
+            run_hook(mut p, .Login, [all])
+        }
+        .Card(card) => {
+            let all = card_texts(mut p, card.clone())
             run_hook(mut p, .Login, [all])
         }
         .HasLogin => {
@@ -1196,6 +1203,10 @@ priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool) {
         p.web.logins.typed = n
         keep_logins(mut p)
     }
+    if n.is_some() && contact_kind(p.dom, n).is_some() {
+        p.web.cards.typed = n
+        if !p.held.contains(n) { p.held.push(n) }
+    }
     let old = std.mem.replace(mut p.dom.focus, n)
     p.dom.focus_visible = visible
     let lead = lead_of(p, n)
@@ -1486,7 +1497,9 @@ priv fn is_rolling(p: page.Page, n: dom.NodeId) -> bool {
 /// The wheel turns over `n`. Answers whether that is all that anything does with it.
 priv fn roll(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32, mods: u8) -> bool {
     let held = if is_rolling(p, n) { p.web.input.rolling.0 } else { dom.NONE }
-    let node = scroll_from(mut p, n, dx, dy, if mods & page.NOTCH != 0 { .Wheel } else { .Fingers }, held)
+    let leads = mods & page.SWIPE != 0
+    let node = scroll_from(mut p, n, dx, if leads { 0.0 } else { dy }, if mods & page.NOTCH != 0 { .Wheel } else { .Fingers }, held)
+    if leads && node.is_none() && held.is_none() && !(p.opening.kind is .Frame) { p.out.push(.Swipes(dx)) }
     if node.is_none() { node = held }
     p.web.input.rolling = (node, p.vm.now + ROLLING)
     node.is_some()
@@ -1593,7 +1606,15 @@ priv fn drag_scroller(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32, zooms: 
 }
 
 priv fn scroll_by_key(mut p: page.Page, n: dom.NodeId, key: str, mods: u8) {
-    if mods & (page.ALT | page.META) != 0 { return }
+    let held = mods & (page.ALT | page.META)
+    let key: str = if held == 0 { key.clone() } else {
+        match key {
+            _ if !p.view.mac => { return }
+            "ArrowUp" => if held == page.ALT { "PageUp" } else { "Home" }
+            "ArrowDown" => if held == page.ALT { "PageDown" } else { "End" }
+            _ => { return }
+        }
+    }
     let line: f32 = 40.0
     let everything: f32 = 1.0e9
     let (dx, dy): (f32, f32) = match key {

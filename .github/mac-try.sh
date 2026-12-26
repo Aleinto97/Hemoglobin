@@ -12,10 +12,11 @@ cat > site/index.html <<'PAGE'
 <p style="font-size: 32px">😀 👍🏽 👩‍👩‍👧 🇸🇪 ❤️ 1️⃣ ∑ ∫ ≠ → ★</p>
 <canvas id=c width=200 height=40></canvas><script>c.getContext('2d').fillRect(0, 0, 200, 40)</script>
 PAGE
-python3 -m http.server 8765 --directory site > /dev/null 2>&1 &
+python3 -m http.server 8765 --bind 127.0.0.1 --directory site > /dev/null 2>&1 &
 server=$!
 trap 'kill $server; ./hemo quit || true' EXIT
-sleep 1
+# It looks up its own name before it listens, which takes ten seconds at times, and until then macOS answers nobody who knocks.
+until curl -s -o /dev/null http://127.0.0.1:8765/; do sleep 0.2; done
 ./hemo --once open http://127.0.0.1:8765/ then fill '#n' 'Buy bread' then press Enter then screenshot out/once.png | tee out/once.txt
 grep -q 'Buy bread' out/once.txt
 for i in 1 2 3; do time ./hemo --once open http://127.0.0.1:8765/ > /dev/null; done
