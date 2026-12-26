@@ -86,13 +86,14 @@ priv fn Net.hop(n: Net, mut h: Hand, mut q: Quest, mut e: Entry) -> bool needs {
     n.note(h.tab, e)
     if q.seen_as is .Cors { check_cors(q, r.answer)? }
     let next = header(r.answer.headers, "location")
-    if next is .Some(address) && http.is_redirect(r.answer.status) {
+    if http.is_redirect(r.answer.status) && (next.is_some() || !(q.redirect is .Follow)) {
         // Nobody reads more of it than where it leads.
         if r.keep is .Some(k) { n.store(k.clone()) }
+        let address = next ?? ""
         match q.redirect {
             .Error => fail .Failed("The server sends us elsewhere, which this request doesn't allow")
             .Manual => {
-                n.note_lead(h, r.answer.status, address, q.to)
+                if next.is_some() { n.note_lead(h, r.answer.status, address, q.to) }
                 n.tell(mut h, .Head(page.Head { id: h.id, url: q.first.clone(), redirected: false, status: 0, status_text: "", headers: [], visibility: .OpaqueRedirect }))?
                 return false
             }
@@ -132,6 +133,8 @@ fn Quest.follow(mut q: Quest, address: str, a: Answer) fails { Error } {
     if !q.rules.all({ r => r.allows(to) }) { fail .Failed("The Content-Security-Policy of the page doesn't allow ${to.origin()}, where the server sends us") }
     if to.fragment.is_none() { to.fragment = q.to.fragment.clone() }
     let same = to.origin() == q.to.origin()
+    if !same { q.login = .None }
+    if q.streams && a.status != 303 { fail .Failed("The server sends us elsewhere, but what a stream gave can't be sent again") }
     if q.from is .Some(from) && !(q.mode is .Navigate) {
         let named = !to.username.is_empty() || !to.password.is_empty()
         if named && (q.seen_as is .Cors || q.mode is .Cors && !from.owns(to)) { fail .Failed("CORS: a redirect to an address with a password in it") }
@@ -182,7 +185,10 @@ fn Net.route(n: Net, mut q: Quest) needs { std.sys.Clock } fails { Error } {
     if q.mode is .Navigate || from.owns(q.to) && q.seen_as is .Basic { return }
     match q.mode {
         .SameOrigin => fail .Failed("${q.to.origin()} is another origin, which this request doesn't allow")
-        .NoCors => q.seen_as = .Opaque
+        .NoCors => {
+            if !(q.redirect is .Follow) { fail .Failed("A no-cors request to another origin has to follow redirects") }
+            q.seen_as = .Opaque
+        }
         _ => q.seen_as = .Cors
     }
 }
@@ -233,11 +239,15 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outs
 
     // Who somebody is goes where their cookies go.
     let knows = reach.is_some() && !q.sets("Authorization")
-    let said = if knows { n.login_for(q, .None, "") } else { "" }
+    // Whom a script names counts instead of whoever is known, but goes out only once the server asks.
+    let named = std.mem.replace(mut q.login, .None)
+    let is_named = named.is_some()
+    let said = if knows && !is_named { n.login_for(q, .None, "") } else { "" }
     if !said.is_empty() { sent.push(("Authorization", said.clone())) }
     let (conn, a) = n.exchange(mut h, q, from.space, sent)?
     while knows && a.status == 401 && header(a.headers, "www-authenticate") is .Some(asked) {
-        let given = try n.show(mut h, q, HOLD_LOGIN, .Login(Told.of(q, a, protocol_of(conn))))
+        if move std.mem.replace(mut named, .None) is .Some((name, password)) { n.set_login(q.to.origin(), name, password) } else if is_named { break }
+        let given = if is_named { Result<Word, Error>.Ok(.Go) } else { try n.show(mut h, q, HOLD_LOGIN, .Login(Told.of(q, a, protocol_of(conn)))) }
         if given is .Ok(w) && w is .Answer { .. } {
             n.hang_up(move conn)
             let r = made_up(q.to).change(n, w)
@@ -263,6 +273,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outs
         conn = move again
         a = b
     }
+    if is_named && a.status == 401 { n.forget_logins(q.to.origin()) }
     if reach.is_some() { n.take_cookies(q, a, now) }
     // Cookies that came with that go, too.
     if reach.is_some() && n.clear_site(q, a, owner) { forgets = true }
@@ -522,7 +533,7 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
         }
         if !matches_integrity(start, q.integrity) { fail .Failed("This is not what the page expects (integrity)") }
     }
-    if e.kind == "text/event-stream" {
+    if e.kind is "text/event-stream" | "multipart/x-mixed-replace" {
         r.patience = FOREVER
         n.is_lasting(h.key)
     }
