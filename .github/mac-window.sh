@@ -71,6 +71,7 @@ hands click $(at 495 230) wait 1000; title 'a link'; hands key 33 cmd wait 1000;
 hands move $(at 500 500) fingers 12 0 8 wait 200; shot swipe; hands fingers 12 0 12 wait 200; shot 'swipe-far'; hands off wait 1200; title 'back by two fingers'
 hands click $(at 545 230) wait 1500; echo "a download: $(cat ~/Downloads/second.txt), $(xattr -p com.apple.quarantine ~/Downloads/second.txt)"
 hands click $(at 600 230) wait 1000; shot outside; hands key 53 wait 300
+hands key 31 cmd wait 2500; shot panel; hands key 5 cmd shift wait 1500 type "$PWD/site/second.html" wait 1000 key 36 wait 1500; shot 'panel-file'; hands key 36 wait 2000; title 'a file from the panel'; hands key 33 cmd wait 1000
 for menu in Hemoglobin Edit View Window; do events "click menu bar item \"$menu\" of menu bar 1 of $US" > /dev/null & sleep 1; shot "menu-$menu"; hands key 53; wait $!; sleep 0.5; done
 events "click menu item \"New Window\" of menu \"File\" of menu bar 1 of $US" > /dev/null; sleep 2; shot 'two-windows'
 hands key 50 cmd wait 500; title 'the other window'; hands key 50 cmd wait 300 key 13 cmd wait 800; echo "windows: $(events "get name of every window of $US")"
