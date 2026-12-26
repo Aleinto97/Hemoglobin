@@ -20,7 +20,16 @@ This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/
 
 ## Next to Chrome
 
-NUMBERS
+| | Hemoglobin | Chrome 158 |
+|---|---:|---:|
+| The program on the disk | 26 MB | 481 MB |
+| Start, read a page, end | 75 ms | 327 ms |
+| Memory with one page open | 40 MB | 335 MB |
+| Read a website of 597 pages in 4 tabs | 14.5 s | 25.6 s |
+| Most memory for that | 749 MB | 1,659 MB |
+| Speedometer 3.1, more is better | 11.6 | 23.8 |
+
+Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 ## Browse
 
