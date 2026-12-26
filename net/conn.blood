@@ -147,7 +147,7 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u
         }
     }
     let c = Conn { line: move line, to: destination(u), space }
-    if !(c.line is .Secure(s) && s.alpn() == .Some("h2")) && !(c.line is .Older(o) && o.many) { return c }
+    if !(c.line is .Secure(s) && s.alpn() == .Some("h2")) && !(c.line is .Older(o) && o.many) && !(c.line is .Curved(o) && o.many) { return c }
     n.lay_trunk(move c, u.authority())
     n.join_trunk(destination(u), space, true) ?? fail .Failed("The connection to $name broke")
 }
@@ -259,10 +259,15 @@ fn Hand.wait_ready(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys
 priv fn Net.secure(n: Net, mut h: Hand, move fd: std.os.Fd, address: std.sys.SocketAddr, host: str, until: u64, shared: bool) -> Line from {}
     needs { Outside } fails { Error } {
     let line = move fd
-    if std.sync.Shared.with_mutex(n.state, { mut s => s.curved.remove(host) }) {
-        let o = n.encrypt_curved(mut h, move line, host, until, false)?
-        std.sync.Shared.with_mutex(n.state, { mut s => let _ = s.curved.insert(host.clone()) })
-        return .Curved(move o)
+    if std.sync.Shared.with_mutex(n.state, { mut s => s.curved.contains(host) }) {
+        match try n.encrypt_curved(mut h, move line, host, until, shared, false) {
+            .Ok(o) => return .Curved(move o)
+            .Err(e) => {
+                // Should it be a usual server by now, the next try starts with that.
+                std.sync.Shared.with_mutex(n.state, { mut s => let _ = s.curved.remove(host) })
+                fail e.clone()
+            }
+        }
     }
     if !std.sync.Shared.with_mutex(n.state, { mut s => s.older.contains(host) }) {
         if n.encrypt(mut h, move line, host, until, shared)? is .Some(s) { return .Secure(s) }
@@ -277,7 +282,7 @@ priv fn Net.secure(n: Net, mut h: Hand, move fd: std.os.Fd, address: std.sys.Soc
             let .Failed(why) = e else { fail e }
             if !why.ends_with(NEWER) && !why.ends_with(NO_MATCH) { fail e }
             line = n.race(mut h, [address], until)?.0
-            if (try n.encrypt_curved(mut h, move line, host, until, false)) is .Ok(o) {
+            if (try n.encrypt_curved(mut h, move line, host, until, shared, false)) is .Ok(o) {
                 std.sync.Shared.with_mutex(n.state, { mut s => let _ = s.curved.insert(host.clone()) })
                 return .Curved(move o)
             }
@@ -290,11 +295,11 @@ priv fn Net.secure(n: Net, mut h: Hand, move fd: std.os.Fd, address: std.sys.Soc
 }
 
 /// The same with any certificate.
-// shortcut: without HTTP/2, and only as `curved.blood` does it or with TLS 1.2, as the package `tls` checks every certificate; let it be told not to
+// shortcut: only as `curved.blood` does it, or with TLS 1.2 and without HTTP/2, as the package `tls` checks every certificate; let it be told not to
 // once a suite needs more
 priv fn Net.secure_any(n: Net, mut h: Hand, move fd: std.os.Fd, address: std.sys.SocketAddr, host: str, until: u64, shared: bool) -> Line from {}
     needs { Outside } fails { Error } {
-    if (try n.encrypt_curved(mut h, move fd, host, until, true)) is .Ok(o) { return .Curved(move o) }
+    if (try n.encrypt_curved(mut h, move fd, host, until, shared, true)) is .Ok(o) { return .Curved(move o) }
     let line = n.race(mut h, [address], until)?.0
     if (try n.encrypt_older(mut h, move line, host, until, false, true)) is .Ok(o) { return .Older(move o) }
     let line = n.race(mut h, [address], until)?.0
