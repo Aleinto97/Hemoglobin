@@ -4,6 +4,10 @@
 ObjC.import('Cocoa')
 const FLAGS = { shift: 1 << 17, ctrl: 1 << 18, alt: 1 << 19, cmd: 1 << 20 }
 const [DOWN, UP, RIGHT_DOWN, RIGHT_UP, MOVE, DRAG] = [1, 2, 3, 4, 5, 6]
+// The keys of an American keyboard, and which of them need shift for that.
+const CODES = { ' ': [49], '.': [47], '<': [43, 1], '>': [47, 1], '(': [25, 1], ')': [29, 1], _: [27, 1] }
+;[...'asdfhgzxcv bqweryt'].forEach((c, i) => { if (c !== ' ') CODES[c] = [i] })
+Object.assign(CODES, { o: [31], u: [32], i: [34], p: [35], l: [37], j: [38], k: [40], n: [45], m: [46] })
 const post = e => { $.CGEventPost(0, e); delay(0.02) }
 const mouse = (kind, x, y, times = 1) => {
   const e = $.CGEventCreateMouseEvent($(), kind, { x, y }, kind === RIGHT_DOWN || kind === RIGHT_UP ? 1 : 0)
@@ -19,7 +23,9 @@ const key = (code, names, text) => {
   }
 }
 function run(words) {
-  let x = 0, y = 0
+  // Where the mouse is.
+  const now = $.NSEvent.mouseLocation
+  let x = now.x, y = $.NSScreen.screens.objectAtIndex(0).frame.size.height - now.y
   const number = () => +words.shift()
   const place = () => { x = number(); y = number() }
   while (words.length) {
@@ -39,7 +45,7 @@ function run(words) {
     else if (step === 'right') place(), mouse(MOVE, x, y), mouse(RIGHT_DOWN, x, y), mouse(RIGHT_UP, x, y)
     else if (step === 'wheel') { const dx = number(), dy = number(); post($.CGEventCreateScrollWheelEvent2($(), 0, 2, dy, dx, 0)) }
     else if (step === 'key') { const code = number(), names = []; while (words[0] in FLAGS) names.push(words.shift()); key(code, names) }
-    else if (step === 'type') for (const c of words.shift()) key(0, [], c)
+    else if (step === 'type') for (const c of words.shift()) key(...CODES[c.toLowerCase()] ? [CODES[c.toLowerCase()][0], c !== c.toLowerCase() || CODES[c.toLowerCase()][1] ? ['shift'] : []] : [0, [], c])
     else if (step === 'wait') delay(number() / 1000)
     else throw new Error(`What is ${step}?`)
   }
