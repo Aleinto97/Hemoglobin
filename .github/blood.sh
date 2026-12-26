@@ -13,9 +13,9 @@ grep -q "toolchain: \"$version\"" workspace.blood
 mkdir "$RUNNER_TEMP/blood"
 cd "$RUNNER_TEMP/blood"
 curl -fsSL --retry 3 -o "blood.$kind" "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-$for.$kind"
-echo "$sum  blood.$kind" | shasum -a 256 -c
+echo "$sum  blood.$kind" | $(command -v sha256sum || echo shasum -a 256) -c
 case $kind in
-    zip) unzip -q blood.zip && cygpath -w "$PWD/bin" >> "$GITHUB_PATH" ;;
+    zip) "$SYSTEMROOT/System32/tar.exe" -xf blood.zip && cygpath -w "$PWD/bin" >> "$GITHUB_PATH" ;;
     *) tar -xzf blood.tar.gz && echo "$PWD" >> "$GITHUB_PATH" ;;
 esac
 rm "blood.$kind"
