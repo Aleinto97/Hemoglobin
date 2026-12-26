@@ -55,6 +55,10 @@ for x in https://example.com/ https://en.wikipedia.org/wiki/Hemoglobin https://n
   n=$(echo "$x" | tr -c 'a-z\n' '-'); time ./hemo.exe open "$x" then screenshot "out/$n.png" | cut -c1-200 | sed -n 2,3p
 done
 processes; sleep 10; processes
+# A new Windows fetches most of its roots only when a program asks for one. This machine has them all, so some go first.
+powershell -NoProfile -Command "Get-ChildItem Cert:\\LocalMachine\\Root, Cert:\\LocalMachine\\AuthRoot | Where-Object Subject -match 'Internet Security Research Group|O=ISRG' | ForEach-Object { \$_.PSPath; Remove-Item \$_.PSPath }"
+time ./hemo.exe --once open https://letsencrypt.org/ | head -c 400 | tee out/root.txt
+grep -q '^link\|^banner\|^heading' out/root.txt
 # Films are unpacked by several threads, inside of the locked process.
 curl -fsSo site/film.mp4 https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4
 cat > site/film.html <<'PAGE'

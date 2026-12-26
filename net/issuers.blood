@@ -142,6 +142,14 @@ priv fn Net.issuer_at(n: Net, mut h: Hand, u: url.Url, from: Space) -> Vec<u8> n
     der
 }
 
+/// What is wrong with a chain, going by the roots.
+priv fn Net.fault_in(n: Net, c: Chain, name: tls.ServerName) -> Option<tls.CertRejected> needs { Outside } fails { Error } {
+    let roots = n.roots()?
+    let fault = std.sync.Shared.with(roots, { r => (try tls.verify_server_chain(r, c.bytes, c.spans, name, std.sys.Clock.wall())).err() })
+    roots.release()
+    fault
+}
+
 /// Looks for what a server has forgotten between its certificate and the roots. Answers whether it holds with that. Then the next connection to this host
 /// knows it. `space` is where the server is: a certificate leads no farther in.
 fn Net.complete(n: Net, mut h: Hand, road: Road, host: str, space: Space, until: u64) -> bool needs { Outside } fails { Error } {
@@ -151,9 +159,14 @@ fn Net.complete(n: Net, mut h: Hand, road: Road, host: str, space: Space, until:
         let sent = chain.spans.len()
         let holds = false
         for step in 0..MAX_ISSUERS + 1 {
-            let roots = n.roots()?
-            let fault = std.sync.Shared.with(roots, { r => (try tls.verify_server_chain(r, chain.bytes, chain.spans, name, std.sys.Clock.wall())).err() })
-            roots.release()
+            let fault = n.fault_in(chain, name)?
+            if std.os.target() is .Windows {
+                if fault is .Some(e) && e.fault is .UnknownIssuer && hemo.find_root(chain.at(chain.last() ?? break)) {
+                    let old = std.sync.Shared.with_mutex(n.state, { mut s => std.mem.replace(mut s.roots, .None) })
+                    if move old is .Some(r) { r.release() }
+                    fault = n.fault_in(chain, name)?
+                }
+            }
             holds = fault.is_none()
             if holds || step == MAX_ISSUERS || !(fault is .Some(e) && e.fault is .UnknownIssuer) { break }
             let Some(u) = issuer_address(chain.at(chain.last() ?? break)) else { break }
