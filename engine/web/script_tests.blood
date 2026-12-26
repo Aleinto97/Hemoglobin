@@ -134,7 +134,7 @@ priv fn Stage.serve(mut s: Stage) {
 }
 
 priv fn Stage.hear(mut s: Stage, m: page.In) {
-    if m is .Leave(what) { s.call(s.p.web.hooks[Hook.index(.Leave)], js.UNDEFINED, [text_value(mut s.p, if what is .Ask { "ask" } else { "go" })]) }
+    if m is .Leave(what) { s.call(s.p.web.hooks[Hook.index(.Leave)], js.UNDEFINED, [text_value(mut s.p, match what { .Ask => "ask", .Go => "go", .Rest => "rest", .Back => "back" })]) }
     else if user_did(mut s.p, m) is .Some(r) { s.after(r) }
     s.serve()
 }
@@ -432,6 +432,12 @@ test "scripts hear that the page is left" {
     s.p.web.input.pressed = s.p.vm.now
     s.run("onbeforeunload = () => 'unsaved'; location.href = '/c'")
     assert std.text.join(s.said, "\n") == "(go to https://a.example/c, if the user agrees)"
+    // One that somebody may come back to sleeps in between.
+    s = Stage.new("<body>")
+    s.run("for (const type of ['pagehide', 'visibilitychange', 'freeze', 'resume', 'pageshow']) (type[0] === 'p' ? window : document).addEventListener(type, () => console.log(type, document.visibilityState))")
+    s.hear(.Leave(.Rest))
+    s.hear(.Leave(.Back))
+    assert std.text.join(s.said, "\n") == "pagehide visible\nvisibilitychange hidden\nfreeze hidden\n(left)\nresume hidden\nvisibilitychange visible\npageshow visible"
 }
 
 test "what other browsers have, too, though there is little behind it here" {
@@ -1583,4 +1589,73 @@ test "a page gets a picture from the clipboard as a file" {
     s.hear(.Key(page.KeyPress { down: true, key: "v", code: "KeyV", text: "", mods: page.CONTROL, repeat: false }))
     s.hear(.Paste(page.Clip { text: "", image: [1, 2, 3] }))
     assert std.text.join(s.said, "\n") == "Files image.png image/png 3 file"
+}
+
+test "controls that the parser gave to a form elsewhere leave it, unless both move" {
+    assert says_in("<table><form id=f><tr><td><input id=i><img id=g name=pic></table></form>", r##"
+        const look = () => console.log(i.form?.id, f.pic?.id)
+        look()
+        document.body.moveBefore(f.closest('table'), document.body.firstChild)
+        look()
+        document.body.moveBefore(i.parentNode, null)
+        look()
+    "##) == "f g\nf g\nundefined undefined"
+}
+
+test "an Origin says where something comes from" {
+    assert says(r##"
+        const from = x => { try { return Origin.from(x) } catch (e) { return e.name } }, a = document.createElement('a'), here = from(self)
+        a.href = '//b.a.co.uk:8080/x'
+        const all = [from('https://a.co.uk/x'), from(new URL('https://c.co.uk')), from(a), here, from('data:,x')]
+        console.log(all.map(x => all.map(y => x.isSameOrigin(y) ? 'o' : x.isSameSite(y) ? 's' : '-').join('')).join(' '), all.map(x => +x.opaque).join(''))
+        console.log(from('nonsense'), from({}), from(document.createElement('a')), from(location), from(new MessageEvent('message', { origin: 'https://a.example' })), from(here).isSameOrigin(here), from('https://a.example').isSameOrigin(here))
+        try { here.isSameOrigin({}) } catch (e) { console.log(e.name) }
+        console.log(new Origin().isSameOrigin(new Origin()), from('ws://a.example').isSameSite(from('http://a.example')))
+    "##) == "o-s-- -o--- s-o-- ---o- ----o 00001\nTypeError TypeError TypeError TypeError TypeError true true\nTypeError\nfalse false"
+}
+
+test "the attributes of a processing instruction are those of XML" {
+    assert says(r##"
+        const mark = document.createProcessingInstruction('t', 'a=\'1\'   b = "&#x41;"'), tried = []
+        for (const f of [() => mark.setAttribute('$x', 1), () => mark.setAttribute('x', '\0'), () => mark.toggleAttribute('1')]) try { f() } catch (e) { tried.push(e.name) }
+        console.log(mark.getAttribute('b'), mark.data, tried.join())
+        mark.setAttribute('ü', '>')
+        console.log(mark.data)
+    "##) == "A a='1'   b = \"&#x41;\" InvalidCharacterError,InvalidCharacterError,InvalidCharacterError\na=\"1\" b=\"A\" ü=\"&gt;\""
+}
+
+test "a handler of any body is one of the window" {
+    assert says(r##"
+        const b = document.createElement('body')
+        b.setAttribute('onresize', 'return 7')
+        console.log(typeof b.onresize, onresize === b.onresize, typeof b.onclick)
+        console.log(new DeviceOrientationEvent('x', { beta: 2 }).beta, new DeviceOrientationEvent('x').alpha, document.createEvent('devicemotionevent').interval)
+    "##) == "function true object\n2 null 0"
+}
+
+test "observe() again forgets what left through it, but not what left through others" {
+    assert says(r##"
+        const make = (id, up) => { const x = document.createElement('p'); x.id = id; up?.append(x); return x }
+        const a = make('a'), b = make('b', a), c = make('c', b), o = new MutationObserver(() => {}), all = { childList: true, subtree: true }, took = () => o.takeRecords().map(r => r.target.id + (r.addedNodes[0]?.id ?? '')).join()
+        o.observe(a, all)
+        o.observe(b, all)
+        c.remove()
+        o.observe(b, all)
+        make('d', c)
+        console.log(took())
+        o.observe(a, all)
+        make('e', c)
+        console.log(took())
+        console.log(document.querySelector('#\0'), b.closest(':scope > p, #a > :scope')?.id, b.closest('div > :scope'))
+    "##) == "b,cd\n\nnull b null"
+}
+
+test "members of our classes are for objects of their class" {
+    assert says(r##"
+        const { get } = Object.getOwnPropertyDescriptor(URL.prototype, 'host'), named = f => { try { return f() } catch (e) { return e.name } }
+        console.log([null, {}, URL.prototype, new Proxy({}, {})].map(x => named(() => get.call(x))).join(), get.call(new URL('https://b.example')), get.call(new class extends URL {}('https://c.example')))
+        console.log(named(() => { const { append } = new Headers; append('a', 'b') }), named(() => performance.now.call(1)), performance.now() > 0)
+        const p = Request.prototype.text.call({})
+        p.catch(e => console.log(p instanceof Promise, e.name))
+    "##) == "TypeError,TypeError,TypeError,TypeError b.example c.example\nTypeError TypeError true\ntrue TypeError"
 }
