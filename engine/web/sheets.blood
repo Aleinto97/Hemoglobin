@@ -55,6 +55,8 @@ pub enum SheetHelper {
     RuleText
     /// `(sheet, rule)`: what stands before its block, such as its selectors.
     RuleHead
+    /// `(sheet, rule)`: for each condition of an `@container` the name and what it asks, one after the other.
+    RuleConditions
     /// `(sheet, rule, text)`: replaces that, if the text is valid, and answers whether it was.
     SetRuleHead
     /// `(sheet, rule, name, value)`: another value for a descriptor of `@counter-style`, if that is one.
@@ -441,7 +443,21 @@ priv fn rule_help(mut p: page.Page, f: SheetHelper, a: js.Args) -> js.Value fail
             p.css.cascade.sheets[i] = move s
             text_value(mut p, move text)
         }
-        .RuleHead => text_value(mut p, rule_head(p.css.words, p.css.cascade.sheets[i], r))
+        .RuleHead => {
+            let s = std.mem.replace(mut p.css.cascade.sheets[i], css.Sheet.new(""))
+            let text = rule_head(mut p.css, s, r)
+            p.css.cascade.sheets[i] = move s
+            text_value(mut p, move text)
+        }
+        .RuleConditions => {
+            if p.css.cascade.sheets[i].rules[r].kind != .Container { return js.UNDEFINED }
+            let s = std.mem.replace(mut p.css.cascade.sheets[i], css.Sheet.new(""))
+            let all = p.css.container_conditions(s, r)
+            p.css.cascade.sheets[i] = move s
+            let out: Vec<js.Value> = []
+            for (name, query) in all { for text in [name.clone(), query.clone()] { out.push(text_value(mut p, text.clone())) } }
+            p.vm.new_array(move out).value()
+        }
         .ImportedSheet => {
             if p.css.cascade.sheets[i].rules[r].kind != .Import { return js.UNDEFINED }
             let import = p.css.cascade.sheets[i].rules[r].import
@@ -769,7 +785,7 @@ priv fn rule_interface(kind: css.RuleKind) -> str {
 /// `rule.cssText`. `css` limits how deep rules can be.
 priv fn rule_text(mut c: css.Css, s: css.Sheet, r: u32) -> str {
     let kind = s.rules[r].kind
-    let head = rule_head(c.words, s, r)
+    let head = rule_head(mut c, s, r)
     let start = match kind {
         .Style | .Keyframe => head.clone()
         .Nested => ""
@@ -811,10 +827,14 @@ priv fn rule_text(mut c: css.Css, s: css.Sheet, r: u32) -> str {
 }
 
 /// What stands before the block of a rule.
-priv fn rule_head(words: dom.Words, s: css.Sheet, r: u32) -> str {
+priv fn rule_head(mut c: css.Css, s: css.Sheet, r: u32) -> str {
     let head = s.rules[r].head
     let v: [css.Token] = s.tokens.view_of()[head.from..head.to]
+    if s.rules[r].kind == .Container { return std.text.join(["$name${if name != "" && query != "" { " " } else { "" }}$query" for (name, query) in c.container_conditions(s, r)], ", ") }
+    let words: view dom.Words = c.words
     match s.rules[r].kind {
+        // It is about what the engine doesn't know, too.
+        .Supports => s.text_of(s.rules[r].head_text, head)
         .Media => media_text(words, v)
         .Keyframe => moments(words, v) ?? head_text(words, v, false)
         .Keyframes if v[0].kind == .String => {
