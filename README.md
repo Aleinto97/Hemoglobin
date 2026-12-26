@@ -18,7 +18,7 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
 This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is.
 
-On a Mac with a chip of Apple and macOS 15 or later the same line installs a first version. It has no window yet, but all that works without one: the commands, MCP, and suites for Playwright, Puppeteer and WebDriver.
+On a Mac with a chip of Apple and macOS 15 or later the same line installs a first version. It has no window yet, but all that works without one: the commands, MCP, and suites for Playwright, Puppeteer and WebDriver. The same works on Windows, tried so far on Windows Server 2022 and 2025, which are Windows 10 and 11 underneath, but there you have to build it yourself.
 
 ## Share a tab with your agent
 
@@ -117,7 +117,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 
 ## Plugins
 
-A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
+A plugin is a folder in `~/.config/hemo/plugins`, on Windows in `%LOCALAPPDATA%\Hemoglobin\plugins`, with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
 
 One to use and to learn from is `plugin/examples/blocker`: copied there, it keeps out ads and trackers.
 
@@ -149,7 +149,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once.
+Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once, and Windows Clang and the C++ workload of the Visual Studio Build Tools.
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo

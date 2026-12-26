@@ -1,6 +1,6 @@
 # Hemoglobin
 
-A web browser written from scratch in [Blood](https://blood-lang.org), for Linux, and so far without a window for macOS. The command is `hemo`. It has to be small, secure, easy to build on, and as good for agents that test web apps as for people. Language docs: `blood guide list`, and the `references/` in the `share/skill` folder of the toolchain.
+A web browser written from scratch in [Blood](https://blood-lang.org), for Linux, and so far without a window for macOS and Windows. The command is `hemo`. It has to be small, secure, easy to build on, and as good for agents that test web apps as for people. Language docs: `blood guide list`, and the `references/` in the `share/skill` folder of the toolchain.
 
 ## Rules
 
@@ -50,5 +50,6 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 - In a condition, a closure needs parentheses: `if xs.any({ x => x > 0 })`.
 - A struct has at most 255 fields. `css.Style` has nearly that many: put what belongs together into a struct of its own, like `css.Caret`.
 - `test`, `region`, `view`, `move`, `mut`, `scope`, `fork` and `provide` are keywords.
-- `if std.os.target() is .MacOs { .. }`, written out like that, keeps calls that only one system has out of builds for the other. `std.os.macos()` doesn't, and is for values.
+- `if std.os.target() is .MacOs { .. }`, written out like that, keeps calls that only one system has out of builds for the others. `std.os.macos()` doesn't, and is for values.
+- A value is gone right after its last use, even while C still has its address. Pass C the value itself, or use it once more after the call: `at_words` in `win32.blood`.
 - Integer arithmetic traps on overflow, `a - b` on unsigned numbers included. Mark hashing and bit tricks `@overflow(wrap)`.
