@@ -320,6 +320,8 @@ pub fn look_up(mut p: page.Page, target: str, field: bool = false) -> Option<dom
         return .Some(if there.is_some() { there } else { p.dom.html() })
     }
     if wanted.starts_with("text=") { return find_text(mut p, one_line(unquoted(wanted[5..].trim())), field) }
+    // As for Playwright.
+    if wanted.starts_with("css=") { wanted = wanted[4..].trim().clone() }
     // As answers have it: `button "Send"`, or with the quotes that a shell leaves alone.
     let at = wanted.find(" '") ?? 0
     if at > 0 && wanted.ends_with("'") && at + 2 < wanted.len() && is_role(wanted[..at]) { wanted = "${wanted[..at]} \"${wanted[at + 2..wanted.len() - 1]}\"" }
@@ -350,6 +352,9 @@ pub fn look_up(mut p: page.Page, target: str, field: bool = false) -> Option<dom
     p.web.input.note = ""
     let found = p.css.select(mut p.dom, dom.DOCUMENT, wanted, false) catch {
         css.BadSelector { message } => {
+            // `heading 1`
+            let all = if is_role(wanted) { p.said_so(wanted).0 } else { [] }
+            if !all.is_empty() { return .Some(first_shown(mut p, all, wanted)) }
             // Agents forget the `text=`.
             if find_text(mut p, one_line(wanted), field) is .Some(n) { return .Some(n) }
             fail refusal(mut p, "$wanted is neither a selector ($message) nor a text on the page. Use a reference such as e12, text=..., or a CSS selector.")
@@ -496,7 +501,7 @@ priv fn says_just(p: page.Page, n: dom.NodeId, text: str) -> bool {
 }
 
 /// Whether `part` is in a text and begins and ends with a word there, as "EN" does in "EN English" and not in "Open".
-priv fn has_words(text: str, part: str) -> bool {
+pub fn has_words(text: str, part: str) -> bool {
     let bytes: [u8] = text
     let from: u64 = 0
     loop {
@@ -569,17 +574,22 @@ priv fn find_text(mut p: page.Page, text: str, field: bool) -> Option<dom.NodeId
 
 /// A refusal that names the most similar thing on the page.
 priv fn nothing_like(mut p: page.Page, what: str, wanted: str) -> js.Throw {
+    // Of `button "Paid 9"` the name comes first, and then what it is: now it may be called "Paid 8".
+    let quoted = wanted.find(" \"") ?? 0
+    let role = if quoted > 0 && is_role(wanted[..quoted]) { "${wanted[..quoted]} " } else { "" }
+    let name = if role != "" { wanted[quoted + 1..].clone() } else if wanted.starts_with("#") || wanted.starts_with(".") { wanted[1..].clone() } else { wanted.clone() }
+    let words = unquoted(name).lower()
     // Of short words every other one has some letters.
-    let least: f32 = if letters(wanted).len() < 7 { 0.6 } else { 0.4 }
+    let least: f32 = if letters(words).len() < 7 { 0.6 } else { 0.4 }
     let best: Option<(f32, dom.NodeId)> = .None
-    let words = if wanted.starts_with("#") || wanted.starts_with(".") { wanted[1..].lower() } else { wanted.lower() }
     for n in shown_elements(p.dom, p.dom.html()) {
         if !is_useful(p, n) || !is_visible(p, n) { continue }
         let names = names_of(p, n)
         for name in ["id", "name", "class", "data-testid"] { if p.dom.attr(n, name) is .Some(v) { names.push(v.to_owned()) } }
         names.push(shortened(one_line(text_seen(p, n)), 60))
         for x in names {
-            let score = if letters(wanted).len() > 2 && x.lower().contains(words) { 0.9f32 } else { likeness(words, x.lower()) }
+            let score = if letters(words).len() > 2 && x.lower().contains(words) { 0.9f32 } else { likeness(words, x.lower()) }
+            if role != "" && score > least && p.called(n).starts_with(role) { score += 0.2 }
             if score > (if best is .Some(b) { b.0 } else { least }) { best = .Some((score, n)) }
         }
     }

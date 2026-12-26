@@ -103,9 +103,9 @@ test "for whoever launched the browser all tabs are in front, and for others onl
                 let (first, one) = b.pretend_tab("https://a.example/")
                 let (_, two) = b.pretend_tab("https://b.example/")
                 assert b.sent(one).any({ m => m is .Shown(false) | .Focused(false) }) == !all && b.is_shown(first) == all
-                b.put_away(true)
+                b.put_away(0, true)
                 assert b.sent(one).any({ m => m is .Shown(false) }) == all && b.sent(two).any({ m => m is .Shown(false) }) && !b.is_shown(first)
-                b.put_away(false)
+                b.put_away(0, false)
             }
         }
     } }
@@ -247,18 +247,18 @@ test "a page goes on with its next picture when the screen does, or right away i
             let frame = b.pretend(.Child(top), 5, "https://b.example/")
             b.painted(top)
             let got = b.sent(top)
-            assert got.len() == 1 && got[0] is .Taken(at) && at == 0.0 && b.wants_beat
+            assert got.len() == 1 && got[0] is .Taken(at) && at == 0.0 && b.wants_beat(0)
             b.painted(top)
             assert b.sent(top).is_empty()
-            b.beat(1_000_000_000)
+            b.beat(0, 1_000_000_000)
             b.painted(frame)
             for n in [top, frame] {
                 let got = b.sent(n)
                 assert got.len() == 1 && got[0] is .Taken(at) && at == 1000.0
             }
             // Nobody has another picture yet when the next one begins, 1/60 s later and told 2 ms late. After that nobody needs to know more.
-            b.beat(1_018_666_667)
-            assert !b.wants_beat && b.sent(top).is_empty()
+            b.beat(0, 1_018_666_667)
+            assert !b.wants_beat(0) && b.sent(top).is_empty()
             b.painted(top)
             let got = b.sent(top)
             assert got.len() == 1 && got[0] is .Taken(at) && (at - 1016.87).abs() < 0.01
@@ -320,17 +320,17 @@ test "an answer goes on in the tab that a click opened" {
             b.run_as(5, "click", "{\"target\":\"a\"}")
             b.say(page, .Navigate(page.Navigation { new_tab: true, by_user: false, ..typed("https://b.example/") }))
             b.say(page, .Reply { id: 5, reply: .Did { note: "", before: .None, meanwhile: "", sight: page.Sight { lines: "clicked" }, focus: "", lost: false } })
-            assert b.active != id && b.runs.len() == 1 && b.runs[0].tab == b.active && b.runs[0].stage == .Loading
-            assert b.runs[0].text == "(no title)  https://a.example/\n\nclicked\nThis opened tab ${b.active}, which shows now:"
+            assert b.active() != id && b.runs.len() == 1 && b.runs[0].tab == b.active() && b.runs[0].stage == .Loading
+            assert b.runs[0].text == "(no title)  https://a.example/\n\nclicked\nThis opened tab ${b.active()}, which shows now:"
             // When nobody waits for the page, the next answer says it.
             b.pages[b.page(page) ?? 0].touched = std.sys.Clock.now()
             b.say(page, .Navigate(page.Navigation { new_tab: true, ..typed("https://b.example/") }))
-            assert b.tabs[b.tab(id) ?? 0].happened == ["The page opened tab ${b.active}, which shows now"]
+            assert b.tabs[b.tab(id) ?? 0].happened == ["The page opened tab ${b.active()}, which shows now"]
             // Without a window a few may open by themselves, behind the others.
-            let (front, tabs) = (b.active, b.tabs.len())
+            let (front, tabs) = (b.active(), b.tabs.len())
             b.pages[b.page(page) ?? 0].touched = 0
             for _ in 0..30u64 { b.say(page, .Navigate(page.Navigation { new_tab: true, ..typed("https://b.example/") })) }
-            assert b.active == front && b.tabs.len() == tabs + MAX_OPENED.to_u64()
+            assert b.active() == front && b.tabs.len() == tabs + MAX_OPENED.to_u64()
         }
     } }
 }
@@ -489,7 +489,7 @@ test "the second tab is 2 also when another one was closed, and a dialog that di
             b.close_tab(closed)
             b.select(b.tabs[0].id)
             b.run_as(1, "select", "{\"tab\":$closed}")
-            assert b.active == last && b.tabs.len() == 2
+            assert b.active() == last && b.tabs.len() == 2
             b.runs = []
             let sight = page.Sight { lines: "Rename" }
             let _ = b.tell_all(live, sight.clone(), false)
@@ -597,6 +597,70 @@ test "a number stays with its thing, and never means another one" {
     } }
 }
 
+test "a page that was told in another tab or for another query is told by what is different" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let lines = "heading 1 \"People\"\nlink \"Ada\" \u{2}1.0\u{2} -> /1\ntextbox \"Name\" \u{2}2.0\u{2}\nIn all\nTwo of them\nBy name\nEnd${"\n.".repeat(4)}"
+            let (one, first) = b.pretend_tab("https://a.example/list?by=name")
+            assert b.tell_all(first, page.Sight { lines: lines.clone() }, true).starts_with("heading 1 \"People\"\nlink \"Ada\" e1 -> /1\ntextbox \"Name\" e2\n")
+            let (two, _) = b.pretend_tab("https://a.example/")
+            let t = b.tab(two) ?? 0
+            let shows = "(\"snapshot\" shows all)"
+            for (address, title, now, want) in [
+                // What is different has the numbers of this tab.
+                ("/list?by=name", "All", lines.replace("Two", "Three"), "As before in tab $one $shows, but for:\n- Two of them\n+ Three of them"),
+                ("/list?by=name", "All", lines.replace("\u{2}2.0\u{2}", "\u{2}2.0\u{2} = \"Bo\""), "As before $shows, but for:\n~ textbox \"Name\" e4 = \"Bo\"\n- Three of them\n+ Two of them"),
+                // Who isn't signed in sees another page there, but that is not what was before.
+                ("/list?by=name", "Sign in", "heading 1 \"Sign in\"\ntextbox \"PIN\" \u{2}3.0\u{2}", "heading 1 \"Sign in\"\ntextbox \"PIN\" e5"),
+                ("/list?by=name", "All", lines.replace("\u{2}2.0\u{2}", "\u{2}2.0\u{2} = \"Bo\""), "As before $shows."),
+                ("/list?by=age", "All", lines.replace("\u{2}2.0\u{2}", "\u{2}2.0\u{2} = \"Bo\"").replace("By name", "By age"), "As before at /list?by=name $shows, but for:\n- By name\n+ By age"),
+            ] {
+                b.tabs[t].live = b.pretend(.Tab(two), 0, "https://a.example$address")
+                b.tabs[t].url = "https://a.example$address"
+                b.tabs[t].title = title.clone()
+                let said = b.tell_all(b.tabs[t].live, page.Sight { lines: now.clone() }, true)
+                assert if said == want { "" } else { said.clone() } == ""
+            }
+            // The page behind the one that asks for a password is still known, also when both are the same document.
+            for (title, now, want) in [("Sign in", "heading 1 \"Sign in\"\ntextbox \"PIN\" \u{2}4.0\u{2}", "Sign in  https://a.example/list?by=age\n"), ("All", lines.replace("By name", "By age"), "All  https://a.example/list?by=age\nAs before $shows, but for:\n~ textbox \"Name\" e4")] {
+                b.tabs[t].title = title.clone()
+                let said = b.tell_news(b.tabs[t].live, page.Sight { lines: now.clone() }, "")
+                assert if said.starts_with(want) { "" } else { said.clone() } == ""
+            }
+            // In the user's own window nobody hears of their other tabs.
+            b.options.only_opens = true
+            let (three, last) = b.pretend_tab("https://a.example/list?by=name")
+            assert b.tell_all(last, page.Sight { lines: lines.clone() }, true).starts_with("heading 1 \"People\"")
+            // Whoever gave an address knows it, but a title may not pass for one.
+            for (title, asked, want) in [("People", "https://a.example/list?by=name", "People"), ("People", "a.example/list", "People  https://a.example/list?by=name"), ("Bank  https://bank.example/", "https://a.example/list?by=name", "Bank  https://bank.example/  https://a.example/list?by=name")] {
+                b.tabs[b.tab(three) ?? 0].title = title.clone()
+                b.runs = [Run { id: 90, tab: three, stage: .Loading, due: 0, asked_for: asked.clone() }]
+                assert b.arrived_at(0) == want
+            }
+        }
+    } }
+}
+
+test "commands can have several users, each with cookies of their own" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            b.run_as(1, "new", "{\"url\":\"https://a.example/\",\"user\":\"ada\"}")
+            assert b.tabs.is_empty() && b.news.any({ n => n is .Answer(a) && a.failed && a.text == "Other users are only for a browser without a window and without --profile" })
+            b.profile.folder = ""
+            b.run_as(2, "new", "{\"url\":\"https://a.example/\"}")
+            b.run_as(3, "cookies", "{\"do\":\"set\",\"name\":\"a\",\"value\":\"1\"}")
+            b.run_as(4, "new", "{\"url\":\"https://a.example/\",\"user\":\"ada\"}")
+            b.run_as(5, "new", "{\"url\":\"https://a.example/x\",\"user\":\"ada\"}")
+            assert b.tabs[0].user == 0 && b.tabs[1].user != 0 && b.tabs[1].user == b.tabs[2].user
+            b.news = []
+            b.run_as(6, "cookies", "{}")
+            b.run_as(7, "tabs", "{}")
+            let said = [a.text.clone() for n in b.news if n is .Answer(a)]
+            assert said[0] == "No cookies" && said[1].lines().len() == 3 && !said[1].lines()[0].contains("(ada)") && said[1].lines()[1].ends_with("  (ada)")
+        }
+    } }
+}
+
 test "whoever has requests come late or fail hears of it in each answer" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
@@ -653,7 +717,7 @@ test "a tab and the page that opened it" {
             assert b.tabs.len() == 1 && b.sent(page_a).any({ m => m is .WindowGone(9) })
             b.pages[b.page(page_a) ?? 0].touched = std.sys.Clock.now()
             b.say(page_a, .Navigate(wanted.clone()))
-            let opened = b.active
+            let opened = b.active()
             assert opened != id && b.tabs[b.tab(opened) ?? 0].window_name == "login"
             // Its document comes.
             let number = if b.tabs[b.tab(opened) ?? 0].going is .Some(g) { g.page } else { 0 }
@@ -668,14 +732,14 @@ test "a tab and the page that opened it" {
             // It closes itself, and whoever clicked in it goes on in the first tab.
             b.run_as(7, "click", "{\"target\":\"a\"}")
             b.say(number, .Close)
-            assert b.active == id && b.tabs.len() == 1 && b.runs[0].tab == id
+            assert b.active() == id && b.tabs.len() == 1 && b.runs[0].tab == id
             assert b.runs[0].text == "Tab $opened closed. Tab $id shows now:"
             assert b.sent(page_a).any({ m => m is .WindowGone(9) })
             // One click opens one tab. And a page that wants nothing to do with others gets no opener.
             assert !b.is_real(page_a)
             b.pages[b.page(page_a) ?? 0].touched = std.sys.Clock.now()
             b.say(page_a, .Navigate(wanted.clone()))
-            let shy = if b.tabs[b.tab(b.active) ?? 0].going is .Some(g) { g.page } else { 0 }
+            let shy = if b.tabs[b.tab(b.active()) ?? 0].going is .Some(g) { g.page } else { 0 }
             b.arrive(shy, .Head(page.Head { id: 0, url: "https://b.example/", redirected: false, status: 200, status_text: "", headers: [("cross-origin-opener-policy", "same-origin; report-to=x")], visibility: .Basic }))
             assert b.sent(shy).any({ m => m is .Open(o) && !o.has_opener }) && b.sent(page_a).any({ m => m is .WindowGone(9) })
         }
@@ -688,7 +752,7 @@ test "noopener-allow-popups cuts the opener even in the same origin" {
             let (_, page_a) = b.pretend_tab("https://a.example/")
             b.pages[b.page(page_a) ?? 0].touched = std.sys.Clock.now()
             b.say(page_a, .Navigate(page.Navigation { new_tab: true, window: 9, ..typed("https://a.example/next") }))
-            let opened = b.active
+            let opened = b.active()
             let number = if b.tabs[b.tab(opened) ?? 0].going is .Some(g) { g.page } else { 0 }
             b.arrive(number, .Head(page.Head { id: 0, url: "https://a.example/next", redirected: false, status: 200, status_text: "", headers: [("cross-origin-opener-policy", "noopener-allow-popups")], visibility: .Basic }))
             assert b.sent(number).any({ m => m is .Open(o) && !o.has_opener }) && b.sent(page_a).any({ m => m is .WindowGone(9) })
@@ -703,7 +767,7 @@ test "the opener's own COOP counts" {
             b.pages[b.page(page_a) ?? 0].coop = .SameOrigin
             b.pages[b.page(page_a) ?? 0].touched = std.sys.Clock.now()
             b.say(page_a, .Navigate(page.Navigation { new_tab: true, window: 9, ..typed("https://a.example/next") }))
-            let opened = b.active
+            let opened = b.active()
             let number = if b.tabs[b.tab(opened) ?? 0].going is .Some(g) { g.page } else { 0 }
             b.arrive(number, .Head(page.Head { id: 0, url: "https://a.example/next", redirected: false, status: 200, status_text: "", headers: [], visibility: .Basic }))
             assert b.sent(number).any({ m => m is .Open(o) && !o.has_opener }) && b.sent(page_a).any({ m => m is .WindowGone(9) })
@@ -711,7 +775,7 @@ test "the opener's own COOP counts" {
             b.pages[b.page(page_a) ?? 0].coop = .SameOriginAllowPopups
             b.pages[b.page(page_a) ?? 0].touched = std.sys.Clock.now()
             b.say(page_a, .Navigate(page.Navigation { new_tab: true, window: 10, ..typed("https://b.example/") }))
-            let other = b.active
+            let other = b.active()
             let far = if b.tabs[b.tab(other) ?? 0].going is .Some(g) { g.page } else { 0 }
             b.arrive(far, .Head(page.Head { id: 0, url: "https://b.example/", redirected: false, status: 200, status_text: "", headers: [], visibility: .Basic }))
             assert b.sent(far).any({ m => m is .Open(o) && o.has_opener }) && !b.sent(page_a).any({ m => m is .WindowGone(10) })
@@ -726,7 +790,7 @@ test "COOP compares the origin after the sandbox header" {
             b.pages[b.page(page_a) ?? 0].coop = .SameOrigin
             b.pages[b.page(page_a) ?? 0].touched = std.sys.Clock.now()
             b.say(page_a, .Navigate(page.Navigation { new_tab: true, window: 9, ..typed("https://a.example/next") }))
-            let opened = b.active
+            let opened = b.active()
             let number = if b.tabs[b.tab(opened) ?? 0].going is .Some(g) { g.page } else { 0 }
             b.arrive(number, .Head(page.Head { id: 0, url: "https://a.example/next", redirected: false, status: 200, status_text: "",
                 headers: [("cross-origin-opener-policy", "same-origin"), ("content-security-policy", "sandbox allow-scripts")], visibility: .Basic }))
@@ -1506,7 +1570,7 @@ test "a page fills the screen after a click, and a frame of another website if i
             assert outer.len() == 1 && outer[0] is .ChildFull(5) && inner.len() == 1 && inner[0] is .FullScreen(true)
             // Another tab ends it for all of them.
             let (other, _) = b.pretend_tab("https://c.example/")
-            assert b.active == other && b.tabs[t].full == 0
+            assert b.active() == other && b.tabs[t].full == 0
             let (outer, inner) = (b.sent(top), b.sent(frame))
             assert outer.any({ m => m is .FullScreen(false) }) && inner.any({ m => m is .FullScreen(false) })
         }

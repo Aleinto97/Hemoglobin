@@ -27,3 +27,37 @@ test "a window hears of a newer version, knows it the next time, and can be told
         }
     } }
 }
+
+/// An archive with a folder, a text and this program.
+priv fn packed(script: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (name, text) in [("bin/", ""), ("bin/hemo.txt", "x"), ("bin/hemo", script.clone())] {
+        let head = Vec.zeroed_u8(512)
+        let size = std.bytes.of_str("0000000${text.len() / 512}${text.len() / 64 % 8}${text.len() / 8 % 8}${text.len() % 8}")
+        for i in 0..name.len() { head[i] = std.bytes.of_str(name)[i] }
+        for i in 0..size.len() { head[124 + i] = size[i] }
+        out.append_move(head)
+        out.append_move(std.bytes.of_str(text))
+        while out.len() % 512 != 0 { out.push(0) }
+    }
+    std.compress.gzip.compress(out)
+}
+
+test "a newer program takes the place of the old one once it has shown that it runs" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets } {
+        let folder = "/tmp/hemo-newer-${std.sys.Clock.wall().ns}"
+        let path = "$folder/hemo"
+        std.sys.Fs.create_dir_mode(folder, 0o700) ?? ()
+        let script = "#!/bin/sh\n# ${"long ".repeat(110)}\n[ $1 = --version ]\n"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("old")) ?? ()
+        for (file, is_image, why) in [
+            (packed("#!/bin/sh\nexit 1\n"), false, "it doesn't run on this system"), (std.compress.gzip.compress(Vec.zeroed_u8(1024)), false, "there is no program in it"),
+            (std.bytes.of_str("<html>"), false, "it is broken"), (std.bytes.of_str("<html>"), true, "it doesn't run on this system"),
+        ] {
+            assert put_in_place(path, file, is_image) == why && (std.sys.Fs.read_text(path) ?? "") == "old" && (try std.sys.Fs.stat("$path.new")).is_err()
+        }
+        assert put_in_place(path, packed(script), false) == "" && (std.sys.Fs.read_text(path) ?? "") == script && runs(path)
+        assert put_in_place("$folder/none/hemo", packed(script), false) != ""
+        std.sys.Fs.remove_tree(folder) ?? ()
+    }
+}
