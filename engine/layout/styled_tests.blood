@@ -175,6 +175,7 @@ test "only the first line of a block is indented" {
     let block = "<div style='text-indent: 40px; width: 300px'>"
     assert across("$block<span id=a>x</span><p>b</p><span id=b>y</span></div>") == "a 40 10, b 0 10"
     assert across("$block<p></p><span id=a>y</span></div>") == "a 0 10"
+    assert across("$block<fieldset style='margin: 0; border: 0; padding: 0'><legend></legend><span id=a>y</span></fieldset></div>") == "a 40 10"
     // Those that aren't in the flow don't count, and every item of a flex box is a block of its own.
     assert across("$block<div style='position: absolute'></div><span id=a>y</span><p></p></div>") == "a 40 10"
     assert across("<div style='text-indent: 40px; display: flex'><span id=a style='display: block'></span>y<p></p><p id=b></p></div>") == "a 0 0, b 50 0"
@@ -514,8 +515,8 @@ test "the last letter of a line isn't drawn to the first one of the next" {
     let (_, _, t) = styled_page("<p>~~</p>", PAGE_VIEW)
     assert [r.width for r in t.runs] == [16.0]
     for look in ["word-break: break-all", "overflow-wrap: anywhere", "line-break: anywhere"] {
-        let (_, _, u) = styled_page("<p style='width: 1px; $look'>~~</p>", PAGE_VIEW)
-        assert [r.width for r in u.runs] == [10.0, 10.0]
+        let (_, _, u) = styled_page("<p>a</p><p style='width: 1px; $look'>~~</p>", PAGE_VIEW)
+        for r in u.runs { assert r.width == 10.0 && u.glyphs[r.glyphs.from].advance == 10.0 && u.glyphs[r.glyphs.from].x == 0.0 }
         assert across("<b id=a style='float: left; width: min-content; $look'>~~</b>") == "a 0 10"
     }
 }
@@ -533,8 +534,9 @@ test "an element that goes by its middle or an edge does so with all that is in 
 
 test "two letters of an old font share what brings them together, and a line takes that from its last one" {
     assert across("<a id=a>~</a>~") == "a 0 8" && across("~<a id=a>~</a>") == "a 8 8" && across("<p dir=rtl><bdo><a id=a>~</a>~</bdo></p>") == "a 992 8"
-    // Behind a space nobody sees that, but where the text stands goes by it.
-    for (how, shows) in [("left", "0 18"), ("center", "5 20"), ("right", "10 20"), ("justify", "0 20")] {
+    // A space takes nothing of that, so the letter before it is that much narrower. Where text doesn't stand on the left, that shows at the end of a line.
+    assert across("~ <a id=a>x</a>") == "a 16 10"
+    for (how, shows) in [("center", "5 20"), ("right", "10 20"), ("justify", "0 20")] {
         assert "$how ${across("<p style='width: 30px; text-align: $how'><a id=a>x~ </a>x</p>")}" == "$how a $shows"
     }
 }
@@ -544,6 +546,11 @@ test "an element begins the next line as a whole where its edge has no room, eve
     for (before, look, shows) in [
         (full, "border-left: 3px solid", "23 23"), ("<p style='width: 50px'>xxxxx", "padding-left: 3px", "23 23"), ("<p style='width: 50px'>xxxxxxx", "padding-left: 3px", "0 23"), ("<p style='width: 50px'>xxxxx", "padding-right: 3px", "0 23"),
     ] { assert "$look ${down("$before<b id=a style='$look'> x</b>")}" == "$look a $shows" }
+    // Behind a box it does so even if that was too wide already, or with a break in place of the space.
+    let wide = "<p style='width: 50px'><i style='display: inline-block; width: 60px; height: 18px'></i>"
+    for inside in [" x", "<br>x", " <i style='display: inline-block'></i>"] { assert down("$wide<b id=a style='border-left: 3px solid'>$inside</b>").starts_with("a 23 ") }
+    // The space is gone then.
+    assert across("<p style='width: 50px'>xxxxx<b id=a style='border-left: 3px solid'> x</b>") == "a 0 13"
 }
 
 test "a raised element isn't on a line yet that ends with its first space, unless it shows something" {
@@ -555,6 +562,11 @@ test "a raised element isn't on a line yet that ends with its first space, unles
 test "scripts don't hear of a line with nothing of an element that shows nothing of its own" {
     for (look, count) in [("", 1u64), ("text-decoration: none; color: red", 1), ("margin-right: 1px", 2), ("background: red", 2), ("outline: 1px solid", 2), ("opacity: 0.5", 2), ("position: relative", 2)] {
         let (d, c, t) = styled_page("<p style='width: 50px'>xxxxx<u id=a style='$look'> x</u></p>", PAGE_VIEW)
+        assert t.rects(d, c, d.by_id("a", dom.DOCUMENT)).len() == count
+    }
+    // But of its empty ends around a block, and where another element ended.
+    for (inside, count) in [("<i> x</i>", 1u64), ("<i></i> x", 2), ("<div></div>", 3)] {
+        let (d, c, t) = styled_page("<div style='width: 50px'>xxxxx<u id=a>$inside</u>y</div>", PAGE_VIEW)
         assert t.rects(d, c, d.by_id("a", dom.DOCUMENT)).len() == count
     }
 }
@@ -572,6 +584,7 @@ test "only what is certain in the width of a field makes room for it" {
     for (field, least) in [("type=text", 30u32), ("type=color", 6)] {
         assert "$field ${across("<div id=a style='width: min-content'><input $field style='border: 0; padding: 0; width: calc(10% + 30px)'></div>")}" == "$field a 0 $least"
     }
+    for bar in ["progress", "meter"] { assert across("<div id=a style='float: left'><$bar style='width: 50%'></$bar></div>") == "a 0 0" }
     // Those for a date keep the room that they need.
     assert across("<div id=a style='width: min-content'><input type=date style='width: 100%'></div>") == across("<div id=a style='width: min-content'><input type=date></div>")
 }
@@ -588,6 +601,12 @@ test "the text of a field stands in the middle by the line that its letters need
     }
 }
 
+test "a text area stands beside others by its first line, but on a line of text by its edge" {
+    let area = "<textarea id=a rows=2 style='font: 20px Half; padding: 5px; border: 1px solid; margin: 0'></textarea>"
+    for how in ["flex; align-items: baseline", "flex; align-items: last baseline", "grid; grid-template-columns: auto auto; align-items: baseline"] { assert down("<div style='display: $how'><b id=b>x</b>$area</div>") == "b 6 23, a 0 58" }
+    assert down("<p><b id=b>x</b>$area</p>") == "b 40 23, a 0 58"
+}
+
 test "controls that are too low for what is in them stand on the line as in Chrome" {
     let text = "<p style='font: 20px Half'><b id=b>x</b>"
     // The text of a menu sticks out below, a pixel away from the border in the look of the system.
@@ -598,6 +617,16 @@ test "controls that are too low for what is in them stand on the line as in Chro
     for (look, high) in [("", 27u32), ("border-width: 2px; border-style: solid", 64)] {
         assert down("<input type=submit value=x id=a style='display: block; font: 20px Half; line-height: 60px; padding: 0; $look'>") == "a 0 $high"
     }
+}
+
+test "letters stand in a line by whole pixels of half of what it has besides them, in 64ths" {
+    // Two pixels and a 64th less than its letters need are one of them above and one below.
+    for (line, y) in [("1.05", "-1"), ("1.0493", "-1"), ("1.02", "-2"), ("1.2", "0"), ("1.4", "2")] { assert "$line ${down("<p style='font: 20px/$line Half'><b id=a>x</b></p>")}" == "$line a $y 23" }
+    // 15.75 pixels are that, though 1.05 is a little less as an `f32`.
+    let (d, c, t) = styled_page("<p id=a style='font: 15px/1.05 Half'>x</p>", PAGE_VIEW)
+    assert named_boxes(d, c, t)[0].1.h == 15.75
+    // `super` and `sub` go by the size in 64ths, too.
+    assert down("<p style='font: 35.2px/60px Half'><b id=a>x</b><b id=b style='font-size: 35.2px; vertical-align: super'>x</b></p>") == "a 21.7 41, b 9 41"
 }
 
 test "small capitals that a font doesn't have are large ones of whole pixels" {
@@ -1226,6 +1255,12 @@ test "text-indent can be for all other lines, and for those after a break" {
     for (indent, shows) in [
         ("5px", "a 5 20, b 0 20, c 0 20"), ("5px each-line", "a 5 20, b 0 20, c 5 20"), ("5px hanging", "a 0 20, b 5 20, c 5 20"), ("hanging 5px each-line", "a 0 20, b 5 20, c 0 20"),
     ] { assert across("<div style='width: 30px; text-indent: $indent'>$words</div>") == shows }
+}
+
+test "columns with a width of their own get as narrow as one of them, or as what is in it" {
+    for (columns, inside, least) in [("100px", 300u32, 100u32), ("100px", 40, 40), ("3 100px", 300, 100), ("3", 40, 120)] {
+        assert "$columns ${across("<div id=a style='width: min-content; columns: $columns; column-gap: 0'><i style='display: inline-block; width: ${inside}px'></i></div>")}" == "$columns a 0 $least"
+    }
 }
 
 test "tracks and columns count in a box that hides the size of its content" {

@@ -114,6 +114,9 @@ pub struct Word {
     priv tied: bool = false
 }
 
+/// Whether the word, which begins at glyph `g`, is only a space that vanishes at the edge of a line.
+fn Word.is_bare(x: Word, g: u32) -> bool { x.space == g && x.trim == g && x.gap > 0.0 }
+
 pub fn Passage.new(style: u32, move open: Vec<BoxId>) -> Passage {
     Passage {
         text: "", items: [], words: [], style, open, solid: 0, has_floats: false, one_line: false, mixed: false, gaps: [], space: true,
@@ -684,9 +687,11 @@ priv fn may_break(before: u32, a: u32, b: u32, after: u32, how: Breaking) -> boo
         // Dots that belong together, and hyphens after an ideograph.
         return how.line == .Loose && (b is 0x2025 | 0x2026 && a is 0x2025 | 0x2026 || b is 0x2010 | 0x2013 && x == .Wide)
     }
-    // A hyphen in front of a word is part of it, and in Hebrew "and/or" stays in one piece.
+    // A hyphen in front of a word is part of it. In Hebrew "and/or" stays in one piece, and so does a word with a hyphen and something in another script.
     if line_bits(b) & 15 == 0 && a is '-' | 0x2010 | 0x2012 | 0x2013 && (before == 0 || is_spacing(before)) && !(b >= '0' && b <= '9') { return false }
-    if a == '/' && b >= 0x5D0 && b <= 0x5F2 && !all { return false }
+    if !all && if is_hebrew(b) { a == '/' } else { a is '-' | 0x5BE | 0x2010 | 0x2012 | 0x2013 && is_hebrew(before) } { return false }
+    // A number goes on after its signs with that of a currency.
+    if !all && y is .Prefix | .Postfix && a is '/' | '.' | ',' | ':' | ';' | ')' | ']' | '}' && (before >= '0' && before <= '9' || before >= 0x660 && before <= 0x669 || before >= 0x6F0 && before <= 0x6F9) { return false }
     match x {
         .Letter => y is .Wide | .Dash || y == .Open && is_eastern(b)
         .Wide => y != .Postfix
@@ -696,6 +701,8 @@ priv fn may_break(before: u32, a: u32, b: u32, after: u32, how: Breaking) -> boo
         _ => true
     }
 }
+
+priv fn is_hebrew(c: u32) -> bool { c >= 0x5D0 && c <= 0x5F2 }
 
 /// Whether a phrase of Japanese begins at `at`, where a line may end: a word with all that hangs on it.
 // shortcut: goes by the kinds of letters alone, since words mostly begin with others than what hangs on them; ask a list of words once
@@ -930,7 +937,7 @@ fn Work.let_go(w: Work, p: Passage, item: Item, g: u32, first: bool = false) -> 
     let x = w.t.glyphs[g]
     let c = p.text.scalar_at(x.at.to_u64())
     // Signs over a letter have no width of their own, and from here on letters keep away from each other or have their own rules.
-    if c >= 0x2018 || font.is_cursive(c) || item.stand != .Along || g > 0 && w.t.glyphs[g - 1].at == x.at { return 0.0 }
+    if c >= 0x2018 || font.is_cursive(c) || item.stand != .Along || g > item.glyphs && w.t.glyphs[g - 1].at == x.at { return 0.0 }
     // What brings a letter closer to the one on its left moves it, too.
     let more = -x.x
     if (item.level & 1 == 0) != first { more = w.fonts.lone_glyph(x.face, x.id, w.font_size(item.style), 0).advance + space_px(w.c.styles[item.style].letter_spacing) + x.x - x.advance }
@@ -1031,7 +1038,7 @@ priv fn Work.shape_together(mut w: Work, text: str, style: u32, from: u32, to: u
     }
     let share = (s.size * TOGETHER / width).min(1.0)
     // Its letters reach as far above that place as below it, and as far to the left of the middle of the line as to the right.
-    let base = s.ascent + ((s.size - s.ascent - s.descent) / 2.0).floor()
+    let base = s.ascent + half_leading(s.size - s.ascent - s.descent)
     let middle = below_middle(s.ascent, s.descent)
     let pen = -width / 2.0
     for i in 0..glyphs.len() {
@@ -1148,6 +1155,7 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
     let g = gap.glyph.to_u64()
     let first = p.words.len().to_u32()
     p.items[k].glyphs = gap.glyph
+    item.glyphs = gap.glyph
     let to = item.to.to_u64()
     let at = item.from.to_u64()
     if item.kind == .Tab {

@@ -304,8 +304,9 @@ pub fn Tree.rects(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId) -> Vec<paint.R
         pieces.push(b)
         b = t.boxes[b.i].more
     }
-    if pieces.any({ x => t.has_piece(c, x) }) { pieces.retain({ x => t.has_piece(c, x) }) }
-    for b in pieces {
+    // As in Chrome, an element isn't on the line yet that ends with its first space. A box around a block in it has another style.
+    let first: u64 = if pieces.len() > 1 && t.boxes[pieces[1].i].style == t.boxes[pieces[0].i].style && t.is_ahead(c, pieces[0]) { 1 } else { 0 }
+    for b in pieces[first..] {
         let cuts = t.boxes[b.i].cuts
         if cuts.len == 0 { out.push(t.rect_of(d, c, b)) } else {
             let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
@@ -316,10 +317,15 @@ pub fn Tree.rects(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId) -> Vec<paint.R
     out
 }
 
-/// Whether there is something of an element in one of its boxes.
-priv fn Tree.has_piece(t: Tree, c: css.Css, b: BoxId) -> bool {
-    let x: view Box = t.boxes[b.i]
-    x.kind != .Inline || x.width > 0.0 || x.runs.len > 0 || x.first.is_some() || !shows_nothing(t, x, c.styles[x.style])
+/// Whether the first box of an inline element has nothing in it but others that begin and that nobody sees, and doesn't show either.
+priv fn Tree.is_ahead(t: Tree, c: css.Css, b: BoxId) -> bool {
+    let at = b
+    while at.is_some() {
+        let x: view Box = t.boxes[at.i]
+        if x.kind != .Inline || x.ends || x.width > 0.0 || x.runs.len > 0 || x.next.is_some() && at != b || !(c.styles[x.style].white_space is .Normal) || !shows_nothing(c, c.styles[x.style]) { return false }
+        at = x.first
+    }
+    true
 }
 
 /// Where the option of a list box is, if it has a row there.
@@ -368,8 +374,11 @@ pub fn Tree.drawing_of(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId) -> Option
     .Some((root, x.width - left - x.border.right - x.padding.right, x.height - top - x.border.bottom - x.padding.bottom, place))
 }
 
-/// Where text between two byte offsets of a text node is drawn, one rectangle per line, in page
-/// coordinates. Equal offsets give the place of a caret, which has no width.
+/// Whether nothing is between two pieces of a line.
+priv fn are_joined(a: paint.Rect, b: paint.Rect) -> bool { a.x <= b.x + b.w + SLACK && b.x <= a.x + a.w + SLACK && a.y <= b.y + b.h + SLACK && b.y <= a.y + a.h + SLACK }
+
+/// Where text between two byte offsets of a text node is drawn, in page coordinates: a rectangle per line, or several where text that runs both
+/// ways has others between its parts. Equal offsets give the place of a caret, which has no width.
 pub fn Tree.text_rects(t: Tree, d: dom.Dom, c: css.Css, text: dom.NodeId, from: u32, to: u32) -> Vec<paint.Rect> {
     let out: Vec<paint.Rect> = []
     let last: Option<u32> = .None
@@ -384,7 +393,7 @@ pub fn Tree.text_rects(t: Tree, d: dom.Dom, c: css.Css, text: dom.NodeId, from: 
         let (a, b) = reach_in_run(t, run, shown_at(run, from), shown_at(run, to))
         area = area.stretch(t.lines[line].turn, a, b)
         let r = on_page(t, d, panes[seat.inner], area.rect())
-        if last is .Some(before) && before == line {
+        if last is .Some(before) && before == line && are_joined(out[out.len() - 1], r) {
             let k = out.len() - 1
             out[k] = area_of(out[k]).join(area_of(r)).rect()
             continue
