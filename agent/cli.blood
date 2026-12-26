@@ -271,6 +271,34 @@ fn Way.session_name(w: Way) -> str { if w.window { "window-${if w.profile == "" 
 
 fn Way.options(w: Way) -> Options needs { std.os.Libc } { Options { program: own_program(), view: w.view, profile: w.profile.clone(), plugins: w.plugins.clone() } }
 
-/// This program, to be started again. On Linux that is the one that runs, even when an update has put another file in its place.
-// shortcut: on macOS it is that other one, and new pages don't get along with an older browser until it starts again; keep a copy once hemo updates itself
+/// This program, to be started again. On Linux that is the one that runs, even when an update has put another file in its place. macOS only knows
+/// the file that has the name by now, so a browser that stays runs there from a name of its own: `kept_program`.
 fn own_program() -> str needs { std.os.Libc } { if std.os.linux() { "/proc/self/exe" } else { std.os.self_path() ?? "hemo" } }
+
+/// Gives `file` a second name for this process, in `folder`. It still leads there after an update, and pages have to be of the version of their
+/// browser. The names of processes that are gone go.
+fn kept_program(file: str, folder: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    let own = std.os.current_pid().to_u64()
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let process = std.num.parse_u64(e.name) ?? 0
+        if process == own || process == 0 || process > std.i32.MAX.to_u64() || std.sys.ProcSys.kill(process.to_i32(), 0) != 0 { std.sys.Fs.remove_tree("$folder/${e.name}") ?? () }
+    }
+    make_private("$folder/$own")
+    let kept = "$folder/$own/hemo"
+    let made = try std.sys.Fs.link_os(std.path.OsPath.from_str(file), std.path.OsPath.from_str(kept))
+    if made.is_ok() { kept } else { file.clone() }
+}
+
+test "a browser that stays keeps its file when an update puts another one there" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.FsSys } {
+        let root = "/tmp/hemo-kept-test-${hex(std.sys.Random.bytes(6) ?? [])}"
+        std.sys.Fs.make_dir_all("$root/running/999999999")?
+        std.sys.Fs.write_atomic("$root/hemo", std.bytes.of_str("old"))?
+        let kept = kept_program("$root/hemo", "$root/running")
+        std.sys.Fs.write_atomic("$root/hemo", std.bytes.of_str("new"))?
+        assert std.sys.Fs.read_text(kept)? == "old" && (std.sys.Fs.list("$root/running")?).len() == 1
+        // A later process with the same number.
+        assert std.sys.Fs.read_text(kept_program("$root/hemo", "$root/running"))? == "new"
+        std.sys.Fs.remove_tree(root)?
+    }
+}

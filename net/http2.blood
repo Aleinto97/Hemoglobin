@@ -35,6 +35,8 @@ struct Lane {
     owed: i64 = 0
     /// The start of the answer has come.
     begun: bool = false
+    /// `Quest.may_repeat`
+    may_repeat: bool = false
 }
 
 /// What has come back for a request.
@@ -67,6 +69,11 @@ const ROOM: u64 = 256 * 1024
 /// How long a trunk stays without requests, and how many there may be: each is a thread.
 const TRUNK_TIME: u64 = 60 * SECOND
 const MAX_TRUNKS: u64 = 24
+/// A trunk on which nothing came for so long may be lost: routers forget connections, and nobody says so. Before a new request it is asked, and
+/// also now and then while someone waits for something. Who doesn't answer in time is gone.
+const DOUBT: u64 = 10 * SECOND
+const LONG_DOUBT: u64 = 45 * SECOND
+const ECHO_TIME: u64 = 8 * SECOND
 
 /// Whether a new connection to `to` may become a trunk.
 fn Net.has_trunk_room(n: Net, to: str) -> bool {
@@ -120,7 +127,7 @@ fn Net.send_on(n: Net, job: u64, stream: std.sync.Shared<std.sync.Mutex<Stream>>
         let name = std.text.lower(headers[i].0)
         if name != "connection" { head.push(http.H2Field.new(name, header_bytes(headers[i].0, headers[i].1))) }
     }
-    let lane = Lane { job, head: move head, body: q.body.clone(), stream: stream.share() }
+    let lane = Lane { job, head: move head, body: q.body.clone(), stream: stream.share(), may_repeat: q.may_repeat() }
     let left: Option<Lane> = std.sync.Shared.with_mutex(n.state, { mut s =>
         let i = s.trunk(trunk) ?? return .Some(lane)
         s.trunks[i].fresh.push_linear(move lane)
@@ -199,6 +206,9 @@ struct Traffic {
     block: Option<Block> = .None
     /// The server takes no more requests.
     leaves: bool = false
+    /// When something came last, by `wall_now`, and when we asked whether anybody is there, by `Clock.now`: 0 once something came.
+    heard: u64 = 0
+    asked: u64 = 0
 }
 
 struct Block {
@@ -224,7 +234,7 @@ fn Net.carry(n: Net, mut h: Hand) needs { Outside } {
         if s.trunk(h.key) is .Some(i) { std.mem.replace(mut s.trunks[i].conn, .None) } else { Option<Conn>.None }
     })
     let .Some(conn) = move found else { return }
-    let t = Traffic { conn: move conn }
+    let t = Traffic { conn: move conn, heard: wall_now() }
     t.greet()
     let why = match try t.run(n, mut h) {
         .Err(.Failed(text)) => text.clone()
@@ -233,7 +243,8 @@ fn Net.carry(n: Net, mut h: Hand) needs { Outside } {
     n.lift_trunk(h.key)
     let Traffic { conn: c, lanes, .. } = move t
     for l in move lanes {
-        n.end_lane(l, .Broken(why.clone()))
+        // What never went out can go another way.
+        n.end_lane(l, if l.id == 0 { .Refused(why.clone()) } else { .Broken(why.clone()) })
         l.release()
     }
     c.close()
@@ -277,9 +288,14 @@ priv fn Traffic.run(mut t: Traffic, n: Net, mut h: Hand) needs { Outside } fails
             if s.trunk(h.key) is .Some(i) { std.mem.replace(mut s.trunks[i].fresh, Vec.new_linear()) } else { Vec<Lane>.new_linear() }
         })
         for l in move fresh { t.lanes.push_linear(move l) }
+        if t.is_lost(std.sys.Clock.now(), wall_now()) { fail .Failed("The connection to the server is lost") }
         t.look_around(n)
 
         let got = t.conn.collect(n)?
+        if got is .Bytes {
+            t.heard = wall_now()
+            t.asked = 0
+        }
         if (try t.take_frames(n, h.key)) is .Err(why) {
             // The server hears why, if it still listens.
             let _ = try t.flush()
@@ -289,11 +305,28 @@ priv fn Traffic.run(mut t: Traffic, n: Net, mut h: Hand) needs { Outside } fails
         if got is .End { fail .Failed("The server closed the connection") }
         if got is .Bytes || clear && t.can_send() { continue }
         let idle = t.lanes.len_linear() == 0
-        if !idle { until = std.sys.Clock.now() + TRUNK_TIME } else if t.leaves { return }
+        let now = std.sys.Clock.now()
+        if !idle { until = now + TRUNK_TIME } else if t.leaves { return }
+        let due = if t.asked != 0 { t.asked + ECHO_TIME } else if idle { until } else { now + LONG_DOUBT }
         let want = std.sys.Interest.of(.Readable)
-        let late = t.conn.wait(n, mut h, if clear { want } else { want.with(.Writable) }, if idle { until } else { FOREVER })? is .Late
-        if late { return }
+        let late = t.conn.wait(n, mut h, if clear { want } else { want.with(.Writable) }, due)? is .Late
+        if late && idle && t.asked == 0 { return }
     }
+}
+
+/// Asks the server whether it is still there, if there is doubt. Answers whether it is gone.
+fn Traffic.is_lost(mut t: Traffic, now: u64, wall: u64) -> bool {
+    if t.asked != 0 { return now >= t.asked + ECHO_TIME }
+    let quiet = wall.saturating_sub(t.heard)
+    let is_new = false
+    for l in t.lanes.view_linear() { if l.id == 0 { is_new = true } }
+    // Nobody used it for so long that it should be closed already: the computer slept.
+    if is_new && t.streams() == 0 && quiet > 2 * TRUNK_TIME { return true }
+    if is_new && quiet > DOUBT || t.lanes.len_linear() > 0 && quiet > LONG_DOUBT {
+        t.put(.Ping, 0, 0, [0u8; 8])
+        t.asked = now
+    }
+    false
 }
 
 /// Sends what waits. Answers whether all of it left.
@@ -314,8 +347,8 @@ fn Traffic.look_around(mut t: Traffic, n: Net) {
         if dropped { t.end_at(n, i, .Dropped); continue }
         if t.lanes[i].id == 0 {
             if t.leaves { t.end_at(n, i, .Refused("The connection is closed")); continue }
-            // Others have to end first.
-            if t.streams() < t.most { t.open(i) }
+            // Others have to end first, and what must not arrive twice waits until it is sure that somebody is there.
+            if t.streams() < t.most && (t.asked == 0 || t.lanes[i].may_repeat) { t.open(i) }
         }
         if t.lanes[i].id != 0 {
             t.make_room(i)
