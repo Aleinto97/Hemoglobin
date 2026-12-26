@@ -40,6 +40,8 @@ Screen readers such as Orca read the pages and the window itself, over AT-SPI. N
 
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data.
 
+On a touch screen a finger scrolls and taps, one that stays opens the menu, and two zoom. Pages find out that there is one, and hear of all fingers.
+
 ## Test with it
 
 Every command prints what an agent, or a person at a terminal, wants to know next:
