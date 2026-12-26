@@ -65,6 +65,8 @@ struct Strip {
     spans: f32 = 0.0
     /// How far down something came that sticks out of a box with a height of its own.
     spill: Option<At> = .None
+    /// The pane that a box ends in which cuts off what is in it: there is nothing to see of that further on, so it isn't cut any more.
+    stop: u32 = std.u32.MAX
 }
 
 /// The panes up to something that goes across all columns. Paper has only one part.
@@ -162,7 +164,7 @@ fn Strip.restart(mut s: Strip) {
 fn Strip.fill(mut s: Strip, a: At) { s.filled[a.pane] = s.filled[a.pane].max(a.y.min(s.edges[a.pane + 1]) - s.edges[a.pane]) }
 
 /// How much fits between `a` and the end of its pane.
-fn Strip.left(s: Strip, a: At) -> f32 { s.edges[a.pane + 1] - s.below - a.y }
+fn Strip.left(s: Strip, a: At) -> f32 { if a.pane >= s.stop { LARGEST } else { s.edges[a.pane + 1] - s.below - a.y } }
 
 /// Whether nothing can stand above `a` in its pane.
 fn Strip.is_first(s: Strip, a: At) -> bool { a.y <= s.edges[a.pane] + s.above + SLACK }
@@ -230,7 +232,8 @@ fn Strip.want(mut s: Strip, a: At, need: f32) {
     let g = s.found_in ?? s.part
     if need > s.most { return }
     s.parts[g].tallest = s.parts[g].tallest.max(need + s.above + s.below)
-    s.asked[a.pane] = s.asked[a.pane].max(a.y - s.edges[a.pane] + need + s.below)
+    // They don't get higher because of where something out of the flow begins.
+    if s.found_in.is_none() { s.asked[a.pane] = s.asked[a.pane].max(a.y - s.edges[a.pane] + need + s.below) }
 }
 
 /// Panes would have to be that much higher for something to fit.
@@ -352,10 +355,7 @@ fn Work.wish(w: Work, b: BoxId, after: bool) -> (bool, bool) {
     let all = w.in_flow(b)
     // Those in columns ask that of these, but what goes across them doesn't.
     if all.is_empty() || w.in_columns(b) && !w.info[all[if after { all.len() - 1 } else { 0 }].i].across { return out }
-    let lines = w.lines_down(b, all)
-    // Before a box only what is first in it counts.
-    if !after { lines.truncate(1) }
-    for line in lines {
+    for line in w.lines_down(b, all) {
         let from = if after && !w.has_rows(b) { line.len() - 1 } else { 0u64 }
         let to = if w.has_rows(b) { w.row_end(line, 0) } else { from + 1 }
         while after && to < line.len() {
@@ -868,7 +868,14 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
     let start = w.strip.down(top, upper)
     if w.is_out(b) || w.strip.begins(top) { w.strip.start = .Some(start) }
     let room = x.height - lower
+    let stop = w.strip.stop
+    if !w.strip.paper && w.is_high(b) && cuts(w.t, w.d, w.c, b).1 {
+        let turns = w.strip.turns
+        w.strip.stop = std.num.min(stop, w.strip.down(top, x.height).pane)
+        w.strip.turns = turns
+    }
     let (old, end) = w.break_inside(b, top, start, room, tail)
+    w.strip.stop = stop
     if apart {
         for f in w.floated { if f.old <= room + SLACK || f.within != b { end = later(end, f.end) } }
         w.floated = move floated
@@ -993,8 +1000,8 @@ priv fn Work.break_blocks(mut w: Work, b: BoxId, top: At, start: At, room: f32, 
         let known: Map<u64, f32> = Map.new()
         let (need, counts) = w.need_of(b, flow, i, below, mut known)
         need = need.max(w.need_edges(flow, i, w.strip.rest))
-        // Columns get higher for that, but not for what is out of the flow.
-        if w.strip.lax && !w.strip.paper && w.strip.found_in.is_none() {
+        // Columns get higher for that.
+        if w.strip.lax && !w.strip.paper {
             w.strip.lax = false
             let known: Map<u64, f32> = Map.new()
             w.strip.want(At { y: from.y + gap, ..from }, w.need_of(b, flow, i, below, mut known).0)
@@ -1133,19 +1140,15 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
             w.strip.more = w.need_row(b, all, i, at, old, below, kept || i + r == 0, holds && !kept && i + r > 0) - need
             w.strip.full = false
         }
-        // A new pane before one of the first items of a line that isn't the first is no wish of the box around them.
-        let asks = (i > 0 || !is_first && r == 0) && all[i..next].any({ c => w.wish(c, false).0 })
+        // What the first item of a line that runs down asks for is a wish of the box around them, but in further lines also one before its margin.
+        let asks = (i > 0 || !is_first && r == 0 && from - old > SLACK) && all[i..next].any({ c => w.wish(c, false).0 })
         asks = asks || wishes.any({ z => z <= from + SLACK && z >= old - SLACK })
         for c in all[i..next] { if w.wish(c, true).0 { wishes.push(w.reach_of(c).1) } }
         if asks { w.strip.note(at) }
         // Margins of items don't end with the pane, as those of blocks do, but go on in the next one. In a grid they stay with their row.
         let above = if role == .TableRow || bare { 0.0f32 } else { (from - old).max(0.0) }
         for c in all[i..next] { above = above.min(w.t.boxes[c.i].margin.top.max(0.0)) }
-        let spot = if asks && above > 0.0 && role is .Flex | .InlineFlex && !w.runs_down(b) {
-            // The margin above a line of items comes before the new pane.
-            let place = w.strip.down(at, from - old)
-            if w.strip.left(place) > SLACK && place.pane > at.pane && w.strip.is_first(place) { place } else { w.strip.next(place) }
-        } else if asks {
+        let spot = if asks {
             // The gap ends with this pane.
             let edge = w.strip.next(at)
             if from < old { At { y: edge.y + from - old, ..edge } } else { w.strip.begin(w.strip.down(edge, above), line - from) }
