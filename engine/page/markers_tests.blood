@@ -118,3 +118,57 @@ test "a marker is in the group of the box that scrolls its element" {
     let names = ["${if lines[i].contains("link \"one\"") { "outer" } else { "inner" }} ${std.text.join([x.clone() for x in ["one", "two", "three", "four", "five", "six"] if lines[i].contains("link \"$x\"")], " ")}" for i in 0..lines.len()]
     assert std.text.join(names, ", ") == "outer one four, inner two six"
 }
+
+/// Four columns, each as wide as the box.
+priv const COLUMNS: str = r##"<!DOCTYPE html><style>
+    body { margin: 0 } #first { display: block; height: 20px; box-sizing: border-box }
+    #s { width: 300px; height: 100px; columns: 1; column-gap: 0; column-fill: auto; overflow: auto hidden; scrollbar-width: none; scroll-snap-type: x mandatory; scroll-marker-group: before }
+    #s::scroll-marker-group { height: 40px; width: 200px; display: flex }
+    #s::column { scroll-snap-align: start }
+    #s::column::scroll-marker { content: counter(n); counter-increment: n; width: 40px; height: 30px }
+    #s > div { height: 100px }
+    </style>
+    <input id=first><div id=s><div id=a>A <button id=ab>ab</button></div><div id=b>B</div><div id=c>C <input id=ci></div><div id=d>D</div></div><input id=after>
+    <script>
+    const log = []
+    for (const t of ['mousedown', 'click', 'focus', 'blur'])
+      document.addEventListener(t, e => log.push(t + '@' + (e.target.id || 'body')), true)
+    const st = () => (document.activeElement.id || 'body') + ' ' + s.scrollLeft + ' ' + log.splice(0).join(' ') + ' at ' + document.elementFromPoint(70, 25)?.id
+    </script>"##
+
+/// The markers of a snapshot, with a star on the current one.
+priv fn Lab.markers(mut l: Lab) -> str {
+    let seen = l.ask(.Snapshot { target: "" })
+    let out: Vec<str> = []
+    for line in seen.split("\n") { if line.contains("::scroll-marker") { for x in line.split(" | ") { out.push("${x.split("\"")[1]}${if x.contains("(current)") { "*" } else { "" }}") } } }
+    std.text.join(out, " ")
+}
+
+test "each column can have a marker, and a place to stop at" {
+    let l = played(COLUMNS)
+    assert l.markers() == "1* 2 3 4" && l.eval("st()") == "\"body 0  at s\""
+    // As in Chrome, all of it is about the box.
+    assert l.hand(.Down, 70.0, 30.0) == "\"s 0 mousedown@s focus@s at s\""
+    assert l.hand(.Up, 70.0, 30.0) == "\"body 300 click@s blur@s at s\"" && l.markers() == "1 2* 3 4"
+    // Tab goes on with the first thing that begins in that column or after it.
+    assert l.keys(["Tab"]) == "\"ci 600 focus@ci at s\"" && l.markers() == "1 2 3* 4"
+    // Nothing else is a place to stop at.
+    let _ = l.eval("ci.blur(); s.scrollLeft = 170")
+    l.run(100.0)
+    assert l.eval("s.scrollLeft") == "300" && l.markers() == "1 2* 3 4"
+    let _ = l.eval("d.scrollIntoView()")
+    assert l.markers() == "1 2 3 4*"
+    // More of them come and go with the size of the box, and agents know them by their number.
+    let _ = l.eval("s.style.width = '150px'; s.style.height = '50px'; s.scrollLeft = 0")
+    l.run(100.0)
+    assert l.markers() == "1* 2 3 4 5 6 7 8" && l.p.dom.columns.len() == 1
+    let _ = l.ask(.Click { target: "#s::column(3)::scroll-marker", button: 0, clicks: 1, mods: 0 })
+    assert l.eval("s.scrollLeft") == "300" && l.ask(.Click { target: "#s::column(9)::scroll-marker", button: 0, clicks: 1, mods: 0 }).contains("has 8 columns")
+    assert l.eval("getComputedStyle(s, '::column').scrollSnapAlign + getComputedStyle(a, '::column').scrollSnapAlign") == "\"startnone\""
+    let _ = l.eval("s.style.columns = 'auto'")
+    l.run(100.0)
+    assert l.markers() == ""
+    // What scrolls around a box with columns goes to the end of the last one, however little is in that.
+    let l = played("<div id=o style='overflow: auto; width: 200px'><div style='columns: 2; column-fill: auto; column-gap: 0; height: 20px; line-height: 20px'>a<br>b<br>c</div></div>")
+    assert l.eval("o.scrollWidth") == "300"
+}

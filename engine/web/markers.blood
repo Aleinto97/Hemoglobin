@@ -80,6 +80,31 @@ priv fn lead_of(p: page.Page, n: dom.NodeId) -> Lead {
 
 // --- Where everything is ------------------------------------------------------------------------
 
+/// More columns than this have nothing that stands for them.
+priv const MOST_COLUMNS: u64 = 1000
+
+/// After a layout: has an element stand for each column of the boxes that rules with `::column` can be about. Answers whether that is news.
+pub fn see_columns(mut p: page.Page) -> bool {
+    if !p.css.has_columns() && p.dom.columns.is_empty() { return false }
+    let (all, news) = (p.dom.columns.keys(), false)
+    for n in p.tree.gaps.keys() { if !p.dom.columns.contains(n) { all.push(n) } }
+    for i in all {
+        let count = p.tree.columns_in(p.css, dom.NodeId { i }).len()
+        // Scripts may have asked how one would look.
+        if count == 0 && p.css.has_columns() && p.dom.columns.contains(i) && p.dom.is_connected(dom.NodeId { i }) { count = 1 }
+        if p.dom.count_columns(dom.NodeId { i }, std.num.min(count, MOST_COLUMNS)) { news = true }
+    }
+    news
+}
+
+/// The column of the box around it that something begins in, by its number, or `None` outside of all.
+priv fn column_with(p: page.Page, box: dom.NodeId, n: dom.NodeId) -> Option<u64> {
+    let (all, columns) = (p.tree.rects(p.dom, p.css, n), p.dom.columns_of(box))
+    if all.is_empty() { return .None }
+    let (x, y) = (all[0].x + all[0].w / 2.0, all[0].y + all[0].h.min(1.0) / 2.0)
+    columns.find_index({ c => p.tree.rects(p.dom, p.css, c).any({ r => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }) })
+}
+
 /// After a layout: finds the current marker of each group, and the buttons that lead nowhere. Answers whether that is news for the styles.
 pub fn see_leads(mut p: page.Page) -> bool {
     if !p.css.has_leads() { return false }
@@ -172,7 +197,7 @@ priv fn current_of(mut p: page.Page, all: Vec<dom.NodeId>) -> u64 {
 /// The boxes that scroll `n`, from the outside in. The first is the page.
 priv fn scrollers_around(p: page.Page, n: dom.NodeId) -> Vec<dom.NodeId> {
     let out: Vec<dom.NodeId> = []
-    let b = if box_of(p, n).is_some() { p.tree.boxes[box_of(p, n).i].parent } else { layout.NO_BOX }
+    let b = if p.dom.is_column(n) { box_of(p, p.dom.outer_element(n)) } else if box_of(p, n).is_some() { p.tree.boxes[box_of(p, n).i].parent } else { layout.NO_BOX }
     while b.is_some() && b != layout.PAGE {
         if holds_scroll(p, b, .X) || holds_scroll(p, b, .Y) { out.push(p.tree.boxes[b.i].node) }
         b = p.tree.boxes[b.i].parent
@@ -188,7 +213,12 @@ priv fn current_in(mut p: page.Page, s: dom.NodeId, all: Vec<dom.NodeId>) -> dom
     let aim = p.dom.controls[p.dom.nodes[node.i].control].aim
     if p.dom.nodes[node.i].control != 0 && aim.is_some() && p.dom.is_connected(aim) {
         let found = dom.NONE
-        for x in all { if (x == aim || p.dom.is_before(x, aim)) && (found.is_none() || p.dom.is_before(found, x)) { found = x } }
+        for x in all { if !p.dom.is_column(x) && (x == aim || p.dom.is_before(x, aim)) && (found.is_none() || p.dom.is_before(found, x)) { found = x } }
+        for x in all {
+            // A column comes right before the first thing that begins in it.
+            let (box, i) = (p.dom.outer_element(x), p.dom.columns_of(p.dom.outer_element(x)).index_of(x) ?? continue)
+            if x == aim || column_with(p, box, aim) == .Some(i) && (found.is_none() || !p.dom.is_inside(found, box) || (column_with(p, box, found) ?? i) < i) { return x }
+        }
         return if found.is_some() { found } else { all[0] }
     }
     let (goal, left, is_vertical) = (scroll_goal(p, node), all.clone(), ways_in(p, n).mode.is_vertical())
@@ -333,7 +363,15 @@ priv fn use_lead(mut p: page.Page, x: Lead) -> bool {
     let c = p.dom.control(s)
     p.dom.controls[c].aim = x.node
     p.dom.start = x.node
-    p.dom.start_gone = false
+    p.dom.start_gone = p.dom.is_column(x.node)
+    if p.dom.start_gone {
+        // Tab goes on with what begins in the column, or after it.
+        let (box, all) = (p.dom.outer_element(x.node), p.dom.columns_of(p.dom.outer_element(x.node)))
+        let i = all.index_of(x.node) ?? 0
+        let inside = shown_elements(p.dom, box)
+        let first = inside.find_index({ n => n != box && column_with(p, box, n) is .Some(k) && k >= i }) ?? inside.len()
+        p.dom.start = inside[first - 1]
+    }
     let _ = see_leads(mut p)
     !p.css.scrollings[p.css.style(s).scrolling].tabs
 }
@@ -437,16 +475,26 @@ priv fn lead_told(p: page.Page, x: Lead, role: str, otherwise: str) -> str {
     let name = one_line(made_text(p, x.node, x.part))
     let state = p.web.leads.places.get_cloned(x.key()) ?? 0
     let states = if state & css.PartState.Disabled.bit() != 0 { " (disabled)" } else if state & css.PartState.TargetCurrent.bit() != 0 { " (current)" } else { "" }
-    "$role \"${escaped(shortened(if name == "" { otherwise } else { name }, 120))}\" ${reference(p, x.node)}::${x.part.written()}$states${if p.web.leads.focus == x { page.FOCUS } else { "" }}"
+    let of = p.dom.behind_column(x.node)
+    let column = if of != x.node { "::column(${(p.dom.columns_of(of).index_of(x.node) ?? 0) + 1})" } else { "" }
+    "$role \"${escaped(shortened(if name == "" { otherwise } else { name }, 120))}\" ${reference(p, of)}$column::${x.part.written()}$states${if p.web.leads.focus == x { page.FOCUS } else { "" }}"
 }
 
 /// The marker or the button that a target means, or none if it means something else.
 priv fn lead_called(mut p: page.Page, target: str) -> Lead fails { js.Throw } {
     let at = target.find("::scroll-") ?? return Lead {}
-    let n = find_target(mut p, target[..at].clone())?
+    // `e12::column(2)::scroll-marker`
+    let whose = target[..at].clone()
+    let end = whose.find("::column(") ?? at
+    let n = find_target(mut p, whose[..end].clone())?
+    if end < at {
+        let (all, i) = (p.dom.columns_of(n), std.num.parse_u64(whose[end + 9..].clone().replace(")", "")) ?? 0)
+        if i == 0 || i > all.len() { fail refuse(mut p, n, "has ${all.len()} columns with markers") }
+        n = all[i - 1]
+    }
     let name = target[at + 2..].clone().ascii_lower_str()
     let part = p.css.lead_named(n, name) ?? .None
-    if part == .None || p.tree.box_of_pseudo(n, part).is_none() { fail refuse(mut p, n, "has no ${target[at..]}") }
+    if part == .None || p.tree.box_of_pseudo(n, part).is_none() { fail refuse(mut p, p.dom.behind_column(n), "has no ${target[at..]}") }
     Lead { node: n, part }
 }
 
@@ -459,6 +507,6 @@ priv fn way_to_lead(mut p: page.Page, x: Lead) -> (f32, f32) fails { js.Throw } 
     let (r, (left, top)) = (p.tree.rect_of(p.dom, p.css, p.tree.box_of_pseudo(x.node, x.part)), scroll_of(p.dom, p.dom.html()))
     let (px, py) = (r.x - left + r.w / 2.0, r.y - top + r.h / 2.0)
     let found = hit_at(mut p, px, py)
-    if found.node != x.node || (found.part & 0x7F).to_u64() != x.part.index() { fail refuse(mut p, x.node, "has a ::${x.part.written()} that the mouse can't reach: ${describe(p, found.node)} is there") }
+    if (if found.column.is_some() { found.column } else { found.node }) != x.node || (found.part & 0x7F).to_u64() != x.part.index() { fail refuse(mut p, p.dom.behind_column(x.node), "has a ::${x.part.written()} that the mouse can't reach: ${describe(p, found.node)} is there") }
     (px, py)
 }

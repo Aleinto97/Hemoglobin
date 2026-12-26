@@ -35,6 +35,8 @@ enum Waiter {
     Hint(dom.NodeId)
     /// The promise of `import()`.
     Import(js.Object)
+    /// That of `addModule` of a worklet.
+    Worklet(js.Object)
     /// This page is one.
     Worker
 }
@@ -305,7 +307,7 @@ fn Page.terms_of(mut p: Page, n: dom.NodeId) -> u32 {
 /// Makes sure that a module is there or on its way, and answers its place in `Loader.modules`. `by` is
 /// the element that asks, if one does; otherwise it is the script at `from`. Either has `terms`.
 fn Page.want_module(mut p: Page, address: str, kind: str, by: Option<dom.NodeId>, from: str, terms: u32) -> str {
-    let key = "$kind $address"
+    let key = "${p.vm.realm} $kind $address"
     if p.loader.modules.contains(key) { return key }
     let purpose: Purpose = match kind { "" => .Script, "css" => .Style, "json" => .Json, _ => .Text }
     let own = p.loader.terms[terms].clone()
@@ -320,13 +322,20 @@ fn Page.want_module(mut p: Page, address: str, kind: str, by: Option<dom.NodeId>
     key
 }
 
+/// What a place in `Loader.modules` is made of: the realm, for worklets have modules of their own, the kind and the address.
+priv fn key_parts(key: str) -> (u8, str, str) {
+    let a = key.find(" ") ?? 0
+    let b = a + 1 + (key[a + 1..].find(" ") ?? 0)
+    ((std.num.parse_u64(key[..a]) ?? 0).to_u8(), key[a + 1..b].clone(), key[b + 1..].clone())
+}
+
 priv fn is_json(type: str) -> bool {
     let parts = type.split("/")
     type is "application/json" | "text/json" || type.ends_with("+json") && parts.len() == 2 && parts.all({ x => url.is_token(x) })
 }
 
 fn Page.module_came(mut p: Page, key: str, move terms: u32, l: Load) {
-    let kind = key[..key.find(" ") ?? 0]
+    let (realm, kind, _) = key_parts(key)
     let type = essence(l.type())
     let (fits, wanted) = match kind {
         "" => (is_javascript(type), "JavaScript-or-Wasm")
@@ -349,6 +358,8 @@ fn Page.module_came(mut p: Page, key: str, move terms: u32, l: Load) {
     if l.head is .Some(h) && h.headers.find_index({ x => x.0 == "referrer-policy" }) is .Some(i) && referrer_policy_in(h.headers[i].1) != 0 {
         terms = p.loader.keep(Terms { policy: referrer_policy_in(h.headers[i].1), ..p.loader.terms[terms].clone() })
     }
+    let home = p.vm.realm
+    js.turn(mut p, realm)
     let made = try {
         match kind {
             "" => p.new_module(l.text(), l.url, 1, terms)?
@@ -360,6 +371,7 @@ fn Page.module_came(mut p: Page, key: str, move terms: u32, l: Load) {
             _ => js.value_module(mut p, l.url, web.text_value(mut p, l.text()))
         }
     }
+    js.turn(mut p, home)
     p.loader.modules.insert(key.clone(), match made { .Ok(id) => .Ready(id), .Err(e) => .Failed(e.value) })
     p.check_roots(0)
 }
@@ -407,13 +419,15 @@ fn Page.wait_for(mut p: Page, who: Waiter, key: str, module: u32) {
 
 /// Hands whole graphs to those who wait for them, beginning with the one at `first`.
 priv fn Page.check_roots(mut p: Page, first: u64) {
+    let home = p.vm.realm
     let i = first
     while i < p.loader.roots.len() {
         let g = p.loader.graph(p.loader.roots[i])
         if g is .Lost(key, by) {
-            let at = key.find(" ") ?? 0
-            let address = key[at + 1..].clone()
-            let _ = p.want_module(address, key[..at], .None, "", p.vm.terms_of(by))
+            let (realm, kind, address) = key_parts(key)
+            js.turn(mut p, realm)
+            let _ = p.want_module(address, kind, .None, "", p.vm.terms_of(by))
+            js.turn(mut p, home)
             continue
         }
         if g is .Waiting {
@@ -432,6 +446,12 @@ priv fn Page.check_roots(mut p: Page, first: u64) {
                 .Script(n) => p.loader.sources.insert(n.i, .Module(all[0]))
                 .Hint(n) => p.tell(n, "load")
                 .Import(promise) => js.import_done(mut p, promise, all[0])
+                .Worklet(promise) => {
+                    js.turn(mut p, key_parts(root.key).0)
+                    let run = js.evaluate_module(mut p, all[0])
+                    js.turn(mut p, home)
+                    js.resolve_promise(mut p, promise, p.vm.new_array([run.value()]).value())
+                }
                 .Worker => {
                     // Nobody waits for a service worker that waits itself.
                     if p.opening.worker != 0 && all.any({ id => p.vm.modules[id].awaits }) {
@@ -448,6 +468,10 @@ priv fn Page.check_roots(mut p: Page, first: u64) {
             .Import(_) | .Worker => {
                 let e = match g { .Broken(e) => e, .Gone(why) => js.type_error(mut p, why).value, _ => js.UNDEFINED }
                 if root.who is .Import(promise) { js.reject_promise(mut p, promise, e) } else { p.refuse_worker(e) }
+            }
+            .Worklet(promise) => {
+                let e = if g is .Broken(e) { e } else { web.dom_error(mut p, "AbortError", "Unable to load a worklet's module.").value }
+                js.reject_promise(mut p, promise, e)
             }
         }
     }
@@ -467,3 +491,11 @@ pub fn Page.import_module(mut p: Page, specifier: str, kind: str, referrer: str,
         .Err(e) => js.reject_promise(mut p, promise, e.value)
     }
 }
+
+/// `addModule` for a worklet, whose scope is at work. Once the module runs, the promise gets a list with the one that says how that went.
+pub fn Page.add_module(mut p: Page, address: str, credentials: Credentials, promise: js.Object) {
+    p.wait_for(.Worklet(promise), p.want_module(address, "", .None, "", p.loader.keep(Terms { credentials })), 0)
+}
+
+/// Another scope may have had the number of this one before, with modules of its own.
+pub fn Loader.forget_modules(mut l: Loader, realm: u8) { for key in l.modules.keys() { if key.starts_with("$realm ") { let _ = l.modules.remove(key) } } }

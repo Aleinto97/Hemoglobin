@@ -56,6 +56,21 @@ pub fn view_set(mut p: page.Page, o: Object, i: u64, x: Value) fails { Throw } {
     p.vm.view_put(v, i, element)
 }
 
+/// Writes the numbers that `items` begins with to the elements from `at` on, all at once since no script can see that. Answers how many.
+priv fn Vm.view_fill(mut vm: Vm, v: View, at: u64, items: [Value]) -> u64 {
+    if v.kind.is_big() { return 0 }
+    let n = std.num.min(items.len, (vm.view_room(v) ?? 0).saturating_sub(at))
+    write_numbers(mut vm.buffers.cells[v.data].bytes, v.offset.to_u64() + (at << v.kind.shift()), v.kind, items[..n])
+}
+
+priv fn write_numbers(mut bytes: [u8], start: u64, kind: ViewKind, items: [Value]) -> u64 {
+    for i in 0..items.len {
+        if !items[i].is_num() { return i }
+        write_number(mut bytes, start + (i << kind.shift()), kind, items[i].as_num())
+    }
+    items.len
+}
+
 /// `view_set` for something that `to_element` gave.
 priv fn Vm.view_put(mut vm: Vm, v: View, i: u64, x: Value) {
     if i < (vm.view_room(v) ?? 0) { vm.write_element(v.data, v.offset.to_u64() + (i << v.kind.shift()), v.kind, x) }
@@ -145,6 +160,8 @@ pub enum TypedHelper {
     TypedSort
     /// `(o)`: a copy.
     TypedCopy
+    /// `(o, list)`: writes what is in an array of our own, and answers `o`.
+    TypedPut
 }
 
 priv fn init_typed(mut p: page.Page) {
@@ -165,9 +182,9 @@ priv fn init_typed(mut p: page.Page) {
         p.vm.replace_proto(ctor, base)
         for o in [ctor, p.vm.proto(class)] { p.vm.define(o, bytes, Value.int(1 << kind.shift()), FIXED) }
     }
-    run_builtin(mut p, "typed", TYPED_SCRIPT, [
-        (TypedHelper.name(i), Native.Data(.Typed(.Helper(TypedHelper.at(i))))) for i in 0..TypedHelper.count()
-    ])
+    let helpers: Vec<(str, Native)> = [("takeAll", .Array(.Helper(.TakeAll)))]
+    for i in 0..TypedHelper.count() { helpers.push((TypedHelper.name(i), .Data(.Typed(.Helper(TypedHelper.at(i)))))) }
+    run_builtin(mut p, "typed", TYPED_SCRIPT, helpers)
 }
 
 priv fn typed_construct(mut p: page.Page, kind: ViewKind, a: Args) -> Value fails { Throw } {
@@ -250,6 +267,8 @@ priv fn Vm.copy_elements(mut vm: Vm, to: View, at: u64, from: View, start: u64, 
 
 /// `new Int8Array(list)` for something iterable, or anything with a `length`.
 priv fn typed_from_list(mut p: page.Page, kind: ViewKind, list: Value) -> Object fails { Throw } {
+    let all = p.vm.new_array([])
+    if append_array(mut p, all, list)? { return typed_of_items(mut p, kind, std.mem.take(mut p.vm.objs[all.id].items))? }
     let iterator = get_method(mut p, list, WellKnown.Iterator.key())?
     if iterator.is_undefined() {
         let n = length_of(mut p, list.as_obj())?
@@ -266,8 +285,13 @@ priv fn typed_from_list(mut p: page.Page, kind: ViewKind, list: Value) -> Object
         if values.len() == MAX_ELEMENTS { fail close(mut p, it, range_error(mut p, "Invalid typed array length: ${values.len()}")) }
         values.push(x)
     }
+    typed_of_items(mut p, kind, move values)?
+}
+
+priv fn typed_of_items(mut p: page.Page, kind: ViewKind, move values: Vec<Value>) -> Object fails { Throw } {
     let o = typed_alloc(mut p, kind, values.len())?
-    for i in 0..values.len() { view_set(mut p, o, i, values[i])? }
+    let done = if p.vm.objs[o.id].kind is .View(v) { p.vm.view_fill(v, 0, values) } else { 0 }
+    for i in done..values.len() { view_set(mut p, o, i, values[i])? }
     o
 }
 
@@ -376,7 +400,16 @@ priv fn typed_method(mut p: page.Page, f: TypedMethod, this: Value, a: Args) -> 
             let from = to_position(mut p, p.vm.arg(a, 1), n, 0)?
             let end = to_position(mut p, p.vm.arg(a, 2), n, n)?
             let now = std.num.min(end, typed_room(mut p, v, name)?)
-            for i in from..now { p.vm.write_element(v.data, v.offset.to_u64() + (i << v.kind.shift()), v.kind, element) }
+            if from >= now { return this }
+            let at = v.offset.to_u64() + (from << v.kind.shift())
+            p.vm.write_element(v.data, at, v.kind, element)
+            // What is there is copied behind itself, twice as much each time.
+            let (done, all) = (1u64 << v.kind.shift(), now - from << v.kind.shift())
+            while done < all {
+                let more = std.num.min(done, all - done)
+                p.vm.copy_bytes(v.data, at + done, v.data, at, more)
+                done += more
+            }
             this
         }
         .Includes => {
@@ -385,16 +418,12 @@ priv fn typed_method(mut p: page.Page, f: TypedMethod, this: Value, a: Args) -> 
             // An element that went away since then is `undefined`.
             let now = p.vm.view_room(v) ?? 0
             if x.is_undefined() { return Value.bool(from < n && now < n) }
-            for i in from..std.num.min(n, now) { if same_value_zero(mut p.vm, view_get(mut p, this.as_obj(), i), x) { return TRUE } }
-            FALSE
+            Value.bool(typed_find(mut p, this.as_obj(), v, from, std.num.min(n, now), x, x.is_num() && x.as_num().is_nan()).is_some())
         }
         .IndexOf => {
             if n == 0 { return Value.num(-1.0) }
             let from = to_position(mut p, p.vm.arg(a, 1), n, 0)?
-            for i in from..std.num.min(n, p.vm.view_room(v) ?? 0) {
-                if strict_eq(mut p.vm, view_get(mut p, this.as_obj(), i), x) { return Value.int(i) }
-            }
-            Value.num(-1.0)
+            match typed_find(mut p, this.as_obj(), v, from, std.num.min(n, p.vm.view_room(v) ?? 0), x, false) { .Some(i) => Value.int(i), .None => Value.num(-1.0) }
         }
         .LastIndexOf => {
             if n == 0 { return Value.num(-1.0) }
@@ -448,6 +477,27 @@ priv fn typed_method(mut p: page.Page, f: TypedMethod, this: Value, a: Args) -> 
     }
 }
 
+/// The first of the elements `from..to` that is `x`, or any NaN.
+priv fn typed_find(mut p: page.Page, o: Object, v: View, from: u64, to: u64, x: Value, any_nan: bool) -> Option<u64> {
+    if !v.kind.is_big() { return if x.is_num() { find_number(p.vm.buffers.cells[v.data].bytes, v, from, to, x.as_num(), any_nan) } else { .None } }
+    for i in from..to { if strict_eq(mut p.vm, view_get(mut p, o, i), x) { return .Some(i) } }
+    .None
+}
+
+priv fn find_number(bytes: [u8], v: View, from: u64, to: u64, x: f64, any_nan: bool) -> Option<u64> {
+    if v.kind is .U8 | .U8Clamped && from < to {
+        if !(x >= 0.0 && x <= 255.0 && x == x.trunc()) { return .None }
+        let start = v.offset.to_u64()
+        let at = std.bytes.find_byte(bytes, start + from, start + to, x.to_u8())
+        return if at < start + to { .Some(at - start) } else { .None }
+    }
+    for i in from..to {
+        let y = read_number(bytes, v.offset.to_u64() + (i << v.kind.shift()), v.kind)
+        if y == x || any_nan && y.is_nan() { return .Some(i) }
+    }
+    .None
+}
+
 /// `typed.set(source, offset)`
 priv fn typed_set(mut p: page.Page, v: View, source: Value, offset: Value) fails { Throw } {
     let at = to_integer(mut p, offset)?
@@ -463,7 +513,12 @@ priv fn typed_set(mut p: page.Page, v: View, source: Value, offset: Value) fails
     let o = to_object(mut p, source)?
     let count = length_of(mut p, o)?
     if at + count.to_f64() > n.to_f64() { fail range_error(mut p, "offset is out of bounds") }
-    for i in 0..count {
+    let i: u64 = 0
+    if p.vm.objs[o.id].kind is .Array {
+        let items = p.vm.objs[o.id].items.clone()
+        i = p.vm.view_fill(v, at.to_u64(), items[..std.num.min(count, items.len())])
+    }
+    for i in i..count {
         let element = to_element(mut p, v.kind, get(mut p, o, Key.from_index(i.to_u32()))?)?
         p.vm.view_put(v, at.to_u64() + i, element)
     }
@@ -560,6 +615,11 @@ priv fn typed_help(mut p: page.Page, f: TypedHelper, a: Args) -> Value fails { T
         .TypedCopy => {
             let v = typed_view(mut p, x, "toSorted")?
             typed_from_view(mut p, v.kind, v)?.value()
+        }
+        .TypedPut => {
+            let v = typed_view(mut p, x, "from")?
+            typed_set(mut p, v, y, ZERO)?
+            x
         }
     }
 }
