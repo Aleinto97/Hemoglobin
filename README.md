@@ -108,7 +108,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 - Commands wait until the page is at rest, and answers tell what is new since the last one: `+` came, `-` went, `~` is different now.
 - `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
-- Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name.
+- Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo styles e5` says why something looks as it does: its box, and the CSS rules that apply to it with their files and lines.
 - `hemo mcp` offers the same over MCP: `claude mcp add hemo -- hemo mcp`, or `codex mcp add hemo -- hemo mcp`.
 - Playwright and Puppeteer start `hemo` themselves, and Selenium and WebdriverIO find a driver at `hemo driver`:
 
