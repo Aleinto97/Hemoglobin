@@ -1559,6 +1559,45 @@ test "scripts in no order come after what holds up the document, unless that tak
     assert l.log() == "any"
 }
 
+test "scripts in no order come before one that the document waits for if they were there first" {
+    let l = lab_with([
+        ("https://a.example/", "<script async src=any.js></script><script src=held.js></script><body><p>text<script src=later.js></script><script src=next.js></script>"),
+        ("https://a.example/any.js", "console.log('any')"), ("https://a.example/held.js", "console.log('held')"), ("https://a.example/later.js", "console.log('later')"), ("https://a.example/next.js", "console.log('next')"),
+    ])
+    l.holds = true
+    l.run(30.0)
+    let all = std.mem.take(mut l.waiting)
+    all.sort_by_key { r => r.url.clone() }
+    for _ in 0..3 { l.answer(all.remove(0)?) }
+    l.run(5.0)
+    // Its time comes 30 ms after the body, as long as it took.
+    assert l.log() == "held\nlater"
+    // The page is busy with something else meanwhile.
+    l.now += 40.0
+    l.answer(all.remove(0)?)
+    l.run(5.0)
+    assert l.log() == "any\nnext"
+}
+
+test "scripts in no order don't wait for what holds up the body longer than they took" {
+    let l = lab_with([
+        ("https://a.example/", "<style>@font-face { font-family: One; src: url(one.woff) } p { font-family: One }</style><script async src=any.js></script><script src=held.js></script><body><p>text<script src=slow.js></script>"),
+        ("https://a.example/any.js", "console.log('any')"), ("https://a.example/held.js", "console.log('held')"), ("https://a.example/slow.js", ""),
+    ])
+    l.holds = true
+    l.run(30.0)
+    let all = std.mem.take(mut l.waiting)
+    all.sort_by_key { r => r.url.clone() }
+    l.answer(all.remove(0)?)
+    l.run(5.0)
+    l.answer(all.remove(0)?)
+    l.run(15.0)
+    // It took 30 ms, and the body has been there for half of that.
+    assert l.log() == "held"
+    l.run(30.0)
+    assert l.log() == "any"
+}
+
 test "a film at its own address gets a player, and nothing of it piles up in the document" {
     for (name, kind, tag) in [("clip.mp4", "video/mp4", "video"), ("song.mp3", "audio/mpeg", "audio")] {
         let address = "https://a.example/$name"
