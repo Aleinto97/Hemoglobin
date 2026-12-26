@@ -3,7 +3,20 @@ namespace cocoa
 
 /// What we keep with the one object that is there from the start.
 @derive(Copy)
-priv struct Head { sheet: u64 }
+struct Head {
+    /// Where the memory for pictures is.
+    sheet: u64
+    /// What was on the clipboard when the user wanted to paste: `take_clip`. And how often that had changed until then, and 1 more.
+    plain: u64
+    html: u64
+    image: u64
+    clip: u64
+}
+
+fn Head.is_clip_of(h: Head, changes: u64) -> bool { h.clip == changes + 1 }
+
+fn head() -> Head needs { Kit, std.Unsafe } { std.ffi.Ptr.from_raw<Head>(room_of(sure(get(app(), c"delegate")))).read() }
+fn keep_head(h: Head) needs { Kit, std.Unsafe } { std.ffi.MutPtr.from_raw<Head>(room_of(sure(get(app(), c"delegate")))).write(h) }
 
 /// The descriptor for what the browser says when something goes wrong.
 priv const WORDS: i32 = 9
@@ -20,11 +33,11 @@ pub fn run(socket: i32, sheet: i32, words: i32, room: u64) -> u8 needs { Kit, st
     if sheet == std.u64.MAX { return 1 }
     make_classes()
     let (app, head) = (app(), new(c"HemoHead"))
-    std.ffi.MutPtr.from_raw<Head>(room_of(head)).write(Head { sheet })
     // One that is in the Dock and has a menu bar, although nobody started it from there.
     let regular: u64 = 0
     let _ = Kit.flag_number(app, Kit.sel(c"setActivationPolicy:"), regular)
     set(app, c"setDelegate:", .Some(head))
+    keep_head(Head { sheet, plain: 0, html: 0, image: 0, clip: 0 })
     make_menus(head)
     tell(.Ready(about(.None, .None)))
     // What the browser says counts also while a menu is open or somebody pulls a window larger: AppKit has a loop of its own then, and that serves
@@ -128,10 +141,7 @@ priv fn obey() needs { Kit, std.Unsafe } {
     let size = std.bytes.load_u32_le(read_all(4), 0).to_u64()
     let order = read_order(read_all(size)) catch { std.Malformed { .. } => return }
     let id = match order {
-        .Open { id, title, width, height, dark } => {
-            let sheet = std.ffi.Ptr.from_raw<Head>(room_of(sure(get(app(), c"delegate")))).read().sheet
-            return open_window(id, title, width, height, dark, sheet)
-        }
+        .Open { id, title, width, height, dark } => return open_window(id, title, width, height, dark, head().sheet)
         .Copy { text, html, image, secret } => return copy(text, html, image, secret)
         .Paste(id) => return paste(id)
         .Close(id) | .Show(id) | .Beat(id) | .Leave(id) | .Zoom(id) | .Press(id) | .PutAway(id) | .Raise(id) | .Drag(id) => id
@@ -280,7 +290,13 @@ priv fn on_quit(_me: Obj, _name: Sel, _app: Option<Obj>) -> u64 {
 
 @target(os: "macos")
 @c_fn("hemo_cocoa_pick")
-priv fn on_pick(_me: Obj, _name: Sel, item: Obj) { provide { Kit } { tell(.Pick(words(get(item, c"representedObject")))) } }
+priv fn on_pick(_me: Obj, _name: Sel, item: Obj) {
+    provide { Kit, std.Unsafe } {
+        let what = words(get(item, c"representedObject"))
+        if what.starts_with("paste") { take_clip() }
+        tell(.Pick(what))
+    }
+}
 
 @target(os: "macos")
 @c_fn("hemo_cocoa_cursors")
