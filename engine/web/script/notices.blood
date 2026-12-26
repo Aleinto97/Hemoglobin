@@ -1,0 +1,97 @@
+namespace web
+
+/// `Notification`: https://notifications.spec.whatwg.org. The desktop shows the title, the text, where it comes from, and buttons for the
+/// actions. The rest is for the page itself. `$.use('notices')` has for service workers:
+/// - `read(title, options)`: what a notification is made of. Its `data` is packed.
+/// - `kept(is, end)`: the object for one that is there already, from that. `end()` takes it back.
+pub const SOURCE_NOTICES: str = r##"
+const { Date, Map, Math, Object, TypeError, KEY, define, described, need, options, isObject, word, resolved, then } = $.use('base')
+const { EventTarget, fire, handlers } = $.use('events')
+
+const permission = () => {
+  const said = $.isSecure() && $.permission('notifications') || 'denied'
+  return said === 'prompt' ? 'default' : said
+}
+
+const MOST_ACTIONS = 2
+const text = x => x === undefined ? '' : `${x}`
+const address = x => x === undefined ? '' : $.resolveUrl($.usv(x))?.[0] ?? ''
+const listOf = (value, f) => {
+  const list = []
+  if (value !== undefined) for (const x of value) $.put(list, list.length, f(x))
+  return list
+}
+const actionOf = x => {
+  const { action, icon, title } = options(x)
+  if (action === undefined || title === undefined) throw new TypeError(`Failed to read the '${action === undefined ? 'action' : 'title'}' property from 'NotificationAction': Required member is undefined.`)
+  return { action: `${action}`, icon: address(icon), title: `${title}` }
+}
+const read = (title, init) => {
+  title = `${title}`
+  const x = options(init), actions = listOf(x.actions, actionOf).slice(0, MOST_ACTIONS), { vibrate } = x
+  const is = {
+    title, actions, badge: address(x.badge), body: text(x.body), data: $.pack(x.data ?? null, [])[0], dir: x.dir === undefined ? 'auto' : word(x.dir, ['auto', 'ltr', 'rtl'], 'NotificationDirection'),
+    icon: address(x.icon), image: address(x.image), lang: text(x.lang), renotify: !!x.renotify, requireInteraction: !!x.requireInteraction, silent: x.silent === undefined || x.silent === null ? null : !!x.silent,
+    tag: text(x.tag), timestamp: x.timestamp === undefined ? Date.now() : Math.trunc(+x.timestamp) || 0, vibrate: listOf(isObject(vibrate) || vibrate === undefined ? vibrate : [vibrate], ms => ms >>> 0),
+  }
+  if (is.silent && vibrate !== undefined) throw new TypeError('Silent notifications must not specify vibration patterns.')
+  if (is.renotify && !is.tag) throw new TypeError('Notifications which set the renotify flag must specify a non-empty tag.')
+  return is
+}
+
+// Those that the desktop shows for this page, by their number.
+const notices = new Map
+let last = 0
+const tell = (id, what) => {
+  const it = notices.get(id)
+  if (what === 'close' || what === 'error') notices.delete(id)
+  if (it) fire(it, what)
+}
+$.setHook($.hook('notified'), tell)
+
+let partOf
+class Notification extends EventTarget {
+  #is
+  #end
+  #data
+  constructor(title, options = undefined) {
+    super()
+    if (title === KEY) {
+      this.#is = options.is
+      this.#end = options.end
+    } else {
+      need(arguments, 1, 'construct \'Notification\'')
+      if ($.service()[0]) throw new TypeError('Failed to construct \'Notification\': Illegal constructor. Use ServiceWorkerRegistration.showNotification() instead.')
+      const { title: name, body, tag, actions } = this.#is = read(title, options), id = ++last
+      if (actions.length) throw new TypeError('Failed to construct \'Notification\': Actions are only supported for persistent notifications shown using ServiceWorkerRegistration.showNotification().')
+      this.#end = () => { if (notices.has(id)) $.notifyEnds(id) }
+      notices.set(id, this)
+      if (permission() === 'granted') $.notify(id, name, body, tag)
+      else $.later(tell, id, 'error')
+    }
+    for (const action of this.#is.actions) Object.freeze(action)
+    Object.freeze(this.#is.actions)
+    Object.freeze(this.#is.vibrate)
+  }
+  static get permission() { return permission() }
+  static get maxActions() { return MOST_ACTIONS }
+  static requestPermission(f = undefined) {
+    const answer = permission() === 'default' ? then($.use('navigator').wish('notifications'), permission) : resolved(permission())
+    if (typeof f === 'function') then(answer, f)
+    return answer
+  }
+  get data() {
+    if (this.#data === undefined) try { this.#data = $.unpack(this.#is.data) } catch { this.#data = null }
+    return this.#data
+  }
+  close() { this.#end() }
+  static { partOf = (it, name) => it.#is[name] }
+}
+handlers(Notification, 'click show error close')
+for (const name of ['title', 'dir', 'lang', 'body', 'tag', 'icon', 'badge', 'image', 'vibrate', 'timestamp', 'renotify', 'silent', 'requireInteraction', 'actions']) {
+  define(Notification.prototype, name, described({ get [name]() { return partOf(this, name) } }, name))
+}
+if ($.isWorker()) delete Notification.requestPermission
+
+$.part({ Notification, read, kept: (is, end) => new Notification(KEY, { is, end }) })
+"##

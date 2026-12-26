@@ -110,6 +110,7 @@ test "classes set up their fields, private names and `super`" {
     // What is private stays writable.
     let frozen = "class Cold { #a = 1; #b() { return this.#a } set() { this.#a = 5; this.#a++; return this.#b() } }"
     assert eval_text(mut p, "$frozen; ((a, b) => [a.set(), b.set(), new Cold().set(), Object.isFrozen(a), Object.isSealed(b)].join())(Object.freeze(new Cold), Object.seal(new Cold))") == "6,6,6,true,true"
+    assert eval_text(mut p, "class I { constructor() { Object.freeze(this) } } class J extends I { #x = 5; #m() { return ++this.#x } m() { return this.#m() } } const j = new J(); [j.m(), Object.isFrozen(j)].join()") == "6,true"
 }
 
 test "a pattern may write over the variable that it takes apart" {
@@ -159,6 +160,13 @@ test "what is long takes no more stack to compile" {
         assert eval_text(mut p, "typeof function (a) { $long; return $long }") == "function"
     }
     assert eval_text(mut p, "typeof function (a) { if (a); ${"else if (a); ".repeat(50000)} ${"a;".repeat(50000)} }") == "function"
+}
+
+test "a function can have any number of variables that others use" {
+    let p = page.Page.new()
+    for kind in ["var", "let"] {
+        assert eval_text(mut p, "(() => { let s = ''; for (let i = 0; i < 70000; i++) s += '$kind v' + i + '=' + i + ';'; return new Function(s + 'return () => v1 + v69999')()() })()") == "70000"
+    }
 }
 
 test "the top of a script" {
@@ -242,6 +250,33 @@ test "errors use the words of the script" {
     assert eval_text(mut p, "s.slice(1, 4).join('')") == "    at f (test.js:1:21)    at T.m (test.js:2:17)    at test.js:3:22"
     // Columns count characters, on long lines too.
     for (len, column) in [(1000u64, 1005u64), (1015, 1020), (1016, 1021), (5000, 5005)] { assert eval_text(mut p, "'${"é".repeat(len)}'; new Error().stack.split(':').pop()") == "$column" }
+}
+
+test "a trace says what functions were called on" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r##"
+        const line = e => e.stack.split('\n')[1].replace(/^ *at /, '').replace(/ ?\(?test\.js:\d+:\d+\)?/, '')
+        const who = f => { try { f() } catch (e) { return line(e) } }
+        class Foo {
+          bar() { throw new Error } static baz() { throw new Error } get g() { throw new Error } arrow = () => { throw new Error }
+          #p() { throw new Error } p() { this.#p() } ['com' + 'puted']() { throw new Error } [Symbol.iterator]() { throw new Error }
+        }
+        function named() { throw new Error }
+        function strict() { 'use strict'; throw new Error }
+        function Old() { this.own = function () { throw new Error } }
+        Old.prototype.m = function () { throw new Error }
+        const o = { a: () => { throw new Error }, n: named }, bare = { __proto__: null, m() { throw new Error } }, x = {}
+        x.y = function () { throw new Error }
+        x['z' + 1] = function () { throw new Error }"##)
+    for (code, name) in [
+        ("new Foo().bar()", "Foo.bar"), ("Foo.baz()", "Foo.baz"), ("new Foo().g", "get g"), ("new Foo().arrow()", "Foo.arrow"), ("new Foo().p()", "#p"), ("new Foo().computed()", "Foo.computed"),
+        ("[...new Foo()]", "[Symbol.iterator]"), ("o.a()", "Object.a"), ("o.n()", "Object.named [as n]"), ("named()", "named"), ("named.call([])", "Array.named"), ("strict.call('x')", "String.strict"),
+        ("strict.call(5)", "Number.strict"), ("strict()", "strict"), ("(() => { throw new Error }).call({})", "Object.<anonymous>"), ("(() => { throw new Error })()", ""), ("new Old().m()", "Old.m"),
+        ("new Old().own()", "Old.own"), ("bare.m()", "Object.m"), ("x.y()", "x.y"), ("x.z1()", "Object.z1"), ("new Proxy(new Foo(), {}).bar()", "Proxy.bar"),
+        ("new (class extends Foo {})().bar()", "Foo.bar"), ("Object.defineProperty(() => { throw new Error }, 'name', { value: 'given' })()", "given"),
+    ] { assert eval_text(mut p, "who(() => $code)") == name }
+    // What nobody called has nothing below it.
+    assert eval_text(mut p, "const e = {}; (function f() { Error.captureStackTrace(e, f) })(); e.stack.split('\\n').length > 1 && (Error.captureStackTrace(e, Old), e.stack)") == "Error"
 }
 
 test "running away ends in a RangeError" {

@@ -8,6 +8,8 @@ namespace css
 @derive(Copy)
 pub struct Contained {
     sheet: u32
+    /// Stays the same as long as the sheet does.
+    id: u32
     /// The name that the container has to have, or `NO_WORD`, and the condition in the tokens of the sheet. `text`
     /// is what they are from.
     name: dom.Word
@@ -72,19 +74,22 @@ pub struct Containers {
     /// The next container around each, or `NONE`. Elements with a `container-name` are in here too.
     outer: Map<dom.NodeId, dom.NodeId>
     rooms: Map<dom.NodeId, Room>
-    /// What rules about sizes asked and were told, by rule and container.
+    /// What rules about sizes asked and were told, by `Contained.id` and container. That counts on when another sheet comes, for elements
+    /// keep what they matched by it.
     answers: Map<(u32, dom.NodeId), bool>
+    /// `Contained.id` by sheet, `Sheet.serial` and `Contained.from`.
+    ids: Map<(u32, u32, u32), u32>
     /// Those whose elements have to be matched again.
     stirred: Set<dom.NodeId>
 }
 
 priv const NO_CONTAINED: Contained = Contained {
-    sheet: 0, name: dom.NO_WORD, from: 0, to: 0, text: 0, sized: false, needs: 0, styled: false, other: 0, outer: 0,
+    sheet: 0, id: 0, name: dom.NO_WORD, from: 0, to: 0, text: 0, sized: false, needs: 0, styled: false, other: 0, outer: 0,
 }
 
 pub fn Containers.new() -> Containers {
     Containers {
-        rules: [NO_CONTAINED], waiting: [], styled: false, outer: Map.new(), rooms: Map.new(), answers: Map.new(), stirred: Set.new(),
+        rules: [NO_CONTAINED], waiting: [], styled: false, outer: Map.new(), rooms: Map.new(), answers: Map.new(), ids: Map.new(), stirred: Set.new(),
     }
 }
 
@@ -119,7 +124,7 @@ pub fn Css.resize_containers(mut c: Css, mut d: dom.Dom, sizes: Vec<(dom.NodeId,
         k.containers.rooms.insert(n, room)
         let other = shares && !(old is .Some(was) && was.size == room.size)
         for i in 1..k.containers.rules.len() {
-            let key = (i.to_u32(), n)
+            let key = (k.containers.rules[i].id, n)
             let Some(was) = k.containers.answers.get_cloned(key) else { continue }
             let now = k.asked(mut c, d, i.to_u32(), n)
             k.containers.answers.insert(key, now)
@@ -187,6 +192,9 @@ pub fn Cascade.add_contained(mut k: Cascade, c: Css, sheet: u32, text: u32, head
             from = skip_space(v, from + 1, to)
         }
         x.from = from.to_u32()
+        let place = (sheet, k.sheets[sheet].serial, x.from)
+        x.id = k.containers.ids.get_cloned(place) ?? k.containers.ids.len().to_u32()
+        k.containers.ids.insert(place, x.id)
         x.to = to.to_u32()
         while from < to {
             if v[from].kind == .Function && lower(c, v[from].word) == "style" {
@@ -262,9 +270,9 @@ priv fn Cascade.fits_around(mut k: Cascade, mut c: Css, d: dom.Dom, i: u32, arou
     }
     if n.is_none() { return false }
     if rule.styled { return k.asked(mut c, d, i, n) }
-    if k.containers.answers.get_cloned((i, n)) is .Some(known) { return known }
+    if k.containers.answers.get_cloned((rule.id, n)) is .Some(known) { return known }
     let now = k.asked(mut c, d, i, n)
-    k.containers.answers.insert((i, n), now)
+    k.containers.answers.insert((rule.id, n), now)
     now
 }
 
@@ -287,6 +295,7 @@ priv fn Cascade.asked(mut k: Cascade, mut c: Css, d: dom.Dom, i: u32, n: dom.Nod
     }
     let s = std.mem.replace(mut k.sheets[rule.sheet], Sheet.new(""))
     let v: [Token] = s.tokens.view_of()[rule.from..rule.to]
+    k.by_font = k.by_font || by_letters(v)
     k.scope = VarScope { parent: x.s.vars, start: x.s.vars }
     let out: Option<bool> = if is_waiting(c, v) {
         let filled = Sheet.new("")

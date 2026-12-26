@@ -38,10 +38,11 @@ struct Known {
     looks: u64 = 0
 }
 
-/// The number of what was known like this when it was last there, or 0.
+/// The number of what was known like this when it was last there, or 0. What leads to the same address by the same name, and what is beside
+/// that in a row, is the same for good: a search hid it for a while.
 priv fn Known.number(k: Known, way: str, is_sure: bool) -> u32 {
     let .Some((n, was_sure, look)) = k.ways.get_cloned(way) else { return 0 }
-    if (is_sure || was_sure) && k.seen.get_cloned(n) == .Some(look) { n } else { 0 }
+    if (is_sure || was_sure) && (k.seen.get_cloned(n) == .Some(look) || way.contains(" -> ")) { n } else { 0 }
 }
 
 /// The numbers of what is on a page, by the marks that the page has for them, and the other way round.
@@ -342,6 +343,7 @@ priv fn identities(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, stays: Vec<bool>
 /// So many lines of the same kind may follow each other in news, and in all but the last answer to several commands at once.
 const MOST_ALIKE: u64 = 26
 const MOST_ON_THE_WAY: u64 = 8
+const MOST_HEARD: u64 = 4
 
 /// Of more lines of the same kind only the first ones and the last, such as the rows of a table that was sorted.
 priv fn fewer(lines: Vec<str>, most: u64) -> Vec<str> {
@@ -350,6 +352,8 @@ priv fn fewer(lines: Vec<str>, most: u64) -> Vec<str> {
     while i < lines.len() {
         let (kind, end) = (kind_of_line(lines[i]), i + 1)
         while end < lines.len() && kind_of_line(lines[end]) == kind { end += 1 }
+        // What somebody has heard of is only named, and that is long enough for a few.
+        let most = if lines[i].starts_with("+") && lines[i..end].all({ l => l.ends_with(" …") }) { std.num.min(most, MOST_HEARD) } else { most }
         // A few more are as short as the word about them.
         let shown = if end - i > most * 3 / 2 { most - 1 } else { end - i }
         for k in i..i + shown { out.push(lines[k].clone()) }
@@ -406,7 +410,7 @@ fn news(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, with_focus: bool, is_elsewh
         while to < b.len() && pairs[to] == 0 { to += 1 }
         let end = if to < b.len() { pairs[to] - 1 } else { a.len() }
         let base = std.u64.MAX
-        for k in j..to { base = std.num.min(base, b[k].depth) }
+        for k in j..to { base = std.num.min(base, depth_with_part(b, k)) }
         // What is still there keeps what went and came around it apart.
         let k = j
         loop {
@@ -460,6 +464,26 @@ fn news(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, with_focus: bool, is_elsewh
         for k in order.0..order.1 { out.push("${if pairs[k] > 0 || moved.contains(k) { " " } else if was.contains(y[k]) { "~" } else { "+" }} ${b[k].told(with_focus)}") }
     }
     fewer(out, MOST_ALIKE)
+}
+
+/// How deep a line is, or the part of the page that it is in, if that has a name and the line is only a number or some words: "6 (was 7)" of
+/// which column?
+priv fn depth_with_part(b: Vec<Said>, k: u64) -> u64 {
+    if !b[k].names.is_empty() || b[k].is_head() || b[k].is_row() || b[k].text.starts_with("heading ") || b[k].text.len() > MAX_BRIEF { return b[k].depth }
+    let q = k
+    while q > 0 && b[q].depth >= b[k].depth { q -= 1 }
+    if b[q].depth < b[k].depth && b[q].is_head() && b[q].text.contains("\"") { b[q].depth } else { b[k].depth }
+}
+
+/// While a dialog is in front of everything, only that, and how much is behind it.
+priv fn front_of(b: Vec<Said>) -> Option<Vec<str>> {
+    let j = b.find_index({ l => l.text.ends_with(" (in front of everything):") }) ?? return .None
+    let (end, out): (u64, Vec<str>) = (part_end(b, j), [])
+    let left = b.len() - (end - j)
+    if left < MIN_PART { return .None }
+    for l in b[j..end] { out.push("${"  ".repeat(l.depth - b[j].depth)}${l.told(true)}") }
+    out.push("($left lines behind it: \"snapshot body\" shows them)")
+    .Some(out)
 }
 
 /// Parts with fewer lines are told again, and of longer ones nobody remembers all.
@@ -775,10 +799,16 @@ fn Browser.tell_all(mut b: Browser, number: u32, sight: page.Sight, known: bool)
     let from = if t is .Some(k) { path_of(b.tabs[k].last_told.url) } else { "" }
     let (before, after, pairs) = b.learn(number, sight)
     b.tell_width(number, "")
+    if !known && front_of(after) is .Some(out) { return readable(out.clone()) }
     if known && t is .Some(k) {
         // It came anew: somebody changed its code, or a form leads back to it. Or somebody comes back.
         let old: Option<Vec<Said>> = if from == path_of(b.tabs[k].url) { .Some(before.clone()) } else { b.tabs[k].last_told.left_as() }
-        if old is .Some(a) && as_before(a, after) is .Some(out) { return readable(out.clone()) }
+        if old is .Some(a) && as_before(a, after) is .Some(out) {
+            let out = out.clone()
+            // An alert that comes again with the next page is news.
+            out.append_move(still_there(after, paired(a, after)))
+            return readable(move out)
+        }
     }
     readable(whole(after, if known { .Some((before, pairs)) } else { .None }))
 }
@@ -825,8 +855,9 @@ priv fn signs_of(part: str) -> Vec<str> {
     out
 }
 
-/// What is new on a page since somebody heard of it. `focus`: what has the focus now, if that is worth a word.
-fn Browser.tell_news(mut b: Browser, number: u32, sight: page.Sight, focus: str) -> str {
+/// What is new on a page since somebody heard of it. `focus`: what has the focus now, if that is worth a word. `with_focus`: lines that are new
+/// say so in any case.
+fn Browser.tell_news(mut b: Browser, number: u32, sight: page.Sight, focus: str, with_focus: bool = false) -> str {
     let t = b.tabs.find_index({ t => t.live == number })
     let known = if t is .Some(k) { b.tabs[k].last_told.clone() } else { LastTold {} }
     if t is .Some(k) && known.page != number { return "${b.title_line(b.tabs[k].id)}\n\n${b.tell_all(number, sight, true)}" }
@@ -846,7 +877,7 @@ fn Browser.tell_news(mut b: Browser, number: u32, sight: page.Sight, focus: str)
     } else {
         let heard: Set<str> = Set.new()
         for x in known.heard { let _ = heard.insert(x.clone()) }
-        out = news(before, after, pairs, focus != "", is_elsewhere, heard)
+        out = news(before, after, pairs, with_focus || focus != "", is_elsewhere, heard)
         if is_elsewhere {
             let left = still_there(after, pairs)
             // Under a new heading it was told already.
@@ -915,6 +946,8 @@ test "what is new is told in few words" {
     // What is under a new heading may have been elsewhere before.
     assert new_in("heading 2 \"Mon 9\"\nTea\nheading 2 \"Tue 10\"\nx", "heading 2 \"Mon 16\"\nheading 2 \"Tue 17\"\nTea").contains("+ heading 2 \"Tue 17\"\n  Tea")
     assert new_in("a\nb\nc\nd", "heading 1 \"All\"\na\nb\nc\nd") == "+ heading 1 \"All\"\n  a\n  b\n  c\n  …"
+    // A number alone comes with the part that it is in.
+    assert new_in("region \"Planned\":\n  7\n  x\nregion \"Done\":\n  2\n  y", "region \"Planned\":\n  6\n  x\nregion \"Done\":\n  3\n  y") == "  region \"Planned\":\n~   6 (was 7)\n  region \"Done\":\n~   3 (was 2)"
     // A clock goes on.
     assert new_in("a\n9:43:17 PM\nb", "a\n9:43:19 PM\nb") == "~ 9:43:19 PM" && new_in("21:18:13.888", "21:18:14.002") == "~ 21:18:14.002" && new_in("2:30", "2:31") == "~ 2:31 (was 2:30)"
     // Between new things of a list are those that were there.
@@ -934,6 +967,7 @@ test "long lists are told in part" {
     // It has to be worth a line.
     assert fewer(rows[..8].to_vec(), 5).len() == 8 && fewer(["", "+", "+ a"], 1).len() == 3
     assert on_the_way(std.text.join(rows, "\n")).lines().len() == 10
+    assert fewer([("+ row: a$i …") for i in 0..12u32], 26) == ["+ row: a0 …", "+ row: a1 …", "+ row: a2 …", "+ (8 more like these: \"snapshot\" shows all)", "+ row: a11 …"]
 }
 
 test "whoever comes back hears what the page says anew" {
@@ -1007,6 +1041,11 @@ test "of a new page only what is new in it" {
     assert whole(b, .Some((c, paired(c, b)))) == ["banner: as before, but for:", "  - link \"D\" e4", "main:", "  y"]
     // One of many more would be all of it.
     assert whole(b, .Some((lines_for("banner:\n  link \"E\" e5\nmain:\n  x"), [1, 0, 0, 0, 3, 0]))).len() == 6
+}
+
+test "a dialog in front of everything is told alone" {
+    let lines = lines_for("main:\n  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n  dialog \"Sure?\" (in front of everything):\n    button \"Yes\" e1")
+    assert front_of(lines) == .Some(["dialog \"Sure?\" (in front of everything):", "  button \"Yes\" e1", "(10 lines behind it: \"snapshot body\" shows them)"]) && front_of(lines[5..].to_vec()) is .None
 }
 
 test "the paths of pages are behind a # in some apps, and links with the query of their page stay the same" {

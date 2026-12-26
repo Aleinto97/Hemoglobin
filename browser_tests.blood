@@ -465,6 +465,19 @@ test "an agent opens another place of a page, hears what came instead of what it
     } }
 }
 
+test "a form that leads to the address of its own page makes an entry in the history, and a link there doesn't" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (id, one) = b.pretend_tab("https://a.example/step")
+            for (n, adds) in [(typed("https://a.example/step"), false), (page.Navigation { adds: true, ..typed("https://a.example/step") }, true), (page.Navigation { adds: true, replace: true, ..typed("https://a.example/step") }, false)] {
+                b.say(one, .Navigate(n.clone()))
+                assert b.tabs[b.tab(id) ?? 0].going is .Some(g) && g.how is .Push == adds
+                b.stop(id)
+            }
+        }
+    } }
+}
+
 test "a number stays with its thing, and never means another one" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
@@ -549,7 +562,7 @@ test "whoever has requests come late or fail hears of it in each answer" {
         with_lab(false) { mut b =>
             let on = "On purpose: /api 500 ms late, all requests fail. \"network ok\" ends that"
             for (id, params, want) in [
-                (1u32, "{\"find\":\"slow\",\"ms\":\"500\",\"part\":\"/api\"}", "On purpose: /api 500 ms late. \"network ok\" ends that"), (2, "{\"find\":\"fail\"}", on.clone()),
+                (1u32, "{\"find\":\"slow\",\"ms\":\"500\",\"address\":\"/api\"}", "On purpose: /api 500 ms late. \"network ok\" ends that"), (2, "{\"find\":\"fail\"}", on.clone()),
                 (3, "{\"find\":\"slow\",\"ms\":\"/api\"}", "Say how many milliseconds later, up to 600000, and for which addresses if not all: network slow 2000 /api"),
             ] {
                 b.run_as(id, "network", params)
@@ -1095,7 +1108,7 @@ test "caches are those of their origin, and are there again the next time" {
 priv fn Browser.event_for(mut b: Browser, number: u32, kind: str) -> u32 {
     for m in b.sent(number) {
         let .Event { id, event } = m else { continue }
-        if (match event { .Install => "install", .Activate => "activate", .Fetch { request, .. } => request.url.clone(), .Message { .. } => "message" }) == kind { return id }
+        if (match event { .Install => "install", .Activate => "activate", .Fetch { request, .. } => request.url.clone(), .Message { .. } => "message", .Notice { action, closed, .. } => if closed { "closed" } else { "clicked $action" } }) == kind { return id }
     }
     0
 }
@@ -1190,6 +1203,10 @@ test "a service worker comes, answers for the network, and makes way for the nex
                 b.say(runner, .Serve { id: b.event_for(runner, "https://a.example/x"), part: .Unseen { id: 1, url: "https://b.example/" } })
                 assert b.sent(one)[0] is .Head(page.Head { visibility: .Opaque, status: 0, .. }) == gets
             }
+            // Only what is on the web is for it.
+            b.say(one, .Fetch(page.Request { url: "node:fs", ..wanted.clone() }))
+            assert b.servings.is_empty()
+            let _ = b.sent(one)
             b.calls = []
             // It can't leave more requests with us than with the network.
             for _ in 0..net.MAX_JOBS { b.servings.push(Serving { call: 1, worker: 0, page: one, request: wanted.clone(), route: .None, hops: 0, seen: 0 }) }
@@ -1283,6 +1300,62 @@ test "a service worker comes, answers for the network, and makes way for the nex
             b.services = []
             b.say(two, .Service { id: 12, ask: .All })
             assert b.sent(two)[0] is .Serviced { answer: .Registrations(all), .. } && all.is_empty()
+        }
+    } }
+}
+
+test "notifications of a service worker outlast its pages, and a click on one brings up a window" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (tab, one) = b.pretend_tab("https://a.example/")
+            b.say(one, .Service { id: 1, ask: .Register { url: "https://a.example/js/sw.js", scope: "https://a.example/", module: false, imports: "imports" } })
+            let runner = b.answer_script("one")
+            b.say(runner, .Service { id: 0, ask: .Ready { fetches: false } })
+            for kind in ["install", "activate"] { b.say(runner, .EventDone { id: b.event_for(runner, kind), ok: true }) }
+            let id = b.services[0].all[0].id
+            let show = page.ServiceAsk.ShowNotice { registration: id, title: "Ann", text: "Hi", tag: "t", actions: [("yes", "Yes\n")], data: [1] }
+            b.say(one, .Service { id: 2, ask: show.clone() })
+            assert b.sent(one).any({ m => m is .Serviced { id: 2, answer: .Failed { name: "TypeError", .. } } })
+            b.grants = [(0, "https://a.example", "notifications", "granted")]
+            b.news = []
+            // One with the same tag takes the place of the other.
+            for ask in [3u32, 4] {
+                b.say(one, .Service { id: ask, ask: show.clone() })
+                assert b.sent(one).any({ m => m is .Serviced { answer: .Done(true), .. } }) && b.services[0].all[0].notices.len() == 1
+            }
+            let mark = b.services[0].all[0].notices[0].id
+            assert b.news[1] is .Notify { page: 0, id: shown, key: "https://a.example t", buttons, .. } && shown == mark && buttons == ["Yes "]
+            b.close_tab(tab)
+            b.say(runner, .Service { id: 5, ask: .OpenWindow("https://a.example/room") })
+            assert b.sent(runner).any({ m => m is .Serviced { id: 5, answer: .Failed { name: "InvalidAccessError", .. } } })
+            b.notified(0, mark, "click 0")
+            assert b.event_for(runner, "clicked yes") != 0
+            // It hears of the window once that is there, and gets only one.
+            let count = b.tabs.len()
+            b.say(runner, .Service { id: 6, ask: .OpenWindow("https://a.example/room") })
+            assert b.tabs.len() == count + 1 && b.sent(runner).is_empty()
+            let new = b.pretend(.Tab(b.tabs[count].id), 0, "https://a.example/room")
+            b.tabs[count].live = new
+            b.tabs[count].url = "https://a.example/room"
+            b.say(new, .Reached(.Loaded))
+            assert b.sent(runner).any({ m => m is .Serviced { id: 6, answer: .Clients(all) } && all.len() == 1 && all[0].url == "https://a.example/room" })
+            b.say(runner, .Service { id: 7, ask: .FocusClient(b.client_id(new)) })
+            assert b.sent(runner).any({ m => m is .Serviced { id: 7, answer: .Failed { name: "InvalidAccessError", .. } } })
+            b.notified(0, mark, "click")
+            b.say(runner, .Service { id: 8, ask: .FocusClient(b.client_id(new)) })
+            assert b.sent(runner).any({ m => m is .Serviced { id: 8, answer: .Clients(all) } && all[0].focused })
+            // What a script takes back is no news to it, and what the user closes is.
+            b.news = []
+            b.say(new, .Service { id: 0, ask: .EndNotice(mark) })
+            assert b.news.any({ x => x is .NotifyEnds { page: 0, id: gone } && gone == mark })
+            b.notified(0, mark, "close")
+            assert b.event_for(runner, "closed") == 0
+            b.say(new, .Service { id: 9, ask: show })
+            b.notified(0, b.services[0].all[0].notices[0].id, "close")
+            assert b.event_for(runner, "closed") != 0 && b.services[0].all[0].notices.is_empty()
+            // They don't fill the memory.
+            for _ in 0..300u64 { b.say(new, .Service { id: 9, ask: .ShowNotice { registration: id, title: "", text: "", tag: "", actions: [], data: [0u8; 10_000].to_vec() } }) }
+            assert b.services[0].all[0].notices.len() == 100
         }
     } }
 }
@@ -1493,6 +1566,18 @@ test "a finger over a frame scrolls the page around it no further than it went" 
             // That was all of it.
             for dy in [40.0f32, -40.0, std.f32.NAN, std.f32.INFINITY] { b.say(inner, .Dragged { dx: 0.0, dy }) }
             assert b.sent(middle).is_empty()
+            // The same with fingers on the screen of a computer, both of which count. Its mouse doesn't.
+            if b.page(inner) is .Some(i) { b.pages[i].view.touch = false }
+            for finger in [0u8, 1, 2] {
+                let down = page.In.Mouse(page.Mouse { kind: .Down, x: 5.0, y: 100.0, button: 0, buttons: 1, clicks: 1, mods: 0, finger })
+                b.send(top, down)
+                for (n, child) in [(top, 5u32), (middle, 6)] { b.pass_input(n, child, down.clone()) }
+            }
+            let _ = b.sent(middle)
+            b.pass_input(middle, 6, .Mouse(page.Mouse { kind: .Move, x: 5.0, y: 500.0, button: 0, buttons: 1, clicks: 0, mods: 0 }))
+            for (finger, y) in [(1u8, 80.0f32), (2, 70.0)] { b.pass_input(middle, 6, .Mouse(page.Mouse { kind: .Move, x: 5.0, y, button: 0, buttons: 1, clicks: 0, mods: 0, finger })) }
+            for dy in [60.0f32, 50.0, 10.0] { b.say(inner, .Dragged { dx: 0.0, dy }) }
+            assert b.sent(middle).count({ m => m is .ChildWheel { dy, .. } && dy == 50.0 }) == 1 && b.sent(middle).is_empty()
         }
     } }
 }
@@ -1771,7 +1856,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
     let view = page.View { width: sizes[r.below(6)], height: sizes[r.below(6)], scale: sizes[r.below(6)], dark: false, reduced_motion: false, touch: false }
     let trip = page.Navigation { new_tab: r.below(4) == 0, replace: r.below(2) == 0, reload: r.below(3) == 0, target: ["", "_top", "_parent", "x"][r.below(4)].clone(), window: ids[r.below(5)], download: if r.below(3) == 0 { .Some("../x") } else { .None }, ..typed(address) }
     let name = if r.below(2) == 0 { "" } else { "db" }
-    match r.below(46) {
+    match r.below(55) {
         0 => .Abort(id)
         1 | 32 => .Navigate(trip)
         33 => if r.below(2) == 0 { .Window { id, close: r.below(2) == 0 } } else { .Name("n".repeat(r.below(2_000_000))) }
@@ -1817,6 +1902,21 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
         44 => .TakeMouse(r.below(2) == 0)
         42 => .Typed([(address, "x".repeat(r.below(2_000_000)))])
         45 => .Cast { width: sizes[r.below(6)], height: sizes[r.below(6)], parts: [page.CastPart { name, classes: [address], inside: "", sizes: [sizes[r.below(6)]], rules: [], area: [], width: id, height: 0xFFFF_FFFF, pixels: [1] }] }
+        46 => .Complaint { text: address, x: sizes[r.below(6)], y: sizes[r.below(6)], height: sizes[r.below(6)] }
+        47 => .Notify { id, title: address.clone(), text: address.clone(), tag: address.clone() }
+        48 => .NotifyEnds(id)
+        49 => .Wants(if r.below(2) == 0 { "notifications" } else { address })
+        50 => .Took { ask: id, used: r.below(2) == 0 }
+        51 => .Pong
+        52 => .DroppedAbove(address)
+        53 => .Zooms(sizes[r.below(6)])
+        54 => .Access(if r.below(3) == 0 {
+            .Page { items: [page.Item { id: r.next(), role: address.clone(), text: address.clone(), inside: [r.next()], traits: [(address.clone(), address.clone())] }], focus: r.next(), caret: .Some((r.next(), id)), from: .None, is_loaded: r.below(2) == 0 }
+        } else if r.below(2) == 0 {
+            .Place { ask: id, area: .Some(page.ItemArea { x: sizes[r.below(6)], y: sizes[r.below(6)], width: sizes[r.below(6)], height: sizes[r.below(6)] }) }
+        } else {
+            .There { ask: id, item: r.next(), letter: .Some(id), x: sizes[r.below(6)], y: sizes[r.below(6)] }
+        })
         _ => .Console(page.Message { level: .Error, text: address.clone(), url: address, line: 0xFFFF_FFFF, column: 0 })
     }
 }
