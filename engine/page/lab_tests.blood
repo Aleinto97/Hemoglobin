@@ -762,6 +762,19 @@ TypeError
 true true function"##
 }
 
+test "a cache gets all that a page puts there at once, in whatever order it comes" {
+    let l = played("<p>x")
+    l.files.push(("https://a.example/data.json?0", "{}"))
+    l.holds = true
+    let _ = l.eval("caches.open('v1').then(c => c.addAll(Array.from({ length: 600 }, (_, i) => `/data.json?$${i}`))).then(() => console.log('kept')); 0")
+    l.run(100.0)
+    l.holds = false
+    assert l.waiting.len() == 600
+    while l.waiting.try_pop() is .Some(r) { l.answer(Request { url: "https://a.example/data.json?0", ..r }) }
+    l.run(1000.0)
+    assert l.log() == "kept" && l.cached.len() == 600
+}
+
 test "a page registers a service worker and hears how that goes" {
     let l = played(r##"<script type=module>
         const { serviceWorker: sw } = navigator, say = (...x) => console.log(x.join(' '))
@@ -1535,6 +1548,16 @@ test "frames wait for the fonts of the system, but not for good" {
         let n = std.num.parse_u64(l.eval("n")) ?? 0
         assert n > 30 && n < 70
     }
+}
+
+test "the fonts of the system are asked for before the first layout, which waits a moment for them" {
+    let l = lab_with([("https://a.example/", "<style>p::before { content: '\u{276F}' }</style><p>one <b>two</b></p><input placeholder=three>")])
+    l.keeps_fonts = true
+    l.run(20.0)
+    assert l.p.tree.boxes.len() < 3 && l.p.fonts.awaited > 1
+    // They don't come, so it goes on without them.
+    l.run(100.0)
+    assert l.p.tree.boxes.len() > 5
 }
 
 test "while a page waits for fonts, its frames hear their size, and what is disabled loses the focus" {
@@ -2571,6 +2594,15 @@ test "what a style sets in motion is over for scripts when it is for the eye" {
     assert l.eval("seen + ' ' + (first === document.getAnimations()[0])") == "\"0 0 true\""
 }
 
+test "an anchor doesn't take a page away from where its script went" {
+    for (script, y) in [("", 2000u32), ("scrollTo(0, 100)", 100)] {
+        let address = "https://a.example/#b"
+        let l = lab_of([(address.clone(), "<!doctype html><body style='margin: 0'><div style='height: 2000px'></div><div id=b style='height: 5000px'></div><script>$script</script>")], Opening { url: address.clone(), ..Opening.blank() })
+        l.run(500.0)
+        assert l.eval("scrollY + ' ' + document.querySelector(':target').id") == "\"$y b\""
+    }
+}
+
 test "popstate finds the page where the user left it, and scripts can keep it there" {
     for (mode, back, want) in [("auto", 500.0f32, "700 then 500"), ("manual", -1.0, "700 then 700")] {
         let source = "<body style='height: 5000px'><script>history.scrollRestoration = '$mode'; const said = []; onpopstate = () => said.push(scrollY)</script>"
@@ -2851,7 +2883,7 @@ test "a snapshot leaves out what doesn't show" {
     let lines = [x.trim() for x in l.ask(.Snapshot { target: "" }).split("\n")]
     let days = played("<style>td, i { cursor: pointer }</style><table><tr><td>1<td aria-disabled=true>2<th>x</table><p role=row><i role=gridcell aria-selected=true>3</i><b role=gridcell>4</b></p>")
     let said = [x.trim() for x in days.ask(.Snapshot { target: "" }).split("\n")]
-    assert said == ["table:", "row: 1 e10 | 2 e12 (disabled) | x", "row: 3 e17 (selected) | 4"]
+    assert said == ["table:", "row: 1 e10 | 2 e12 (aria-disabled) | x", "row: 3 e17 (selected) | 4"]
     assert lines.len() == 6 && lines[0].starts_with("summary \"More\"") && lines[1].starts_with("summary \"Open\"") && lines[2] == "shown"
     assert lines[3] == "table:" && lines[4] == "row:  | left | seen" && lines[5].starts_with("button \"there\"")
 }
@@ -3012,6 +3044,33 @@ test "an agent hears where the focus went, and when it is lost" {
     let _ = l.eval("open.focus()")
     let _ = l.eval("document.querySelector('#open').focus(); document.querySelector('#gone')")
     assert l.ask(.Press { key: "Tab" }).contains("focus: e") && l.reply.contains("<div id=\"box\">")
+}
+
+test "an agent hears of a heading that keeps the focus and says something else, and where several keys took it" {
+    let l = played(r##"<a id=a href="#" onclick="h.textContent = h.textContent === 'One' ? 'Two' : 'One'; h.focus()">Next</a><h1 id=h tabindex=-1>One</h1><button id=b>A</button><button>B</button><div role=dialog aria-label=Cart tabindex=0>x</div><input>"##)
+    for want in ["Two", "One"] { assert l.click("#a").contains("\nfocus: heading 1 \"$want\"") }
+    let _ = l.eval("h.onclick = () => {}")
+    let _ = l.click("#b")
+    assert without_numbers(l.ask(.Press { key: "Tab 3" })).starts_with("On the way the focus was at button \"B\" e | dialog \"Cart\".")
+    assert !l.ask(.Press { key: "a b" }).contains("On the way")
+}
+
+test "a snapshot says which step it is, what moves without words, and what there is to choose in a field alone" {
+    let l = played(r##"<style>@keyframes w { to { opacity: .4 } } .wait { display: block; height: 9px; animation: w 1s infinite alternate }</style>
+        <ol><li>Address<li aria-current=step><span>Delivery</span></ol><nav><p aria-current=page><a href=/x>X</a></nav><ul><li class=wait><li class=wait></ul><i class="wait x" aria-hidden=true></i><b class=wait>Soon</b>
+        <select id=s aria-label=Sort><option>Name<option selected>Price</select><textarea id=t>one
+two</textarea><p id=p></p><div inert><button>In</button></div><button aria-disabled=true>Off</button>"##)
+    let lines = [without_numbers(x) for x in l.ask(.Snapshot { target: "" }).split("\n")]
+    assert lines == ["Address", "Delivery (current)", "navigation:", "  link \"X\" e -> /x (current)", "animated .wait", "animated .wait.x", "Soon", "combobox \"Sort\" e = \"Price\"", "textbox e #t = \"one\\ntwo\"", "button \"In\" e (inert)", "button \"Off\" e (aria-disabled)"]
+    assert without_numbers(l.ask(.Snapshot { target: "#s" }).replace("\n", " ")) == "combobox \"Sort\" e = \"Price\"   option \"Name\" e   option \"Price\" e (selected)"
+    assert l.ask(.Text { target: "#t" }) == "one\ntwo" && l.ask(.Text { target: "#p" }) == "It is empty" && l.ask(.Fill { target: "In", text: "x" }).contains("something around it is inert")
+}
+
+test "of two things with one name an agent hears, and what is only a part of a name, or out of reach, is said to be so" {
+    let l = played(r##"<button aria-label="More of Tea" onclick="log.textContent += 'a'">less</button><button aria-label="More of Tea" onclick="log.textContent += 'b'"></button><button onclick="log.textContent += 'c'">Rules of the house</button><p id=log></p><div id=far style="position: fixed; top: 2000px; height: 20px">Out</div>"##)
+    assert l.click("More of Tea").starts_with("2 elements have the text \"More of Tea\"; this was the first, e") && l.click("button \"rules\"").starts_with("button \"rules\" is a part of e") && l.eval("log.textContent") == "\"ac\""
+    assert l.click("button \"Nothing\"").starts_with("failed: Nothing matches button \"Nothing\".") && l.click("Head").starts_with("failed: Nothing matches Head.")
+    assert l.ask(.Scroll { target: "#far", dx: 0.0, dy: 0.0 }).ends_with("is outside of the view and can't be scrolled into it.") && l.ask(.Scroll { target: "#log", dx: 0.0, dy: 0.0 }).contains("It was in view already.")
 }
 
 test "what gets hidden loses the focus and says so, also when a script looked at it before the next frame" {
