@@ -22,11 +22,16 @@ for i in 1 2 3; do time ./hemo reload > /dev/null; done
 ./hemo open https://example.com/ then screenshot out/example.png
 ./hemo open https://en.wikipedia.org/wiki/Hemoglobin then screenshot out/wikipedia.png | tail -2
 ./hemo open https://news.ycombinator.com/ then screenshot out/news.png | tail -2
-# Its processes with their memory.
-ps -axo pid,ppid,rss,%cpu,command | grep '[h]emo' | tee out/processes.txt
-# Films are unpacked by several threads.
-./hemo open https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4 then wait 3000 then screenshot out/film.png
-./hemo console
+sleep 6
+# Its processes with their memory, as the system counts it: what is in use, and what is packed.
+top -l 1 -stats pid,ppid,mem,cmprs,command | grep hemo | tee out/processes.txt
+# Films are unpacked by several threads, inside of the locked process.
+curl -fsSo site/film.mp4 https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4
+cat > site/film.html <<'PAGE'
+<!doctype html><title>Film</title><video id=v src=film.mp4 muted autoplay width=400></video><canvas id=c width=400 height=225></canvas><p id=p>waiting
+<script>v.ontimeupdate = () => { if (!v.currentTime) return; const x = c.getContext('2d'); x.drawImage(v, 0, 0, 400, 225); const d = x.getImageData(0, 0, 400, 225).data; let n = 0; for (let i = 0; i < d.length; i += 4) n += d[i] > 60; p.textContent = `film ${v.videoWidth}x${v.videoHeight}, ${n > 9000 ? 'there is something to see' : 'dark'}` }</script>
+PAGE
+./hemo open http://127.0.0.1:8765/film.html then wait 'there is something to see' 15000 then screenshot out/film.png | tail -3
 ./hemo quit
 sleep 1
 if ps -axo command | grep '[h]emo --'; then echo 'something stays behind'; exit 1; fi
