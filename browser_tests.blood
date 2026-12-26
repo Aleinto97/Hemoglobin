@@ -433,6 +433,38 @@ test "what happens in a frame, around it, or in one that came is told at once" {
     } }
 }
 
+test "an agent opens another place of a page, hears what came instead of what it waited for, and what a page says to being closed" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (id, one) = b.pretend_tab("https://a.example/#/")
+            let t = b.tab(id) ?? 0
+            let _ = b.tell_all(one, page.Sight { lines: "Loading" }, false)
+            // The address of the page itself once more loads it anew, and another place behind the # doesn't.
+            for (address, stays) in [("https://a.example/#/", false), ("https://a.example/#/chat", true)] {
+                let _ = b.sent(one)
+                b.run_as(1, "open", "{\"url\":\"$address\"}")
+                assert b.tabs[t].going.is_none() == stays && b.sent(one).any({ m => m is .MoveWithin { .. } }) == stays
+                b.stop(id)
+                b.runs = []
+            }
+            b.run_as(2, "wait", "{\"for\":\"text=Ready\"}")
+            b.say(one, .Reply { id: 2, reply: .Failed("It didn't show up.") })
+            b.say(one, .Reply { id: 2, reply: .Shows(page.Sight { lines: "No server" }) })
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text == "It didn't show up.\n- Loading\n+ No server" })
+            b.say(one, .Copy(page.Clip { text: "a\n\"b\"" }))
+            b.say(one, .Minds { before: true })
+            for (said, want) in [("dismiss", "The page was not left"), ("accept", "Closed. No tab is open now.")] {
+                b.news = []
+                b.run_as(3, "dialog", "{\"do\":\"$said\"}")
+                b.run_as(4, "close", "{}")
+                assert !b.news.any({ n => n is .Answer(a) && a.id == 4 })
+                b.say(one, .Left { may: false })
+                assert b.news.any({ n => n is .Answer(a) && a.id == 4 && a.text.starts_with(want) && a.text.contains("\n\n! The page asked whether it should be left") && a.text.contains("copied: \"a\\n\\\"b\\\"\"") == (said == "dismiss") })
+            }
+        }
+    } }
+}
+
 test "a number stays with its thing, and never means another one" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
@@ -1135,9 +1167,10 @@ test "a service worker comes, answers for the network, and makes way for the nex
             let sighting = net.Sighting { page: one, id: 77, time: 0.0, begun: 0.0, wish: net.Wish { hop: 0, url: wanted.url.clone(), method: "GET", headers: [], size: .None, purpose: .Fetch, is_document: false, is_frame: false }, what: .Sent }
             let place = b.happened[0].place
             driver.note(mut b, one, "", .Sees(sighting.clone()))
-            driver.note(mut b, 9999, "", .Sees(net.Sighting { what: .Failed("x"), ..sighting.clone() }))
-            driver.note(mut b, 9999, "", .Sees(net.Sighting { what: .Failed("x"), ..sighting }))
-            assert b.happened.count({ e => e.page == 9999 }) == 1 && b.happened[b.happened.len() - 1].place == place && b.asked_at.is_empty()
+            // Its answer may begin after that, too. Playwright doesn't expect an end of what never began.
+            let told = net.Told { url: wanted.url.clone(), status: 200, reason: "", headers: [], kind: "", protocol: "" }
+            for what in [net.Sight.Answered(told.clone()), .Ended(told.clone()), .Ended(told)] { driver.note(mut b, 9999, "", .Sees(net.Sighting { what: what.clone(), ..sighting.clone() })) }
+            assert b.happened.count({ e => e.page == 9999 }) == 2 && b.happened[b.happened.len() - 1].place == place && b.asked_at.is_empty()
             b.happened = []
             b.is_watched = false
             b.say(runner, .EventDone { id: ask, ok: true })
@@ -1186,12 +1219,16 @@ test "a service worker comes, answers for the network, and makes way for the nex
             }
             // The script of a Worker gives it no other origin, whatever a service worker says, and one of another website gives it none.
             let start = page.Child { id: 6, kind: .Worker, url: "https://a.example/w.js", source: .None, module: false, sandbox: .None, name: "", view: DEFAULT_VIEW }
+            b.is_watched = true
             for (id, from, address) in [(6u32, "https://a.example/real.js", "https://a.example/real.js"), (7, "https://b.example/theirs.js", "https://a.example/w.js")] {
                 b.say(one, .Child(page.Child { id, ..start.clone() }))
                 b.say(runner, .Serve { id: b.event_for(runner, start.url), part: .Head(page.Head { url: from.clone(), headers: [("content-type", "text/javascript")], ..head.clone() }) })
                 let i = b.child(one, id) ?? 0
                 assert b.pages[i].kind is .Worker && b.pages[i].url == address && b.pages[i].origin == "https://a.example" && b.net.origin(b.pages[i].number) == "https://a.example"
             }
+            // For test suites the page is still where it was.
+            assert !b.happened.any({ e => e.what is .Commits | .Starts })
+            b.is_watched = false
             let (_, near) = b.pretend_tab("https://www.a.example/")
             assert b.net.place(near, "https://www.a.example/", .Public, .None, b.who_at(near))
             b.say(near, .Child(start.clone()))

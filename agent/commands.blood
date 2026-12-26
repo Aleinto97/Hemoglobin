@@ -31,19 +31,19 @@ pub const COMMANDS: [Spec; 43] = [
     Spec { name: "check", params: "target", help: "Ticks a checkbox or a radio button" },
     Spec { name: "uncheck", params: "target", help: "Unticks a checkbox" },
     Spec { name: "upload", params: "target files*", help: "Gives files to a file field" },
-    Spec { name: "scroll", params: "target? x? y?", help: "Scrolls to a target, by x and y pixels, or \"down\", and says what is in view then" },
+    Spec { name: "scroll", params: "target? x? y?", help: "Scrolls to a target, by x and y pixels, or \"down\", also \"e5 down\", and says what is in view then" },
     Spec { name: "drag", params: "from to", help: "Drags one element onto another, or from point to point; on a phone a finger does that, and swipes and scrolls: \"drag 300,400 50,400\"" },
     Spec { name: "mouse", params: "do target? button?", help: "For what click and drag can't do: \"down\" presses a button at a target, \"move\" goes to one, \"up\" lets the button go" },
     Spec { name: "key", params: "do key", help: "\"down\" holds a key until \"up\"" },
     Spec { name: "eval", params: "script frame?", help: "Runs JavaScript in the page, or in a frame of it such as f5, and shows the result" },
-    Spec { name: "wait", params: "for? timeout?", help: "Waits for a target, text=.., hidden=TARGET or script=.., for so many milliseconds, or without all that until nothing happens any more, and tells what is new. The timeout is in milliseconds, too" },
+    Spec { name: "wait", params: "for? timeout?", help: "Tells what is new once a text or a target shows, also hidden=TARGET or script=..: \"wait Saved 20000\" gives up after 20 s, \"wait 8000\" waits 8 s for whatever comes, and \"wait\" until nothing happens any more. All other commands wait for that, too, but for 5 s at most" },
     Spec { name: "console", params: "last?", help: "What the page wrote to its console, the last 100 messages or more" },
-    Spec { name: "network", params: "find? ms? part?", help: "The requests of scripts, and all that failed. \"network /api\": what was sent there and what came back, \"network all\": pictures, scripts and all others too. \"network slow 8000 /api\" has answers from addresses with /api come 8 s later, so that one can look at the page while it waits, and \"network fail /api\" none, until \"network ok\"" },
+    Spec { name: "network", params: "find? ms? part?", help: "The requests of scripts, and all that failed. \"network /api\": what was sent there and what came back, \"network all\": pictures, scripts and all others too. \"network slow 8000 /api\" has answers from addresses with /api come 8 s later: commands wait 5 s at most, so one can look at the page meanwhile. \"network fail /api\" has none come and cuts open connections, until \"network ok\"" },
     Spec { name: "profile", params: "frame?", help: "Where the time of the page went, or of a frame of it such as f5, since it was opened or since the last profile, and the functions that took it" },
     Spec { name: "cookies", params: "do? name? value? domain?", help: "Lists the cookies; \"set\" adds one, \"clear\" removes them" },
     Spec { name: "login", params: "name password", help: "For a website whose server asks who is there (401), and loads the page again" },
     Spec { name: "downloads", params: "", help: "The files that were saved, and where: \"open /path/of.csv\" shows one" },
-    Spec { name: "dialog", params: "do text?", help: "What the next alert, confirm or prompt gets: accept or dismiss" },
+    Spec { name: "dialog", params: "do text?", help: "What the next alert, confirm or prompt gets: accept, with a text for it, or dismiss, as without this. \"dialog dismiss\" also keeps a page that asks before it is left" },
     Spec { name: "tabs", params: "", help: "The open tabs" },
     Spec { name: "new", params: "url", help: "Opens an address in a new tab" },
     Spec { name: "select", params: "tab", help: "Shows another tab" },
@@ -92,6 +92,10 @@ struct Run {
     is_brief: bool = true
     /// It waits for something, and then looks what came.
     is_wait: bool = false
+    /// That didn't come.
+    has_failed: bool = false
+    /// It closes the tab.
+    closes: bool = false
     /// What it waits for has to be so in all frames, as what is hidden, and not only in one.
     needs_all: bool = false
     /// What may still come, as the page says, and what showed while it waited.
@@ -207,7 +211,7 @@ priv fn Params.number(p: Params, name: str) -> Option<f64> fails { Wrong } {
     .Some(std.num.parse_f64(text) ?? fail Wrong { why: "\"$name\" has to be a number, and \"$text\" isn't one" })
 }
 
-priv fn Params.flag(p: Params, name: str) -> bool {
+fn Params.flag(p: Params, name: str) -> bool {
     let text = p.text(name) ?? return false
     !(text is "" | "0" | "false" | "no" | "off" | "light")
 }
@@ -285,7 +289,7 @@ fn upload(path: str, move data: Vec<u8>) -> page.Upload {
 }
 
 priv fn button_of(name: str) -> u8 fails { Wrong } {
-    match name { "left" => 0, "middle" => 1, "right" => 2, _ => fail Wrong { why: "The button is left, middle or right, not \"$name\"" } }
+    match name { "left" => 0, "middle" => 1, "right" => 2, _ => fail Wrong { why: "The button is left, middle or right, not \"$name\". Text with spaces needs quotes." } }
 }
 
 priv fn modifiers(text: str) -> u8 fails { Wrong } {
@@ -374,7 +378,8 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
         "open" | "new" => {
             let address = address_of(p.need("url")?, "")
             let is_new = name == "new" || p.flag("new_tab") || b.tab(tab).is_none()
-            if is_new { tab = b.open_tab(address, true) } else { b.load(tab, .None, typed(address), .Push) }
+            // As when a person types it, another place behind the # needs no new page.
+            if is_new { tab = b.open_tab(address, true) } else if b.tab(tab) is .Some(t) && b.tabs[t].url == address { b.load(tab, .None, typed(address), .Push) } else { b.visit(tab, address) }
             b.wait_load(id, tab, false)
             if b.run_at(id) is .Some(r) {
                 if is_new && b.tabs.len() > 1 { b.runs[r].text = "Tab $tab:" }
@@ -383,10 +388,7 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
             }
             return
         }
-        "tabs" => {
-            let lines = [("${if t.id == b.active { "*" } else { " " }} ${t.id}  ${t.name()}  ${start_of(t.url)}") for t in b.tabs]
-            return b.finish(id, 0, if lines.is_empty() { "No tab is open. Open one with \"open\"." } else { std.text.join(lines, "\n") }, [], false)
-        }
+        "tabs" => return b.finish(id, 0, if b.tabs.is_empty() { "No tab is open. Open one with \"open\"." } else { b.list_of_tabs() }, [], false)
         "help" => {
             let about = p.text("command") ?? ""
             let lines = [("${usage(i)}  ${COMMANDS[i].help}") for i in 0..COMMANDS.len() if about == "" || COMMANDS[i].name == about]
@@ -410,6 +412,8 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
             if !(width >= 50.0 && width <= 10000.0 && height >= 50.0 && height <= 10000.0 && scale >= 0.25 && scale <= 8.0) { fail Wrong { why: "Pages are 50 to 10000 pixels wide and high, at a scale of 0.25 to 8" } }
             let dark = if p.text("dark").is_some() { p.flag("dark") } else { v.dark }
             let touch = if p.text("touch").is_some() { p.flag("touch") } else { v.touch }
+            // Windows that pages opened in a size of their own, too.
+            for t in mut b.tabs { t.guise.size = .None }
             b.resize(page.View { width, height, scale, dark, touch, ..v })
             let text = "Pages are ${width.to_u32()} x ${height.to_u32()} now, scale ${css.number_text(scale)}${if dark { ", dark" } else { "" }}${if touch { ", with touch" } else { "" }}"
             if b.tab(tab) is .Some(t) && b.tabs[t].crashed == "" && b.page(b.tabs[t].live) is .Some(i) && b.pages[i].is_open { return b.tell_after(id, tab, text) }
@@ -455,7 +459,7 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
     }
     if b.run_plugin(id, tab, name, p) { return }
     if spec_of(name).is_none() { fail Wrong { why: unknown(name) } }
-    let t = b.tab(tab) ?? fail Wrong { why: if b.tabs.is_empty() { "No page is open. Start with \"open\" and an address." } else { "There is no tab $tab. \"tabs\" lists them." } }
+    let t = b.tab(tab) ?? fail Wrong { why: if b.tabs.is_empty() { "No page is open. Start with \"open\" and an address." } else { "There is no tab $tab. These are open:\n${b.list_of_tabs()}" } }
     match name {
         "back" | "forward" => {
             let forward = name == "forward"
@@ -486,8 +490,9 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
             b.finish(id, 0, "Moved", [], false)
         }
         "close" => {
-            b.close_tab(tab)
-            b.finish(id, 0, if b.tabs.is_empty() { "Closed. No tab is open now." } else { "Closed. ${b.title_line(b.active)}" }, [], false)
+            // Its page may object: `closed`.
+            b.runs.push(Run { id, tab, stage: .Loading, closes: true, due: now + DOING_TIME })
+            b.ask_to_close(tab)
         }
         "zoom" => {
             b.zoom(tab, (p.number("to")? ?? 1.0).to_f32())
@@ -520,6 +525,8 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
         }
     }
 }
+
+priv fn Browser.list_of_tabs(b: Browser) -> str { std.text.join([("${if t.id == b.active { "*" } else { " " }} ${t.id}  ${t.name()}  ${start_of(t.url)}") for t in b.tabs], "\n") }
 
 priv fn Browser.run_cookies(mut b: Browser, id: u32, p: Params) needs { Machine } fails { Wrong } {
     match p.text("do") ?? "" {
@@ -590,9 +597,11 @@ priv fn last_lines(lines: [str], p: Params, name: str) -> str fails { Wrong } {
 priv fn with_places(traces: Map<str, str>, text: str) -> str {
     let out = text.clone()
     traces.for_each { from, to => if out.contains(from) { out = out.replace(from, to) } }
-    // Where in a library somebody wrote to the console helps nobody.
+    // Where in a library somebody wrote to the console helps nobody. Other words in brackets are no place.
     let at = out.rfind(" (") ?? return out
-    if out.ends_with(")") && page.is_library(out[at..]) && !out.contains("Uncaught ") { out[..at].clone() } else { out }
+    let place = out[at..].clone()
+    let is_place = place.contains("/") || place.split(":").len() > 2
+    if out.ends_with(")") && is_place && page.is_library(place) && !out.contains("Uncaught ") { out[..at].clone() } else { out }
 }
 
 /// A message with only the first call that is in a script of the page's author, of all that led to an error.
@@ -654,10 +663,12 @@ priv fn Browser.hinder(mut b: Browser, p: Params) fails { Wrong } {
 
 const MOST_LATE: u64 = 600_000
 
+const ON_PURPOSE: str = "On purpose: "
+
 /// Reminds whoever reads an answer that they wanted it so.
 priv fn Browser.hindered(b: Browser) -> str {
     let all = [("${if x.part == "" { "all requests" } else { one_line(x.part) }} ${if x.late is .Some(ms) { "$ms ms late" } else { "fail" }}") for x in b.hurdles]
-    "On purpose: ${std.text.join(all, ", ")}. \"network ok\" ends that"
+    "$ON_PURPOSE${std.text.join(all, ", ")}. \"network ok\" ends that"
 }
 
 priv fn network_text(all: Vec<net.Entry>, find: str) -> str {
@@ -712,6 +723,15 @@ priv fn Browser.wait_load(mut b: Browser, id: u32, tab: u32, is_brief: bool) nee
     let due = std.sys.Clock.now() + LOADING_TIME
     b.runs.push(Run { id, tab, stage: .Loading, is_arrival: true, is_brief, due, last: due + DOING_TIME })
     if is_here { b.settle(id) }
+}
+
+/// Closes a tab, and tells whoever wanted that what its page said to it.
+fn Browser.closed(mut b: Browser, tab: u32) needs { Machine } {
+    let said = if b.tab(tab) is .Some(t) { std.text.join([("\n! $x") for x in b.tabs[t].happened], "") } else { "" }
+    let ids = [r.id for r in b.runs if r.closes && r.tab == tab]
+    for r in mut b.runs { if r.closes && r.tab == tab { r.tab = 0 } }
+    b.close_tab(tab)
+    for id in ids { b.finish(id, 0, "Closed. ${if b.tabs.is_empty() { "No tab is open now." } else { b.title_line(b.active) }}${if said == "" { "" } else { "\n$said" }}", [], false) }
 }
 
 /// Something changed for the page of a tab. The run ends with what that changed on it.
@@ -888,23 +908,30 @@ priv fn Browser.leave_out_silent(mut b: Browser, id: u32) -> bool needs { Machin
 /// All pages of a run have said what is there.
 priv fn Browser.end_look(mut b: Browser, id: u32) needs { Machine } {
     let r = b.run_at(id) ?? return
-    let (tab, number, is_news) = (b.runs[r].tab, b.page_of(r), b.runs[r].is_brief && !b.runs[r].is_arrival)
-    let (is_brief, is_wait, told, still, keys) = (b.runs[r].is_brief, b.runs[r].is_wait, b.runs[r].told, b.runs[r].still.clone(), b.runs[r].keys)
+    // Whoever comes back to a page that they know wants to hear what is new on it, too.
+    let (tab, number, comes) = (b.runs[r].tab, b.page_of(r), b.runs[r].is_arrival)
+    let is_news = b.runs[r].is_brief && (!comes || b.knows(number))
+    let (is_brief, is_wait, told, still, keys, has_failed) = (b.runs[r].is_brief, b.runs[r].is_wait, b.runs[r].told, b.runs[r].still.clone(), b.runs[r].keys, b.runs[r].has_failed)
     let parts: Vec<(u32, str)> = []
     let is_other = !b.knows(number)
     let (seen, passed) = (std.mem.take(mut b.runs[r].seen), std.mem.take(mut b.runs[r].passed))
     if passed != "" && is_news && seen.find_index({ x => x.0 == number }) is .Some(k) { passed = b.passing(number, passed, seen[k].1.lines) } else { passed = "" }
     for (n, sight) in b.in_order(number, move seen) { parts.push((n, if is_news { b.tell_news(n, sight, if keys && n != told { focused_in(sight.lines) } else { "" }) } else { b.tell_all(n, sight, is_brief && n == number) })) }
     if is_news {
-        let text = b.runs[r].text.clone()
+        let (text, title) = (b.runs[r].text.clone(), b.title_line(tab))
+        if comes { text = lines_of(text, title) }
+        let is_same = comes && parts.all({ x => x.1 == "" || x.1 == title })
         for (n, new) in parts {
+            // That comes first here.
+            let new = if comes && n == number && (new == title || new.starts_with("$title\n")) { new[std.num.min(title.len() + 1, new.len())..].clone() } else { new.clone() }
             if new == "" { continue }
             let said = b.with_frames(n, mut [(n, new.clone())])
             text = lines_of(text, if n != number { "In the frame f$n:\n$said" } else if told == 0 || told == number { said } else { "In the page around it:\n$said" })
         }
         if text != "" && still.starts_with(page.UNREST) { text = lines_of(text, still) }
+        if is_same { text = "$text\n\nAs before (\"snapshot\" shows all)." }
         if text == "" { text = if is_wait { "Nothing is new on the page. $still".trim().clone() } else { NOTHING_CHANGED } }
-        return b.finish(id, tab, lines_of(text, passed), [], false)
+        return b.finish(id, tab, lines_of(text, passed), [], has_failed)
     }
     let shown = b.with_frames(number, mut parts)
     if !b.runs[r].is_arrival { return b.finish(id, tab, if is_other { "${b.title_line(tab)}\n\n$shown" } else { shown }, [], false) }
@@ -1010,7 +1037,11 @@ fn Browser.hear_reply(mut b: Browser, number: u32, id: u32, move reply: page.Rep
                 if b.runs[r].refused == "" || b.runs[r].is_wait && number == b.page_of(r) { b.runs[r].refused = b.named(number, why) }
                 if b.runs[r].is_wait && b.runs[r].frame == 0 {
                     if b.runs[r].needs_all { b.ask_no_more(r) }
-                    return if b.runs[r].asked.is_empty() { b.finish(id, tab, b.runs[r].refused.clone(), [], true) }
+                    if !b.runs[r].asked.is_empty() { return }
+                    // What came instead says why, mostly.
+                    b.runs[r].text = b.runs[r].refused.clone()
+                    b.runs[r].has_failed = true
+                    return b.look(id)
                 }
                 // Then it can be in one of the frames.
                 if why.starts_with("Nothing shows the text ") || why.starts_with("Nothing matches ") {
@@ -1276,6 +1307,8 @@ fn Browser.finish(mut b: Browser, id: u32, tab: u32, text: str, move data: Vec<u
             if e.time.is_none() && e.status == 0 && e.purpose is .Fetch && !e.is_socket && b.tabs[t].told.insert("open ${e.key}") { b.tabs[t].note("No answer yet: ${e.method} ${e.url}  \"wait\" waits for it") }
         }
         for e in b.requests_of(b.tabs[t].live) {
+            // It was on purpose, and that is over.
+            if e.error == net.HINDERED && b.hurdles.is_empty() { continue }
             if has_failed(e) {
                 // The same picture may be missing on many pages.
                 let line = "Request failed: ${e.method} ${if e.url.len() > MAX_ADDRESS { "${cut(e.url, MAX_ADDRESS)}…" } else { e.url.clone() }}  ${trouble_of(e)}"
@@ -1286,6 +1319,7 @@ fn Browser.finish(mut b: Browser, id: u32, tab: u32, text: str, move data: Vec<u
             }
         }
         if !sent.is_empty() { out.push("\nsent: ${std.text.join(counted(sent), ", ")}") }
+        if std.mem.replace(mut b.has_copied, false) { out.push("\ncopied: \"${web.escaped(cut(b.copied, MAX_ADDRESS))}${if b.copied.len() > MAX_ADDRESS { "…" } else { "" }}\"") }
         // A session ended, or a script led elsewhere, and whatever the command was about is gone.
         let (known, live) = (b.tabs[t].last_told.page, b.tabs[t].live)
         if known != 0 && known != live && b.tabs[t].told.insert("page $live") { b.tabs[t].note("The page is another one by now: ${b.title_line(tab)}") }
@@ -1343,6 +1377,7 @@ test "an error comes with the first call in a script of the page's author" {
     traces.insert("http://a/src/main.jsx:20:9", "http://a/src/main.jsx:7:3")
     assert with_places(traces, "error: x at http://a/src/main.jsx:20:9 (http://a/node_modules/react.js:5:6)") == "error: x at http://a/src/main.jsx:7:3"
     assert with_places(traces, "error: Uncaught x (http://a/node_modules/lib.js:5:6)").ends_with("lib.js:5:6)") && with_places(traces, "error: y (http://a/x.js:1:1)") == "error: y (http://a/x.js:1:1)"
+    assert with_places(traces, "Delete Ada (admin)") == "Delete Ada (admin)" && with_places(traces, "error: y (lib:5:6)") == "error: y"
 }
 
 test "targets in frames" {

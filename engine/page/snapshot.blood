@@ -19,6 +19,8 @@ struct Reader {
     here: str
     /// It reads a cell. There is no row in a row.
     in_row: bool = false
+    /// The lines of `animated` things so far. One of each kind is enough.
+    signs: Vec<str> = []
 }
 
 /// How deep elements may be inside each other.
@@ -51,7 +53,7 @@ priv fn Reader.flush(mut r: Reader) {
 }
 
 /// What lines of our answers begin and end with, besides marks: `agent/telling.blood`.
-const OUR_STARTS: [str; 10] = ["As before", "Still there:", "meanwhile:", "sent:", "focus:", "row:", "item:", "main:", "In the frame f", "The order changed."]
+const OUR_STARTS: [str; 12] = ["As before", "Still there:", "meanwhile:", "sent:", "copied:", "focus:", "animated", "row:", "item:", "main:", "In the frame f", "The order changed."]
 const OUR_ENDS: [str; 3] = [": as before", ": (empty)", "\":"]
 
 /// Text of the page for a line of its own. Where it looks like something of ours, it goes in quotes, so that no page speaks
@@ -148,9 +150,19 @@ priv fn Reader.read_one(mut r: Reader, p: Page, n: dom.NodeId, level: u64) {
     }
     let tag = p.dom.nodes[n.i].tag
     // Scripts are here as well if they show: Next.js puts its errors into one.
-    if tag is .Head | .Template || p.dom.attr_or_empty(n, "aria-hidden") == "true" { return }
+    if tag is .Head | .Template { return }
     let s: view css.Style = p.css.style(n)
     if s.display == .None { return }
+    if s.animation != 0 && !r.in_row && is_sign(p, n) {
+        let line = "animated${mark_of(p, n)}"
+        if !r.signs.contains(line) {
+            r.flush()
+            r.line(line)
+            r.signs.push(line)
+        }
+        return
+    }
+    if p.dom.attr_or_empty(n, "aria-hidden") == "true" { return }
     let hidden = s.visibility != .Visible
     if tag == .Br {
         r.text.push(" ")
@@ -220,17 +232,24 @@ priv fn Reader.read_one(mut r: Reader, p: Page, n: dom.NodeId, level: u64) {
         }
         let list = p.dom.list_of(n)
         if list.is_some() { r.suggest(p, list) }
-        if role == "listbox" {
+        // Whoever asks for a field alone wants to know what there is to choose.
+        if role == "listbox" || level == 0 && p.dom.is_tag(n, .Select) {
             r.depth += 1
             for o in if p.dom.is_tag(n, .Select) { p.dom.options(n) } else { used_inside(p, n) } { r.line(r.describe(p, o, role_of(p, o))) }
             r.depth -= 1
         }
         return
     }
+    // The step of several that somebody is at.
+    let current = !hidden && is_current(p, n)
     // The field says what its label does.
-    if !hidden && !r.in_row && tag != .Label && (r.row_like(p, n, level) || r.item_like(p, n, level)) { return }
+    if !hidden && !r.in_row && tag != .Label && (r.row_like(p, n, level) || r.item_like(p, n, level)) {
+        if current { r.lines[r.lines.len() - 1].push(" (current)") }
+        return
+    }
     let block = !(s.display == .Contents || s.display.is_inline() && s.display != .InlineTable)
     if block { r.flush() }
+    let first = r.lines.len()
     if tag == .Label && names_field(p, n) || tag == .Legend && legend_of(p, p.dom.nodes[n.i].parent) == n {
         // The field says it as its name.
         r.flush()
@@ -245,6 +264,7 @@ priv fn Reader.read_one(mut r: Reader, p: Page, n: dom.NodeId, level: u64) {
         for c in inside(p, n) { if !hidden || p.dom.kind(c) != .Text { r.read(p, c, level + 1) } }
     }
     if !hidden { r.text.push(web.made_text(p, n, .After)) }
+    if current && one_line(r.text) != "" { r.text.push(" (current)") } else if current && r.lines.len() == first + 1 { r.lines[first].push(" (current)") }
     if block { r.flush() } else if s.display == .RubyText { r.text.push(")") } else if !(s.display is .Inline | .Ruby) { r.text.push(" ") }
 }
 
@@ -526,13 +546,14 @@ priv fn busy_inside(p: Page, n: dom.NodeId) -> Vec<dom.NodeId> {
     })
 }
 
-/// What lines that begin like `said` are about, as an answer has it: `button "Send"`, `heading 1 "Tea"`, or only `banner`.
-pub fn Page.said_so(p: Page, said: str) -> Vec<dom.NodeId> {
+/// What lines that begin like `said` are about, as an answer has it: `button "Send"`, `heading 1 "Tea"`, or only `banner`. If there are none, then
+/// those with this as a part of their name, and that it is so.
+pub fn Page.said_so(p: Page, said: str) -> (Vec<dom.NodeId>, bool) {
     let end = said.find(" \"") ?? said.len()
     let wanted = said[..end].trim().clone()
     let name: Option<str> = if end == said.len() { .None } else { .Some(said[end + 2..].clone()) }
     if name is .Some(x) { name = .Some(if x.ends_with("\"") { x[..x.len() - 1].clone() } else { x.clone() }) }
-    let out: Vec<dom.NodeId> = []
+    let (out, some): (Vec<dom.NodeId>, Vec<dom.NodeId>) = ([], [])
     let work = inside(p, dom.DOCUMENT)
     work.reverse()
     while work.try_pop() is .Some(n) {
@@ -540,15 +561,24 @@ pub fn Page.said_so(p: Page, said: str) -> Vec<dom.NodeId> {
             if p.css.style(n).display == .None { continue }
             let role = role_of(p, n)
             if role != "" && (role == wanted || role.starts_with("$wanted ")) {
-                let own = if is_group(role) { given_name(p, n) } else { name_of(p, n, role) }
-                if name is .None || name == .Some(web.escaped(cut(one_line(seen(own)), MAX_NAME))) { out.push(n) }
+                let own = web.escaped(cut(one_line(seen(if is_group(role) { given_name(p, n) } else { name_of(p, n, role) })), MAX_NAME))
+                if name is .None || name == .Some(own.clone()) { out.push(n) } else if name is .Some(x) && x != "" && own.lower().contains(x.lower()) { some.push(n) }
             }
         }
         let more = inside(p, n)
         more.reverse()
         work.append_move(move more)
     }
-    out
+    if out.is_empty() { (some, !some.is_empty()) } else { (out, false) }
+}
+
+/// Whether a word says what something is, as in `button "Send"`.
+pub fn is_role(word: str) -> bool { is_group(word) || is_used(word) || word == "heading" }
+
+/// Whether something without words moves for ever, and so says that something is on its way: a spinner, or a grey bar where a text will be.
+priv fn is_sign(p: Page, n: dom.NodeId) -> bool {
+    p.css.animations[p.css.style(n).animation].rounds.any({ x => !x.is_finite() }) && p.css.style(n).visibility == .Visible && role_of(p, n) == ""
+        && one_line(seen("${p.dom.text_content(n)}${shown_text(p, n, 0)}")) == "" && used_inside(p, n).is_empty() && p.tree.rects(p.dom, p.css, n).any({ r => r.w >= 1.0 && r.h >= 1.0 })
 }
 
 /// Whether a header or footer belongs to the page, not to an article or a section.
@@ -763,16 +793,23 @@ priv fn states_of(p: Page, n: dom.NodeId, role: str) -> Vec<str> {
             _ => {}
         }
     }
-    let now = p.dom.attr_or_empty(n, "aria-current")
-    if now != "" && now != "false" { out.push("current") }
+    if is_current(p, n) { out.push("current") }
     if role == "summary" { out.push(if p.dom.has_attr(p.dom.nodes[n.i].parent, "open") { "expanded" } else { "collapsed" }) }
-    if p.dom.nodes[n.i].tag is .Input | .Select | .Textarea | .Button && p.dom.is_disabled(n) || p.dom.attr_or_empty(n, "aria-disabled") == "true" { out.push("disabled") }
+    // Of these only the first is out of reach of the mouse and the keyboard.
+    if p.dom.nodes[n.i].tag is .Input | .Select | .Textarea | .Button && p.dom.is_disabled(n) { out.push("disabled") } else if p.dom.attr_or_empty(n, "aria-disabled") == "true" { out.push("aria-disabled") }
+    // Behind a dialog everything is, and that says so.
+    if p.dom.modal().is_none() && css.is_inert(p.css, p.dom, n) { out.push("inert") }
     if p.dom.nodes[n.i].tag is .Input | .Textarea && p.dom.has_attr(n, "readonly") { out.push("read-only") }
     if p.dom.nodes[n.i].tag is .Input | .Select | .Textarea && p.dom.has_attr(n, "required") { out.push("required") }
     if p.films.of(n) is .Some(i) { out.append_move(p.films.players[i].states()) }
     let words = subtitles(p.dom, n)
     if words != "" { out.push("subtitles \"${web.escaped(cut(words, MAX_NAME))}\"") }
     out
+}
+
+priv fn is_current(p: Page, n: dom.NodeId) -> bool {
+    let now = p.dom.attr_or_empty(n, "aria-current")
+    now != "" && now != "false"
 }
 
 /// What the subtitles over a film say at the moment.
@@ -792,14 +829,22 @@ priv fn subtitles(d: dom.Dom, n: dom.NodeId) -> str {
 /// `Did.focus` when a frame has it.
 pub const IN_FRAME: str = "\u{1}"
 
-/// What has the focus, for someone who hasn't seen the line of it.
-fn Page.focus_said(p: Page) -> str {
-    let n = p.dom.focus
-    // That one knows better.
-    if p.frame_in(n).is_some() { return IN_FRAME }
+/// What has the focus, for someone who hasn't seen the line of it. A frame knows better.
+fn Page.focus_said(p: Page) -> str { if p.frame_in(p.dom.focus).is_some() { IN_FRAME } else { p.called(p.dom.focus) } }
+
+/// What the line of something says, in short if it holds more.
+pub fn Page.called(p: Page, n: dom.NodeId) -> str {
     let role = role_of(p, n)
-    if !is_used(role) { return web.describe(p, n) }
-    Reader.new(p).describe(p, n, role).replace(FOCUS, "")
+    if is_used(role) || role.starts_with("heading") { return Reader.new(p).describe(p, n, role).replace(FOCUS, "") }
+    let name = if is_group(role) { cut(given_name(p, n), MAX_NAME) } else { "" }
+    if name == "" { web.describe(p, n) } else { "$role \"${web.escaped(name)}\"" }
+}
+
+/// Tells what has the focus from anything else, and from itself with other words in it, unless somebody writes there: the heading of a page
+/// that is made of the last one.
+fn Page.focus_mark(p: Page) -> str {
+    let n = p.dom.focus
+    "${web.reference(p, n)}${if n.is_none() || is_used(role_of(p, n)) { "" } else { one_line(shown_text(p, n, 0)) }}"
 }
 
 /// How wide the page is, if that is more than the view, and the innermost element that reaches that far. `by_user`: only if people
