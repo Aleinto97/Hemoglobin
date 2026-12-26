@@ -14,6 +14,7 @@ let last = [], told = 0
 const say = text => { last.push(text); last = last.slice(-6); clearTimeout(told); told = setTimeout(() => { document.title = last.join(' | ') + ` [${n.value}] [${t.value.replace(/\n/g, '↩')}] ${Math.round(scrollY)} ${innerWidth}x${innerHeight}@${devicePixelRatio}` }, 60) }
 const mods = e => ['ctrl', 'alt', 'shift', 'meta'].filter(m => e[m + 'Key']).join('+')
 for (const type of ['keydown', 'keyup', 'mousedown', 'mouseup', 'contextmenu', 'compositionstart', 'compositionend', 'paste', 'copy']) addEventListener(type, e => say(`${type} ${e.key ?? e.button ?? e.data ?? ''} ${mods(e)}`.trim()), true)
+addEventListener('wheel', e => say(`wheel ${e.deltaX},${e.deltaY} ${mods(e)}`.trim()))
 for (const type of ['scroll', 'resize', 'fullscreenchange', 'focus', 'blur']) addEventListener(type, () => say(type))
 document.addEventListener('visibilitychange', () => say(document.visibilityState))
 document.addEventListener('pointerlockchange', () => say(document.pointerLockElement ? 'held' : 'free'))
@@ -47,10 +48,12 @@ hands key 0 cmd key 7 cmd wait 200 click $(at 100 230) key 9 cmd wait 200 type '
 printf 'from elsewhere' | pbcopy; hands key 9 cmd; title pasted
 hands key 36 type 'one two' key 123 cmd type '<' key 124 cmd type '>' key 0 ctrl type '(' key 14 ctrl type ')' key 123 alt type '_'; title 'ends of lines'
 hands key 51 alt key 14 ctrl key 51 cmd; title 'deleted'
+hands move $(at 500 500) wheel 0 -60 wait 400; title 'the wheel'; hands wheel 0 60
 hands type 'e' hold 14 1200 wait 500; shot hold; hands key 19 wait 300; title 'an accent of a key that is held'
 hands key 49 cmd ctrl wait 2500; shot emoji; hands key 53 wait 500; title 'emoji and symbols'
+hands who $(at 500 500) move $(at 500 500) wheel 0 -60 wait 400; title 'the wheel after that'; hands wheel 0 60
 hands key 0 cmd key 51 writes com.apple.inputmethod.Kotoeri.RomajiTyping wait 1500 type 'nihongo' wait 700; title 'a draft in Japanese'; shot japanese
-hands key 49 wait 700 key 49 wait 1200; shot japanese-words; hands move $(at 500 500) wheel 0 -90 wait 500 wheel 0 90; title 'scrolled in the middle of that'; hands key 36 wait 500 key 36 wait 700; title 'written in Japanese'; hands writes com.apple.keylayout.ABC wait 500
+hands key 49 wait 700 key 49 wait 1200; shot japanese-words; hands key 36 wait 500 key 36 wait 700; title 'written in Japanese'; hands who $(at 500 500) move $(at 500 500) wheel 0 -60 wait 400; title 'the wheel after that'; hands wheel 0 60 writes com.apple.keylayout.ABC wait 500
 
 echo '--- The mouse'
 hands move $(at 500 500) wheel 0 -300 wait 600; title wheel; hands wheel 0 900 wait 600; title 'and back'
