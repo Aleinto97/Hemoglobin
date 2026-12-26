@@ -1,0 +1,201 @@
+namespace hemo
+
+/// The window of a user with one tab, where an agent asks for things. Answers the tab and its page.
+priv fn Browser.with_tab(mut b: Browser, address: str) -> (u32, u32) needs { Machine } {
+    b.options.only_opens = true
+    b.pretend_tab(address)
+}
+
+/// What an agent hears at once of a step, or nothing while it waits.
+priv fn Browser.wants(mut b: Browser, name: str, params: str) -> str needs { Machine } {
+    b.news = []
+    b.begin_joined(b.take_number(), Step { name: name.clone(), params: params.clone() })
+    b.heard()
+}
+
+/// The answers so far.
+priv fn Browser.heard(b: Browser) -> str { std.text.join([a.text.clone() for n in b.news if n is .Answer(a)], "\n") }
+
+/// The commands that a page got since the last time.
+priv fn Browser.done_in(mut b: Browser, number: u32) -> u64 { b.sent(number).count({ m => m is .Do { .. } }) }
+
+/// The page at hand says what is on it.
+priv fn Browser.shows(mut b: Browser, number: u32, lines: str) needs { Machine } {
+    let id = b.host.joined.run
+    b.say(number, .Reply { id, reply: .Shows(page.Sight { lines: lines.clone(), meant: ["", "button \"Pay\" \u{2}1.0\u{2}\nx", ""] }) })
+}
+
+/// Another document comes into a tab.
+priv fn Browser.goes_to(mut b: Browser, id: u32, address: str) -> u32 needs { Machine } { b.arrived(id, address, text_head(address, "text/html")) }
+
+priv const A: str = "https://a.example"
+priv const B: str = "https://b.example"
+
+test "an agent sees a tab of the user's window only once they said so, and that counts there" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, one) = b.with_tab("https://www.a.example/x")
+            let _ = b.sent(one)
+            // The page hears nothing of the question.
+            assert b.wants("snapshot", "{}") == "" && b.host.joined.asks == .Some((id, A)) && b.sent(one).is_empty()
+            b.host.joined.until = 1
+            b.tick()
+            assert b.heard().starts_with("The user hasn't answered yet") && b.host.joined.asks.is_some()
+            // They may have read the question before the tab went elsewhere.
+            b.let_in(id, B, true)
+            assert b.wants("text", "{}") == ""
+            b.let_in(id, A, false)
+            b.tick()
+            assert b.heard() == SAID_NO && b.wants("text", "{}") == SAID_NO && b.host.joined.asks.is_none() && b.sent(one).is_empty()
+            b.let_in(id, A, true)
+            assert b.wants("snapshot", "{}") == "" && b.done_in(one) == 1
+            b.shows(one, "button \"Pay\" \u{2}1.0\u{2}")
+            assert b.heard() == "(no title)  https://www.a.example/x\n\nbutton \"Pay\" e1\n\nThe user has the mouse on button \"Pay\" e1 x"
+            // The user is elsewhere, and the agent where it was. Its own pages are of no interest to others.
+            let (mail, on_mail) = b.pretend_tab("https://mail.example/")
+            assert b.active == mail && b.wants("click", "{\"target\":\"e1\"}") == "" && b.done_in(one) == 1 && b.done_in(on_mail) == 0
+            // They have enough while it does something.
+            b.send_away()
+            assert b.heard() == SAID_NO && b.sent(one).any({ m => m is .Undo(_) }) && b.runs.is_empty()
+            // A yes elsewhere takes it there, and none is left here.
+            b.let_in(id, A, true)
+            b.let_in(mail, "https://mail.example", true)
+            assert b.wants("text", "{}") == "" && b.done_in(on_mail) == 1 && b.done_in(one) == 0
+            b.close_tab(mail)
+            assert b.heard().starts_with("The tab is closed.") && b.runs.is_empty()
+            assert b.wants("text", "{}") == "" && b.host.joined.asks == .Some((id, A))
+        }
+    } }
+}
+
+test "an agent hears nothing of another site, whoever leads the tab there and whenever" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let gone = "The tab is at $B now, and the user let you see it only at $A. Your next command asks them again."
+            // While a page is asked, before it says that it leads there, and between two commands.
+            for (name, is_asked) in [("text", true), ("open", true), ("reload", true), ("snapshot", false)] {
+                let (id, one) = b.with_tab("$A/1")
+                b.host.joined = Joined {}
+                b.let_in(id, A, true)
+                if is_asked { assert b.wants(name, "{\"url\":\"$B/secret\"}") == "" }
+                let two = b.goes_to(id, "$B/secret")
+                b.say(one, .Reply { id: b.host.joined.run, reply: .Text("too late") })
+                if !is_asked { let _ = b.wants(name, "{}") }
+                assert b.heard() == gone && b.done_in(two) == 0 && b.runs.is_empty()
+                // It asks about there, also while the user looks at another tab.
+                let (mail, on_mail) = b.pretend_tab("https://mail.example/")
+                assert b.wants("snapshot", "{}") == "" && b.host.joined.asks == .Some((id, B)) && b.done_in(two) + b.done_in(on_mail) == 0
+                b.let_in(id, B, false)
+                b.tick()
+                assert b.heard() == SAID_NO
+                // What that site wrote to the console stays with it, and back at the first one nobody has to ask.
+                b.say(two, .Console(page.Message { level: .Error, text: "ada@b.example", url: "", line: 0, column: 0 }))
+                let three = b.goes_to(id, "$A/2")
+                assert b.wants("console", "{}") == "The console is empty" && b.wants("text", "{}") == "" && b.done_in(three) == 1
+                b.close_tab(id)
+                b.close_tab(mail)
+            }
+        }
+    } }
+}
+
+test "an address that an agent opens isn't one that the user typed" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            for (address, by_page) in [("$A/away", true), ("$B/", true), ("javascript:alert(1)", false), ("data:text/html,x", false)] {
+                let (id, _) = b.with_tab("$A/")
+                b.let_in(id, A, true)
+                let _ = b.wants("open", "{\"url\":\"$address\"}")
+                let t = b.tab(id) ?? 0
+                assert (b.tabs[t].going is .Some(g) && g.by_page) == by_page
+            }
+        }
+    } }
+}
+
+test "sites are told apart as the network does, and files one by one" {
+    for (one, two, same) in [
+        ("https://docs.a.co.uk/x", "https://a.co.uk/", true), ("https://a.example/", "http://a.example/", false), ("https://me.github.io/", "https://you.github.io/", false),
+        ("http://localhost:3000/", "http://localhost:8080/", true), ("file:///home/me/a.html#x", "file:///home/me/a.html", true), ("file:///home/me/a.html", "file:///home/me/.ssh/id", false),
+    ] { assert (joined_site(one) == joined_site(two)) == same && joined_site(one) != "" }
+    for x in ["about:blank", "data:text/html,x", "blob:https://a.example/1", ""] { assert joined_site(x) == "" }
+}
+
+test "only what is about the page is for an agent there, and it says why" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, one) = b.with_tab("$A/")
+            for x in LOOKS { assert spec_of(x).is_some() }
+            for x in ACTS { assert spec_of(x).is_some() }
+            let refused = [c.name.clone() for c in COMMANDS if !LOOKS[..].any({ x => x == c.name }) && !ACTS[..].any({ x => x == c.name })]
+            assert refused == ["upload", "cookies", "login", "downloads", "tabs", "new", "select", "move", "close", "resize", "location", "zoom", "commands"]
+            for name in refused {
+                let why = b.wants(name, "{\"url\":\"$A\",\"width\":\"390\"}")
+                // The user isn't even asked.
+                assert why.contains("reaches beyond the one tab") && !why.contains("\n") && b.host.joined.asks.is_none()
+            }
+            for (name, params) in [("open", "{\"url\":\"$A\",\"new_tab\":true}"), ("text", "{\"tab\":\"2\"}")] { assert b.wants(name, params).starts_with("There is only the one tab for you") }
+            for how in ["slow", "fail", "ok"] { assert b.wants("network", "{\"find\":\"$how\",\"ms\":\"9\"}").contains("reaches beyond") && b.hurdles.is_empty() }
+            // A plugin may have a command of that name.
+            assert b.wants("lookup", "{}").starts_with("There is no command \"lookup\"") && b.wants("help", "{\"command\":\"back\"}").starts_with("back")
+            assert b.tabs.len() == 1 && b.sent(one).is_empty() && b.tabs[0].id == id
+            b.tabs[0].url = "about:blank"
+            assert b.wants("text", "{}").starts_with("There is no website")
+        }
+    } }
+}
+
+test "what an agent does in the user's window is not what they did" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, one) = b.with_tab("$A/")
+            b.let_in(id, A, true)
+            // Nor is it good for that if they clicked a moment ago.
+            b.pages[b.page(one) ?? 0].touched = std.sys.Clock.now()
+            assert b.wants("click", "{\"target\":\"a\"}") == ""
+            for m in [page.Out.Copy(page.Clip { text: "x" }), .WantsSelected, .Pick { many: false, accept: "" }, .Wants("clipboard-read"), .FullScreen(true)] { b.say(one, m) }
+            b.say(one, .Navigate(page.Navigation { new_tab: true, ..typed("$A/more") }))
+            assert b.tabs.len() == 1 && b.tabs[0].full == 0 && b.tabs[0].wish.is_none() && !b.news.any({ n => n is .Copy(_) | .Pick { .. } | .ReadsClipboard(_) }) && b.news.any({ n => n is .Popup(_) })
+            // After one meanwhile a tab may open, but the agent stays where it is.
+            b.pages[b.page(one) ?? 0].touched = std.sys.Clock.now()
+            b.say(one, .Navigate(page.Navigation { new_tab: true, ..typed("$A/more") }))
+            assert b.tabs.len() == 2 && b.active != id && b.runs.len() == 1 && b.runs[0].opened == 0 && b.runs[0].tab == id
+            // Their window shows where it clicks, if they look at that tab.
+            let area = page.ItemArea { x: 1.0, y: 2.0, width: 3.0, height: 4.0 }
+            for (tab, shows) in [(b.active, false), (id, true)] {
+                b.select(tab)
+                b.news = []
+                b.say(one, .Aims(area))
+                assert b.news.any({ n => n is .Aims { page, .. } && page == one }) == shows
+            }
+            b.send_away()
+            b.news = []
+            b.say(one, .Aims(area))
+            assert b.news.is_empty()
+        }
+    } }
+}
+
+test "an agent waits while the user types, and hears of dialogs that they see" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, one) = b.with_tab("$A/")
+            b.let_in(id, A, true)
+            let i = b.page(one) ?? 0
+            b.send(one, .Key(page.KeyPress { down: true, key: "a", code: "KeyA", text: "a", mods: 0, repeat: false }))
+            assert b.wants("fill", "{\"target\":\"p\",\"text\":\"x\"}") == "" && b.done_in(one) == 0 && b.next_due() <= b.pages[i].used + PAUSE
+            b.pages[i].used = 0
+            b.tick()
+            assert b.done_in(one) == 1
+            b.say(one, .Dialog { kind: .Confirm, message: "Delete it?", initial: "" })
+            b.tick()
+            assert b.heard().contains("Delete it?\n\"dialog accept\"") && b.news.any({ n => n is .Answer(a) && !a.failed })
+            assert b.wants("text", "{}").contains("Delete it?") && b.sent(one).is_empty()
+            assert b.wants("dialog", "{\"do\":\"accept\"}") == "The dialog was accepted." && b.sent(one).any({ m => m is .Answer(.Some(_)) })
+            assert b.wants("dialog", "{\"do\":\"accept\"}") == "The page shows no dialog."
+            // Whether the page may be left, only they say.
+            b.tabs[0].dialog = .Some(Dialog { kind: .Leave, message: "Leave?", initial: "" })
+            assert b.wants("dialog", "{\"do\":\"accept\"}").contains("Only the user") && b.tabs[0].dialog.is_some()
+        }
+    } }
+}

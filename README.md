@@ -49,6 +49,26 @@ Screen readers such as Orca read the pages and the window itself, over AT-SPI. N
 
 On a touch screen a finger scrolls and taps, one that stays opens the menu, and two zoom. Pages find out that there is one, and hear of all fingers.
 
+## An agent on the page that you are on
+
+Something is wrong on the page in front of you, and you tell your agent: "I'm on this page and the total is wrong, could you look?" It doesn't start a browser of its own for that, but asks to come into yours. Your window says so, and once you allow it both of you are on the same page, signed in as you are:
+
+    The user has selected "NaN" in e6 <span id="total">
+    The user has the mouse on button "Pay now" e5
+    ! error: cart: the total is no number ['49.00', '129.00', '1,20'] (http://shop.localhost/cart:10:99)
+
+With Claude Code and Codex it is set up once:
+
+    claude mcp add hemo -- hemo mcp
+    codex mcp add hemo -- hemo mcp
+
+At a terminal, `hemo --window snapshot` does the same, and so do most of the commands below.
+
+- What you allow is this one tab, at this one website. If it goes elsewhere, whoever led it there, the agent only hears where that is, and you are asked again. Your other tabs, your other cookies and the settings of your browser are out of its reach.
+- The toolbar says what it does right now, a ring shows where it clicks and types, and `End` sends it away. So does closing the tab. Nothing of that is written down.
+- It can do on that website what you can do there. It waits while you type or click in the page, and never takes the keyboard from the address bar.
+- `Let an agent into this tab` in the menu does it without the question.
+
 ## Test with it
 
 Every command prints what an agent, or a person at a terminal, wants to know next:
