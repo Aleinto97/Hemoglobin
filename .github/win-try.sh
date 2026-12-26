@@ -26,21 +26,7 @@ python -c "print('<title>Deep</title>' + ''.join('<' + t + '>x' for t in ('div',
 mkdir -p 'site/Grüße å 日本'; echo '<meta charset=utf-8><title>Datei</title>Schöne Grüße' > 'site/Grüße å 日本/ü 1.html'
 python -m http.server 8765 --directory site > /dev/null 2>&1 &
 server=$!
-# Says who takes too much memory, and ends it before the whole machine stands still.
-cat > watch.ps1 <<'WATCH'
-while ($true) {
-  $free = [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
-  if ($free -lt 4000) {
-    "only $free MB are free"
-    Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 6 Id, ProcessName, @{n='MB'; e={[int]($_.PrivateMemorySize64 / 1MB)}}, CommandLine | Format-Table -AutoSize | Out-String -Width 160
-    Get-Process hemo, chrome -ErrorAction SilentlyContinue | Stop-Process -Force
-  }
-  Start-Sleep 1
-}
-WATCH
-pwsh -NoProfile -File watch.ps1 &
-watch=$!
-trap 'kill $server $watch; ./hemo.exe quit' EXIT
+trap 'kill $server; ./hemo.exe quit' EXIT
 hemo() { timeout 60 ./hemo.exe "$@"; }
 processes() { powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='hemo.exe'\" | Format-Table -AutoSize ProcessId, ParentProcessId, @{n='private MB';e={[int](\$_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int](\$_.WorkingSetSize/1MB)}}, @{n='kernel ms';e={\$_.KernelModeTime/1e4}}, @{n='user ms';e={\$_.UserModeTime/1e4}}, ThreadCount, HandleCount, CommandLine | Out-String -Width 200" | sed '/^\s*$/d'; }
 # Neither processes nor the folders of their containers.
@@ -71,9 +57,10 @@ for x in https://example.com/ https://en.wikipedia.org/wiki/Hemoglobin https://n
   n=$(echo "$x" | tr -c 'a-z\n' '-'); time hemo open "$x" then screenshot "out/$n.png" | cut -c1-200 | sed -n 2,3p
 done
 processes; sleep 10; processes
-# A new Windows fetches most of its roots only when a program asks for one. This machine has them all, so some go first.
-powershell -NoProfile -Command "Get-ChildItem Cert:\\LocalMachine\\Root, Cert:\\LocalMachine\\AuthRoot | Where-Object Subject -match 'Internet Security Research Group|O=ISRG' | ForEach-Object { \$_.PSPath; Remove-Item \$_.PSPath }"
-time hemo --once open https://letsencrypt.org/ | head -c 400 | tee out/root.txt
+# A new Windows fetches most of its roots only when a program asks for one. This machine has them all, so some go first: not those that the machine itself
+# needs to tell GitHub how this went.
+powershell -NoProfile -Command "Get-ChildItem Cert:\\LocalMachine\\Root, Cert:\\LocalMachine\\AuthRoot | Where-Object Subject -match 'SSL Corp' | ForEach-Object { \$_.PSPath; Remove-Item \$_.PSPath }"
+time hemo --once open https://www.ssl.com/ | head -c 400 | tee out/root.txt
 grep -q '^link\|^banner\|^heading' out/root.txt
 # Films are unpacked by several threads, inside of the locked process.
 curl -fsSo site/film.mp4 https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4
