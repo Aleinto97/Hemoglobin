@@ -263,20 +263,52 @@ priv fn Trial.look(mut t: Trial) -> str {
 /// What in a `Stage` isn't as it would be in a new one: the first thing.
 priv fn Stage.difference(a: Stage, b: Stack) -> str {
     if a.panes.len() != b.panes.len() || a.seats.len() != b.seats.len() { return "${a.panes.len()} panes for ${a.seats.len()} boxes, not ${b.panes.len()} for ${b.seats.len()}" }
+    // Those of what `mend` made come last.
+    let same = Vec.filled<u32>(a.panes.len(), std.u32.MAX)
+    same[0] = 0
+    for i in 1..a.seats.len() { for x in [(a.seats[i].pane, b.seats[i].pane), (a.seats[i].inner, b.seats[i].inner)] {
+        let (p, q) = x
+        while same[p] == std.u32.MAX {
+            same[p] = q
+            p = a.panes[p].up
+            q = b.panes[q].up
+        }
+        if same[p] != q { return "Box $i is in another pane" }
+    } }
     for i in 1..a.panes.len() {
-        let (x, y) = (a.panes[i], b.panes[i])
+        if same[i] == std.u32.MAX { return "Pane $i has nothing in it" }
+        let (x, y) = (a.panes[i], b.panes[same[i]])
         let (m, n) = (x.to_view, y.to_view)
         let is_near = near(m.a, n.a) && near(m.b, n.b) && near(m.c, n.c) && near(m.d, n.d) && near(m.e, n.e) && near(m.f, n.f)
-        if !is_near || x.up != y.up || !same_area(x.clip, y.clip) { return "Pane $i isn't the same" }
+        if !is_near || same[x.up] != y.up || !same_area(x.clip, y.clip) { return "Pane $i isn't the same" }
     }
     for i in 1..a.seats.len() {
         let (x, y, s, z) = (a.marks[i], b.marks[i], a.seats[i], b.seats[i])
-        if !near(s.x, z.x) || !near(s.y, z.y) || !near(s.left, z.left) || !near(s.top, z.top) || s.pane != z.pane || s.inner != z.inner { return "Box $i is somewhere else" }
+        if !near(s.x, z.x) || !near(s.y, z.y) || !near(s.left, z.left) || !near(s.top, z.top) { return "Box $i is somewhere else" }
         if !same_area(x.reach, y.reach) { return "Box $i reaches ${x.reach.left} ${x.reach.top} ${x.reach.right} ${x.reach.bottom}, not ${y.reach.left} ${y.reach.top} ${y.reach.right} ${y.reach.bottom}" }
-        if [x.context, x.whole, x.lifted, x.next, x.lined] != [y.context, y.whole, y.lifted, y.next, y.lined] { return "Box $i belongs to others" }
+        if [x.context, x.whole, x.lined] != [y.context, y.whole, y.lined] || lifted_by(a.marks, BoxId { i: i.to_u32() }) != lifted_by(b.marks, BoxId { i: i.to_u32() }) { return "Box $i belongs to others" }
         if x.z != y.z || x.role != y.role || [x.has_floats, x.has_blocks, x.has_outline, x.items] != [y.has_floats, y.has_blocks, y.has_outline, y.items] { return "Box $i has another role" }
     }
-    if a.contexts != b.contexts || a.loose != b.loose || a.glass != b.glass { "Other boxes stand out" } else { "" }
+    if in_order(a.contexts) != in_order(b.contexts) || in_order(a.loose) != in_order(b.loose) || in_order(a.glass) != in_order(b.glass) { return "Other boxes stand out" }
+    // The ones around others come first.
+    for i in 0..a.contexts.len() { if a.contexts.slice(0, i).any({ x => x != a.contexts[i] && is_box_in(b.t, x, a.contexts[i]) }) { return "A stacking context comes after one in it" } }
+    ""
+}
+
+priv fn in_order(all: Vec<BoxId>) -> Vec<u32> {
+    let out = [b.i for b in all]
+    out.sort()
+    out
+}
+
+/// What a stacking context lifts, in order.
+priv fn lifted_by(marks: Vec<Mark>, b: BoxId) -> Vec<u32> {
+    let (out, at): (Vec<BoxId>, BoxId) = ([], marks[b.i].lifted)
+    while at.is_some() {
+        out.push(at)
+        at = marks[at.i].next
+    }
+    in_order(out)
 }
 
 priv fn same_area(a: Area, b: Area) -> bool { near(a.left, b.left) && near(a.top, b.top) && near(a.right, b.right) && near(a.bottom, b.bottom) || a.right < a.left && b.right < b.left }
@@ -733,6 +765,16 @@ test "columns in columns keep their gaps to themselves" {
     t.d.remove(t.d.by_id("a", dom.DOCUMENT))
     assert t.look() == ""
 }
+
+test "after a small change only what it is about is looked at again before painting" {
+    let t = shown_page("<div style='height: 40px; position: sticky; top: 0'><b id=b>1</b><i style='position: absolute; opacity: 0.5'>x</i></div><p>text</p>")
+    assert t.look() == ""
+    t.d.replace_children_with_text(t.d.by_id("b", dom.DOCUMENT), "2")
+    t.c.update(mut t.d, mut t.fonts, PAGE_VIEW)
+    t.t.update(mut t.m, mut t.d, t.c, mut t.fonts, t.images, PAGE_VIEW)
+    assert t.t.stage is .Some(g) && g.difference(Stack.arranged(t.t, t.d, t.c)) == ""
+}
+
 /// A random change that few boxes should mind.
 priv fn Trial.small_turn(mut t: Trial) -> Turn {
     let body = t.d.body()
@@ -823,19 +865,34 @@ test "a box in a line that changed is still painted before the text after it" {
     assert t.t.boxes[t.t.of_node[a.i].i].runs.from == 1
 }
 
+/// Puts an element on top of everything, and answers it.
+priv fn Trial.lift(mut t: Trial, id: str) -> dom.NodeId {
+    let n = t.d.by_id(id, dom.DOCUMENT)
+    t.d.top.push(dom.Top { node: n, kind: .Modal, back: dom.NONE, source: dom.NONE })
+    t.d.touch(n, .Own)
+    assert t.look() == ""
+    n
+}
+
 test "what is on top of everything changes by itself, and not with the element around it" {
     let t = shown_page("<div id=a style='height: 60px'>one<p id=b>two</p></div>")
-    let (a, b) = (t.d.by_id("a", dom.DOCUMENT), t.d.by_id("b", dom.DOCUMENT))
-    t.d.top.push(dom.Top { node: b, kind: .Modal, back: dom.NONE, source: dom.NONE })
-    t.d.touch(b, .Own)
-    assert t.look() == ""
+    let b = t.lift("b")
     // Both in one go.
-    t.d.append(a, t.d.new_element("i"))
+    t.d.append(t.d.by_id("a", dom.DOCUMENT), t.d.new_element("i"))
     t.d.set_text(t.d.nodes[b.i].first, "three")
     assert t.look() == ""
     // Nobody can lay it out alone with another `display`.
     t.d.set_attr(b, "style", "display: flex")
     assert t.look() == ""
+    t.d.set_attr(b, "style", "display: contents")
+    assert t.look() == "" && t.box("b").is_some()
+}
+
+test "what is on top of everything goes with what is around it in the document" {
+    let t = shown_page("<section style='position: relative; height: 90px'><div id=a style='position: absolute'><p id=b>two</p></div></section>")
+    let _ = t.lift("b")
+    t.d.set_attr(t.d.by_id("a", dom.DOCUMENT), "style", "display: none")
+    assert t.look() == "" && t.box("b").is_none()
 }
 
 test "a line without letters goes along when a float beside it goes" {
@@ -857,4 +914,11 @@ test "margins count for the cell around, and letters that stick out of a box for
     assert after("<ul class=tc k=6><div k=8></div></ul>", [look.clone(), Turn { what: "set", on: "8", name: "style", text: "margin: 0 5px" }], false) == ""
     let text = "abcdefghi abc abcde abcd abcdefgh a abc abcdefg abcdefghi abcdefg ab abcd abcdef abcd abcdefg abc abcdefgh abcdefgh"
     for wide in [120u32, 150, 171, 200, 260, 300] { assert after("<ol class=h k=7><li>$text</li></ol><div>ab <ol><li><ruby>abc<rt>a</rt></ruby></li></ol></div>", [look.clone(), Turn { what: "set", on: "7", name: "style", text: "width: ${wide}px" }], false) == "" }
+}
+
+test "a card that is as high as its column makes the whole row higher when it gets more" {
+    let turns = [Turn { what: "look", on: "", name: "", text: "" }, Turn { what: "append", on: "1", name: "", text: "<br>a<br>a" }]
+    for row in ["flex", "grid"] { for card in ["display: flex", "overflow: hidden"] {
+        assert after("<div style='display: $row'><div><div style='height: 100%; $card'><p k=1>a</p></div></div><div><p>b</p></div></div>", turns, false) == ""
+    } }
 }

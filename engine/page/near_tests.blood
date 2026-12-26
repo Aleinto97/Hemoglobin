@@ -81,6 +81,18 @@ test "a frame has loaded once, also when a script opens its document again befor
     assert l.eval("heard + f.contentDocument.readyState") == "\"1loading\""
 }
 
+test "a frame whose document is written anew while its load event is under way doesn't fire that again" {
+    // The answers are those of Chrome.
+    let l = lab_of([("https://a.example/", "<iframe id=f src=/in.html></iframe><script>var heard = 0; const write = (f) => { const d = f.contentDocument; d.open(); d.write('new'); d.close() }, again = (how) => { heard = 0; f.onload = () => { if (++heard < 9) how(() => write(f)) }; f.src = '/in.html' }</script>"),
+        ("https://a.example/in.html", "old"), ("https://a.example/own.html", "<script>onload = () => { document.open(); document.write('new'); document.close() }</script>")], Opening.blank())
+    l.is_near = true
+    l.run(1000.0)
+    assert l.checks([
+        ("again((f) => f()); 'at once'", "at once"), ("write(f); 'from outside'", "from outside"), ("'' + heard", "2"), ("again((f) => Promise.resolve().then(f)); 'in a job'", "in a job"), ("heard + f.contentDocument.body.textContent", "1new"),
+        ("again((f) => setTimeout(f)); 'later'", "later"), ("'' + heard", "9"), ("heard = 0; f.onload = () => heard++; f.src = '/own.html'; 'by itself'", "by itself"), ("heard + f.contentDocument.body.textContent", "1new"),
+    ]) == ""
+}
+
 test "all pages of a process make their frames together, step by step, from the outside in" {
     // The input gets the focus in the first frame, and what that does to another page still belongs to it.
     let first = lab("<script>var heard = [], go = () => { f.contentWindow.onresize = () => heard.push('resize'); requestAnimationFrame(() => { heard.push('frame'); requestAnimationFrame(() => heard.push('next')) }); f.style.width = '600px'; f.contentDocument.body.offsetWidth; heard.push('focus') }</script><iframe id=f></iframe><input autofocus onfocus='go()'>")
@@ -122,6 +134,16 @@ test "what a frame imports belongs to it, whoever calls the script that does" {
     l.is_near = true
     l.run(1000.0)
     assert l.checks([("f.contentWindow.get('./x.js').then(m => { heard = m.here + ' ' + m.there }, e => { heard = e.message }); 'later'", "later"), ("heard", "https://a.example/in/page.html https://a.example/in/y.js")]) == ""
+}
+
+test "a script that was in the empty page of a frame can still import something once the document of the frame is there" {
+    let l = lab_of([
+        ("https://a.example/", "<iframe id=f src=/page.html></iframe><script>var heard, doc = f.contentDocument, s = doc.createElement('script'); s.nonce = 'n'; s.text = 'var get = name => import(name)'; doc.body.append(s)</script>"),
+        ("https://a.example/page.html", "<p>there</p>"), ("https://a.example/x.js", "export const here = document.body.textContent"),
+    ], Opening.blank())
+    l.is_near = true
+    l.run(1000.0)
+    assert l.checks([("f.contentWindow.get('/x.js').then(m => { heard = m.here }, e => { heard = e.message }); 'later'", "later"), ("heard", "there")]) == ""
 }
 
 test "a frame that goes to an empty page, or to another place in the document, loads again" {

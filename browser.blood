@@ -118,9 +118,12 @@ pub struct Browser {
     grants: Vec<(u32, str, str, str)> = []
     /// `network slow` and `network fail`: `net.Net.hinder`.
     hurdles: Vec<net.Hurdle> = []
-    /// What pages copied last, if there is no window with a clipboard.
+    /// What pages copied last, if there is no window with a clipboard, and whether nobody heard of it yet.
     copied: str = ""
+    has_copied: bool = false
     happened: Vec<driver.Event> = []
+    /// Where requests that suites heard of began, and on which way: some end only after their page.
+    asked_at: Map<u64, (driver.Place, u32)> = Map.new()
     /// What new pages run first.
     preloads: Vec<driver.Preload> = []
     /// The users, and how their tabs are: `Tab.user`. The first is for all of them.
@@ -134,15 +137,25 @@ pub struct Browser {
     beat_at: f64 = 0.0
 }
 
+/// A picture goes so many device pixels to the right and down, all but these parts. What comes in changes, too.
+pub struct Slid {
+    pub x: i32
+    pub y: i32
+    pub but: Vec<page.Patch>
+}
+
+/// The parts that stay.
+fn Slid.stays(s: Slid) -> Vec<paint.Area> { [paint.Area { x0: p.x.to_i32(), y0: p.y.to_i32(), x1: (p.x + p.width).to_i32(), y1: (p.y + p.height).to_i32() } for p in s.but] }
+
 /// Something new, for whoever shows the browser or waits for it.
 pub enum News {
     /// One of the caller's descriptors can be read or written.
     Ready(i32)
     /// Something in `tabs` changed.
     Tabs
-    /// The picture of a page may have moved by so many device pixels to the right and down. Where nothing came in the old ones stayed. Then
-    /// these parts of it changed: from x and y, up to x and y. `painted` says that all that is on the screen.
-    Frame { page: u32, moved: Option<(i32, i32)>, parts: Vec<(u32, u32, u32, u32)> }
+    /// The picture of a page may have moved. Then these parts of it changed: from x and y, up to x and y. `painted` says that all that is on
+    /// the screen.
+    Frame { page: u32, slid: Option<Slid>, parts: Vec<(u32, u32, u32, u32)> }
     Cursor { page: u32, cursor: css.Cursor }
     /// The user can type at another place of this page, or nowhere any more: `caret_in`. `left`: they couldn't for a moment, so a draft of
     /// an input method is over.
@@ -166,6 +179,8 @@ pub enum News {
     Asked { id: u32, name: str, params: str }
     /// Something to tell the user.
     Notice(str)
+    /// The user wants another program to come to the front: `Start.go`.
+    Start(Start)
     /// A page wanted to open this without a click. The user may still want it.
     Popup(str)
     /// The page that shows heard of a shortcut, and did something with it or not. Or it did nothing with the wheel, which turned so
@@ -194,6 +209,8 @@ pub enum News {
     Place { pose: Pose, view: page.View }
     /// What became of `run`.
     Answer(Answer)
+    /// What `send` with `Access` led to: for `hemo.access`.
+    Access { page: u32, news: page.AccessNews }
 }
 
 /// How a window is on the screen: as it was, as large as the desktop has room for, over all of it, or minimized.
@@ -254,8 +271,8 @@ struct Page {
     /// Its picture is in one of these: in the sheet once that lies there.
     picture: paint.Bitmap
     sheet: Sheet = Sheet {}
-    /// How far it moved since it was complete the last time, and what changed of it then: `News.Frame`.
-    moved: Option<(i32, i32)> = .None
+    /// How it moved since it was complete the last time, and what changed of it then: `News.Frame`.
+    slid: Option<Slid> = .None
     fresh: Vec<(u32, u32, u32, u32)> = []
     /// Its socket takes no more for now.
     is_full: bool = false
@@ -1171,10 +1188,19 @@ fn Page.has_picture(p: Page) -> bool { p.sheet.lies.across > 0 || p.picture.widt
 /// How large its picture is.
 fn Page.picture_size(p: Page) -> (u32, u32) { if p.sheet.lies.across > 0 { (p.sheet.lies.across, p.sheet.lies.high) } else { (p.picture.width, p.picture.height) } }
 
+/// Whether there is a picture of a page.
+pub fn Browser.has_picture(b: Browser, number: u32) -> bool { if b.page(number) is .Some(i) { b.pages[i].has_picture() } else { false } }
+
+/// Whether a page has painted since it got another size, if it ever did.
+pub fn Browser.is_as_large(b: Browser, number: u32) -> bool {
+    let i = b.page(number) ?? return true
+    !b.pages[i].has_picture() || b.pages[i].picture_size() == page.pixels_of(b.pages[i].view)
+}
+
 /// Mouse, wheel, keys, paste, focus. Counts as something the user did.
 pub fn Browser.send(mut b: Browser, number: u32, message: page.In) needs { std.sys.Clock } {
     let i = b.page(number) ?? return
-    if message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(_) | .Paste(_) { b.pages[i].touched = std.sys.Clock.now() }
+    if message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(_) | .Paste(_) | .Access(.Press(_)) { b.pages[i].touched = std.sys.Clock.now() }
     if message is .MouseLeft { b.pages[i].has_mouse = false }
     if message is .Mouse(m) {
         b.pages[i].has_mouse = true
@@ -1226,7 +1252,7 @@ pub fn Browser.answer(mut b: Browser, id: u32, text: Option<str>, password: str 
             if text is .Some(name) { let _ = b.log_in(id, name, password) }
         } else if b.tabs[t].wish.is_some() { b.keep_grant(id, if text is .Some(x) { x } else { "prompt" }) } else {
             let address = std.mem.take(mut b.tabs[t].outside)
-            if address != "" && text.is_some() { open_outside(address) }
+            if address != "" && text.is_some() { b.news.push(.Start(Start { script: "xdg-open \"$1\"", words: [address] })) }
         }
         return b.news.push(.Tabs)
     }

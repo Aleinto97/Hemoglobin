@@ -44,20 +44,31 @@ fn parse_steps(words: [str]) -> Vec<Step> fails { Wrong } {
     out
 }
 
-/// `click button "Send"`: which step of several it was.
+/// `click button "Send" left 2`: which step of several it was. What somebody types can be long, or a secret.
 fn Step.title(s: Step) -> str {
     let i = spec_of(s.name) ?? return s.name.clone()
-    let all = std.json.Value.parse(s.params) catch { std.json.Bad { .. } => return s.name.clone() }
-    let first = COMMANDS[i].params.split(" ")[0].replace("?", "").replace("*", "")
-    let said = one_line(std.text.join(Params { all }.list(first), " "))
+    let p = Params { all: std.json.Value.parse(s.params) catch { std.json.Bad { .. } => return s.name.clone() } }
+    let words: Vec<str> = []
+    for x in COMMANDS[i].params.replace("?", "").replace("*", "").split(" ") {
+        if x is "text" | "password" | "value" { continue }
+        if FLAGS.any({ f => f == x }) { if p.flag(x) { words.push(x.clone()) } } else { words.append_move(p.list(x)) }
+    }
+    let said = one_line(std.text.join(words, " "))
     if said == "" { s.name.clone() } else { "${s.name} ${cut(said, MOST_OF_STEP)}${if said.len() > MOST_OF_STEP { "…" } else { "" }}" }
 }
 
-const MOST_OF_STEP: u64 = 40
+const MOST_OF_STEP: u64 = 60
 
-/// Its answer when so many steps come after it: without the middle of long lists, unless somebody asked for just that.
+/// Its answer when so many steps come after it: without the middle of long lists, unless somebody asked for just that, and without the
+/// reminder that the last one has, too.
 fn Step.answer(s: Step, text: str, failed: bool, left: u64) -> str {
-    if left == 0 || failed || s.name is "snapshot" | "text" | "html" | "eval" | "audit" | "console" | "network" | "help" { text.clone() } else { on_the_way(text) }
+    if left == 0 { return text.clone() }
+    if failed { return "$text\n(${if left == 1 { "1 more step was" } else { "$left more steps were" }} not run)" }
+    let end = text.rfind("! $ON_PURPOSE") ?? text.len()
+    // It is the last line.
+    if text[end..].contains("\n") || end > 0 && !text[..end].ends_with("\n") { end = text.len() }
+    let said = text[..end].trim_end().clone()
+    if s.name is "snapshot" | "text" | "html" | "eval" | "audit" | "console" | "network" | "help" { said } else { on_the_way(said) }
 }
 
 fn spec_of(name: str) -> Option<u64> { COMMANDS.find_index({ s => s.name == name }) }
@@ -85,6 +96,10 @@ fn parse_step(said: [str]) -> Step fails { Wrong } {
         let size = words[1].replace("@", "x").split("x")
         let _ = words.try_remove(1)
         for i in 0..size.len() { words.insert(i + 1, size[i].clone()) ?? () }
+    }
+    if words.len() > 2 && is_split_name(words) {
+        words[1] = "${words[1]} \"${web.escaped(words[2])}\""
+        let _ = words.try_remove(2)
     }
     // The browser knows whether a plugin has a command with another name. It gets all words as `args`.
     let spec = spec_of(words[0])
@@ -155,19 +170,28 @@ fn is_number(text: str) -> bool {
 
 fn quoted(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
 
-/// `scroll down`, `scroll 0 500` and `scroll e12` mean different things.
-priv fn scroll_words(move given: Vec<(str, str)>) -> Vec<(str, str)> {
-    let first = if given.find_index({ g => g.0 == "target" }) is .Some(i) { given[i].1.clone() } else { return given }
-    match first {
-        "down" => [("y", "600")]
-        "up" => [("y", "-600")]
-        "right" => [("x", "600")]
-        "left" => [("x", "-600")]
-        _ => {
-            if !is_number(first) { return given }
-            [("x", first), ("y", if given.find_index({ g => g.0 == "x" }) is .Some(i) { given[i].1.clone() } else { "0" })]
-        }
+/// Whether the second word says what a thing is and the third one its name: shells take the quotes off `click button "Search"`.
+priv fn is_split_name(words: [str]) -> bool {
+    let next = words[2].clone()
+    let is_name = match words[0] {
+        "click" => !(next is "left" | "middle" | "right")
+        "scroll" => !is_number(next) && !(next is "down" | "up" | "left" | "right")
+        "hover" | "check" | "uncheck" | "snapshot" | "text" | "html" => true
+        "fill" | "type" => words.len() > 3 && !words[3].starts_with("--")
+        _ => false
     }
+    is_name && !next.starts_with("--") && page.is_role(words[1])
+}
+
+/// `scroll down`, `scroll .list down`, `scroll 0 500` and `scroll e12` mean different things.
+priv fn scroll_words(move given: Vec<(str, str)>) -> Vec<(str, str)> {
+    for g in mut given {
+        if !(g.0 is "target" | "x") { continue }
+        g = match g.1 { "down" => ("y", "600"), "up" => ("y", "-600"), "right" => ("x", "600"), "left" => ("x", "-600"), _ => continue }
+    }
+    let first = if given.find_index({ g => g.0 == "target" }) is .Some(i) { given[i].1.clone() } else { return given }
+    if !is_number(first) { return given }
+    [("x", first), ("y", if given.find_index({ g => g.0 == "x" }) is .Some(i) { given[i].1.clone() } else { "0" })]
 }
 
 test "a line of commands becomes steps" {
@@ -183,10 +207,20 @@ test "a line of commands becomes steps" {
         ("type hello", "{\"text\":\"hello\"}"), ("type e1 hello", "{\"target\":\"e1\",\"text\":\"hello\"}"), ("press Tab 3 Enter", "{\"key\":[\"Tab\",\"3\",\"Enter\"]}"),
         ("resize 390x844@3 --touch", "{\"width\":\"390\",\"height\":\"844\",\"scale\":\"3\",\"touch\":\"true\"}"), ("resize 390 844", "{\"width\":\"390\",\"height\":\"844\"}"),
         ("screenshot a.png FULL", "{\"file\":\"a.png\",\"full\":\"true\"}"), ("screenshot full", "{\"full\":\"true\"}"), ("screenshot e1 a.png", "{\"target\":\"e1\",\"file\":\"a.png\"}"),
+        ("scroll .list down", "{\"target\":\".list\",\"y\":\"600\"}"), ("scroll 0 500", "{\"x\":\"0\",\"y\":\"500\"}"), ("scroll e1 0 500", "{\"target\":\"e1\",\"x\":\"0\",\"y\":\"500\"}"),
+        // Without the quotes, which the shell took off.
+        ("click button Search", "{\"target\":\"button \\\"Search\\\"\"}"), ("click button right", "{\"target\":\"button\",\"button\":\"right\"}"),
+        ("click button Pay left 2", "{\"target\":\"button \\\"Pay\\\"\",\"button\":\"left\",\"clicks\":\"2\"}"), ("click .button Pay", "{\"target\":\".button\",\"button\":\"Pay\"}"),
+        ("fill textbox Name", "{\"target\":\"textbox\",\"text\":\"Name\"}"), ("fill textbox Name Ada", "{\"target\":\"textbox \\\"Name\\\"\",\"text\":\"Ada\"}"),
     ] { assert parse_steps(line.split(" "))?[0].params == want }
     let steps = parse_steps(["fill", "button \"A long name for so little\"", "secret", "then", "press", "Tab", "3", "then", "back", "then", "eval", "1"])?
     assert steps.map({ s => s.title() }) == ["fill button \"A long name for so little\"", "press Tab 3", "back", "eval 1"]
+    assert parse_steps(["click", "Pay", "left", "2", "then", "resize", "390x844", "--touch", "then", "drag", "1,2", "3,4", "then", "type", "secret"])?.map({ s => s.title() }) == ["click Pay left 2", "resize 390 844 touch", "drag 1,2 3,4", "type"]
     let long = std.text.join([("+ row: $i") for i in 0..100u32], "\n")
     assert steps[0].answer(long, false, 3) == on_the_way(long) && steps[0].answer(long, false, 0) == long && steps[3].answer(long, false, 1) == long
+    // What is so for all steps is told once, and what was left out as well.
+    let slow = "! ${ON_PURPOSE}all requests fail"
+    assert steps[0].answer("a\n\n$slow", false, 1) == "a" && steps[0].answer("a\n$slow", false, 0) == "a\n$slow" && steps[0].answer(slow, false, 1) == "" && steps[3].answer("$slow\nb", false, 1) == "$slow\nb"
+    assert steps[0].answer("No.", true, 2) == "No.\n(2 more steps were not run)" && steps[0].answer("No.", true, 1).ends_with("(1 more step was not run)")
     for bad in ["click", "fill e1", "press", "then", "choose e1", "click e1 --button", "wait --text Done"] { assert (try parse_steps(bad.split(" "))).is_err() }
 }

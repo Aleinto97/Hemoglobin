@@ -11,7 +11,6 @@ enum Then {
     Nothing
     /// It was this element's.
     Script(dom.NodeId)
-    Timer
     /// An agent's command waits for what it gives.
     Command
     /// It is that of a service worker: when it throws, there is none.
@@ -212,6 +211,7 @@ fn Page.work_own(mut p: Page, now: f64) -> Status {
         p.tell_busy()
         return .Busy
     }
+    p.near.loaded.clear()
     p.agent.free = p.now
     js.make_code_room(mut p)
     if p.first.pop_front() is .Some(t) {
@@ -225,6 +225,8 @@ fn Page.work_own(mut p: Page, now: f64) -> Status {
         return .Idle(.None)
     }
     if p.next_thing() { return .Busy }
+    // Nobody sees it, so there is no frame after which it would tell, but its tab and the desktop show the title all the same.
+    if p.hidden && std.mem.replace(mut p.loader.titled, p.dom.version) != p.dom.version { p.tell_title() }
     p.profile.part = .Rest
     .Idle(p.wakes_at())
 }
@@ -283,7 +285,6 @@ fn Page.ended(mut p: Page, r: js.Outcome) {
     }
     if r is .Threw(e) { if then is .Service { p.refuse_worker(e) } else { p.report(e) } }
     match then {
-        .Timer => web.timer_done(mut p)
         .Script(n) => { p.script_over = n }
         _ => {}
     }
@@ -304,6 +305,7 @@ priv fn Page.sound_step(mut p: Page) -> bool {
 
 /// Starts whatever is next. `false` when there is nothing for now.
 priv fn Page.next_thing(mut p: Page) -> bool {
+    web.timer_done(mut p)
     web.rest_scenes(mut p)
     if web.take_drawn(mut p) is .Some(canvas) {
         p.ended(web.run_hook(mut p, .Drawn, [canvas.value()]))
@@ -358,7 +360,10 @@ priv fn Page.next_thing(mut p: Page) -> bool {
     if frame <= p.now && (p.near.away.is_empty() || p.screen.fair <= p.now) { return p.begin_frame() }
     if p.agent_step() || p.film_step() || p.sound_step() { return true }
     if p.loader.refresh is .Some((at, _)) && at <= p.now { return p.refresh() }
-    p.sheet_step() || p.wake_ahead()
+    if p.sheet_step() || p.wake_ahead() || p.access_step() { return true }
+    // Whoever only looked has no turn less, so that nothing goes by how often that was.
+    p.turns = p.turns.wrapping_sub(1)
+    false
 }
 
 fn Page.run_task(mut p: Page) -> bool {
@@ -369,7 +374,6 @@ fn Page.run_task(mut p: Page) -> bool {
 
 priv fn Page.fire_timer(mut p: Page) -> bool {
     let .Some((f, args)) = web.take_due(mut p) else { return false }
-    p.then = .Timer
     let window = p.vm.global.value()
     p.ended(js.run(mut p, f, window, args))
     true
@@ -384,7 +388,7 @@ fn Page.frame_due(p: Page) -> f64 {
 priv fn Page.wakes_at(p: Page) -> Option<f64> {
     let at = (web.next_due(p) ?? std.f64.INFINITY).min(web.idle_from(p))
     if p.wants_frame() { at = at.min(p.frame_due()) } else if p.holds_picture() is .Some(until) { at = at.min(until) }
-    if p.awaits_fonts() { at = at.min(p.screen.fonts_by) }
+    if p.awaits_fonts() { at = at.min(p.fonts_until()) }
     if p.loader.refresh is .Some((t, _)) { at = at.min(t) }
     if p.loader.any_order.any({ n => p.loader.sources.contains(n.i) }) { at = at.min(p.loader.async_at()) }
     // What moves by itself waits for what frames wait for.
@@ -394,7 +398,7 @@ priv fn Page.wakes_at(p: Page) -> Option<f64> {
     }
     if p.agent.busy { at = at.min(p.now + 10.0) }
     if p.moved_to(0).is_some() { at = at.min(p.move_due()) }
-    at = at.min(p.film_due()).min(web.sound_due(p))
+    at = at.min(p.film_due()).min(web.sound_due(p)).min(p.access_due())
     if at.is_finite() { .Some(at) } else { .None }
 }
 
@@ -435,6 +439,7 @@ priv fn Page.user_did(mut p: Page, move m: In) {
             let r = web.bounds(mut p, n)
             web.show_part(mut p, n, paint.Rect { y: r.y + y, h: 20.0, ..r })
         }
+        .Access(ask) => p.access_ask(ask)
         .ChildLoaded(id) => p.child_loaded(id)
         .ChildStays(id) => p.child_loaded(id, false)
         .ChildEnded { id, why } => p.child_ended(id, why)

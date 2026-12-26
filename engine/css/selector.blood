@@ -25,6 +25,11 @@ pub struct Selectors {
     pub fold: Vec<dom.Word>
     /// How large all chains are together. See `List.size`.
     pub size: u64
+    /// Some of them are about markers or buttons for scrolling.
+    scrolls: bool = false
+    /// Some of them are about `::column`, and what elements for those are called: `Dom.columns`.
+    columns: bool = false
+    column: dom.Word = dom.NO_WORD
 }
 
 /// A part of some list: from `from` up to `to`.
@@ -78,6 +83,8 @@ pub enum Part {
     Nth(u32)
     /// The mouse is over this part of a control: `Dom.hover_part`.
     OnPart(u8)
+    /// The state of a marker or a button for scrolling itself, whatever its element is in.
+    Stands(PartState)
     /// The languages, with spaces around them.
     Lang(dom.Word)
     Dir(Direction)
@@ -92,13 +99,32 @@ pub enum Part {
     Named(u32)
     /// A part of a subtitle, with the argument of `::cue()` or `NO_LIST`.
     Cue { who: Cued, list: u32 }
-    /// `::view-transition` or a part of it: the name of the element that stands for it.
+    /// `::view-transition` or a part of it, or `::column`: the name of the element that stands for it.
     Cast(dom.Word)
     /// `:active-view-transition-type()`, with its types in `Selectors.texts`.
     Turning(u32)
     /// Valid, but the engine has nothing it could match.
     Never
 }
+
+/// In which states a pseudo-element for scrolling can be. The page says in `Dom.part_states` in which they are.
+@derive(Copy, Eq, Hash, js.Builtins)
+pub enum PartState {
+    Hover, Active, Focus, FocusVisible, FocusWithin,
+    // Of buttons.
+    Enabled, Disabled,
+    // Of markers: the one for where the box is, and those before and after it.
+    TargetCurrent, TargetBefore, TargetAfter,
+}
+
+/// Whether a pseudo-element of `n`, or with 0 the element itself, is in this state.
+fn PartState.is_on(h: PartState, d: dom.Dom, n: dom.NodeId, part: u32) -> bool {
+    let all = d.part_states.get_cloned((n.i, part)) ?? 0
+    if h == .Enabled { all & PartState.Disabled.bit() == 0 } else { all & h.bit() != 0 }
+}
+
+/// What stands for it in `Dom.part_states`.
+pub fn PartState.bit(h: PartState) -> u16 { (1u64 << PartState.index(h)).to_u16() }
 
 /// How the element of one compound relates to that of the compound after it.
 @derive(Copy, Eq, Hash)
@@ -189,6 +215,7 @@ pub fn Selectors.sync(mut s: Selectors, mut d: dom.Dom) {
         s.cue_box = d.words.word(" cue-box")
         s.cue_region = d.words.word(" cue-region")
         s.cue_file = d.words.word(" file")
+        s.column = d.words.word(" column")
     }
     if !d.quirks { return }
     let i = s.fold.len()
@@ -224,6 +251,8 @@ pub struct Reading {
     pub in_has: bool = false
     /// What it is for has no namespace.
     pub in_cue: bool = false
+    /// It is about the states of this pseudo-element.
+    part: Pseudo = .None
     /// Whether the engine knows all of it counts, as in `@supports selector()`.
     pub strict: bool = false
     pub depth: u32 = 0
@@ -279,7 +308,7 @@ pub fn Selectors.read_list(mut s: Selectors, mut d: dom.Dom, q: Source, from: u6
     let i = from
     loop {
         let end = find_kind(q.v, i, to, .Comma)
-        if s.read_chain(mut d, q, i, end, how) is .Some(c) {
+        if s.read_chain(mut d, q, i, end, how) is .Some((c, all)) {
             own.weight = std.num.max(own.weight, c.weight)
             own.hosts = own.hosts || s.about_host(c.parts)
             let size: u64 = 0
@@ -293,7 +322,7 @@ pub fn Selectors.read_list(mut s: Selectors, mut d: dom.Dom, q: Source, from: u6
             if s.size + size > MAX_SIZE { return .None }
             s.size += size
             own.size += size.to_u32()
-            found.push(c)
+            if all { for p in [Pseudo.ScrollUp, .ScrollLeft, .ScrollRight, .ScrollDown] { found.push(Chain { pseudo: p, ..c }) } } else { found.push(c) }
         } else if !how.forgiving {
             return .None
         }
@@ -341,13 +370,16 @@ priv struct Ending {
     name: dom.Word
     tail: Tail
     never: bool
+    /// It is about all four `::scroll-button()`.
+    all: bool = false
 }
 
 /// The pseudo-element that a selector came to, after which there can't be much more.
 @derive(Copy, Eq)
-priv enum Tail { None, Slotted, Part, Cast, Last }
+priv enum Tail { None, Slotted, Part, Cast, Column, Last }
 
-priv fn Selectors.read_chain(mut s: Selectors, mut d: dom.Dom, q: Source, start: u64, stop: u64, how: Reading) -> Option<Chain> {
+/// Reads a selector. The second part of the answer says that it stands for one for each `::scroll-button()`.
+priv fn Selectors.read_chain(mut s: Selectors, mut d: dom.Dom, q: Source, start: u64, stop: u64, how: Reading) -> Option<(Chain, bool)> {
     let (i, to) = trim(q.v, start, stop)
     if i >= to { return .None }
     // In the order they are written, turned around at the end.
@@ -365,6 +397,7 @@ priv fn Selectors.read_chain(mut s: Selectors, mut d: dom.Dom, q: Source, start:
     loop {
         if end.tail != .None || !s.read_compound(mut d, q, mut i, to, how, mut out, mut end) { return .None }
         if i >= to { break }
+        if how.part != .None { return .None }
         let next = skip_space(q.v, i, to)
         if join_at(q.v[next]) is .Some(j) {
             out.push(.Join(j))
@@ -390,7 +423,7 @@ priv fn Selectors.read_chain(mut s: Selectors, mut d: dom.Dom, q: Source, start:
         s.parts.push(out[lo - 1])
         hi = lo - 1
     }
-    .Some(Chain { parts: Span { from, to: s.parts.len().to_u32() }, weight: end.weight, pseudo: end.pseudo, name: end.name })
+    .Some((Chain { parts: Span { from, to: s.parts.len().to_u32() }, weight: end.weight, pseudo: end.pseudo, name: end.name }, end.all))
 }
 
 /// Cheap tests go first, since one that fails is enough.
@@ -463,6 +496,7 @@ priv fn Selectors.read_compound(
     let (type_fits, has_type) = (true, i < to && q.v[i].is_delim('&'))
     while i < to {
         let t = q.v[i]
+        if how.part != .None && t.kind != .Colon { return false }
         if t.is_delim('&') {
             s.push_parent(how, mut out, mut end)
             i += 1
@@ -592,11 +626,20 @@ priv fn Selectors.read_pseudo(
     if element || !has_args && (name == "before" || name == "after" || name == "first-line" || name == "first-letter") {
         return s.read_element(mut d, q, name, has_args, from, stop, how, mut out, mut end)
     }
+    let part = if how.part == .None { end.pseudo } else { how.part }
+    if part is .ScrollMarker | .ScrollMarkerGroup || part.index() >= Pseudo.ScrollUp.index() && part != .Highlight {
+        if has_args { return name is "is" | "where" | "not" | "-webkit-any" && s.read_function(mut d, q, name, from, stop, Reading { part, ..how }, mut out, mut end) }
+        let state = keyword<PartState>(name) ?? return false
+        if state is .Enabled | .Disabled && part is .ScrollMarker | .ScrollMarkerGroup || state is .TargetCurrent | .TargetBefore | .TargetAfter && part != .ScrollMarker { return false }
+        out.push(.Stands(state))
+        end.weight = add_weight(end.weight, ONE_CLASS)
+        return true
+    }
     if end.pseudo == .Highlight && !has_args && (name == "window-inactive" && end.name == d.words.word(SELECTION) || name == "current" && d.words.text(end.name) == "::search-text") {
         end.never = true
         return true
     }
-    if end.tail == .Slotted || end.pseudo == .Highlight || end.tail == .Cast && (name != "only-child" || out.any({ p => p is .Cast(w) && d.words.text(w) == " view-transition" })) { return false }
+    if end.tail is .Slotted | .Column || end.pseudo == .Highlight || end.tail == .Cast && (name != "only-child" || out.any({ p => p is .Cast(w) && d.words.text(w) == " view-transition" })) { return false }
     // Parts are elements, but what the states of other pseudo-elements would be, nobody knows here. A slider lends its own to its
     // handle, and of the button and the sign in a field it is known whether the mouse is over them.
     if end.tail == .Last && end.pseudo is .Button | .Sign && name is "hover" | "active" { out.push(.OnPart(end.pseudo.index().to_u8())) }
@@ -622,6 +665,7 @@ priv fn Selectors.read_pseudo(
         "-webkit-autofill" | "-webkit-full-page-media" | "-webkit-drag" => { end.never = true }
         _ => {
             let .Some(state) = keyword<State>(name) else { return false }
+            s.scrolls = s.scrolls || state is .TargetCurrent | .TargetBefore | .TargetAfter
             if state is .OnTop | .Base | .List | .Moment | .Optimum | .Suboptimum | .EvenLessGood { return false }
             out.push(.State(state))
         }
@@ -638,7 +682,7 @@ priv fn Selectors.push_nth(mut s: Selectors, nth: Nth, mut out: Vec<Part>) {
 priv fn Selectors.read_function(
     mut s: Selectors, mut d: dom.Dom, q: Source, name: str, from: u64, to: u64, how: Reading, mut out: Vec<Part>, mut end: Ending,
 ) -> bool {
-    let inner = Reading { parent: how.parent, inner: true, in_has: how.in_has, in_cue: how.in_cue, strict: how.strict, depth: how.depth + 1 }
+    let inner = Reading { parent: how.parent, inner: true, in_has: how.in_has, in_cue: how.in_cue, part: how.part, strict: how.strict, depth: how.depth + 1 }
     match name {
         "is" | "where" | "not" | "-webkit-any" | "has" => {
             if name == "has" {
@@ -746,12 +790,13 @@ priv fn Selectors.is_simple(s: Selectors, list: u32) -> bool {
 priv fn Selectors.read_element(
     mut s: Selectors, mut d: dom.Dom, q: Source, name: str, has_args: bool, from: u64, to: u64, how: Reading, mut out: Vec<Part>, mut end: Ending,
 ) -> bool {
-    let marks = name == "marker" && end.pseudo is .Before | .After
-    if how.inner || end.tail is .Last | .Cast && !marks || end.tail != .None && name is "slotted" | "part" { return false }
+    let marks = name is "marker" | "column" && end.pseudo is .Before | .After
+    if how.inner || end.tail is .Last | .Cast && !marks || end.tail != .None && name is "slotted" | "part" || end.tail == .Column && name != "scroll-marker" { return false }
     if name is "view-transition" | "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new" | "view-transition-group-children" {
         return Selectors.read_cast(mut d, q, name, has_args, from, to, mut out, mut end)
     }
     end.weight = add_weight(end.weight, ONE_NAME)
+    let parts = end.tail == .Part
     end.tail = .Last
     if marks || end.pseudo == .DetailsContent { end.never = true }
     if has_args {
@@ -790,6 +835,14 @@ priv fn Selectors.read_element(
                 end.pseudo = .Highlight
                 if q.v[a].kind == .Name { end.name = d.words.word(q.name(a)) } else { end.weight -= ONE_NAME }
             }
+            "scroll-button" => {
+                let (a, b) = trim(q.v, from, to)
+                if b != a + 1 { return false }
+                end.all = q.v[a].is_delim('*')
+                s.scrolls = true
+                if q.v[a].kind != .Name && !end.all { return false }
+                end.pseudo = if end.all { .ScrollUp } else { button_named(q.lower(a)) ?? return false }
+            }
             "picker" => {
                 let (a, b) = trim(q.v, from, to)
                 if b != a + 1 || q.v[a].kind != .Name || q.lower(a) != "select" { return false }
@@ -822,6 +875,19 @@ priv fn Selectors.read_element(
         "-webkit-scrollbar" => { end.pseudo = .Scrollbar }
         "-webkit-scrollbar-thumb" => { end.pseudo = .ScrollbarThumb }
         "-webkit-scrollbar-track" => { end.pseudo = .ScrollbarTrack }
+        "scroll-marker" | "scroll-marker-group" => {
+            end.pseudo = if name == "scroll-marker" { .ScrollMarker } else { .ScrollMarkerGroup }
+            s.scrolls = true
+        }
+        // shortcut: none for the columns of a `::part()`, until a page wants to style them from outside
+        "column" => {
+            end.never = end.never || parts
+            end.tail = .Column
+            s.scrolls = true
+            s.columns = true
+            out.push(.Join(.Shadow))
+            out.push(.Cast(d.words.word(" column")))
+        }
         "first-letter" => { end.pseudo = .FirstLetter }
         "first-line" => { end.pseudo = .FirstLine }
         // An element like any other, which can have pseudo-elements itself.
@@ -845,6 +911,35 @@ priv fn Selectors.read_element(
         }
     }
     true
+}
+
+/// The `::scroll-button()` with this argument.
+priv fn button_named(name: str) -> Option<Pseudo> {
+    .Some(match name {
+        "up" => .ScrollUp
+        "left" => .ScrollLeft
+        "right" => .ScrollRight
+        "down" => .ScrollDown
+        "block-start" => .ScrollBlockStart
+        "inline-start" => .ScrollInlineStart
+        "inline-end" => .ScrollInlineEnd
+        "block-end" => .ScrollBlockEnd
+        _ => { return .None }
+    })
+}
+
+/// The pseudo-element of `n` for scrolling that is written that way, without the colons and in lower case.
+pub fn Css.lead_named(c: Css, n: dom.NodeId, text: str) -> Option<Pseudo> {
+    if text == "scroll-marker" { return .Some(.ScrollMarker) }
+    if text == "scroll-marker-group" { return .Some(.ScrollMarkerGroup) }
+    if !text.starts_with("scroll-button(") || !text.ends_with(")") { return .None }
+    let named = button_named(text[14..text.len() - 1].trim())?
+    .Some(if named.is_button() { named } else { c.style(n).buttons()[named.index() - Pseudo.ScrollBlockStart.index()] })
+}
+
+/// The other way around.
+pub fn Pseudo.written(p: Pseudo) -> str {
+    match p { .ScrollUp => "scroll-button(up)", .ScrollLeft => "scroll-button(left)", .ScrollRight => "scroll-button(right)", .ScrollDown => "scroll-button(down)", _ => keyword_text(p) }
 }
 
 /// The part of a control that the name of a pseudo-element means, with the tag of the control, and its `type` or its state if only
@@ -940,6 +1035,8 @@ pub struct Matcher {
     visits: bool = false
     /// What an element is called as a part, in the tree that the selector belongs to.
     pub parts: Vec<str>
+    /// The number of the `Pseudo` that `Part.Stands` is about.
+    part: u32 = 0
     /// Whether an element, the last number, matches a list, as seen from a host. For `:has()` whether
     /// something around it does.
     pub known: Map<(u32, u32, u32), bool>
@@ -1184,6 +1281,7 @@ priv fn Selectors.fits(s: Selectors, d: dom.Dom, mut m: Matcher, p: Part, n: dom
             state.holds(d, m, n)
         }
         .OnPart(i) => d.hover_part & 0x7F == i
+        .Stands(state) => state.is_on(d, n, m.part)
         .Custom(w) => d.states.get_view(n.i) is .Some(all) && all.contains(w)
         .Is(list) => s.any(d, mut m, list, n)
         .Not(list) => !s.any(d, mut m, list, n) && (n != m.host || s.lists[list].hosts)

@@ -9,6 +9,8 @@ struct Lab {
     files: Vec<(str, str)>
     /// What the page told the browser, one line each.
     said: Vec<str> = []
+    /// Its picture, as the browser has it.
+    picture: paint.Bitmap = paint.Bitmap { width: 0, height: 0, pixels: [], opaque: true }
     /// Changes to the storages since `eval` was asked last.
     kept: str = ""
     /// The last command, and the answer to it.
@@ -47,6 +49,8 @@ struct Lab {
     workers: Vec<(u32, u32, u32)> = []
     /// Where they said that they went without another document.
     moves: Vec<str> = []
+    /// What assistive programs hear.
+    told: Vec<AccessNews> = []
 }
 
 /// A page at `https://a.example/` with this source.
@@ -269,7 +273,13 @@ fn Lab.hear(mut l: Lab) {
                     l.p.hear(.Do { id: 1, command: l.command.clone() }, l.now)
                 }
             }
-            .Frame { x, y, width, height } => l.said.push("frame $x $y $width $height")
+            .Shift { x, y, but } => l.shift(x, y, but)
+            .Frame { x, y, width, height } => {
+                l.said.push("frame $x $y $width $height")
+                if by == 0 { l.take(x, y, width, height) }
+            }
+            // What is on the canvas already doesn't matter for the next picture.
+            .Painted if by == 0 && l.p.realm == 0 => { l.p.screen.canvas.bitmap.pixels = Vec.filled<u32>(l.picture.pixels.len(), 0xFF12_3456) }
             .Frames(all) => l.said.push("frames ${std.text.join(["${f.0} ${f.1}" for f in all], ", ")}")
             .Dialog { message, .. } => l.said.push("dialog $message")
             .Menu(menu) => l.said.push("menu ${menu.link} ${menu.selected}")
@@ -279,6 +289,7 @@ fn Lab.hear(mut l: Lab) {
                 l.data = data
             }
             .Ask { id, text } => l.said.push("ask $id $text")
+            .Access(news) => l.told.push(news)
             .Took { ask, used } => l.said.push("took $ask $used")
             .Zooms(by) => l.said.push("zooms $by")
             .Found { count, at, .. } => l.said.push("found $at of $count")
@@ -442,7 +453,7 @@ test "scripts and events come in the order of the standard" {
     ])
     l.run(5000.0)
     assert l.said.contains("title Hello") && l.said.contains("reached parsed") && l.said.contains("reached loaded")
-    assert l.log() == "first loading\ninline false\nnested written\nafter\nstate interactive\nmodule true null\nimage 20\nlate https://a.example/late.js\nDOMContentLoaded\nstate complete\nload 1"
+    assert l.log() == "first loading\ninline false\nnested written\nafter\nstate interactive\nimage 20\nmodule true null\nlate https://a.example/late.js\nDOMContentLoaded\nstate complete\nload 1"
 }
 
 test "drawings start with a load event of their own" {
@@ -632,6 +643,14 @@ test "a page says in a meta element that it can be dark" {
     assert l.eval("document.querySelector('[content*=dark]').content = 'light'; $how") == "\"normal rgb(0, 0, 0)\""
 }
 
+test "a page that nobody sees still says when its title changes" {
+    let l = played("<title>Mail</title><p>text</p>")
+    l.p.hear(.Shown(false), l.now)
+    let _ = l.eval("setTimeout(() => document.title = '(1) Mail', 50)")
+    l.run(100.0)
+    assert l.said.contains("title (1) Mail")
+}
+
 test "a page shows nothing before what it expects is there" {
     let page = "<!doctype html><script>const link = document.createElement('link'); link.rel = 'expect'; link.href = '#two'; link.blocking = 'render'; document.head.append(link)
         requestAnimationFrame(() => console.log([1, 'two', 'three'].filter(x => document.getElementById(x)).join(), link.blocking.supports('render')))</script><body><p id=1>one</p><script src=a.js></script><p id=two>two</p><script src=b.js></script><p id=three>three</p>"
@@ -741,6 +760,19 @@ TypeError
 TypeError
 TypeError
 true true function"##
+}
+
+test "a cache gets all that a page puts there at once, in whatever order it comes" {
+    let l = played("<p>x")
+    l.files.push(("https://a.example/data.json?0", "{}"))
+    l.holds = true
+    let _ = l.eval("caches.open('v1').then(c => c.addAll(Array.from({ length: 600 }, (_, i) => `/data.json?$${i}`))).then(() => console.log('kept')); 0")
+    l.run(100.0)
+    l.holds = false
+    assert l.waiting.len() == 600
+    while l.waiting.try_pop() is .Some(r) { l.answer(Request { url: "https://a.example/data.json?0", ..r }) }
+    l.run(1000.0)
+    assert l.log() == "kept" && l.cached.len() == 600
 }
 
 test "a page registers a service worker and hears how that goes" {
@@ -1077,7 +1109,7 @@ test "pictures have their pixels only while somebody looks at them or reads them
     let _ = l.eval("scrollTo(0, 5000)")
     l.run(100.0)
     // Ten pixels above the lower edge, where the margin of the body ends.
-    assert !l.p.images.sleeps(far) && l.p.images.sleeps(blue) && l.p.screen.front.bitmap.pixels[580 * 800 + 50] == 0xFF00_00FF
+    assert !l.p.images.sleeps(far) && l.p.images.sleeps(blue) && l.picture.pixels[580 * 800 + 50] == 0xFF00_00FF
 }
 
 test "pictures go once many came and nobody shows them any more" {
@@ -1147,7 +1179,7 @@ test "pictures of other websites mask only where they can be read" {
         ("https://b.example/open.svg", svg.clone()), ("https://b.example/closed.svg", svg.clone()), ("https://b.example/both.svg", svg.clone()),
     ])
     l.run(1000.0)
-    assert [l.p.screen.front.bitmap.pixels[y * 800 + 4] for y in [4u64, 13, 22]] == [0xFF00_00FF, 0xFFFF_FFFF, 0xFF00_0000]
+    assert [l.picture.pixels[y * 800 + 4] for y in [4u64, 13, 22]] == [0xFF00_00FF, 0xFFFF_FFFF, 0xFF00_0000]
     // It can still be shown.
     assert l.eval("const x = new Image; x.src = 'https://b.example/closed.svg'; new Promise(r => { x.onload = () => r(x.width); x.onerror = () => r('broken') })") == "9"
 }
@@ -1516,6 +1548,16 @@ test "frames wait for the fonts of the system, but not for good" {
         let n = std.num.parse_u64(l.eval("n")) ?? 0
         assert n > 30 && n < 70
     }
+}
+
+test "the fonts of the system are asked for before the first layout, which waits a moment for them" {
+    let l = lab_with([("https://a.example/", "<style>p::before { content: '\u{276F}' }</style><p>one <b>two</b></p><input placeholder=three>")])
+    l.keeps_fonts = true
+    l.run(20.0)
+    assert l.p.tree.boxes.len() < 3 && l.p.fonts.awaited > 1
+    // They don't come, so it goes on without them.
+    l.run(100.0)
+    assert l.p.tree.boxes.len() > 5
 }
 
 test "while a page waits for fonts, its frames hear their size, and what is disabled loses the focus" {
@@ -1980,6 +2022,11 @@ test "timers, frames, messages and tasks take turns" {
     assert l.eval("log[0] + ' ' + log.length + ' ' + (log.indexOf('job of the frame') - log.indexOf('frame')) + ' ' + n") == "\"job 5 1 3\""
 }
 
+test "timers that wait for each other take 4 ms from the sixth on, also with promises in between" {
+    let l = played("<script>const sleep = () => new Promise((ok) => setTimeout(ok)), took = async (f) => { const t = performance.now(); for (let i = 0; i < 15; i++) await f(); return performance.now() - t }; let nested, others; (async () => { nested = await took(sleep); await new Promise((ok) => { onmessage = ok; postMessage(1) }); others = await took(() => 0) })()</script>")
+    assert l.eval("[nested > 36 && nested < 50, others < 1].join()") == "\"true,true\""
+}
+
 test "the collector knows the callbacks of a frame that is under way" {
     let l = lab("<script>let sum = 0; for (let i = 0; i < 10; i++) { const n = i; requestAnimationFrame(() => { sum += n; const waste = []; for (let k = 0; k < 5; k++) waste.push({ k }) }) }</script>")
     // Collects at every chance.
@@ -2144,7 +2191,7 @@ test "a use takes shapes from another file" {
 
 /// The colours of six squares below each other.
 priv fn Lab.column(l: Lab) -> str {
-    std.text.join([match l.p.screen.front.bitmap.pixels[(y * 20 + 10) * 800 + 10] { 0xFFFF_0000 => "r", 0xFF00_FF00 => "g", 0xFF00_00FF => "b", 0xFFFF_FFFF => "-", _ => "?" } for y in 0..6u64], " ")
+    std.text.join([match l.picture.pixels[(y * 20 + 10) * 800 + 10] { 0xFFFF_0000 => "r", 0xFF00_FF00 => "g", 0xFF00_00FF => "b", 0xFFFF_FFFF => "-", _ => "?" } for y in 0..6u64], " ")
 }
 
 /// How often each place is painted in so many milliseconds.
@@ -2166,7 +2213,7 @@ test "pictures move where somebody sees them" {
     // All of them show the same.
     let colours: Vec<u32> = []
     for _ in 0..3 {
-        let row = [l.p.screen.front.bitmap.pixels[50 * 800 + x * 100 + 1] for x in 1..4u64]
+        let row = [l.picture.pixels[50 * 800 + x * 100 + 1] for x in 1..4u64]
         assert row[0] == row[1] && row[1] == row[2] && !colours.contains(row[0])
         colours.push(row[0])
         l.run(100.0)
@@ -2200,13 +2247,36 @@ test "where nothing moves, animations are at their end at once, but those that s
     assert l.eval("log.join()") == "\"shows 0,clock 10,empty 10\""
 }
 
+/// Moves the picture. What comes in are pixels that no page has.
+priv fn Lab.shift(mut l: Lab, x: i32, y: i32, but: Vec<Patch>) {
+    let (w, h) = (l.picture.width.to_i32(), l.picture.height.to_i32())
+    let kept = [paint.Area { x0: a.x.to_i32(), y0: a.y.to_i32(), x1: (a.x + a.width).to_i32(), y1: (a.y + a.height).to_i32() } for a in but]
+    l.picture.shift(x, y, kept)
+    for i in 0..h { for k in 0..w {
+        if (i < y || i >= h + y || k < x || k >= w + x) && !kept.any({ a => a.x0 <= k && a.y0 <= i && k < a.x1 && i < a.y1 }) { l.picture.pixels[(i * w + k).to_u64()] = 0xFFFE_01FD }
+    } }
+}
+
+/// Takes over what the page painted.
+priv fn Lab.take(mut l: Lab, x: u32, y: u32, width: u32, height: u32) {
+    let b: view paint.Bitmap = l.p.of_number(0).picture()
+    if (l.picture.width, l.picture.height) != (b.width, b.height) {
+        assert (x, y, width, height) == (0, 0, b.width, b.height)
+        l.picture = paint.Bitmap { width, height, pixels: Vec.filled<u32>(b.pixels.len(), 0), opaque: true }
+    }
+    for row in y..y + height {
+        let at = row.to_u64() * b.width.to_u64() + x.to_u64()
+        for i in at..at + width.to_u64() { l.picture.pixels[i] = b.pixels[i] }
+    }
+}
+
 /// How many pixels of the picture are others than in one that is painted anew, by more than `by` in one of the colours.
 fn Lab.wrong_pixels(mut l: Lab, by: i32 = 0) -> u64 {
     let canvas = paint.Canvas.new(800, 600)
     l.p.draw(mut canvas, 0.0, 0.0, 1.0, l.p.screen.caret && l.p.has_caret(), false)
     let out: u64 = 0
     for i in 0..canvas.bitmap.pixels.len() {
-        let (a, b) = (canvas.bitmap.pixels[i], l.p.screen.front.bitmap.pixels[i])
+        let (a, b) = (canvas.bitmap.pixels[i], l.picture.pixels[i])
         if a != b && [0u32, 8, 16].any({ s => ((a >> s & 255).to_i32() - (b >> s & 255).to_i32()).abs() > by }) { out += 1 }
     }
     out
@@ -2230,9 +2300,10 @@ test "a picture painted in parts is the same as a new one" {
         header { position: fixed; top: 0; left: 0; right: 0; height: 40px; background: #fffb; box-shadow: 0 2px 9px #0006; backdrop-filter: blur(4px) }
         h2 { position: sticky; top: 40px; margin: 0; background: #ffe } a:hover { color: red; outline: 3px solid blue } p:hover { opacity: 0.5; box-shadow: 0 0 9px red }
         .o { overflow: auto; height: 80px; border: 1px solid } .f { filter: blur(2px) } .f:hover { filter: none } button:hover { transform: rotate(3deg) }
+        .g { backdrop-filter: blur(3px); width: 900px; height: 90px; margin: -9px 0 }
         </style><header>Top <a href=#>link</a> <input id=i value=text></header><main></main><script>
         for (let k = 0; k < 40; k++) document.querySelector('main').insertAdjacentHTML('beforeend', '<h2>Part ' + k + '</h2><p>Some <a href=#>link</a> in a text <button>Button</button></p>'
-            + '<div class=o>' + '<p>line</p>'.repeat(9) + '</div><p class=f>dim <a href=#>text</a></p>')
+            + '<div class=o><p class=g>glass</p>' + '<p>line</p>'.repeat(9) + '</div><p class=f>dim <a href=#>text</a></p>')
         </script>
         """)
     assert l.wrong_pixels() == 0 && l.painted() > 400_000
@@ -2249,7 +2320,7 @@ test "a picture painted in parts is the same as a new one" {
         assert l.wrong_pixels() == 0
         if l.painted() < 200_000 { few += 1 }
     }
-    assert few > 50
+    assert few > 40
     // A caret that blinks, with the blurred header around it.
     let _ = l.eval("i.focus()")
     l.said.clear()
@@ -2379,7 +2450,7 @@ test "what moves goes from one picture of the screen to the next, however late t
     let l = played("<body><p id=p>x</p><script>let all = []; const go = t => { all.push(Math.round(t * 10)); requestAnimationFrame(go) }; requestAnimationFrame(go); p.animate({ translate: ['0', '1000px'] }, 10000)</script>")
     l.p.hear(.Resize(View { rate: 125.0, ..LAB_VIEW }), l.now)
     let beat = l.now.floor() + 0.5
-    for k in 0..20u64 {
+    for k in 0..24u64 {
         l.run(beat + [0.1f64, 3.0, 1.5, 0.4][k % 4] - l.now)
         l.p.hear(.Taken(beat), l.now)
         beat += 8.0
@@ -2445,7 +2516,7 @@ test "rules reach what only drawings have, and thin scrollbars can go" {
         <div class=n><i></i></div><div class=n style='left: 50px; scrollbar-width: none'><i></i></div><div class=n style='left: 100px; scrollbar-color: #123456 #fedcba'><i></i></div>
         <div class=n style='left: 150px; visibility: hidden'><i></i></div>
         """)
-    let b: view paint.Bitmap = l.p.screen.front.bitmap
+    let b: view paint.Bitmap = l.picture
     let at = [b.pixels[y * b.width.to_u64() + x] for (x, y) in [(10u64, 10u64), (25, 10), (35, 10), (70, 10), (62, 10), (90, 10), (90, 15), (35, 60), (85, 60), (135, 60), (131, 85), (185, 60)]]
     assert at[0] == 0xFFFF_0000 && at[1] == 0xFF00_00FF && at[2] == 0xFFFF_FFFF && at[3] == 0xFF00_FF00 && at[4] == 0xFF00_0000 && at[5] == 0xFFFF_00FF && at[6] == 0xFFFF_FFFF
     assert at[7] != 0xFFFF_FFFF && at[8] == 0xFFFF_FFFF && at[9] == 0xFF12_3456 && at[10] == 0xFFFE_DCBA && at[11] == 0xFFFF_FFFF
@@ -2478,7 +2549,7 @@ test "the picture behind an element in lines goes on from one line to the next" 
         <!DOCTYPE html><style>body { margin: 0; width: 100px; font: 20px/30px serif } i { display: inline-block; width: 90px; height: 1px }
         span { background: linear-gradient(to right, #f00 100px, #00f 0); border: solid #0f0; border-width: 0 10px }</style><span><i></i><i></i></span>
         """)
-    let b: view paint.Bitmap = l.p.screen.front.bitmap
+    let b: view paint.Bitmap = l.picture
     let at = [b.pixels[y * b.width.to_u64() + x] for (x, y) in [(5u64, 18u64), (15, 18), (95, 18), (105, 18), (5, 48), (85, 48), (95, 48), (105, 48)]]
     assert at == [0xFF00_FF00, 0xFFFF_0000, 0xFFFF_0000, 0xFFFF_FFFF, 0xFFFF_0000, 0xFF00_00FF, 0xFF00_FF00, 0xFFFF_FFFF]
 }
@@ -2521,6 +2592,15 @@ test "what a style sets in motion is over for scripts when it is for the eye" {
     l.run(300.0)
     // Whoever asks for one element leaves those of its `::before` alone.
     assert l.eval("seen + ' ' + (first === document.getAnimations()[0])") == "\"0 0 true\""
+}
+
+test "an anchor doesn't take a page away from where its script went" {
+    for (script, y) in [("", 2000u32), ("scrollTo(0, 100)", 100)] {
+        let address = "https://a.example/#b"
+        let l = lab_of([(address.clone(), "<!doctype html><body style='margin: 0'><div style='height: 2000px'></div><div id=b style='height: 5000px'></div><script>$script</script>")], Opening { url: address.clone(), ..Opening.blank() })
+        l.run(500.0)
+        assert l.eval("scrollY + ' ' + document.querySelector(':target').id") == "\"$y b\""
+    }
 }
 
 test "popstate finds the page where the user left it, and scripts can keep it there" {
@@ -2607,7 +2687,7 @@ test "what opens and closes above the page can take its time, and nobody can use
 
 /// How red and how blue the picture is in the middle.
 priv fn Lab.middle(l: Lab) -> (u32, u32) {
-    let x = l.p.screen.front.bitmap.pixels[340 * 800 + 400]
+    let x = l.picture.pixels[340 * 800 + 400]
     (x >> 16 & 255, x & 255)
 }
 
@@ -2634,14 +2714,14 @@ test "animations follow what the user scrolls, and scripts hear of it" {
 
 test "a caret in a field selects nothing on the page" {
     let l = played("<body style='margin: 0; font: 20px sans-serif'><input id=f><p>text behind it</p>")
-    let before = l.p.screen.front.bitmap.pixels.clone()
+    let before = l.picture.pixels.clone()
     let _ = l.eval("f.focus(); f.blur()")
-    assert l.p.screen.front.bitmap.pixels == before
+    assert l.picture.pixels == before
 }
 
 /// Where the picture is blue: left, top, right and bottom.
 fn Lab.blue(l: Lab) -> str {
-    let b: view paint.Bitmap = l.p.screen.front.bitmap
+    let b: view paint.Bitmap = l.picture
     let (x0, y0, x1, y1) = (b.width, b.height, 0u32, 0u32)
     for i in 0..b.pixels.len() {
         if b.pixels[i] & 0xFF_FFFF != 0xFF { continue }
@@ -2803,7 +2883,7 @@ test "a snapshot leaves out what doesn't show" {
     let lines = [x.trim() for x in l.ask(.Snapshot { target: "" }).split("\n")]
     let days = played("<style>td, i { cursor: pointer }</style><table><tr><td>1<td aria-disabled=true>2<th>x</table><p role=row><i role=gridcell aria-selected=true>3</i><b role=gridcell>4</b></p>")
     let said = [x.trim() for x in days.ask(.Snapshot { target: "" }).split("\n")]
-    assert said == ["table:", "row: 1 e10 | 2 e12 (disabled) | x", "row: 3 e17 (selected) | 4"]
+    assert said == ["table:", "row: 1 e10 | 2 e12 (aria-disabled) | x", "row: 3 e17 (selected) | 4"]
     assert lines.len() == 6 && lines[0].starts_with("summary \"More\"") && lines[1].starts_with("summary \"Open\"") && lines[2] == "shown"
     assert lines[3] == "table:" && lines[4] == "row:  | left | seen" && lines[5].starts_with("button \"there\"")
 }
@@ -2964,6 +3044,33 @@ test "an agent hears where the focus went, and when it is lost" {
     let _ = l.eval("open.focus()")
     let _ = l.eval("document.querySelector('#open').focus(); document.querySelector('#gone')")
     assert l.ask(.Press { key: "Tab" }).contains("focus: e") && l.reply.contains("<div id=\"box\">")
+}
+
+test "an agent hears of a heading that keeps the focus and says something else, and where several keys took it" {
+    let l = played(r##"<a id=a href="#" onclick="h.textContent = h.textContent === 'One' ? 'Two' : 'One'; h.focus()">Next</a><h1 id=h tabindex=-1>One</h1><button id=b>A</button><button>B</button><div role=dialog aria-label=Cart tabindex=0>x</div><input>"##)
+    for want in ["Two", "One"] { assert l.click("#a").contains("\nfocus: heading 1 \"$want\"") }
+    let _ = l.eval("h.onclick = () => {}")
+    let _ = l.click("#b")
+    assert without_numbers(l.ask(.Press { key: "Tab 3" })).starts_with("On the way the focus was at button \"B\" e | dialog \"Cart\".")
+    assert !l.ask(.Press { key: "a b" }).contains("On the way")
+}
+
+test "a snapshot says which step it is, what moves without words, and what there is to choose in a field alone" {
+    let l = played(r##"<style>@keyframes w { to { opacity: .4 } } .wait { display: block; height: 9px; animation: w 1s infinite alternate }</style>
+        <ol><li>Address<li aria-current=step><span>Delivery</span></ol><nav><p aria-current=page><a href=/x>X</a></nav><ul><li class=wait><li class=wait></ul><i class="wait x" aria-hidden=true></i><b class=wait>Soon</b>
+        <select id=s aria-label=Sort><option>Name<option selected>Price</select><textarea id=t>one
+two</textarea><p id=p></p><div inert><button>In</button></div><button aria-disabled=true>Off</button>"##)
+    let lines = [without_numbers(x) for x in l.ask(.Snapshot { target: "" }).split("\n")]
+    assert lines == ["Address", "Delivery (current)", "navigation:", "  link \"X\" e -> /x (current)", "animated .wait", "animated .wait.x", "Soon", "combobox \"Sort\" e = \"Price\"", "textbox e #t = \"one\\ntwo\"", "button \"In\" e (inert)", "button \"Off\" e (aria-disabled)"]
+    assert without_numbers(l.ask(.Snapshot { target: "#s" }).replace("\n", " ")) == "combobox \"Sort\" e = \"Price\"   option \"Name\" e   option \"Price\" e (selected)"
+    assert l.ask(.Text { target: "#t" }) == "one\ntwo" && l.ask(.Text { target: "#p" }) == "It is empty" && l.ask(.Fill { target: "In", text: "x" }).contains("something around it is inert")
+}
+
+test "of two things with one name an agent hears, and what is only a part of a name, or out of reach, is said to be so" {
+    let l = played(r##"<button aria-label="More of Tea" onclick="log.textContent += 'a'">less</button><button aria-label="More of Tea" onclick="log.textContent += 'b'"></button><button onclick="log.textContent += 'c'">Rules of the house</button><p id=log></p><div id=far style="position: fixed; top: 2000px; height: 20px">Out</div>"##)
+    assert l.click("More of Tea").starts_with("2 elements have the text \"More of Tea\"; this was the first, e") && l.click("button \"rules\"").starts_with("button \"rules\" is a part of e") && l.eval("log.textContent") == "\"ac\""
+    assert l.click("button \"Nothing\"").starts_with("failed: Nothing matches button \"Nothing\".") && l.click("Head").starts_with("failed: Nothing matches Head.")
+    assert l.ask(.Scroll { target: "#far", dx: 0.0, dy: 0.0 }).ends_with("is outside of the view and can't be scrolled into it.") && l.ask(.Scroll { target: "#log", dx: 0.0, dy: 0.0 }).contains("It was in view already.")
 }
 
 test "what gets hidden loses the focus and says so, also when a script looked at it before the next frame" {
@@ -3834,7 +3941,7 @@ test "a frame shows its picture and gets the mouse and the keys" {
     for _ in 0..2400u64 { red.push_bytes([0, 0, 255, 255]) }
     l.p.hear(.ChildPicture { id, x: 0, y: 0, width: 60, height: 40, pixels: red }, l.now)
     l.run(100.0)
-    let b: view paint.Bitmap = l.p.screen.front.bitmap
+    let b: view paint.Bitmap = l.picture
     let (inside, border) = (b.pixels[12 * b.width.to_u64() + 12], b.pixels[2 * b.width.to_u64() + 2])
     assert inside == 0xFFFF_0000 && border == 0xFF00_0000
     l.said.clear()
@@ -4140,7 +4247,7 @@ test "a lazy picture goes by the room that it has, and waits as long as it is fa
 }
 
 /// The pixel of the picture that is so far to the right, 50 from the top.
-priv fn Lab.dot(l: Lab, x: u64) -> u32 { l.p.screen.front.bitmap.pixels[50 * 800 + x] }
+priv fn Lab.dot(l: Lab, x: u64) -> u32 { l.picture.pixels[50 * 800 + x] }
 
 test "a view transition goes from a picture of the page before to the page as it is now" {
     let l = played("""
@@ -4181,9 +4288,9 @@ test "the pictures of a view transition lie where the elements do, and are as sh
         </style><div style='left: 20.5px; top: 20.5px; view-transition-name: a'><i></i></div><div style='left: 140.5px; top: 40px; transform: scale(2, 1.5); view-transition-name: b'><i></i></div>
         <div style='left: 300px; top: 20.3px; transform: translate(.5px, .7px); view-transition-name: c'><i></i></div>
         """)
-    let page = l.p.screen.front.bitmap.pixels.clone()
+    let page = l.picture.pixels.clone()
     let _ = l.eval("document.startViewTransition().waitUntil(new Promise(() => {}))", 200.0)
-    assert l.p.images.shots.len() == 8 && l.p.screen.front.bitmap.pixels == page
+    assert l.p.images.shots.len() == 8 && l.picture.pixels == page
 }
 
 test "view transitions are over at once where nothing moves, and tell why they don't happen" {

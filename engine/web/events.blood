@@ -1509,16 +1509,16 @@ priv fn fill_event(mut p: page.Page, e: js.Object, class: u64, init: js.Object) 
     says_which
 }
 
-/// Whether the page around this one hears right now that its frame has loaded.
+/// Whether the page around this one hears right now that its frame has loaded, or this one that it is shown, which comes right after.
 pub fn is_told_around(p: page.Page) -> bool {
     let (home, id) = p.around ?? return false
     let x = p.of_realm(home)
     let n = x.node_of_child(id) ?? return false
-    hears_load(x.web.events.sending, x.dom.nodes[n.i].wrapper)
+    has_loaded(p.near.loaded, p.vm.global.id, x.dom.nodes[n.i].wrapper)
 }
 
 // Apart for the same reason as `Profile.keep_below`.
-priv fn hears_load(all: Vec<Sending>, id: u32) -> bool { all.any { s => s.type == "load" && !s.path.is_empty() && s.path[0].at.id == id } }
+priv fn has_loaded(all: Vec<js.Object>, window: u32, frame: u32) -> bool { all.any { o => o.id == window || o.id == frame } }
 
 /// The place in `sending` of an event that is on its way.
 priv fn find_sending(p: page.Page, e: js.Object) -> Option<u64> {
@@ -1540,7 +1540,7 @@ priv fn send_start(mut p: page.Page, target: js.Object, e: js.Object) -> js.Valu
         }
     }
     let acts = dom.NONE
-    if type == "click" && is_kind_of(class_of_event(p, e), MOUSE_EVENT) {
+    if type == "click" && !p.web.leads.clicks && is_kind_of(class_of_event(p, e), MOUSE_EVENT) {
         for i in 0..path.len() {
             if i > 0 && path[i].target.is_none() && event_flags(p, e) & BUBBLES == 0 { break }
             let n = node_of(p, path[i].at.value())
@@ -1552,6 +1552,7 @@ priv fn send_start(mut p: page.Page, target: js.Object, e: js.Object) -> js.Valu
             if n.is_some() && acts.is_none() && p.dom.is_tag(n, .Button) { acts = n }
         }
     }
+    if says_it_is_there(p, e, type, target) { p.near.loaded.push(target) }
     // One from the engine means that the user chose something.
     if type == "change" && event_flags(p, e) & TRUSTED != 0 && node_of(p, target.value()).is_some() { p.dom.judge(node_of(p, target.value())) }
     set_event_flags(mut p, e, ON_ITS_WAY, 0)
@@ -1815,11 +1816,16 @@ priv fn listeners_at(mut p: page.Page, o: js.Object, type: js.Str, is_down: bool
     out
 }
 
+/// Whether an event from the engine says that a frame, or something else, has loaded, or that this page is shown.
+priv fn says_it_is_there(p: page.Page, e: js.Object, type: str, target: js.Object) -> bool { event_flags(p, e) & TRUSTED != 0 && (type == "pageshow" || type == "load" && target != p.vm.global) }
+
 priv fn send_end(mut p: page.Page, e: js.Object) -> bool {
     let .Some(i) = find_sending(p, e) else { return true }
     after_listener(mut p, i, js.UNDEFINED)
     let n = p.web.events.sending[i].path.len()
     if n > 0 {
+        // The jobs that its listeners left belong to it.
+        if p.vm.jobs.is_empty() && says_it_is_there(p, e, p.web.events.sending[i].type, p.web.events.sending[i].path[0].at) { let _ = p.near.loaded.try_pop() }
         let hides = p.web.events.sending[i].hides
         p.vm.objs[e.id].items[EVENT_TARGET] = if hides { js.NULL } else { target_at(p, i, n - 1).value() }
         p.vm.objs[e.id].items[EVENT_RELATED] = if hides { js.NULL } else { p.web.events.sending[i].path[n - 1].related }
