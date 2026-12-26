@@ -11,15 +11,21 @@ pub struct Event {
 pub enum EventKind {
     /// The window has this size now. What it showed stays where it was.
     Resized { width: u32, height: u32 }
-    /// `Display.scale`, `Display.rate` or `Display.has_touch` is another now.
+    /// `Display.scale_of`, `Display.rate_of` or `Display.has_touch` is another now.
     Rescaled
     /// This part has to be drawn again.
     Exposed { x: u32, y: u32, width: u32, height: u32 }
-    /// The user wants to close the window. It stays until the program ends.
+    /// The user wants to close the window. It stays until `close_window`.
     Close
     /// The desktop draws a frame around the window now, or doesn't, or the window is large or not: `Display.frame`.
     Framed
-    /// Whether anybody can see the window: it was minimized or lies under others, or that is over. Only Wayland tells.
+    /// The window fills the screen now, or no longer, whoever wanted that. Only macOS tells.
+    Filled(bool)
+    /// The user wants programs to look otherwise now: `Display.look`. Elsewhere `Wishes` tells.
+    Looks
+    /// The user picked this in the menu bar of the desktop, in the words of `Shell.act`.
+    Picked(str)
+    /// Whether anybody can see the window: it was minimized or lies under others, or that is over. X doesn't tell.
     Seen(bool)
     Focused(bool)
     /// `button` is also 3 for the "back" button and 4 for "forward", as on the web. Or it is a finger on the screen.
@@ -27,9 +33,15 @@ pub enum EventKind {
     /// Positive scrolls down and right.
     Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: u8 }
     MouseLeft
+    /// The fingers that scrolled are off the touchpad. Only macOS tells.
+    Lifted
     /// The user holds files from another program over the window, or `dropped` them there. Without `paths` it is a text, which comes
     /// with the drop. After `MouseLeft` they are elsewhere.
     Files { x: f32, y: f32, paths: Vec<str>, text: str, dropped: bool }
+    /// The user holds a tab over the window that they carry (`Display.carry`), or `dropped` it there. After `MouseLeft` it is elsewhere.
+    Carried { x: f32, y: f32, dropped: bool }
+    /// They let go of it where no window of ours is.
+    LetGo
     /// `raw` is for input methods.
     Key { press: page.KeyPress, raw: RawKey }
     /// Where the place that `tell_caret` named is on the screen, in device pixels.
@@ -63,6 +75,7 @@ const FINGER_STEP: f32 = 3.0
 
 /// Takes every complete message out of the inbox.
 priv fn digest(mut d: Display, mut events: Vec<Event>) {
+    if std.os.target() is .MacOs { return digest_mac(mut d, mut events) }
     if d.way.is_on { return digest_way(mut d, mut events) }
     while digest_some(mut d, mut events) {}
 }
@@ -144,6 +157,7 @@ priv fn take_answer(mut d: Display, mut events: Vec<Event>, question: Question, 
             // Pointers come in another size, too.
             d.cursors = []
             for i in 0..d.windows.len() {
+                d.windows[i].scale = scale
                 d.windows[i].cursor = .None
                 add(d, mut events, d.windows[i].id, .Rescaled)
             }
@@ -171,6 +185,15 @@ priv fn take_answer(mut d: Display, mut events: Vec<Event>, question: Question, 
         .Attached(id) => d.shared.check(id, word_at(m, 32))
         .Paste => take_paste(mut d, mut events, m)
         .Place(window) => add(d, mut events, window, .Place { x: std.bytes.load_i16_le(m, 12).to_i32(), y: std.bytes.load_i16_le(m, 14).to_i32() })
+        .State(window) => {
+            let i = find(d, window) ?? return
+            let all = [word_at(m, 32 + k * 4) for k in 0..std.num.min(word_at(m, 16), 32).to_u64()]
+            let is_large = all.contains(atom(d, "_NET_WM_STATE_MAXIMIZED_VERT")) && all.contains(atom(d, "_NET_WM_STATE_MAXIMIZED_HORZ"))
+            if std.mem.replace(mut d.windows[i].is_large, is_large) == is_large { return }
+            // Most desktops tell the new size first.
+            if is_large && d.windows[i].own == [d.windows[i].width, d.windows[i].height] { d.windows[i].own = d.windows[i].before }
+            add(d, mut events, window, .Framed)
+        }
         .DragFiles => if word_at(m, 8) == atom(d, "INCR") { know_files(mut d, mut events, []) } else { know_files(mut d, mut events, value_of(m)) }
         .DragPlace => place_drag(mut d, mut events, m)
         .Screens => {
@@ -190,7 +213,10 @@ priv fn take_answer(mut d: Display, mut events: Vec<Event>, question: Question, 
             if d.modes.find_index({ x => x.0 == mode }) is .Some(i) { d.fastest = d.fastest.max(d.modes[i].1) }
             let rate = if d.fastest > 0.0 { d.fastest } else { 60.0 }
             if !is_last || std.mem.replace(mut d.rate, rate) == rate { return }
-            for i in 0..d.windows.len() { add(d, mut events, d.windows[i].id, .Rescaled) }
+            for i in 0..d.windows.len() {
+                d.windows[i].rate = rate
+                add(d, mut events, d.windows[i].id, .Rescaled)
+            }
         }
     }
 }
@@ -289,10 +315,11 @@ priv fn take_event(mut d: Display, mut events: Vec<Event>, m: [u8]) {
             if d.slid > 0 && since > 0 && since < 0x8000 { area = .Exposed { x: 0, y: 0, width: 0xFFFF, height: 0xFFFF } }
             add(d, mut events, word_at(m, 4), move area)
         }
+        21 => if find(d, word_at(m, 8)) is .Some(i) { d.windows[i].is_framed = word_at(m, 12) != d.screen.root } // ReparentNotify
         22 => { // ConfigureNotify
             let .Some(i) = find(d, word_at(m, 8)) else { return }
-            // Only what the desktop says itself counts from the corner of the screen, and not from that of the frame.
-            if m[0] & 0x80 != 0 {
+            // In a frame only what the desktop says itself counts from the corner of the screen, and not from that of the frame.
+            if m[0] & 0x80 != 0 || !d.windows[i].is_framed {
                 d.windows[i].left = half_at(m, 16).to_i16().to_i32()
                 d.windows[i].top = half_at(m, 18).to_i16().to_i32()
             }
@@ -301,6 +328,7 @@ priv fn take_event(mut d: Display, mut events: Vec<Event>, m: [u8]) {
             if width != d.windows[i].width || height != d.windows[i].height {
                 d.windows[i].width = width
                 d.windows[i].height = height
+                if !d.windows[i].is_large { d.windows[i].before = std.mem.replace(mut d.windows[i].own, [width, height]) }
                 add(d, mut events, word_at(m, 8), .Resized { width, height })
             }
         }
@@ -308,6 +336,8 @@ priv fn take_event(mut d: Display, mut events: Vec<Event>, m: [u8]) {
             let new_value = m[16] == 0
             if new_value && word_at(m, 8) == atom(d, "HEMO_PASTE") { next_paste(mut d) }
             if new_value && word_at(m, 8) == atom(d, "RESOURCE_MANAGER") { ask_resources(mut d) }
+            let (window, state) = (word_at(m, 4), atom(d, "_NET_WM_STATE"))
+            if word_at(m, 8) == state && find(d, window).is_some() { ask(mut d, .State(window), GET_PROPERTY, 0, [window, state, 0, 0, 32], []) }
         }
         29 => { // SelectionClear
             if word_at(m, 12) == atom(d, "PRIMARY") { d.primary = "" } else { d.clipboard = page.Clip { text: "" } }
@@ -354,6 +384,7 @@ priv fn replaces(mut new: EventKind, old: EventKind) -> bool {
     match old {
         .Resized { .. } => new is .Resized { .. }
         .Files { dropped, .. } => !dropped && new is .Files { .. }
+        .Carried { dropped, .. } => !dropped && new is .Carried { .. }
         .Mouse(o) => new is .Mouse(n) && n.kind == .Move && o.kind == .Move && n.buttons == o.buttons && n.finger == o.finger
         .Wheel { dx: old_dx, dy: old_dy, mods: old_mods, .. } => {
             let .Wheel { x, y, dx, dy, mods } = new else { return false }
@@ -420,6 +451,7 @@ priv fn take_finger(mut d: Display, mut events: Vec<Event>, kind: page.MouseKind
     let (_, old_x, old_y) = d.fingers[k] ?? (id, 0.0, 0.0)
     let ((x, y), is_down) = (at ?? (old_x, old_y), kind is .Down | .Move)
     d.fingers[k] = if is_down { .Some((id, x, y)) } else { .None }
+    d.finger_windows[k] = s.window
     // Nobody taps the same place twice as well as with a mouse.
     let (button, slip): (u8, f32) = (5, 20.0)
     if kind == .Down { d.clicks.press(button, Spot { x, y, ..s }, slip) }

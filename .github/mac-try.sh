@@ -12,10 +12,11 @@ cat > site/index.html <<'PAGE'
 <p style="font-size: 32px">😀 👍🏽 👩‍👩‍👧 🇸🇪 ❤️ 1️⃣ ∑ ∫ ≠ → ★</p>
 <canvas id=c width=200 height=40></canvas><script>c.getContext('2d').fillRect(0, 0, 200, 40)</script>
 PAGE
-python3 -m http.server 8765 --directory site > /dev/null 2>&1 &
+python3 -m http.server 8765 --bind 127.0.0.1 --directory site > /dev/null 2>&1 &
 server=$!
 trap 'kill $server; ./hemo quit || true' EXIT
-sleep 1
+# It looks up its own name before it listens, which takes ten seconds at times, and until then macOS answers nobody who knocks.
+until curl -s -o /dev/null http://127.0.0.1:8765/; do sleep 0.2; done
 ./hemo --once open http://127.0.0.1:8765/ then fill '#n' 'Buy bread' then press Enter then screenshot out/once.png | tee out/once.txt
 grep -q 'Buy bread' out/once.txt
 for i in 1 2 3; do time ./hemo --once open http://127.0.0.1:8765/ > /dev/null; done
@@ -47,6 +48,15 @@ ps -axo pid,ppid,%cpu,command | grep '[h]emo --'
 pkill -9 -f 'hemo --serve'
 sleep 2
 nothing_left
+# An update puts another file in the place of a browser that runs. Its next pages still come from its own.
+mkdir updated
+cp hemo updated/hemo
+updated/hemo open http://127.0.0.1:8765/ > /dev/null
+cp /usr/bin/true updated/new
+mv updated/new updated/hemo
+ps -axo pid,command | grep '[h]emo --'
+./hemo open http://localhost:8765/ | grep 'button "Add"'
+./hemo quit
 { echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"try","version":"1"}}}'; echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
   echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open","arguments":{"url":"http://127.0.0.1:8765/"}}}'; sleep 5; } | ./hemo mcp | cut -c1-600 | tee out/mcp.txt
 grep -q 'Tasks' out/mcp.txt

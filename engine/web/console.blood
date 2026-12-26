@@ -45,23 +45,23 @@ priv fn console_call(mut p: page.Page, f: ConsoleDo, a: js.Args) -> js.Value fai
 priv fn obey_console(mut p: page.Page, f: ConsoleDo, a: js.Args) fails { js.Throw } {
     let args = p.vm.args(a)
     match f {
-        .Log | .Dirxml => say(mut p, .Log, say_text(mut p, args))
-        .Info => say(mut p, .Info, say_text(mut p, args))
-        .Warn => say(mut p, .Warning, say_text(mut p, args))
+        .Log | .Dirxml => say(mut p, .Log, say_text(mut p, args)?)
+        .Info => say(mut p, .Info, say_text(mut p, args)?)
+        .Warn => say(mut p, .Warning, say_text(mut p, args)?)
         .Error => {
-            say(mut p, .Error, say_text(mut p, args))
+            say(mut p, .Error, say_text(mut p, args)?)
             for x in args { let calls = js.error_calls(mut p, x); p.trace_back([c.clone() for c in calls if !page.is_library(c.1)]) }
         }
-        .Debug => say(mut p, .Debug, say_text(mut p, args))
+        .Debug => say(mut p, .Debug, say_text(mut p, args)?)
         .Dir => say(mut p, .Log, inspect(mut p, p.vm.arg(a, 0)))
         .Trace => {
-            let text = say_text(mut p, args)
+            let text = say_text(mut p, args)?
             let title = if text == "" { "Trace" } else { "Trace: $text" }
             say(mut p, .Log, js.stack_trace(mut p, title))
         }
-        .Table => say(mut p, .Log, table_text(mut p, args) ?? say_text(mut p, args))
+        .Table => say(mut p, .Log, table_text(mut p, args) ?? say_text(mut p, args)?)
         .Group | .GroupCollapsed => {
-            if args.len() > 0 { say(mut p, .Log, say_text(mut p, args)) }
+            if args.len() > 0 { say(mut p, .Log, say_text(mut p, args)?) }
             p.web.api.console.depth += 1
         }
         .GroupEnd => { p.web.api.console.depth = p.web.api.console.depth.saturating_sub(1) }
@@ -89,13 +89,13 @@ priv fn obey_console(mut p: page.Page, f: ConsoleDo, a: js.Args) fails { js.Thro
                 return say(mut p, .Warning, "Timer '$label' does not exist")
             }
             let ms = ((since_start(p) - from) * 10.0).round() / 10.0
-            let rest = if f is .TimeLog && args.len() > 1 { " ${say_text(mut p, args[1..])}" } else { "" }
+            let rest = if f is .TimeLog && args.len() > 1 { " ${say_text(mut p, args[1..])?}" } else { "" }
             say(mut p, .Log, "$label: ${js.number_text(ms)} ms$rest")
             if f is .TimeEnd { let _ = p.web.api.console.timers.remove(label) }
         }
         .Assert => {
             if !p.vm.to_bool(p.vm.arg(a, 0)) {
-                let text = if args.len() > 1 { ": ${say_text(mut p, args[1..])}" } else { "" }
+                let text = if args.len() > 1 { ": ${say_text(mut p, args[1..])?}" } else { "" }
                 say(mut p, .Error, "Assertion failed$text")
             }
         }
@@ -118,8 +118,8 @@ priv fn say(mut p: page.Page, level: page.Level, text: str) {
     p.out.push(.Console(page.Message { level, text: "$indent${shown.replace("\n", "\n$indent")}", url, line, column }))
 }
 
-/// The arguments of a call as one text. In the first, `%s` and its kin stand for the others.
-priv fn say_text(mut p: page.Page, args: [js.Value]) -> str {
+/// The arguments of a call as one text. In the first, `%s` and its kin stand for the others: https://console.spec.whatwg.org/#formatter
+priv fn say_text(mut p: page.Page, args: [js.Value]) -> str fails { js.Throw } {
     let out = ""
     let next: u64 = 0
     if args.len() > 1 && args[0].is_str() {
@@ -138,9 +138,7 @@ priv fn say_text(mut p: page.Page, args: [js.Value]) -> str {
             out.push(form[from..i])
             if c == '%' { out.push("%") } else { next += 1 }
             match c {
-                's' => out.push(said(mut p, args[next - 1]))
-                'd' | 'i' => out.push(said_number(mut p, args[next - 1], c == 'i'))
-                'f' => out.push(said_number(mut p, args[next - 1], false))
+                's' | 'd' | 'i' | 'f' => out.push(said_as(mut p, args[next - 1], c)?)
                 'o' | 'O' => out.push(inspect(mut p, args[next - 1]))
                 // `%c` is about colours.
                 _ => {}
@@ -160,10 +158,12 @@ priv fn say_text(mut p: page.Page, args: [js.Value]) -> str {
 /// A text as it is, anything else as `inspect` shows it.
 priv fn said(mut p: page.Page, v: js.Value) -> str { if v.is_str() { p.vm.text(v.as_str()) } else { inspect(mut p, v) } }
 
-priv fn said_number(mut p: page.Page, v: js.Value, is_whole: bool) -> str {
-    if v.is_bigint() { return inspect(mut p, v) }
-    let x = if v.is_num() { v.as_num() } else if v.is_str() { js.number_from(p.vm.text(v.as_str())) } else { std.f64.NAN }
-    js.number_text(if is_whole { x.trunc() } else { x })
+/// What `String`, `parseInt` or `parseFloat` makes of it.
+priv fn said_as(mut p: page.Page, v: js.Value, kind: u8) -> str fails { js.Throw } {
+    if v.is_symbol() { return if kind == 's' { inspect(mut p, v) } else { "NaN" } }
+    let text = js.to_str(mut p, v)?
+    if kind == 's' { return p.vm.text(text) }
+    js.number_text(if kind == 'f' { p.vm.parse_float(text) } else { p.vm.parse_int(text, 10) })
 }
 
 priv fn arg_at(args: [js.Value], i: u64) -> js.Value { if i < args.len() { args[i] } else { js.UNDEFINED } }

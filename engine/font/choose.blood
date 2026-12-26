@@ -116,6 +116,8 @@ pub struct Stack {
     priv spaces: Option<Spaces>
     /// Something that is shown goes by it, and not only the question which fonts to ask for.
     priv is_shown: bool = false
+    /// So many of `picks` somebody needed: the others don't matter to what is shown.
+    priv depth: u64 = 0
     /// The `Fonts.version` since when that looks as it does.
     priv since: u64 = 0
 }
@@ -144,14 +146,6 @@ pub struct Pick {
     priv face: u32
     /// Only for characters that wait for a better one.
     priv stand_in: bool
-}
-
-/// A character that a stack couldn't settle because a source wasn't here.
-@derive(Copy)
-pub struct Wait {
-    priv stack: u32
-    priv source: u32
-    priv c: u32
 }
 
 /// Among the addresses of an `@font-face` this stands in front of the name of an installed font.
@@ -296,9 +290,9 @@ pub fn Fonts.takes(mut f: Fonts, id: u32, move data: Vec<u8>, at: f64) -> bool {
 priv fn Fonts.wake(mut f: Fonts, id: u32) {
     if !f.sources[id].declared { f.awaited = f.awaited.saturating_sub(1) }
     // What waited for it may have to ask for the next one.
-    let waits = std.mem.take(mut f.waits)
-    for w in waits {
-        if w.source == id { let _ = f.find(w.stack.to_u64(), w.c) } else { f.waits.push(w) }
+    for w in f.waits.keys() {
+        if w.1 != id { continue }
+        if f.waits.remove(w) is .Some(c) { let _ = f.find(w.0.to_u64(), c) }
     }
 }
 
@@ -319,12 +313,12 @@ pub fn Fonts.install(mut f: Fonts, move data: Vec<u8>) fails { BadFont } {
 fn Fonts.changed(mut f: Fonts) {
     let (next, is_all) = (f.version + 1, f.strays.len() == MOST_STRAYS)
     for i in 0..f.stacks.len() {
-        let (before, space) = (f.choices(i), f.stacks[i].space)
+        let (before, space, count) = (f.choices(i, f.stacks[i].depth), f.stacks[i].space, f.stacks[i].picks.len())
         f.resolve(i)
+        if f.stacks[i].picks.len() != count { f.stacks[i].depth = f.stacks[i].picks.len() }
         if !f.stacks[i].is_shown { continue }
-        // Those behind all others are only for letters that none of the others has.
-        // shortcut: `ch` and `ic` stay when such a font is the first one for their letter, look at that too once a page shows it
-        let now = f.choices(i)
+        // shortcut: `ch` and `ic` stay when a font behind these is the first one for their letter, look at that too once a page shows it
+        let now = f.choices(i, f.stacks[i].picks.len())
         now.truncate(before.len())
         if is_all || now != before || space is .Some(was) && f.space_glyph(i) != was { f.stacks[i].since = next }
     }
@@ -348,9 +342,12 @@ pub fn Fonts.queries_since(f: Fonts, version: u64) -> Set<Query> {
     out
 }
 
-/// The faces that a stack tries, in this order, and the fonts that nobody asked for yet.
-priv fn Fonts.choices(f: Fonts, stack: u64) -> Vec<(u32, u32)> {
-    [if p.face != NO_FACE { (0, p.face) } else { (p.source, NO_FACE) } for p in f.stacks[stack].picks if p.face != NO_FACE || f.sources[p.source].state == .New]
+@inline
+fn Stack.needs(mut s: Stack, pick: u64) { if pick >= s.depth { s.depth = pick + 1 } }
+
+/// The faces that a stack tries first, up to pick number `depth`, and the fonts of the page among them that nobody asked for yet.
+priv fn Fonts.choices(f: Fonts, stack: u64, depth: u64) -> Vec<(u32, u32)> {
+    [if p.face != NO_FACE { (0, p.face) } else { (p.source, NO_FACE) } for p in f.stacks[stack].picks.slice(0, depth) if p.face != NO_FACE || f.sources[p.source].declared && f.sources[p.source].state == .New]
 }
 
 /// Reads a file for a source and answers the number of its font.
@@ -582,7 +579,10 @@ pub fn Fonts.find(mut f: Fonts, stack: u64, c: u32) -> (u32, u32) {
         if (p.stand_in && !waiting) || !is_for { continue }
         if p.face != NO_FACE {
             let g = f.fonts[f.faces[p.face].look.font].glyph(c)
-            if g != 0 { return (p.face, g) }
+            if g != 0 {
+                f.stacks[stack].needs(i)
+                return (p.face, g)
+            }
             continue
         }
         if f.sources[p.source].is_late { continue }
@@ -675,11 +675,12 @@ pub fn Fonts.ask_again(mut f: Fonts) {
     }
 }
 
-/// Remembers that `c` depends on a source; one character of a script is enough.
-fn Fonts.wait(mut f: Fonts, stack: u64, source: u32, c: u32) {
-    for w in f.waits { if w.stack == stack && w.source == source && script_group(w.c) == script_group(c) { return } }
-    f.waits.push(Wait { stack: stack.to_u32(), source, c })
-}
+/// Remembers that `c` depends on a source; one character of those that a font has together is enough.
+fn Fonts.wait(mut f: Fonts, stack: u64, source: u32, c: u32) { f.waits.insert((stack.to_u32(), source, neighbours(c)), c) }
+
+/// A number that characters share if a font that has one of them has the others as well, mostly: those of ASCII, and blocks of East Asian
+/// letters and pictures. All others stand for themselves.
+pub fn neighbours(c: u32) -> u32 { if c < 0x80 { 0 } else if c < 0x2E80 || c >= 0xA4D0 && c < 0xAC00 { c } else { c >> 12 } }
 
 /// Asks for a system font that has a character no font here has: for a script at most three times, since one font may not have
 /// all of it. As in Chrome it is a regular one, which bold and italic text changes itself.

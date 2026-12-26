@@ -33,7 +33,7 @@ priv fn stage() -> Display {
     d.extensions.insert("RANDR", Extension { opcode: 141, first_event: 89 })
     d.extensions.insert("Present", Extension { opcode: 148, first_event: 0 })
     d.screen = Screen { id_base: 0x40_0000, id_mask: 0x1F_FFFF, depth: 24, ..Screen.blank() }
-    d.windows.push(Shown { id: 7, width: 640, height: 400, focused: false, cursor: .None })
+    d.windows.push(Shown { id: 7, width: 640, height: 400, scale: 1.0, rate: 60.0 })
     d.keyboard.map = parse_keymap(keymap([]))
     d
 }
@@ -531,6 +531,45 @@ test "windows: how they are on the screen" {
     let sent = d.outbox.view_of()
     assert sent.len() == 132 && byte_at(sent, 57) == 8 && word_at(sent, 64) == atom(d, "_NET_STARTUP_INFO_BEGIN") && word_at(sent, 108) == atom(d, "_NET_STARTUP_INFO")
     assert std.bytes.eq(sent[68..88], "remove: ID=\"a\\\"b_TIM") && std.bytes.eq(sent[112..115], "E12") && byte_at(sent, 115) == '"' && byte_at(sent, 116) == 0
+}
+
+test "windows: several of them, each in its place, until one is closed" {
+    provide { hemo.Paper, std.os.Libc } {
+        let d = stage()
+        d.screen.root = 1
+        d.windows.push(Shown { id: 8, width: 300, height: 200, scale: 1.0, rate: 60.0 })
+        // The first is in a frame: only what the desktop itself says of its place counts.
+        let moved = message(22, 0, 32, [(4, 7), (8, 7), (16, pair(5, 25)), (20, pair(640, 400))])
+        let told = message(22 | 0x80, 0, 32, [(4, 7), (8, 7), (16, pair(105, 125)), (20, pair(640, 400))])
+        let other = message(22, 0, 32, [(4, 8), (8, 8), (16, pair(900, 60)), (20, pair(300, 200))])
+        let key = message(2, 30, 32, [(4, 9), (12, 8)])
+        let events = hear(mut d, [message(21, 0, 32, [(4, 7), (8, 7), (12, 77)]), told, moved, other, message(9, 0, 32, [(4, 8), (8, 0)]), key.clone()])
+        assert d.place_of(Window { id: 7 }) == (105, 125) && d.place_of(Window { id: 8 }) == (900, 60)
+        assert events.len() == 2 && events[0].window.id == 8 && events[0].kind is .Focused(true) && events[1].window.id == 8 && events[1].kind is .Key { .. }
+        d.outbox.clear()
+        d.close_window(Window { id: 8 })
+        assert byte_at(d.outbox, 0) == DESTROY_WINDOW && word_at(d.outbox, 4) == 8 && d.windows.len() == 1 && hear(mut d, [key]).is_empty()
+    }
+}
+
+test "windows: the size that one has without all the room of the screen" {
+    let d = stage()
+    let w = d.new_window("Large", 500, 300, true)
+    let sent = d.outbox.view_of()
+    // Told before the window comes to the screen.
+    let map = sent.len() - 8
+    assert byte_at(sent, map) == MAP_WINDOW && word_at(sent, map - 8) == atom(d, "_NET_WM_STATE_MAXIMIZED_VERT") && word_at(sent, map - 4) == atom(d, "_NET_WM_STATE_MAXIMIZED_HORZ")
+    let sized = [message(22, 0, 32, [(8, w.id), (20, pair(x, y))]) for (x, y) in [(1900u16, 1000u16), (640, 480), (700, 500)]]
+    let news = message(28, 0, 32, [(4, w.id), (8, atom(d, "_NET_WM_STATE"))])
+    let (both, one) = (to_bytes([atom(d, "_NET_WM_STATE_MAXIMIZED_VERT"), atom(d, "_NET_WM_STATE_MAXIMIZED_HORZ")]), to_bytes([atom(d, "_NET_WM_STATE_MAXIMIZED_VERT")]))
+    assert hear(mut d, [sized[0].clone(), news.clone()]).len() == 1 && d.asked.len() == 1
+    let events = hear(mut d, [property(d, atom(d, "ATOM"), 32, 0, both)])
+    assert events.len() == 1 && events[0].kind is .Framed && d.shape_of(w) == (500.0, 300.0, true)
+    let _ = hear(mut d, [news.clone(), sized[1].clone()])
+    let _ = hear(mut d, [property(d, atom(d, "ATOM"), 32, 0, one)])
+    assert !d.shape_of(w).2
+    let _ = hear(mut d, [sized[2].clone()])
+    assert d.shape_of(w) == (700.0, 500.0, false)
 }
 
 test "windows: whose they are, and their icon in all sizes" {

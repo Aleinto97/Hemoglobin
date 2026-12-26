@@ -613,13 +613,61 @@ pub fn Tree.restyle(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, sees: bo
     // As it is, this has things where the last picture has them, wherever they are scrolled to and turned now.
     let g = std.mem.replace(mut t.stage, .None)
     if sees && g is .None { g = .Some(t.take_stage(d, c)) }
-    let news = m.restyled(d, c)
-    let out = t.redrawn(m, d, c)
+    let (news, out, was) = (m.restyled(d, c), t.redrawn(m, d, c), m.of_node.clone())
+    m.note_styles(c)
+    t.put_styles(mut m, d, c, sees, news, was, move g, move out)
+}
+
+/// The same before a layout, for what only looks different: with its new style there already the layout doesn't take it for a change, which
+/// would make all boxes around it anew. `touched`: something else is about those, too.
+fn Tree.restyle_some(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, touched: Vec<dom.NodeId>, sees: bool) -> (Vec<BoxId>, Vec<Area>) {
+    if m.restarts != c.restarts || m.info.is_empty() { return ([], []) }
+    let (some, others) = (Vec.filled<bool>(d.nodes.len(), false), Vec.filled<bool>(d.nodes.len(), false))
+    for i in 0..std.num.min(m.of_node.len(), c.of_node.len()) {
+        let (a, b) = (m.of_node[i], c.of_node[i])
+        if a == b { continue }
+        if i < t.of_node.len() && t.of_node[i].is_some() && looks_same_size(c, a, b, is_control(d, i)) { some[i] = true } else { others[i] = true }
+    }
+    let (keys, styles) = (c.of_pseudo.keys_view(), c.of_pseudo.values_view())
+    for i in 0..keys.len() {
+        let a = m.of_pseudo.get_cloned(keys[i]) ?? 0
+        if a == styles[i] { continue }
+        if looks_same_size(c, a, styles[i], true) { some[keys[i].0] = true } else { others[keys[i].0] = true }
+    }
+    for k in m.of_pseudo.keys_view() { if !c.of_pseudo.contains(k) && k.0 < others.len() { others[k.0] = true } }
+    for n in touched { if n.i < others.len() { others[n.i] = true } }
+    let (news, was, any) = (Vec.filled<bool>(d.nodes.len(), false), m.of_node.clone(), false)
+    for i in 0..some.len() {
+        if !some[i] || others[i] { continue }
+        any = true
+        m.of_node[i] = c.of_node[i]
+        mark_text(mut news, d, dom.NodeId { i: i.to_u32() })
+    }
+    if !any { return ([], []) }
+    for i in 0..keys.len() { if some[keys[i].0] && !others[keys[i].0] { m.of_pseudo.insert(keys[i], styles[i]) } }
+    let g = std.mem.replace(mut t.stage, .None)
+    t.put_styles(mut m, d, c, sees, news, was, move g, [])
+}
+
+/// Whether boxes with style `b` instead of `a` have the same size and place, in the order of painting as well. `strict`: it counts whether the
+/// page gives them a border or a background, since then they don't look as in the system.
+priv fn looks_same_size(c: css.Css, a: u32, b: u32, strict: bool) -> bool {
+    if a == 0 || b == 0 || c.rewritten.contains(a) || c.rewritten.contains(b) { return false }
+    let (x, y) = (c.styles[a], c.styles[b])
+    if !strict { x.dressed = y.dressed }
+    x.transform == 0 && y.transform == 0 && css.looks_only(x, y) && css.same_order(x, y)
+}
+
+priv fn is_control(d: dom.Dom, i: u64) -> bool { d.nodes[i].tag is .Input | .Button | .Select | .Textarea | .Progress | .Meter }
+
+/// Gives the boxes and runs of `news` the styles that they have now. `was`: those of the elements until then, `g`: where things were in the last
+/// picture, and `out`: boxes that look different already.
+priv fn Tree.put_styles(
+    mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, sees: bool, news: Vec<bool>, was: Vec<u32>, move g: Option<Stage>, move out: Vec<BoxId>,
+) -> (Vec<BoxId>, Vec<Area>) {
     // Whether everything keeps its place in the order of painting, whether a transform changed, and whose text has got a line or lost it.
     let (stays, turned, lined): (bool, bool, Vec<BoxId>) = (out.is_empty(), false, [])
     if !out.is_empty() { t.drawn = .None }
-    let was = std.mem.take(mut m.of_node)
-    m.note_styles(c)
     for run in mut t.runs {
         if !news[run.node.i] && !run.dots || is_list(d, run.node) { continue }
         let b = run.parent
@@ -628,7 +676,7 @@ pub fn Tree.restyle(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, sees: bo
         // Of the text in a control, only a hint has another style than the box.
         let pseudo: css.Pseudo = if x.kind == .Replaced && run.style != x.style { .Placeholder } else { x.pseudo }
         // Elements with `display: contents` have no box, but their text has their style.
-        let style = (if pseudo == .FirstLetter { letter_style(c, d, run.node) } else { Option<u32>.None }) ?? pseudo_style(c, x.node, pseudo) ?? own_style(c, if run.dots { x.node } else if d.kind(run.node) == .Text { css.flat_parent(d, run.node) } else { run.node })
+        let style = (if pseudo == .FirstLetter { letter_style(c, d, run.node) } else { Option<u32>.None }) ?? (if pseudo == x.pseudo { style_of_pseudo(t.boxes, c, b) } else { pseudo_style(c, x.node, pseudo) }) ?? own_style(c, if run.dots { x.node } else if d.kind(run.node) == .Text { css.flat_parent(d, run.node) } else { run.node })
         if (style != run.style || c.rewritten.contains(style)) && !(out.len() > 0 && out[out.len() - 1] == b) { out.push(b) }
         run.style = style
         if pseudo == .FirstLetter && x.style != style {
@@ -642,7 +690,7 @@ pub fn Tree.restyle(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, sees: bo
         if node.is_some() && pseudo == .None && is_list(d, node) && t.restyle_rows(d, c, BoxId { i: i.to_u32() }, news) { out.push(BoxId { i: i.to_u32() }) }
         if node.is_none() || !news[node.i] || pseudo == .FirstLetter { continue }
         let b = BoxId { i: i.to_u32() }
-        let style = if pseudo == .None { own_style(c, node) } else { pseudo_style(c, node, pseudo) ?? 0 }
+        let style = if pseudo == .None { own_style(c, node) } else { style_of_pseudo(t.boxes, c, b) ?? 0 }
         // Boxes that only the layout needed have style 0 and keep it. Then that of the element still counts for the order.
         let before = if old == 0 && pseudo == .None && node.i < was.len() { was[node.i] } else { old }
         if style == before && !c.rewritten.contains(style) { continue }
@@ -709,19 +757,20 @@ priv fn Memory.restyled(m: Memory, d: dom.Dom, c: css.Css) -> Vec<bool> {
     if m.of_pseudo.keys_view() != c.of_pseudo.keys_view() || m.of_pseudo.values_view() != c.of_pseudo.values_view() || !c.rewritten.is_empty() {
         for k in c.of_pseudo.keys_view() { if !is_same_style(c, m.of_pseudo.get_cloned(k) ?? 0, c.of_pseudo.get_cloned(k) ?? 0) { all.push(k.0) } }
     }
-    for i in all {
-        out[i] = true
-        // Text has the style of the element that shows it.
-        let n = dom.NodeId { i }
-        let inside = if d.nodes[i].shadow.is_some() { d.nodes[i].shadow } else { n }
-        let at = d.nodes[inside.i].first
-        while at.is_some() {
-            if d.kind(at) == .Text { out[at.i] = true }
-            at = d.nodes[at.i].next
-        }
-        if d.is_tag(n, .Slot) { for x in d.assigned(n) { out[x.i] = true } }
-    }
+    for i in all { mark_text(mut out, d, dom.NodeId { i }) }
     out
+}
+
+/// Marks an element and its text, which has the style of the element that shows it.
+priv fn mark_text(mut out: Vec<bool>, d: dom.Dom, n: dom.NodeId) {
+    out[n.i] = true
+    let inside = if d.nodes[n.i].shadow.is_some() { d.nodes[n.i].shadow } else { n }
+    let at = d.nodes[inside.i].first
+    while at.is_some() {
+        if d.kind(at) == .Text { out[at.i] = true }
+        at = d.nodes[at.i].next
+    }
+    if d.is_tag(n, .Slot) { for x in d.assigned(n) { out[x.i] = true } }
 }
 
 /// The boxes of drawings in which something has another style than `m` knows. What is in a drawing has no box.
@@ -753,6 +802,16 @@ priv fn own_style(c: css.Css, n: dom.NodeId) -> u32 { if n.i < c.of_node.len() {
 /// The style of a first letter in text `n`, where that isn't the one of the block with a rule for it.
 fn letter_style(c: css.Css, d: dom.Dom, n: dom.NodeId) -> Option<u32> {
     if d.kind(n) == .Text { c.of_pseudo.get_cloned((css.flat_parent(d, n).i, css.LED + css.Pseudo.FirstLetter.index().to_u32())) } else { .None }
+}
+
+/// The style that box `b` of a pseudo-element has now. A marker can be that of another pseudo-element.
+priv fn style_of_pseudo(boxes: Vec<Box>, c: css.Css, b: BoxId) -> Option<u32> {
+    let (node, pseudo, up) = (boxes[b.i].node, boxes[b.i].pseudo, boxes[b.i].parent)
+    if pseudo == .Marker {
+        while up.is_some() && (boxes[up.i].node.is_none() || boxes[up.i].pseudo == .Marker) { up = boxes[up.i].parent }
+        if up.is_some() && boxes[up.i].node == node && boxes[up.i].pseudo != .None { return c.of_pseudo.get_cloned((node.i, css.MARKED + boxes[up.i].pseudo.index().to_u32())) }
+    }
+    pseudo_style(c, node, pseudo)
 }
 
 priv fn pseudo_style(c: css.Css, n: dom.NodeId, pseudo: css.Pseudo) -> Option<u32> {
