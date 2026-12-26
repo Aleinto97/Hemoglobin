@@ -62,8 +62,15 @@ pub fn Cascade.style_for(
 pub fn Css.style_unseen(mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, pseudo: Pseudo) -> Style {
     if n.i >= c.of_node.len() || c.of_node[n.i] == 0 { return Style.inherit(c.style(n)) }
     let k = c.take_cascade()
-    k.find_again(mut c, d, n)
-    let (around, start) = (c.styles[k.seen_by_children(mut c, c.of_node[n.i])], k.ranks.len())
+    let _ = k.find_again(mut c, d, n)
+    let s = k.part_style(mut c, d, mut fonts, n, pseudo, c.of_node[n.i])
+    c.cascade = move k
+    s
+}
+
+/// The style of a pseudo-element from what `find_again` found for `n`, which has the style `own`.
+priv fn Cascade.part_style(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, pseudo: Pseudo, own: u32) -> Style {
+    let (around, start) = (c.styles[k.seen_by_children(mut c, own)], k.ranks.len())
     let _ = k.keep_ranks(pseudo.index())
     if pseudo.is_button() {
         let _ = k.keep_ranks(pseudo.by_lines(around).index())
@@ -73,8 +80,43 @@ pub fn Css.style_unseen(mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.No
     let s = k.compute(mut c, d, mut fonts, dom.NONE, span(start, k.ranks.len()), around, pseudo, false, 0)
     k.ranks.truncate(start)
     k.shares = false
-    c.cascade = move k
     s
+}
+
+/// The style that scripts may know of `n`, or of a part of it. In a link that the user followed that is as if nobody had, and elsewhere
+/// there is none, for it is no other.
+// shortcut: of a pseudo-element that moves, the colours are those that it has at rest; have `shown_as` for them, too, when a page shows that
+pub fn Css.style_as_new(mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, pseudo: Pseudo) -> Option<Style> {
+    // Whatever is in the outermost of these links can have a colour from there.
+    let path: Vec<dom.NodeId> = []
+    let links: u64 = 0
+    let at = n
+    while at.is_some() && at.i < c.of_node.len() && c.of_node[at.i] != 0 {
+        path.push(at)
+        if is_link(d, at) && is_followed(d, at) { links = path.len() }
+        at = flat_parent(d, at)
+    }
+    if links == 0 { return .None }
+    let real: Option<Style> = if pseudo == .None { .None } else if c.pseudo(n, pseudo) is .Some(i) { .Some(c.styles[i]) } else { .Some(c.style_unseen(d, mut fonts, n, pseudo)) }
+    let k = c.take_cascade()
+    k.as_new = true
+    let up = flat_parent(d, path[links - 1])
+    let style = if up.is_some() { c.of_node[up.i] } else { 0 }
+    for i in 0..links {
+        let x = path[links - 1 - i]
+        let list = k.find_again(mut c, d, x)
+        k.around = k.container_at(d, flat_parent(d, x))
+        let from = k.around(mut c, d, x, list, style, style)
+        let plain = k.style_for(mut c, d, mut fonts, x, list, .None, from)
+        style = k.shown_as(mut c, d, mut fonts, x, list, from, plain)
+    }
+    let out = if real is .Some(s) {
+        let part = k.part_style(mut c, d, mut fonts, n, pseudo, style)
+        c.colored_as(s, part)
+    } else { c.styles[style] }
+    k.as_new = false
+    c.cascade = move k
+    .Some(out)
 }
 
 /// Finds out where `n` stands among its siblings and what its attributes say, if any declaration asks for that.
@@ -442,6 +484,20 @@ priv fn put_value(mut c: Css, mut x: Cx, p: Prop, v: [Token], pseudo: Pseudo, is
     ok
 }
 
+/// The style that the declarations so far make, with what only joins it once all of them are there.
+priv fn Cx.so_far(x: Cx, mut c: Css, mut fonts: font.Fonts) -> Style {
+    let s = x.s
+    if x.family != 0 {
+        s.font_family = fonts.family_list(c.families[x.family])
+        s.monospace = c.families[x.family] == ["monospace"]
+    }
+    if x.zoom != 1.0 { c.keep_extra(mut s, .Zoom, Extra { zoom: x.zoom, ..c.extra(s, .Zoom) }) }
+    if x.translate is .Some(_) || x.rotate is .Some(_) || x.scale is .Some(_) { s.turns = intern(mut c.turns, mut c.known, 17, [x.translate, x.rotate, x.scale]) }
+    if x.transition != Timing.new() { s.transition = intern(mut c.transitions, mut c.known, 12, x.transition.clone()) }
+    if x.animation != Timing.new() { s.animation = intern(mut c.animations, mut c.known, 13, x.animation.clone()) }
+    s
+}
+
 /// Puts a keyword that every property takes into effect.
 priv fn put_common(mut c: Css, mut x: Cx, p: Prop, word: Common, phase: u8, browser: Style, below: Style, before: Style) {
     let all = p == .All
@@ -452,6 +508,7 @@ priv fn put_common(mut c: Css, mut x: Cx, p: Prop, word: Common, phase: u8, brow
         if q == .FontSize { x.by_depth = false }
         let takes = word == .Inherit || word == .Unset && q.is_inherited()
         let from = if takes { x.parent } else if word == .Revert { browser } else if word == .RevertLayer { below } else if word == .RevertRule { before } else { x.initial() }
+        if q == .Zoom { x.zoom = c.extras[from.extra.own].zoom }
         x.copy_motion(c, q, from)
         x.copy_timelines(mut c, q, from)
         x.copy_turn(c, q, from)
@@ -482,18 +539,3 @@ priv fn follow_text(mut c: Css, mut x: Cx, p: Prop) {
     let said = c.wides[color.wide].said
     if said != 0 { apply_text(mut c, mut x, p, c.strings[said].clone()) } else if same && color == x.parent.color { apply_text(mut c, mut x, p, "currentcolor") }
 }
-/// The style that the declarations so far make, with what only joins it once all of them are there.
-priv fn Cx.so_far(x: Cx, mut c: Css, mut fonts: font.Fonts) -> Style {
-    let s = x.s
-    if x.family != 0 {
-        s.font_family = fonts.family_list(c.families[x.family])
-        s.monospace = c.families[x.family] == ["monospace"]
-    }
-    if x.zoom != 1.0 { c.keep_extra(mut s, .Zoom, Extra { zoom: x.zoom, ..c.extra(s, .Zoom) }) }
-    if x.translate is .Some(_) || x.rotate is .Some(_) || x.scale is .Some(_) { s.turns = intern(mut c.turns, mut c.known, 17, [x.translate, x.rotate, x.scale]) }
-    if x.transition != Timing.new() { s.transition = intern(mut c.transitions, mut c.known, 12, x.transition.clone()) }
-    if x.animation != Timing.new() { s.animation = intern(mut c.animations, mut c.known, 13, x.animation.clone()) }
-    s
-}
-
-        if q == .Zoom { x.zoom = c.extras[from.extra.own].zoom }
