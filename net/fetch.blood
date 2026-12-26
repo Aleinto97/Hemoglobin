@@ -77,7 +77,7 @@ priv fn Net.hop(n: Net, mut h: Hand, mut q: Quest, mut e: Entry) -> bool needs {
     let is_http = is_network(q.to)
     let word = if is_http || q.to.scheme == "about" { Word.Go } else { n.show_request(mut h, q, [], false)? }
     if word is .Fail { fail stopped() }
-    let made = if word is .Answer { .. } { made_up().change(n, word) } else if is_http { n.ask(mut h, mut q)? } else { read_local(q)? }
+    let made = if word is .Answer { .. } { made_up(q.to).change(n, word) } else if is_http { n.ask(mut h, mut q)? } else { read_local(q)? }
     let r = n.show_answer(mut h, q, move made)?
     defer n.put_away(move r)
     if is_http && !r.from_cache { n.be_late(mut h, q.to)? }
@@ -87,6 +87,8 @@ priv fn Net.hop(n: Net, mut h: Hand, mut q: Quest, mut e: Entry) -> bool needs {
     if q.seen_as is .Cors { check_cors(q, r.answer)? }
     let next = header(r.answer.headers, "location")
     if next is .Some(address) && http.is_redirect(r.answer.status) {
+        // Nobody reads more of it than where it leads.
+        if r.keep is .Some(k) { n.store(k.clone()) }
         match q.redirect {
             .Error => fail .Failed("The server sends us elsewhere, which this request doesn't allow")
             .Manual => {
@@ -199,7 +201,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outs
     let word = n.show_request(mut h, q, sent, false)?
     if word is .Fail { fail stopped() }
     if word is .Answer { .. } {
-        let r = made_up().change(n, word)
+        let r = made_up(q.to).change(n, word)
         if reach.is_some() { n.take_cookies(q, r.answer, now) }
         return r
     }
@@ -214,17 +216,18 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outs
     if q.frame is .Some(f) { from.place(f) }
     // Websites can't find out from the cache what others loaded.
     let owner = "${q.who.user} ${from.top} ${from.site} ${from.space}${if from.embedder == .WithoutCookies { " bare" } else { "" }}"
-    let known: Option<Stored> = match q.cache {
-        .NoStore | .Reload => .None
-        _ => if q.method == "GET" { n.stored(owner, address, sent) } else { .None }
-    }
+    let says = if q.headers.find({ x => std.text.eq_ignore_ascii_case(x.0, "cache-control") }) is .Some(x) { x.1.clone() } else { "" }
+    let forgets = q.cache is .NoStore || directive_in(says, "no-store").is_some()
+    let known: Option<Stored> = if q.method == "GET" && !forgets && !(q.cache is .Reload) { n.stored(owner, address, sent) } else { .None }
     if known is .Some(s) {
-        let good = match q.cache { .ForceCache | .OnlyIfCached => true, .Default => now < s.stale, _ => false }
+        let good = match q.cache { .ForceCache | .OnlyIfCached => true, .Default => s.will_do(says, now) || directive_in(says, "only-if-cached").is_some(), _ => false }
         if good { return s.reply() }
         if header(s.answer.headers, "etag") is .Some(tag) { sent.push(("If-None-Match", move tag)) }
         if header(s.answer.headers, "last-modified") is .Some(date) { sent.push(("If-Modified-Since", move date)) }
     } else if q.cache is .OnlyIfCached {
         fail .Failed("This is not in the cache")
+    } else if directive_in(says, "only-if-cached").is_some() {
+        return Reply.memory(Answer { status: 504, reason: "Gateway Timeout", headers: [], keeps: false }, [], from.space)
     }
     if !q.body.is_empty() || q.method == "POST" || q.method == "PUT" || q.method == "PATCH" { sent.push(("Content-Length", "${q.body.len()}")) }
 
@@ -237,7 +240,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outs
         let given = try n.show(mut h, q, HOLD_LOGIN, .Login(Told.of(q, a, protocol_of(conn))))
         if given is .Ok(w) && w is .Answer { .. } {
             n.hang_up(move conn)
-            let r = made_up().change(n, w)
+            let r = made_up(q.to).change(n, w)
             n.take_cookies(q, r.answer, now)
             return r
         }
@@ -275,16 +278,23 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outs
     let r = Reply { decoder: Decoder.new(header(a.headers, "content-encoding") ?? ""), answer: move a, conn: move conn, body, space, protocol }
     if known is .Some(s) && r.answer.status == 304 {
         let fresh = s.clone()
-        fresh.renew(r.answer, now)
+        fresh.renew(r.answer, now, q.mode is .Navigate)
         n.put_away(move r)
         let again = fresh.reply()
-        n.store(move fresh)
+        // A file that is still good for the next question can stay as it is.
+        let is_known = fresh.stale <= now
+        n.store(move fresh, is_known)
         return again
     }
-    if q.method == "GET" && !(q.cache is .NoStore) {
-        r.keep = Stored.of(owner, address, r.answer, sent, space, now)
-    } else if q.method != "HEAD" && q.method != "OPTIONS" && r.answer.status < 400 {
+    if q.method == "GET" && !forgets {
+        r.keep = Stored.of(owner, address, r.answer, sent, space, now, q.mode is .Navigate)
+    } else if q.method != "GET" && q.method != "HEAD" && q.method != "OPTIONS" && r.answer.status < 400 {
         n.forget_stored(owner, address)
+        // What it names as changed is stale, too, if it may say so.
+        for name in ["location", "content-location"] {
+            let at = try url.parse(header(r.answer.headers, name) ?? continue, .Some(q.to))
+            if at is .Ok(u) && u.origin() == q.to.origin() { n.forget_stored(owner, u.without_fragment()) }
+        }
     }
     r
 }

@@ -434,6 +434,27 @@ priv fn Work.margin_through(w: Work, b: BoxId, after: bool) -> f32 {
     }
 }
 
+fn Work.find_trims(mut w: Work) { if w.trimming.is_none() { w.trimming = .Some(w.c.styles.any({ s => s.text_box_trim != .None })) } }
+
+/// What a line of `b` loses above and below where a pane begins or ends with it, by `text-box-trim` of the box with the columns, or of one that
+/// has its edges in each pane. The innermost box that says something about a side counts.
+// shortcut: columns that share their content out evenly are as high as without that, until a page shows it
+priv fn Work.trimmed(w: Work, b: BoxId, line: Line) -> (f32, f32) {
+    if w.trimming != .Some(true) { return (0.0, 0.0) }
+    let .Some(n) = w.info[b.i].passage else { return (0.0, 0.0) }
+    let (trims, asked, at) = (0u8, 3u8, b)
+    while at.is_some() && asked != 0 {
+        let s: view css.Style = w.c.styles[if w.is_plain(at) { 0u32 } else { w.t.boxes[at.i].style }]
+        let (own, is_last) = (trim_bits(s) & asked, !w.strip.paper && w.in_columns(at))
+        if is_last || s.clones_edges { trims |= own }
+        if is_last { break }
+        asked &= 3 ^ own
+        at = w.t.boxes[at.i].parent
+    }
+    let (edges, flips) = (w.passages[n].edges, w.info[b.i].mode == .VerticalLr)
+    (if trims & 1 != 0 { first_gap(line, edges, flips) } else { 0.0 }, if trims & 2 != 0 { last_gap(line, edges, flips) } else { 0.0 })
+}
+
 /// How much below `end` in `b`, where something in it ends, has to be on the same pane: its lower edge if that comes right after it, and then `tail`.
 /// What is empty between the two can be cut, but not where all of `b` would fit.
 priv fn Work.glued(w: Work, b: BoxId, end: f32, tail: f32) -> f32 {
@@ -538,7 +559,8 @@ fn Work.need_content(w: Work, b: BoxId, tail: f32, mut known: Map<u64, f32>) -> 
         if n > 0 && w.t.lines[lines[0]].y <= w.corner(b).1 + w.info[b.i].shifted.max(0.0) + SLACK {
             // What has too few lines for both sheets has them on the first one, as in other browsers.
             let l = w.t.lines[lines[std.num.min(n, first) - 1]]
-            return above + l.y + l.height + if n <= first { w.glued(b, l.y + l.height, tail) } else { 0.0 }
+            let after = if n <= first { w.glued(b, l.y + l.height, tail) } else { 0.0 }
+            return above + l.y + l.height + if after > 0.0 { after } else { -w.trimmed(b, l).1 }
         }
     } else {
         let all = w.in_flow(b)
@@ -1083,20 +1105,33 @@ priv fn Work.break_passage(mut w: Work, b: BoxId, top: At, start: At, tail: f32)
         let high = w.t.lines[l].height
         let gap = was[solid[k]] - old
         let spot = if gap > SLACK { w.strip.down(at, gap) } else { At { y: at.y + gap, ..at } }
-        if !w.strip.fits(spot, high + if k + 1 == solid.len() && k > begun { tail } else { 0.0 }) {
+        let (upper, lower) = w.trimmed(b, w.t.lines[l])
+        // The very first line lost that already, if it should.
+        if k == 0 && spot.pane > 0 && gap > -SLACK && w.strip.is_first(spot) { spot.y -= upper }
+        if !w.strip.fits(spot, high + if k + 1 == solid.len() && k > begun && tail > 0.0 { tail } else { -lower }) {
             // Some of those before it may have to go along.
             let cut = std.num.min(k, std.num.max(std.num.max(solid.len(), last) - last, begun + first))
             at = w.strip.next(if cut < k { At { y: top.y + w.t.lines[r.from + solid[cut].to_u32()].y, ..spot } } else { at })
             k = cut
             begun = cut
-            spot = at
             l = r.from + solid[k].to_u32()
+            let own = w.trimmed(b, w.t.lines[l])
+            spot = At { y: at.y - own.0, ..at }
+            lower = own.1
         }
         w.t.lines[l].y = spot.y - top.y
         w.broken[l].pane = spot.pane
         old = was[solid[k]] + w.t.lines[l].height
         at = At { y: spot.y + w.t.lines[l].height, ..spot }
+        // It ends with the pane then.
+        if lower > 0.0 { at.y += w.strip.left(at).min(0.0) }
         k += 1
+    }
+    if w.trimming == .Some(true) && w.trims(b) & 2 != 0 && !solid.is_empty() && w.info[b.i].passage is .Some(p) {
+        let line = r.from + solid[solid.len() - 1].to_u32()
+        let gap = last_gap(w.t.lines[line], w.passages[p].edges, w.info[b.i].mode == .VerticalLr)
+        old -= gap
+        at.y = at.y.min(top.y + w.t.lines[line].y + w.t.lines[line].height - gap)
     }
     // Lines that nothing needs stand where the one before them ends.
     for i in 0..n { if w.broken[r.from + i.to_u32()].ghost {
