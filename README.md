@@ -41,11 +41,11 @@ Then open a page with `hemo`, and say something like "I'm on this page, and the 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
 | The program on the disk | 26 MB | 481 MB |
-| Start, read a page, end | 75 ms | 327 ms |
-| Memory with one page open | 40 MB | 335 MB |
-| Read a website of 597 pages in 4 tabs | 14.5 s | 25.6 s |
-| Most memory for that | 749 MB | 1,659 MB |
-| Speedometer 3.1, more is better | 11.6 | 23.8 |
+| Start, read a page, end | 65 ms | 357 ms |
+| Memory with one page open | 41 MB | 341 MB |
+| Read a website of 597 pages in 4 tabs | 15.7 s | 31.7 s |
+| Most memory for that | 750 MB | 1,725 MB |
+| Speedometer 3.1, more is better | 11.5 | 22.8 |
 
 Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT, and with many large websites at once: twelve news sites in tabs took 2.0 GB here and 1.5 GB there.
 
