@@ -21,8 +21,10 @@ pub struct Contained {
     needs: u8
     styled: bool
     scrolls: bool
-    /// It has lengths that go by letters or lines.
+    /// It has lengths that go by letters or lines, or are shares of a container, and something like `var()`.
     lettered: bool
+    shares: bool
+    waits: bool
     /// The next condition of the same rule, of which one is enough, or 0.
     other: u32
     /// The one around it, or 0.
@@ -34,7 +36,7 @@ priv const HEIGHT: u8 = 2
 priv const BLOCK_SIZE: u8 = 4
 
 /// What it says about sizes alone.
-pub fn ContainerType.sized(t: ContainerType) -> ContainerType { ContainerType.at(ContainerType.index(t) % ContainerType.index(.ScrollState)) }
+priv fn ContainerType.sized(t: ContainerType) -> ContainerType { match t { .ScrollState => .Normal, .InlineSizeScrollState => .InlineSize, .SizeScrollState => .Size, _ => t } }
 
 /// Whether rules can ask how the element is scrolled.
 pub fn ContainerType.scrolls(t: ContainerType) -> bool { ContainerType.index(t) >= ContainerType.index(.ScrollState) }
@@ -103,7 +105,7 @@ pub struct Containers {
 }
 
 priv const NO_CONTAINED: Contained = Contained {
-    sheet: 0, id: 0, name: dom.NO_WORD, from: 0, to: 0, text: 0, sized: false, needs: 0, styled: false, scrolls: false, lettered: false, other: 0, outer: 0,
+    sheet: 0, id: 0, name: dom.NO_WORD, from: 0, to: 0, text: 0, sized: false, needs: 0, styled: false, scrolls: false, lettered: false, shares: false, waits: false, other: 0, outer: 0,
 }
 
 pub fn Containers.new() -> Containers {
@@ -261,9 +263,11 @@ pub fn Cascade.add_contained(mut k: Cascade, c: Css, sheet: u32, text: u32, head
         }
         let own: [Token] = v[x.from..x.to]
         x.lettered = by_letters(own)
+        x.shares = own.any({ t => t.kind == .Dimension && t.unit.is_of_container() })
+        x.waits = is_waiting(c, own)
         k.containers.styled = k.containers.styled || x.styled
         k.containers.scrolls = k.containers.scrolls || x.scrolls
-        k.containers.shares = k.containers.shares || x.styled && by_container(own)
+        k.containers.shares = k.containers.shares || x.styled && x.shares
         k.containers.measured = k.containers.measured || x.lettered || x.styled && own.any({ t => t.kind == .Dimension && (t.unit.is_of_font() || t.unit.is_of_view()) })
         at = end + 1
         if at < stop { x.other = k.containers.rules.len().to_u32() + 1 }
@@ -348,17 +352,17 @@ priv fn Cascade.asked(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fo
     x.root_size = k.root_size
     x.root_line = k.root_line
     x.root_metrics = k.root_metrics
-    x.scrolled = k.containers.states.get_cloned(n) ?? 0
+    if rule.scrolls { x.scrolled = k.containers.states.get_cloned(n) ?? 0 }
     let s = std.mem.replace(mut k.sheets[rule.sheet], Sheet.new(""))
-    let v: [Token] = s.tokens.view_of()[rule.from..rule.to]
-    if by_letters(v) {
+    if rule.lettered {
         k.by_font = true
         x.metrics = fonts.metrics(x.s.standing_font(), x.s.font_size)
     }
-    if by_container(v) { x.room = k.room_in(c, k.containers.outer.get_cloned(n) ?? k.container_at(d, n), x.view) }
+    if rule.shares { x.room = k.room_in(c, k.containers.outer.get_cloned(n) ?? k.container_at(d, n), x.view) }
     k.scope = VarScope { parent: c.style(flat_parent(d, n)).vars, start: x.s.vars }
     let at = Span { from: rule.from, to: rule.to }
-    let out = if is_waiting(c, v) {
+    let out = if rule.waits {
+        let v: [Token] = s.tokens.view_of()[rule.from..rule.to]
         let all = Known { text: "", tokens: [] }
         let _ = k.fill(mut c, x, s.texts[rule.text], v, 0, v.len(), s.end_of(rule.text, at), mut all, 0)
         let filled = Sheet.new("")
