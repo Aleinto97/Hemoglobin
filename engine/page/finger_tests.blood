@@ -14,7 +14,7 @@ priv fn touched(source: str, view: View = BOTH) -> Lab {
 }
 
 priv fn Lab.finger(mut l: Lab, finger: u8, kind: MouseKind, x: f32, y: f32, clicks: u8 = 1) {
-    l.p.hear(.Mouse(Mouse { kind, x, y, button: 0, buttons: if kind is .Down | .Move { 1 } else { 0 }, clicks, mods: 0, finger }), l.now)
+    l.p.hear(.Mouse(Mouse { kind, x, y, button: 0, buttons: if kind is .Down | .Move { 1 } else { 0 }, clicks, mods: 0, finger, time: (l.now % 1.0e9).to_u32() }), l.now)
 }
 
 /// Fingers go by so much in each of `times` steps of 8 ms, from where they are.
@@ -70,28 +70,24 @@ test "a tap is a click, two are a double click, and one that stays is the right 
         l.run(450.0)
         assert l.log() == "pointerdown a 2\ntouchstart a"
         l.run(100.0)
-        let (menus, held) = (l.said.count({ x => x == "menu https://a.example/x " }), l.log())
+        let menus = [x.clone() for x in l.said if x.starts_with("menu")]
+        let held = l.log()
         l.finger(1, .Up, 50.0, 150.0)
         l.run(20.0)
-        assert menus == if prevents { 0 } else { 1 } && held.replace("mouseover a\n", "") == "mousemove a\ncontextmenu a 2${if prevents { "" } else { "\npointercancel a 2\ntouchcancel a" }}"
+        assert held.replace("mouseover a\n", "") == "mousemove a\ncontextmenu a 2${if prevents { "" } else { "\npointercancel a 2\ntouchcancel a" }}"
+        assert std.text.join(menus, ", ") == if prevents { "" } else { "menu https://a.example/x p" }
         assert l.log() == if prevents { "pointerup a 2\ntouchend a" } else { "" }
     }
 }
 
 test "what a finger scrolls stays under it, and goes on when it lets go: half as fast a quarter as far" {
-    let l = touched("<div id=t style='height: 9000px'></div>")
-    for (speed, far) in [(1.0f32, 193.0f64), (2.0, 769.0), (4.0, 3076.0), (7.0, 3076.0)] {
-        let _ = l.eval("scrollTo(0, 1000)")
-        l.flick(400.0, 590.0, (0.0, -8.0 * speed), 9)
-        l.run(1.0)
-        // Not the first 15 pixels.
-        let from = l.number("scrollY")
-        assert (from - 985.0 - 72.0 * speed.to_f64()).abs() < 6.0 * speed.to_f64()
-        l.run(300.0)
-        let soon = l.number("scrollY")
-        l.run(2000.0)
-        let end = l.number("scrollY")
-        assert (end - 985.0 - 72.0 * speed.to_f64() - far).abs() < 6.0 + far * 0.05 && soon > from + far * 0.2 && soon < end
+    let l = touched("<div id=t style='height: 9000px'></div><script>const way = []; let up; addEventListener('scroll', () => way.push([performance.now(), scrollY])); addEventListener('touchend', () => { up = performance.now() })</script>")
+    // How far that is in all but the first 15 pixels, where it is after half of the time, and that.
+    for (speed, far, half, ms) in [(1.0f32, 250.0f64, 202.0f64, 385.0f64), (2.0, 898.0, 706.0, 769.0), (4.0, 3349.0, 2580.0, 1538.0), (7.0, 3565.0, 2796.0, 1538.0)] {
+        let _ = (l.eval("scrollTo(0, 1000)"), l.run(50.0), l.eval("way.length = 0"), l.flick(400.0, 590.0, (0.0, -8.0 * speed), 9), l.run(2500.0))
+        let end = l.number("scrollY - 1000")
+        let (middle, time) = (l.number("way.find(x => x[0] >= up + ${ms / 2.0})[1] - 1000"), l.number("way.at(-1)[0] - up"))
+        assert (end - far).abs() < 5.0 && (middle - half).abs() < 20.0 + half * 0.05 && (time - ms).abs() < 60.0
     }
     let said = l.log()
     assert said.contains("pointercancel t 2\n") && said.contains("touchend t") && !said.contains("mouse")
@@ -120,9 +116,24 @@ test "a flick goes on to where the box likes to stop, and somebody can stop it o
     assert held > 850.0 && held < 1550.0 && l.number("x.scrollLeft") % 800.0 == 0.0
 }
 
+test "a flick over a frame goes on in the page around it, once the frame is at its end" {
+    let l = lab_of([("https://a.example/", "<!doctype html><style>body { margin: 0 }</style><iframe id=f src=https://a.example/f style='border: 0; display: block; width: 500px; height: 400px'></iframe><div style='height: 5000px'></div>"), ("https://a.example/f", "<!doctype html><body style='margin: 0'><button id=b style='width: 400px; height: 300px'>b</button><script>onclick = e => { top.clicked = [e.clientX, e.clientY, e.pointerType].join() }</script>")], Opening.blank(), BOTH)
+    l.is_near = true
+    l.run(1000.0)
+    for kind in [MouseKind.Down, .Up] { l.finger(1, kind, 50.0, 60.0) }
+    l.run(100.0)
+    assert l.eval("clicked") == "\"50,60,touch\""
+    let _ = (l.flick(250.0, 380.0, (0.0, -16.0), 12), l.run(2500.0))
+    // 192 less 15 under the finger, and then 769.
+    assert (l.number("scrollY") - 946.0).abs() < 25.0
+}
+
 test "two fingers scroll as far as their middle, and zoom where no script and no style wants them" {
     let l = touched("<div id=t style='height: 300px'></div><div id=n style='height: 200px; touch-action: none'></div><div id=z style='height: 5000px; touch-action: pinch-zoom'></div>")
-    for (y, style, zooms, scrolls) in [(100.0f32, "", true, true), (400.0, "", false, false), (550.0, "", true, true), (100.0, "document.body.style.touchAction = 'pan-y'", false, true), (100.0, "document.body.style.touchAction = ''; addEventListener('touchmove', e => e.preventDefault(), { passive: false })", false, false)] {
+    for (y, style, zooms, far) in [
+        (100.0f32, "", true, 40.0f64), (400.0, "", false, 0.0), (550.0, "", true, 40.0), (100.0, "document.body.style.touchAction = 'pan-y'", false, 80.0),
+        (100.0, "document.body.style.touchAction = ''; addEventListener('touchmove', e => e.preventDefault(), { passive: false })", false, 0.0),
+    ] {
         let _ = l.eval("$style; scrollTo(0, 0)")
         l.finger(1, .Down, 300.0, y)
         l.finger(2, .Down, 400.0, y)
@@ -132,11 +143,11 @@ test "two fingers scroll as far as their middle, and zoom where no script and no
             l.finger(2, .Move, 400.0 + 8.0 * i.to_f32(), y)
             l.run(16.0)
         }
-        let (asks, at) = (l.said.count({ x => x == "zooms 0" }), l.number("scrollY"))
+        let (asks, at) = (l.said.count({ x => x == "zooms 0.0" }), l.number("scrollY"))
         let said = l.log()
         for finger in [1u8, 2] { l.finger(finger, .Up, 0.0, 0.0) }
         l.run(100.0)
-        assert (style.clone(), y, asks > 5, at > 35.0 && at < 50.0) == (style.clone(), y, zooms, scrolls) && said.contains("pointercancel") == scrolls
+        assert "$style $y ${asks > 5} $at ${said.contains("pointercancel")}" == "$style $y $zooms ${if (at - far).abs() < 10.0 { at } else { far }} ${far > 0.0}"
     }
 }
 
