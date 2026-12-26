@@ -49,7 +49,7 @@ Measured on 26 December 2026 with `answers.mjs`: Hemoglobin b2775df6, Playwright
 1. hemo stopped after 600 lines or 50,000 bytes, and said so.
 2. Playwright MCP left out what changed. The second number is the snapshot that has it.
 
-- The pages are the first 20 of a list of 36, written down before anything was measured, that let both browsers in from this server. Before the 20th, npm, IMDb and DuckDuckGo turned only Chrome away, Stack Overflow showed only Hemoglobin a check first, and IKEA turned both away.
+- The pages are the first 20 of a list of 36, written down before anything was measured, that let both browsers in from this server. Before the 20th, npm, IMDb and DuckDuckGo turned only Chrome away, IKEA turned both away, and Stack Overflow checked both for some seconds, which `hemo` didn't wait for.
 - Both have their default settings, but for `--headless`, and `--no-sandbox` for root. Playwright's snapshot is taken three seconds after the page opened. `hemo` answers by itself once a page is at rest, after 5 seconds at most.
 - "Words of the page" are the different words that a person can read there in Chrome, and how many of them the answer has. `hemo` leaves some out: what comes after its limit, the end of long names and texts of pictures, and of a list of choices all but the chosen one. `snapshot` with a part of the page shows more of it.
 - The numbers are for whoever wants to read the whole page. Playwright MCP also has `browser_find`, and `hemo` takes a part of the page for `snapshot`: both give less.
