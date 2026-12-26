@@ -93,6 +93,8 @@ priv struct Waiting {
     priv box: BoxId
     priv left: f32
     priv right: f32
+    /// Not a float, but this line of the block `box`, in which nothing is.
+    priv line: Option<u32> = .None
 }
 
 const NO_MARGINS: Margins = Margins { most: 0.0, least: 0.0 }
@@ -379,7 +381,7 @@ priv fn Work.place_open(mut w: Work, mut f: Flow, y: f32) {
     for b in f.open { w.t.boxes[b.i].y = y }
     f.open.clear()
     let waiting = std.mem.take(mut f.waiting)
-    for x in waiting { w.put_float(x.box, mut f, x.left, x.right, y) }
+    for x in waiting { if x.line is .Some(i) { w.stand_beside(x.box, i, f, y, x.left, x.right) } else { w.put_float(x.box, mut f, x.left, x.right, y) } }
 }
 
 /// The margins that meet at the top edge of `b`: its own, and those of the blocks that what is in it begins with.
@@ -410,6 +412,7 @@ priv fn Work.clear_floats(mut w: Work, mut f: Flow, clear: css.Clear, own: Margi
     f.ask_floats()
     let waits = false
     for x in f.waiting {
+        if x.line.is_some() { continue }
         let side = w.style_float(x.box)
         waits = waits || clear == .Both || side == .Left && clear == .Left || side == .Right && clear == .Right
     }
@@ -567,12 +570,12 @@ pub fn Work.auto_height(w: Work, b: BoxId, natural: f32, basis: Option<f32>, aro
     // A grid without anything in it has its rows, and got these as its height already.
     let content = if hides_height(s) && !(w.info[b.i].role is .Grid | .InlineGrid) { around + (s.own_height.px ?? 0.0) } else { natural }
     let height = content
-    let cell = w.info[b.i].role == .TableCell
+    let (cell, table) = (w.info[b.i].role == .TableCell, is_table(w.info[b.i].role))
+    let least = 0.0f32
     if s.aspect_ratio is .Some(ratio) && ratio > 0.0 && !cell {
         let (across, down) = w.beside_ratio(b, s)
-        let least = bounded((w.t.boxes[b.i].width - across) / ratio) + down
-        // It grows with its content, unless something else says how small it may get.
-        height = if s.min_height is .Auto && !clips(s) { w.calced(b, .MinHeight, height, basis, around).max(least) } else { least }
+        least = bounded((w.t.boxes[b.i].width - across) / ratio) + down
+        height = if table { height } else if w.outgrows_ratio(b, s) { w.calced(b, .MinHeight, height, basis, around).max(least) } else { least }
         // For `min-content` and its kin that is what the content asks for.
         content = least
     }
@@ -581,7 +584,7 @@ pub fn Work.auto_height(w: Work, b: BoxId, natural: f32, basis: Option<f32>, aro
         height = height.max(room - (taken ?? w.t.boxes[b.i].margin.top + w.t.boxes[b.i].margin.bottom))
     }
     if s.calculated && !cell { height = w.bound_by(b, w.calced(b, .Height, height, basis, around), natural, basis) }
-    if !cell && !is_table(w.info[b.i].role) {
+    if !cell && !table {
         let high = w.limit_height(s, height, basis, around)
         // The content as a bound says more than `max-height`.
         return if is_by_content(w.heights_set(b).2) { w.bound_by(b, high, content, basis) } else { high.max(w.least_height(b)) }
@@ -590,8 +593,11 @@ pub fn Work.auto_height(w: Work, b: BoxId, natural: f32, basis: Option<f32>, aro
     // `min-height` means nothing in a table, as in other browsers.
     let edges = if w.d.quirks && cell { 0.0 } else { around }
     if cell { return height.max(w.sized(s, s.height, basis, edges) ?? 0.0) }
-    height.max(w.limit_height(s, w.sized(s, s.height, basis, edges) ?? 0.0, basis, 0.0))
+    height.max(w.limit_height(s, w.sized(s, s.height, basis, edges) ?? least, basis, 0.0))
 }
+
+/// Whether a box with a ratio grows with its content, since nothing else says how small it may get.
+fn Work.outgrows_ratio(w: Work, b: BoxId, s: css.Style) -> bool { s.min_height is .Auto && !clips(s) && !(w.heights_set(b).0 is .Length(_) | .Stretch) }
 
 pub fn Work.fills_page(w: Work, b: BoxId) -> bool {
     let n = w.t.boxes[b.i].node
@@ -961,7 +967,7 @@ pub fn Work.relate(mut w: Work, b: BoxId, x: f32, y: f32) {
         for i in lines.from..lines.from + lines.len {
             w.t.lines[i].x -= x
             // A line for nothing but empty boxes is at the top, wherever that came to be.
-            w.t.lines[i].y = if w.broken[i].ghost && i == lines.from { w.corner(b).1 } else { w.t.lines[i].y - y }
+            w.t.lines[i].y = if w.broken[i].ghost && w.broken[lines.from].ghost { w.corner(b).1 } else { w.t.lines[i].y - y }
         }
         if w.passages[p].has_floats {
             for i in 0..w.passages[p].items.len() {

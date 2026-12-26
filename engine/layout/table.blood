@@ -14,7 +14,7 @@ pub struct Table {
     pub measured: bool
     /// The baselines of the first row and of the last one, from the top of the border box.
     pub baselines: [Option<f32>; 2]
-    /// It is in a cell or a flex item.
+    /// It is in a cell, or in an item of a flex box or a grid.
     pub inside: bool
 }
 
@@ -189,15 +189,15 @@ priv fn Work.make_grid(mut w: Work, b: BoxId) {
 @derive(Copy, Eq)
 enum Asked { No, Nothing, Item }
 
-/// Whether the new table `b` is in a cell or a flex item, as far as the boxes around it are known so early.
+/// Whether the new table `b` is in a cell, or in an item of a flex box or a grid, as far as the boxes around it are known so early.
 /// Those in between note that it matters to what is in them.
 fn Work.ask_around(mut w: Work, b: BoxId) -> bool {
     let found = w.is_in_item(b)
     let at = b
     while at.is_some() && w.info[at.i].asked == .No {
         w.info[at.i].asked = if found { .Item } else { .Nothing }
-        at = w.t.boxes[at.i].parent
-        if at.is_some() && w.info[at.i].role is .TableCell | .Flex | .InlineFlex { break }
+        at = w.up_from(at)
+        if at.is_some() && holds_items(w.info[at.i].role) { break }
     }
     found
 }
@@ -207,11 +207,16 @@ fn Work.is_in_item(w: Work, b: BoxId) -> bool {
     while at.is_some() {
         // For a box that is opened up, it is as it was.
         if at == w.opened && w.info[at.i].asked != .No { return w.info[at.i].asked == .Item }
-        at = w.t.boxes[at.i].parent
-        if at.is_some() && w.info[at.i].role is .TableCell | .Flex | .InlineFlex { return true }
+        at = w.up_from(at)
+        if at.is_some() && holds_items(w.info[at.i].role) { return true }
     }
     false
 }
+
+/// The box around one that may not be in its place yet: floats and what stands in a line get there last.
+priv fn Work.up_from(w: Work, b: BoxId) -> BoxId { if w.t.boxes[b.i].parent.is_some() { w.t.boxes[b.i].parent } else { w.info[b.i].within } }
+
+priv fn holds_items(d: css.Display) -> bool { d is .TableCell | .Flex | .InlineFlex | .Grid | .InlineGrid }
 
 priv fn Work.add_columns(w: Work, mut cols: Vec<BoxId>, col: BoxId) {
     for _ in 0..std.num.max(w.span(col, "span"), 1) { if cols.len() < MAX_COLUMNS { cols.push(col) } }
@@ -460,18 +465,21 @@ pub fn Work.table_widths(mut w: Work, b: BoxId) -> Widths {
     out.min = out.min.max(least)
     out.max = out.max.max(out.min)
     // The widest useful width when columns want a share of the table, which has to be wide enough then.
-    // Tables in cells and flex items don't ask for that much, but take it when there is room.
+    // Tables in cells and in items don't ask for that much, but take it when there is room. Those with `width: max-content` never do.
     w.info[b.i].wide = out.max.max(if percent > 0.0 { wide + around } else { 0.0 })
-    if !t.inside { out.max = w.info[b.i].wide }
+    if !t.inside && !(w.c.styles[w.t.boxes[b.i].style].width is .MaxContent) { out.max = w.info[b.i].wide }
     w.tables[n] = move t
     out
 }
 
 /// The width of a table without one of its own: as wide as is useful, but no wider than `room`.
 pub fn Work.fit_table(mut w: Work, b: BoxId, room: f32) -> f32 {
+    // What `widths` finds knows nothing of padding in percent.
+    let (s, padding) = (w.style(b), w.t.boxes[b.i].padding)
+    let more = if w.info[b.i].borders.is_some() { 0.0 } else { padding.left + padding.right - w.px(s.padding.left, 0.0).max(0.0) - w.px(s.padding.right, 0.0).max(0.0) }
+    let across = w.around(b).0
     let x = w.widths(b)
-    let wide = if is_table(w.info[b.i].role) { w.info[b.i].wide + w.around(b).0 } else { 0.0 }
-    x.max.max(wide).min(room.max(x.min))
+    x.max.max(w.info[b.i].wide + across - more).min(room.max(x.min + more) - more) + more
 }
 
 priv fn Table.empty() -> Table { Table { rows: [], groups: [], cells: [], columns: [], measured: false, baselines: [.None, .None], inside: false } }
@@ -551,7 +559,10 @@ priv fn widen(mut columns: Vec<Column>, cell: Cell, x: CellWidths, gap: f32) {
         columns[i].percent = .Some((p - percent) * if free > 0.0 { columns[i].max / free } else { 1.0 / open.to_f32() })
     } } }
     let gaps = gap * (cell.across - 1).to_f32()
-    let max = (x.set ?? x.max).max(x.min)
+    // Columns that all have a width are only wide enough for its longest word, as long as it asks for no width itself.
+    let firm = x.set.is_none()
+    for i in from..to { firm = firm && columns[i].kind() == 1 }
+    let max = if firm { x.min } else { (x.set ?? x.max).max(x.min) }
     spread_columns(mut columns, from, to, max - gaps, x.set.is_some() || max == x.min)
     let wide: Vec<f32> = []
     for i in from..to { wide.push(columns[i].width) }
@@ -603,10 +614,10 @@ priv fn Column.kind(c: Column) -> u32 { if c.percent.is_some() { 2 } else if c.f
 
 priv fn Column.weight(c: Column) -> f32 { c.percent ?? c.max }
 
-/// `table-layout: fixed` counts only for tables with a width.
+/// `table-layout: fixed` counts only for tables with a width, or at least with the narrowest.
 priv fn Work.is_fixed_table(w: Work, b: BoxId) -> bool {
     let s: view css.Style = w.c.styles[w.t.boxes[b.i].style]
-    s.table_fixed && !((if w.turns && w.info[b.i].mode.is_vertical() { s.height } else { s.width }) is .Auto)
+    s.table_fixed && !((if w.turns && w.info[b.i].mode.is_vertical() { s.height } else { s.width }) is .Auto | .MaxContent | .FitContent)
 }
 
 /// What the style of a cell or a column asks for: so many pixels, borders and padding included, and so many percent of the
@@ -683,7 +694,8 @@ pub fn Work.place_table(mut w: Work, b: BoxId, inner: Inner) -> f32 {
     for r in 0..t.rows.len() { if w.is_folded(t.rows[r]) { heights[r] = 0.0 } }
     let lost = w.fold_columns(mut t, gap, back)
     w.t.boxes[b.i].width -= lost
-    let height = w.place_rows(b, mut t, heights, line_gap, (x - gap - gap - lost).max(0.0), inner.height.is_some())
+    let set = inner.height.is_some() && !(w.heights_set(b).0 is .Auto)
+    let height = w.place_rows(b, mut t, heights, line_gap, (x - gap - gap - lost).max(0.0), set)
     if lost > 0.0 { for c in t.cells {
         let own = w.t.boxes[c.box.i].width
         w.t.boxes[c.box.i].width = own.min(t.width_of(c).max(0.0))
@@ -939,8 +951,8 @@ priv fn Work.place_rows(mut w: Work, b: BoxId, mut t: Table, heights: Vec<f32>, 
     height
 }
 
-/// Stretches the cells to their rows and moves their content to where `vertical-align` wants it. `set`:
-/// the table has a height, so percentages in cells count. Answers the baselines of the first row and of the last one.
+/// Stretches the cells to their rows and moves their content to where `vertical-align` wants it. `set`: the style of
+/// the table says how high it is, so percentages in cells count. Answers the baselines of the first row and of the last one.
 priv fn Work.place_cells(mut w: Work, t: Table, heights: Vec<f32>, tops: Vec<f32>, space: f32, set: bool) -> [Option<f32>; 2] {
     // The baseline of each row, from its top, and whether a cell has one there.
     let (lines, known) = (Vec.filled<f32>(t.rows.len(), 0.0), Vec.filled<bool>(t.rows.len(), false))
