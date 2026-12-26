@@ -47,7 +47,7 @@ Then open a page with `hemo`, and say something like "I'm on this page, and the 
 | Most memory for that | 749 MB | 1,659 MB |
 | Speedometer 3.1, more is better | 11.6 | 23.8 |
 
-Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT, and with many large websites at once: twelve news sites in tabs took 1.9 GB here and 1.6 GB there.
+Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT, and with many large websites at once: twelve news sites in tabs took 2.0 GB here and 1.5 GB there.
 
 | For agents | `hemo mcp` | Playwright MCP |
 |---|---:|---:|
