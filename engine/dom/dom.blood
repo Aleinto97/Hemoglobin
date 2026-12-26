@@ -260,8 +260,14 @@ pub struct Dom {
     /// whether the attribute was there. `<details>` that came open into the page or got
     /// another name are in it too. `web` tells about it.
     pub flips: Vec<(NodeId, bool)>
-    /// The custom elements that scripts defined, by name.
-    pub customs: Map<u32, Custom>
+    /// The custom elements that scripts defined, by `definition_key`.
+    pub customs: Map<u64, Custom>
+    /// The numbers of the registries that nodes have, and of those that upgraded elements have their definition from, for all that don't have
+    /// that of the window: `registry.blood`.
+    registries: Map<u32, u32> = Map.new()
+    defined_in: Map<u32, u32> = Map.new()
+    /// The documents in which there were elements with a registry of a script, in this order.
+    pub registry_documents: Vec<(u32, NodeId)> = []
     /// The names in the `is` of elements of the standard when they were made, which can make them custom elements: `<button is="x-y">`.
     pub is_names: Map<u32, Word>
     /// The `<source>` that an `<img>` shows, if that says how large it is: `size_source`.
@@ -285,12 +291,14 @@ pub struct Dom {
     pub has_frames: bool = false
     /// The names of attributes that began with `on`: scripts for events.
     pub handlers: Set<str> = Set.new()
+    /// The last `<body>` or `<frameset>` that got one of them. It counts for the window even outside of the page.
+    pub other_body: NodeId = NONE
     /// Some control says with `form` where it belongs, which can be anywhere.
     pub names_forms: bool = false
     /// What `slot.assign` gave out: a slot, and a node it shows.
     pub by_hand: Vec<(NodeId, NodeId)>
     /// Of those custom elements, the ones that belong to forms like controls do.
-    pub form_customs: Set<u32>
+    pub form_customs: Set<u64>
     /// A node moves inside of the document, so it neither leaves nor comes.
     priv moving: bool
     /// How many `<base>` elements are in the document.
@@ -499,6 +507,8 @@ pub fn Dom.free_tree(mut d: Dom, n: NodeId) {
         if !d.nonces.is_empty() { let _ = d.nonces.remove(x.i) }
         if !d.vouched.is_empty() { let _ = d.vouched.remove(x.i) }
         if !d.is_names.is_empty() { let _ = d.is_names.remove(x.i) }
+        if !d.registries.is_empty() { let _ = d.registries.remove(x.i) }
+        if !d.defined_in.is_empty() { let _ = d.defined_in.remove(x.i) }
         if !d.sized_by.is_empty() { let _ = d.sized_by.remove(x.i) }
         if !d.turned_out.is_empty() { let _ = d.turned_out.remove(x.i) }
         if !d.states.is_empty() { let _ = d.states.remove(x.i) }
@@ -1053,6 +1063,13 @@ pub fn Dom.move_node(mut d: Dom, parent: NodeId, n: NodeId, next: NodeId) {
     d.active = active
     d.start = start
     d.start_gone = start_gone
+    // Controls that the parser gave to a form elsewhere stay with it only if both move.
+    if !d.owners.is_empty() {
+        let apart: Vec<u32> = []
+        d.owners.for_each { k, form => if d.is_inside(NodeId { i: k }, n) != d.is_inside(form, n) { apart.push(k) } }
+        for k in apart { let _ = d.owners.remove(k) }
+    }
+    if d.is_tag(n, .Source) && d.nodes[n.i].doc == DOCUMENT { d.news.push(n) }
     if !d.watching { return }
     d.changes.push(.Children { parent: old, added: [], removed: [n], prev, next: after })
     d.changes.push(.Children { parent, added: [n], removed: [], prev: last, next })
@@ -1098,7 +1115,8 @@ priv fn Dom.link(mut d: Dom, parent: NodeId, n: NodeId, next: NodeId) {
     if moves_slots { d.note_slots(d.root(parent), before) }
     if d.nodes[parent.i].tag == .Slot { d.note_fallback(parent) }
     d.touch(parent, .Children)
-    d.note_inside(parent)
+    // A script doesn't run because of something that only moved there.
+    if !(d.moving && d.is_script(parent)) { d.note_inside(parent) }
 }
 
 /// An `<img>` of a `<picture>`, or those behind one of its `<source>`s, may show another file.
@@ -1195,6 +1213,7 @@ pub fn Dom.mark_connected(mut d: Dom, n: NodeId, on: bool) {
         }
         if on { d.nodes[at.i].flags |= CONNECTED } else { d.nodes[at.i].flags &= ~CONNECTED }
         d.note_animator(at, on)
+        if on && !d.registries.is_empty() { d.note_registry_document(at) }
         if d.is_custom(at) {
             let done = d.nodes[at.i].flags & UPGRADED != 0
             if on || done { d.lives.push(Life { node: at, what: if !done { .Found } else if on { .Connected } else { .Disconnected } }) }
@@ -1217,22 +1236,6 @@ pub fn Dom.mark_connected(mut d: Dom, n: NodeId, on: bool) {
         at = d.following_deep(at, n)
     }
     for x in inputs { d.settle_radio(x) }
-}
-
-/// Whether scripts defined what the element `n` is.
-@inline(always)
-pub fn Dom.is_custom(d: Dom, n: NodeId) -> bool {
-    !d.customs.is_empty() && (d.nodes[n.i].tag == .Other || !d.is_names.is_empty()) && d.custom_name(n) != NO_WORD
-}
-
-/// The name that scripts defined the element `n` under, or nothing: its own, or the one that its `is` had. In other documents that counts
-/// only for those that came from here.
-// shortcut: never for `<script is>`, whose flags have the numbers of those of custom elements; give it others once a page has one
-pub fn Dom.custom_name(d: Dom, n: NodeId) -> Word {
-    let x: view Node = d.nodes[n.i]
-    if x.kind != .Element || x.space != .Html || x.tag == .Script || x.doc != DOCUMENT && x.flags & UPGRADED == 0 { return NO_WORD }
-    let name = if x.tag == .Other { x.name } else { d.is_names.get_cloned(n.i) ?? NO_WORD }
-    if d.customs.get_view(name.id) is .Some(c) && c.of == x.tag { name } else { NO_WORD }
 }
 
 /// Whether the page has to act when such an element comes, goes or changes.
@@ -1373,8 +1376,9 @@ priv fn Dom.attr_changed(mut d: Dom, n: NodeId, name: str, space: Word, move old
         d.names_forms = true
     } else if name == "disabled" && d.is_tag(n, .Link) {
         if d.has_attr(n, name) { d.nodes[n.i].flags &= ~TURNED_ON } else { d.nodes[n.i].flags |= TURNED_ON }
-    } else if name.starts_with("on") && !d.handlers.contains(name) {
-        let _ = d.handlers.insert(name.clone())
+    } else if name.starts_with("on") {
+        if !d.handlers.contains(name) { let _ = d.handlers.insert(name.clone()) }
+        if d.is_tag(n, .Body) || d.is_tag(n, .Frameset) { d.other_body = n }
     }
     if d.has_slots && space == NO_WORD && name is "slot" | "name" { d.rename_slot(n, name, old ?? "") }
     if d.nodes[n.i].tag == .Input && space == NO_WORD {
@@ -1437,7 +1441,7 @@ priv fn Dom.is_source(d: Dom, n: NodeId, name: str) -> bool {
 priv fn Dom.note_attr(mut d: Dom, n: NodeId, whole: str, space: Word, move old: Option<str>) {
     // Those who hear of it get the name without its prefix.
     let name = if space == NO_WORD { whole.clone() } else { split_prefix(whole).1.clone() }
-    if d.is_custom(n) && d.nodes[n.i].flags & UPGRADED != 0 && d.customs.get_view(d.custom_name(n).id) is .Some(c) && c.observed.contains(name) {
+    if d.is_custom(n) && d.nodes[n.i].flags & UPGRADED != 0 && d.customs.get_view(d.definition_of(n)) is .Some(c) && c.observed.contains(name) {
         let i = d.nodes[n.i].attrs.find_index { a => a.name == whole && a.space == space }
         let new: Option<str> = if i is .Some(k) { .Some(d.nodes[n.i].attrs[k].value.clone()) } else { .None }
         d.lives.push(Life { node: n, what: .Attribute { name: name.clone(), space, old: old.clone(), new: move new } })

@@ -4,7 +4,7 @@ namespace web
 @derive(Copy, js.Builtins)
 pub enum ElementProp {
     @js.Builtins(name: "namespaceURI") Namespace, Prefix, LocalName, TagName, @js.Builtins(length: 1) ClassList,
-    @js.Builtins(length: 1) Part, Attributes, ShadowRoot, AssignedSlot,
+    @js.Builtins(length: 1) Part, Attributes, ShadowRoot, AssignedSlot, CustomElementRegistry,
     @js.Builtins(length: 1, name: "innerHTML") InnerHtml, @js.Builtins(length: 1, name: "outerHTML") OuterHtml,
 }
 
@@ -50,6 +50,7 @@ priv fn element_get(mut p: page.Page, x: ElementProp, n: dom.NodeId) -> js.Value
             if root.is_none() || !p.dom.is_shadow(root) || p.dom.nodes[root.i].flags & dom.CLOSED != 0 { js.NULL } else { wrap(mut p, root) }
         }
         .AssignedSlot => open_slot(mut p, n)
+        .CustomElementRegistry => registry_of(p, n)
         .InnerHtml => text_value(mut p, markup(p.dom, n))
         .OuterHtml => text_value(mut p, if is_xml(p.dom, n) { p.dom.to_xml(n) } else { htm.serialize(p.dom, n, true) })
     }
@@ -156,9 +157,8 @@ priv fn element_do(mut p: page.Page, x: ElementDo, n: dom.NodeId, a: js.Args) ->
         .Matches | .WebkitMatchesSelector => js.Value.bool(matches(mut p, n, text_arg(mut p, a, 0)?)?)
         .Closest => {
             let text = text_arg(mut p, a, 0)?
-            let at = n
-            while at.is_some() && !matches(mut p, at, text)? { at = p.dom.parent_element(at) }
-            wrap(mut p, at)
+            check_patterns(mut p)
+            wrap(mut p, p.css.closest(mut p.dom, n, text) catch { css.BadSelector { .. } => fail bad_selector(mut p, text) })
         }
         .AttachShadow => attach_shadow(mut p, n, p.vm.arg(a, 0))?
         .InsertAdjacentElement | .InsertAdjacentText => {
@@ -222,25 +222,6 @@ priv fn is_prefix(name: str) -> bool {
     for c in b { if c == 0 || c == '/' || c == '>' || std.text.is_ascii_space(c) { return false } }
     name != ""
 }
-
-/// Whether XML takes this as a name.
-priv fn is_xml_name(name: str) -> bool {
-    let first = true
-    for ch in name.chars() {
-        let c: u32 = ch
-        let ok = c < 128 && std.text.is_ascii_alpha(c.to_u8()) || c == ':' || c == '_' || XML_LETTERS.any({ r => c >= r.0 && c <= r.1 })
-            || !first && (c < 128 && std.text.is_ascii_digit(c.to_u8()) || c == '-' || c == '.' || c == 0xB7 || c >= 0x300 && c <= 0x36F || c == 0x203F || c == 0x2040)
-        if !ok { return false }
-        first = false
-    }
-    !first
-}
-
-/// What names in XML can start with, besides the letters of ASCII.
-priv const XML_LETTERS: [(u32, u32); 12] = [
-    (0xC0, 0xD6), (0xD8, 0xF6), (0xF8, 0x2FF), (0x370, 0x37D), (0x37F, 0x1FFF), (0x200C, 0x200D), (0x2070, 0x218F),
-    (0x2C00, 0x2FEF), (0x3001, 0xD7FF), (0xF900, 0xFDCF), (0xFDF0, 0xFFFD), (0x10000, 0xEFFFF),
-]
 
 priv fn bad_name(mut p: page.Page, name: str) -> js.Throw {
     dom_error(mut p, "InvalidCharacterError", "'$name' is not a valid name.")
@@ -333,7 +314,9 @@ priv fn find_do(mut p: page.Page, x: FindDo, n: dom.NodeId, a: js.Args) -> js.Va
     match x {
         .GetElementsByTagName => {
             if first == "*" { return live_list(mut p, .All, n) }
-            let lower = first.ascii_lower_str()
+            // Names in XHTML are as they are.
+            let is_xml = !p.dom.nodes[(if p.dom.kind(n) == .Document { n } else { p.dom.nodes[n.i].doc }).i].text.is_empty()
+            let lower = if is_xml { first.clone() } else { first.ascii_lower_str() }
             let words: Vec<dom.Word> = [p.dom.words.word(lower), p.dom.words.word(first)]
             known_list(mut p, .Tag(p.dom.tag(lower)), n, move words)
         }
@@ -456,6 +439,7 @@ priv fn parse_html(mut p: page.Page, around: dom.NodeId, text: str, how: Reading
         made
     }
     p.dom.adopt(made, doc)
+    p.dom.spread_registry(made, p.dom.registry(around))
     let n = p.dom.following(made, made)
     while n.is_some() {
         if p.dom.is_script(n) && !how.runs { p.dom.nodes[n.i].flags |= dom.STARTED }
@@ -500,10 +484,16 @@ priv fn attach_shadow(mut p: page.Page, n: dom.NodeId, init: js.Value) -> js.Val
         fail js.type_error(mut p, "The provided value '$filled' is not a valid enum value of type SlotAssignmentMode.")
     }
     if filled == "manual" { flags |= dom.MANUAL }
+    let doc = p.dom.nodes[n.i].doc
+    let registry = registry_option(mut p, init, doc, p.dom.registry(doc))?
     let tag = p.dom.nodes[n.i].tag
     let custom = tag == .Other && p.dom.tag_name(n).contains("-")
     if p.dom.nodes[n.i].space != .Html || !custom && !can_host(tag) {
         fail dom_error(mut p, "NotSupportedError", "This element does not support attachShadow.")
+    }
+    if custom || p.dom.is_names.contains(n.i) {
+        let key = p.dom.definition_of(n)
+        if key != 0 && p.web.custom.defs.any({ x => x.key == key && x.no_shadow }) { fail dom_error(mut p, "NotSupportedError", "The definition of this element turns shadow roots off.") }
     }
     let known = p.dom.nodes[n.i].shadow
     if known.is_some() && p.dom.nodes[known.i].flags & dom.DECLARATIVE != 0 && (p.dom.nodes[known.i].flags ^ flags) & dom.CLOSED == 0 {
@@ -517,5 +507,7 @@ priv fn attach_shadow(mut p: page.Page, n: dom.NodeId, init: js.Value) -> js.Val
         fail dom_error(mut p, "NotSupportedError", "Shadow root cannot be created on a host which already hosts a shadow tree.")
     }
     let root = p.dom.attach_shadow(n, flags)
+    p.dom.set_registry(root, registry)
+    p.dom.note_registry_document(root)
     wrap(mut p, root)
 }
