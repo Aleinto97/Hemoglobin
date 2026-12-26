@@ -42,6 +42,8 @@ struct Strip {
     /// It is asked how much would fit if the pane were higher, so what is empty counts in full. And how much more that was than what has to be there.
     full: bool = false
     more: f32 = 0.0
+    /// Something in the flow that has a height came already.
+    begun: bool = false
     /// How often something went on in another pane.
     turns: u32 = 0
     /// How far down the box that is broken now was in the layout without breaks, and where things went on after the last box that goes
@@ -259,10 +261,15 @@ fn Strip.miss(mut s: Strip, by: f32) {
     s.parts[g].short = s.parts[g].short.min(by.max(0.01))
 }
 
-/// Whether something of this height can stand at `a`. It has to if nothing is before it.
-fn Strip.fits(mut s: Strip, a: At, need: f32) -> bool {
+/// Balanced panes are no lower than this, which stands at `a`.
+fn Strip.hold(mut s: Strip, a: At, need: f32) {
     let g = s.found_in ?? s.part
     if need <= s.most { s.parts[g].tallest = s.parts[g].tallest.max(need + s.upper(a.pane) + s.lower(a.pane)) }
+}
+
+/// Whether something of this height can stand at `a`. It has to if nothing is before it.
+fn Strip.fits(mut s: Strip, a: At, need: f32) -> bool {
+    s.hold(a, need)
     let left = s.left(a)
     if need <= left + SLACK { return true }
     if s.is_first(a) && !s.gets_higher(a) {
@@ -963,6 +970,7 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
             a = w.info[a.i].after
         }
     }
+    if end.y > top.y + SLACK && !w.is_out(b) && w.style_float(b) == .None { w.strip.begun = true }
     w.info[b.i].last_pane = end.pane
     w.info[b.i].far_pane = if w.strip.part != part || w.strip.paper || cuts(w.t, w.d, w.c, b).1 { end.pane } else { std.num.max(content.pane, if w.strip.seen > seen { w.strip.seen } else { end.pane }) }
     w.info[b.i].cut = w.strip.turns != turns || (w.t.boxes[b.i].height - x.height).abs() > SLACK
@@ -1356,6 +1364,15 @@ priv fn Work.break_passage(mut w: Work, b: BoxId, top: At, start: At, tail: Tail
     // A paragraph with too few lines for both panes is only cut if what comes after it has no room at all.
     let kept = if solid.len() < first + last { tail.least } else { tail.kept }
     let (edge, sum) = if solid.is_empty() { (0.0f32, 0.0f32) } else { (w.glued(b, far, tail.edge), w.glued(b, far, tail.edge + kept)) }
+    if !w.strip.paper && !solid.is_empty() {
+        // Columns have room for the lines that belong together at its start, and for those at its end. As in Chrome, the former don't count for both where
+        // nothing comes before them, and then fewer may be left. Nothing makes columns higher for that later on.
+        let few = std.num.min(first, solid.len())
+        let line = w.t.lines[r.from + solid[few - 1].to_u32()]
+        w.strip.hold(start, line.height + was[solid[few - 1]] - was[solid[0]] + if w.strip.begun { 0.0 } else { start.y - w.strip.edges[0] })
+        let left = std.num.min(last, solid.len() - if w.strip.begun { 0 } else { few })
+        if left > 0 { w.strip.hold(start, far - was[solid[solid.len() - left]]) }
+    }
     while k < solid.len() {
         let l = r.from + solid[k].to_u32()
         let high = w.t.lines[l].height
@@ -1369,11 +1386,6 @@ priv fn Work.break_passage(mut w: Work, b: BoxId, top: At, start: At, tail: Tail
             // Some of those before it may have to go along, but not from a pane that it has left already, below a float.
             let is_past = spot.pane > at.pane
             let cut = if is_past { k } else { std.num.min(k, std.num.max(std.num.max(solid.len(), last) - last, begun + first)) }
-            // Columns get higher where too few lines are left on one side.
-            if !w.strip.paper && !is_past && cut > begun && (begun == 0 && cut < first || solid.len() - cut < last) {
-                let y = top.y + w.t.lines[r.from + solid[begun].to_u32()].y
-                w.strip.want(At { y, ..spot }, spot.y + high - y)
-            }
             at = w.strip.next(if is_past { spot } else if cut < k { At { y: top.y + w.t.lines[r.from + solid[cut].to_u32()].y, ..spot } } else { at })
             k = cut
             begun = cut
