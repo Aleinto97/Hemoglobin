@@ -26,16 +26,22 @@ struct Vault {
     /// Nothing until somebody needs it, and whether it comes from the keyring.
     key: Option<[u8; 32]> = .None
     from_keyring: bool = false
-    /// The page that waits for what fits, and where its field is.
-    wants: Option<(u32, paint.Rect)> = .None
-    /// The page and the click for which something was offered already.
+    /// The page that waits for what fits, where its field is, and whether that is for a new password: then it gets the one in `made`.
+    wants: Option<(u32, paint.Rect, bool)> = .None
+    made: Option<Made> = .None
+    /// The page and the click for which a list opened last, and what its rows are if they are no names to sign in with.
     offered: u32 = 0
     offered_at: u64 = 0
+    rows: Vec<Vec<(str, str)>> = []
 }
+
+/// The last password that we made up, for a page and the name that stood there. For the next account it is another one.
+priv struct Made { page: u32, name: str, password: str, is_sent: bool = false }
 
 /// A sign-in that went out. The window asks whether to save it once it looks as if it worked: then the page doesn't ask for a password any more.
 pub struct Offer {
     login: Login
+    is_new: bool
     /// Another password is saved for this name.
     pub is_other: bool = false
     due: u64
@@ -57,31 +63,60 @@ priv const SIGNING: u64 = 60 * SECOND
 priv const NONCE: u64 = 12
 
 /// Whether a page may have to do with saved passwords. An agent in the tab would read them there.
-priv fn Browser.may_sign_in(b: Browser, t: u64, i: u64) -> bool {
+fn Browser.may_sign_in(b: Browser, t: u64, i: u64) -> bool {
     b.options.window && !b.is_driven && b.profile.own != "" && is_safe(b.pages[i].origin) && !b.host.joined.said.any({ x => x.0 == b.tabs[t].id && x.2 })
 }
 
-/// The user clicked into a field where somebody signs in. Each click opens the list once at most, or a page could put it where they click next.
-fn Browser.hear_login(mut b: Browser, id: u32, number: u32, place: paint.Rect) needs { Machine } {
+/// The user clicked into a field where somebody signs in, or makes up a password with `room` for so many letters and with this name. Each click opens the
+/// list once at most and right away, or a page could put it where they click next.
+fn Browser.hear_login(mut b: Browser, id: u32, number: u32, place: paint.Rect, room: u32, name: str) needs { Machine } {
     let (t, i) = (b.tab(id) ?? return, b.page(number) ?? return)
-    if !b.is_up(id) || !b.may_sign_in(t, i) || !b.is_real(number) || (b.vault.offered, b.vault.offered_at) == (number, b.pages[i].touched) { return }
-    b.vault.offered = number
-    b.vault.offered_at = b.pages[i].touched
-    b.vault.wants = .Some((number, place))
+    if !b.may_list(t, i) { return }
+    if room != 0 {
+        if !b.keeps_logins(t, b.pages[i].origin, name) { return }
+        // One that they didn't use yet will do, also for the field where they repeat it.
+        let old = if b.vault.made is .Some(m) && m.page == number && !m.is_sent && m.password.len() <= room.to_u64() { m.password.clone() } else { "" }
+        b.vault.made = .Some(Made { page: number, name: name.clone(), password: if old == "" { made_up(room) } else { old } })
+    }
+    b.vault.wants = .Some((number, place, room != 0))
     if b.open_vault() { b.offer_logins() }
+}
+
+/// Whether anything is saved for this origin: not in a private window, and not where the user said never.
+priv fn Browser.keeps_logins(b: Browser, t: u64, origin: str, name: str) -> bool { b.profile.folder != "" && name.len() <= MOST_LETTERS && b.grant(t, origin, "password") != "denied" }
+
+/// A new password of at most `room` letters. Websites that want a capital, a digit or a sign find them among its first eight letters, and none of them
+/// looks like another one.
+priv fn made_up(room: u32) -> str needs { std.sys.Random } {
+    let (random, letters, out) = (std.sys.Random.bytes(40) ?? [], "abcdefghjkmnpqrstuvwxyz", "")
+    if random.len() != 40 { return "" }
+    for i in 0..std.num.min(room, 20).to_u64() {
+        let pick = random[2 * i].to_u64() * 256 + random[2 * i + 1].to_u64()
+        out.push(if i % 7 == 6 { "-" } else if i == 5 { "${2 + pick % 8}" } else { letters[pick % 23..pick % 23 + 1] })
+    }
+    "${out[..1].upper()}${out[1..]}"
 }
 
 /// Shows the names that are saved for the page that waits for them.
 priv fn Browser.offer_logins(mut b: Browser) {
-    let .Some((number, place)) = std.mem.replace(mut b.vault.wants, .None) else { return }
+    let .Some((number, place, is_new)) = std.mem.replace(mut b.vault.wants, .None) else { return }
+    let i = b.page(number) ?? return
+    let made = if is_new && b.vault.made is .Some(m) { m.password.clone() } else { "" }
+    let mine = [l.clone() for l in b.vault.list if !is_new && l.origin == b.pages[i].origin]
+    if mine.is_empty() && made == "" { return }
+    mine.sort_by_key({ l => -l.used })
+    b.show_list(number, place, [l.name.clone() for l in mine], made, [])
+}
+
+/// Opens the list in the window, at this field of a page.
+fn Browser.show_list(mut b: Browser, number: u32, place: paint.Rect, names: Vec<str>, made: str, cards: Vec<(str, str)>) {
     let (i, (top, _)) = (b.page(number) ?? return, b.top_of(number) ?? return)
     let k = b.page(top) ?? return
-    let mine = [l.clone() for l in b.vault.list if l.origin == b.pages[i].origin]
-    if mine.is_empty() { return }
-    mine.sort_by_key({ l => -l.used })
+    b.vault.offered = number
+    b.vault.offered_at = b.pages[i].touched
     // A frame knows only where the field is in its own view.
     let at = if top == number { place } else { paint.Rect { x: b.pages[k].mouse_x, y: b.pages[k].mouse_y, w: 0.0, h: 0.0 } }
-    b.news.push(.Logins { page: number, top, host: if top == number { "" } else { host_in(b.pages[i].origin) }, place: paint.Rect { x: tame(at.x), y: tame(at.y), w: tame(at.w), h: tame(at.h) }, names: [l.name.clone() for l in mine] })
+    b.news.push(.Logins { page: number, top, host: if top == number { "" } else { host_in(b.pages[i].origin) }, place: paint.Rect { x: tame(at.x), y: tame(at.y), w: tame(at.w), h: tame(at.h) }, names: names.clone(), made: made.clone(), cards: cards.clone() })
 }
 
 /// The user picked one of the names for this page.
@@ -96,6 +131,25 @@ pub fn Browser.pick_login(mut b: Browser, number: u32, name: str) needs { Machin
     if b.profile.folder != "" { b.save_vault() }
 }
 
+/// The user takes the password that we made up for this page. It is saved at once, as they never saw it anywhere else, but in place of another one only
+/// when it goes out.
+pub fn Browser.pick_new(mut b: Browser, number: u32) needs { Machine } {
+    let (i, (_, id)) = (b.page(number) ?? return, b.top_of(number) ?? return)
+    let .Some(m) = b.vault.made.clone() else { return }
+    if m.page != number || !b.vault.is_open || !b.may_sign_in(b.tab(id) ?? return, i) { return }
+    let origin = b.pages[i].origin.clone()
+    if !b.vault.list.any({ l => l.origin == origin && l.name == m.name }) { b.put_login(Login { origin, name: m.name.clone(), password: m.password.clone(), used: wall_seconds() }) }
+    b.pages[i].has_login = true
+    b.pages[i].send(.Login { name: "", password: m.password.clone() })
+}
+
+/// Saves a password in place of the one that this name had.
+priv fn Browser.put_login(mut b: Browser, l: Login) needs { Machine } {
+    b.vault.list.retain({ x => x.origin != l.origin || x.name != l.name })
+    b.vault.list.push(l.clone())
+    b.save_vault()
+}
+
 /// An agent comes into a tab. What the user picked there and nobody has sent yet is none of its business.
 fn Browser.take_logins(mut b: Browser, t: u64) {
     b.tabs[t].offer = .None
@@ -106,12 +160,25 @@ fn Browser.take_logins(mut b: Browser, t: u64) {
 }
 
 /// A page says that a sign-in went out.
-fn Browser.hear_signed_in(mut b: Browser, id: u32, number: u32, name: str, password: str) needs { Machine } {
+fn Browser.hear_signed_in(mut b: Browser, id: u32, number: u32, name: str, password: str, is_new: bool) needs { Machine } {
     let (t, i) = (b.tab(id) ?? return, b.page(number) ?? return)
     let (origin, now) = (b.pages[i].origin.clone(), std.sys.Clock.now())
     let is_ours = b.pages[i].touched != 0 && now < b.pages[i].touched + SIGNING
-    if !is_ours || !b.may_sign_in(t, i) || b.profile.folder == "" || password == "" || std.num.max(name.len(), password.len()) > MOST_LETTERS || b.grant(t, origin, "password") == "denied" { return }
-    b.tabs[t].offer = .Some(Offer { login: Login { origin, name: name.clone(), password: password.clone(), used: wall_seconds() }, due: now + SECOND })
+    if !is_ours || !b.may_sign_in(t, i) || password == "" || password.len() > MOST_LETTERS || !b.keeps_logins(t, origin, name) { return }
+    let l = Login { origin, name: name.clone(), password: password.clone(), used: wall_seconds() }
+    if b.vault.is_open && b.vault.made is .Some(m) && m.page == number && m.password == password {
+        // They decided about it when they took it, and only now its name is sure.
+        b.vault.made = .Some(Made { is_sent: true, ..m.clone() })
+        b.vault.list.retain({ x => x.origin != l.origin || x.password != password })
+        return b.put_login(Login { name: b.name_for(l), ..l.clone() })
+    }
+    b.tabs[t].offer = .Some(Offer { login: move l, is_new, due: now + SECOND })
+}
+
+/// The name for a new password. Whoever puts it in place of an older one rarely says theirs: then it is the only one that is saved there.
+priv fn Browser.name_for(b: Browser, l: Login) -> str {
+    let all = [x.name.clone() for x in b.vault.list if x.origin == l.origin]
+    if l.name == "" && all.len() == 1 { all[0].clone() } else { l.name.clone() }
 }
 
 /// Looks after the sign-ins that went out, once their pages had a moment for the answer.
@@ -119,6 +186,7 @@ fn Browser.tend_offers(mut b: Browser, now: u64) needs { Machine } {
     for t in 0..b.tabs.len() {
         let .Some(o) = b.tabs[t].offer.clone() else { continue }
         if o.is_checked || o.due > now || b.tabs[t].loading || !b.open_vault() { continue }
+        if o.is_new { o.login.name = b.name_for(o.login) }
         let known = b.vault.list.find_index({ l => l.origin == o.login.origin && l.name == o.login.name })
         if known is .Some(k) && b.vault.list[k].password == o.login.password {
             b.tabs[t].offer = .None
@@ -149,11 +217,7 @@ fn Browser.hear_has_login(mut b: Browser, id: u32, number: u32, on: bool) {
 pub fn Browser.keep_login(mut b: Browser, id: u32, said: str) needs { Machine } {
     let t = b.tab(id) ?? return
     let .Some(o) = std.mem.replace(mut b.tabs[t].offer, .None) else { return }
-    if o.is_shown && said == "save" {
-        b.vault.list.retain({ l => l.origin != o.login.origin || l.name != o.login.name })
-        b.vault.list.push(o.login.clone())
-        b.save_vault()
-    }
+    if o.is_shown && said == "save" { b.put_login(o.login) }
     if o.is_shown && said == "never" { b.refuse_logins(t, o.login.origin) }
     b.news.push(.Tabs)
 }

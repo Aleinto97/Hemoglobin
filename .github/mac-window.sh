@@ -50,7 +50,7 @@ hands key 51 alt key 14 ctrl key 51 cmd; title 'deleted'
 hands type 'e' hold 14 1200 wait 500; shot hold; hands key 19 wait 300; title 'an accent of a key that is held'
 hands key 49 cmd ctrl wait 2500; shot emoji; hands key 53 wait 500; title 'emoji and symbols'
 hands key 0 cmd key 51 writes com.apple.inputmethod.Kotoeri.RomajiTyping wait 1500 type 'nihongo' wait 700; title 'a draft in Japanese'; shot japanese
-hands key 49 wait 700 key 49 wait 1200; shot japanese-words; hands key 36 wait 700; title 'written in Japanese'; hands writes com.apple.keylayout.ABC wait 500
+hands key 49 wait 700 key 49 wait 1200; shot japanese-words; hands move $(at 500 500) wheel 0 -90 wait 500 wheel 0 90; title 'scrolled in the middle of that'; hands key 36 wait 500 key 36 wait 700; title 'written in Japanese'; hands writes com.apple.keylayout.ABC wait 500
 
 echo '--- The mouse'
 hands move $(at 500 500) wheel 0 -300 wait 600; title wheel; hands wheel 0 900 wait 600; title 'and back'
