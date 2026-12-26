@@ -128,6 +128,12 @@ priv fn Said.ways(l: Said, x: u64, place: str) -> Vec<(str, bool)> {
         if word != "" { out.push(("$word$more", true)) }
     }
     let own = "$place ${if more.starts_with(" = ") || is_link && !l.is_row() { name.clone() } else { "$name$more" }}"
+    // Buttons of one row can have the same name, or none.
+    if l.is_row() && l.names.len() > 1 {
+        let parts = l.text.split(page.MARK)
+        let same = [k for k in 0..l.names.len() if last_thing(parts[k]) == name && own_part(parts[k + 1]) == more]
+        if same.len() > 1 { own = "$own ${(same.index_of(x) ?? 0) + 1} of ${same.len()}" }
+    }
     if !l.is_row() {
         if own.contains("\"") || more != "" && !is_link { out.push((own, true)) }
         return out
@@ -189,8 +195,19 @@ priv fn in_common(lines: Vec<Said>) -> Vec<bool> {
     out
 }
 
-/// An address without what comes after its path.
-priv fn path_of(address: str) -> str { address.split("#")[0].split("?")[0].clone() }
+/// An address without what comes after its path. Some apps have the paths of their pages behind a `#`.
+priv fn path_of(address: str) -> str {
+    let parts = address.split("#")
+    let path = parts[0].split("?")[0].clone()
+    if parts.len() > 1 && (parts[1].starts_with("/") || parts[1].starts_with("!/")) { "$path#${parts[1].split("?")[0]}" } else { path }
+}
+
+/// The lines with the query of their page where links only say that theirs is the same: on the next page that is another one.
+priv fn in_full(lines: Vec<Said>, address: str) -> Vec<Said> {
+    let bare = address.split("#")[0].clone()
+    let query = bare[bare.find("?") ?? bare.len()..].clone()
+    [Said { text: l.text.replace(page.SAME_QUERY, query), ..l.clone() } for l in lines]
+}
 
 priv fn Said.is_head(l: Said) -> bool { l.text.ends_with(":") && (l.names.is_empty() || l.text.starts_with("draggable ")) }
 
@@ -324,7 +341,7 @@ priv fn identities(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, stays: Vec<bool>
 
 /// So many lines of the same kind may follow each other in news, and in all but the last answer to several commands at once.
 const MOST_ALIKE: u64 = 26
-const MOST_ON_THE_WAY: u64 = 5
+const MOST_ON_THE_WAY: u64 = 8
 
 /// Of more lines of the same kind only the first ones and the last, such as the rows of a table that was sorted.
 priv fn fewer(lines: Vec<str>, most: u64) -> Vec<str> {
@@ -381,8 +398,8 @@ fn news(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, with_focus: bool, is_elsewh
     let last: Option<(u64, u64)> = .None
     // The lines that others are below of, although nothing is new about them.
     let around: Set<u64> = Set.new()
-    // The first line after a part that is as somebody knows it.
-    let skipped: u64 = 0
+    // The first line after a part that is as somebody knows it, and after those that show what a new heading is about.
+    let (skipped, shown) = (0u64, 0u64)
     let (i, j) = (0u64, 0u64)
     loop {
         let to = j
@@ -409,7 +426,7 @@ fn news(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, with_focus: bool, is_elsewh
                 while above.try_pop() is .Some(q) { out.push("  ${"  ".repeat(b[q].depth - base)}${b[q].told(false)}") }
                 // In a list it matters where the new ones are.
                 if !known && last is .Some((m, depth)) && n - m > 1 && n - m <= MAX_BETWEEN + 1 && b[n].depth == depth && b[n].text.split(" ")[0] == b[m].text.split(" ")[0] && [q for q in m + 1..n if pairs[q] == 0 || b[q].depth != depth].is_empty() {
-                    for q in m + 1..n { out.push("  ${b[q].briefly()}") }
+                    for q in std.num.max(m + 1, shown)..n { out.push("  ${b[q].briefly()}") }
                 }
                 if !known { last = .Some((n, b[n].depth)) }
                 let place = if !moved.contains(n) { "" } else if n == 0 { " (moved to the top)" } else { " (moved: now after ${b[n - 1].briefly()})" }
@@ -417,7 +434,7 @@ fn news(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, with_focus: bool, is_elsewh
                 let line = if was.get_cloned(y[n]) is .Some(at) { b[n].changed(a[at], with_focus) } else if after > n + MIN_PART && after <= to && heard.contains(part_text(b, n, after)) {
                     skipped = after
                     "${b[n].told(with_focus)} as before (${after - n - 1} lines)"
-                } else if b[n].text.len() > MAX_BRIEF * 2 && heard.contains(b[n].told(false)) { b[n].briefly() } else { b[n].told(with_focus) }
+                } else if b[n].text.len() > MAX_BRIEF * 2 && heard.contains(b[n].told(false)) { "${b[n].briefly()} …" } else { b[n].told(with_focus) }
                 out.push("${if known { "~" } else { "+" }} ${"  ".repeat(b[n].depth - base)}$line$place")
             }
             if next >= to { break }
@@ -425,6 +442,15 @@ fn news(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, with_focus: bool, is_elsewh
             k = next + 1
         }
         if to == b.len() { break }
+        // Under a new heading there may be what was elsewhere before.
+        if to > j && b[to - 1].text.starts_with("heading ") && !was.contains(y[to - 1]) {
+            for q in to..b.len() {
+                if pairs[q] == 0 || b[q].depth < b[to - 1].depth || b[q].text.starts_with("heading ") { break }
+                if q == to + MAX_BETWEEN { out.push("  …"); break }
+                out.push("  ${"  ".repeat(b[q].depth - base)}${b[q].told(false)}")
+                shown = q + 1
+            }
+        }
         i = end + 1
         j = to + 1
     }
@@ -437,7 +463,7 @@ fn news(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, with_focus: bool, is_elsewh
 }
 
 /// Parts with fewer lines are told again, and of longer ones nobody remembers all.
-const MIN_PART: u64 = 3
+const MIN_PART: u64 = 10
 const MAX_PART: u64 = 100
 
 /// Where the part of the page ends that a line begins.
@@ -464,16 +490,16 @@ const MAX_HEARD: u64 = 2000
 /// A line that is different now, with what was there instead. Of a row with many cells only the first, and those that changed.
 priv fn Said.changed(l: Said, old: Said, with_focus: bool) -> str {
     let (now, before) = (l.told(with_focus).split(" | "), old.told(false).split(" | "))
-    if !l.is_row() || now.len() < 4 || now.len() != before.len() {
+    if !l.is_row() || now.len() != before.len() {
         let gone = if l.names.is_empty() { old_number(old, l) } else { states_gone(old.text, l.text) }
         return "${l.told(with_focus)}${if gone == "" { "" } else { " (was $gone)" }}"
     }
     let out: Vec<str> = []
     for i in 0..now.len() {
         let is_same = now[i].replace(" (focused)", "") == before[i]
-        if is_same && i > 0 { if out[out.len() - 1] != "…" { out.push("…") }; continue }
+        if is_same && i > 0 && now.len() > 3 { if out[out.len() - 1] != "…" { out.push("…") }; continue }
         // What can be used shows its state, and other things say what they were.
-        let gone = if is_same { "" } else if has_name(now[i]) || has_name(before[i]) { states_gone(before[i], now[i]) } else { cut(before[i], MAX_BRIEF) }
+        let gone = if is_same || has_clock(now[i]) { "" } else if has_name(now[i]) || has_name(before[i]) { states_gone(before[i], now[i]) } else { cut(before[i], MAX_BRIEF) }
         out.push("${now[i]}${if gone == "" { "" } else { " (was $gone)" }}")
     }
     std.text.join(out, " | ")
@@ -516,7 +542,9 @@ priv fn tell_gone(mut out: Vec<str>, a: Vec<Said>, x: Vec<u32>, is: Map<u32, u64
         if inner is .Some(d) && a[k].depth > d { continue }
         inner = if a[k].is_head() || k + 1 < a.len() && a[k + 1].depth > a[k].depth { .Some(a[k].depth) } else { .None }
         count += 1
-        if gone.len() <= MAX_LOST { gone.push("- ${a[k].briefly()}${if inner.is_some() { " ..." } else { "" }}") }
+        // A single line in it says what that was.
+        let is_one = k + 1 < to && a[k + 1].depth > a[k].depth && (k + 2 >= a.len() || a[k + 2].depth <= a[k].depth) && !is.contains(x[k + 1])
+        if gone.len() <= MAX_LOST { gone.push("- ${a[k].briefly()}${if inner.is_none() { "" } else if is_one { " ${a[k + 1].briefly()}" } else { " ..." }}") }
     }
     // Whoever turns a page of a list knows what was on the last one.
     if count > MAX_LOST && came >= MAX_LOST { return out.push("- ($count lines)") }
@@ -525,9 +553,10 @@ priv fn tell_gone(mut out: Vec<str>, a: Vec<Said>, x: Vec<u32>, is: Map<u32, u64
 }
 
 /// All lines. `before`: whoever reads them knows these already, so of what pages have in common, such as their navigation, only
-/// the name is told if it is as it was.
+/// the name is told if it is as it was, and what is different, which is mostly the link to the page itself.
 fn whole(b: Vec<Said>, before: Option<(Vec<Said>, Vec<u64>)>) -> Vec<str> {
     let out: Vec<str> = []
+    let common = in_common(b)
     let j: u64 = 0
     while j < b.len() {
         let end = j + 1
@@ -540,6 +569,16 @@ fn whole(b: Vec<Said>, before: Option<(Vec<Said>, Vec<u64>)>) -> Vec<str> {
             let is_same = k == end && (first - 1 + end - j >= a.len() || a[first - 1 + end - j].depth == 0) && !b[j..end].any({ l => l.text.contains("\u{1}") })
             if is_same {
                 out.push("${b[j].text} as before")
+                j = end
+                continue
+            }
+            let last = first
+            while last < a.len() && a[last].depth > a[first - 1].depth { last += 1 }
+            let own = [(if pairs[k] >= first && pairs[k] <= last { pairs[k] - first + 1 } else { 0u64 }) for k in j..end]
+            let new = if common[j] { news(a[first - 1..last].to_vec(), b[j..end].to_vec(), own, true, false, Set.new()) } else { [] }
+            if !new.is_empty() && new.len() * 2 < end - j {
+                out.push("${b[j].text} as before, but for:")
+                for x in new { out.push("  $x") }
                 j = end
                 continue
             }
@@ -598,7 +637,7 @@ fn Browser.learn(mut b: Browser, number: u32, sight: page.Sight) -> (Vec<Said>, 
     // Another website gets no numbers that somebody knows from this one, or it could take the place of what they meant.
     let before: Vec<Said> = if known.page == number || known.origin == origin && origin != "null" { known.lines.clone() } else { [] }
     for k in 0..after.len() { for x in 0..marks[k].len() { after[k].names[x] = b.pages[i].names.of.get_cloned(marks[k][x]) ?? 0 } }
-    let pairs = paired(before, after)
+    let pairs = paired(in_full(before, known.url), in_full(after, if t is .Some(k) { b.tabs[k].url } else { "" }))
     let (common, once, twice) = (in_common(after), counts(before), counts(after))
     let address = if t is .Some(k) { path_of(b.tabs[k].url) } else { "" }
     let stays = path_of(known.url) == address
@@ -864,6 +903,12 @@ test "what is new is told in few words" {
     let row = "row: checkbox \"LM-1\" e1 | link \"LM-1\" e2 -> /1 | 14 May | Paid | 4"
     assert new_in(row, "row: checkbox \"LM-1\" e1 (checked) | link \"LM-1\" e2 -> /1 | 14 May | Paid | 4") == "~ row: checkbox \"LM-1\" e1 (checked) | …"
     assert new_in(row, "row: checkbox \"LM-1\" e1 | link \"LM-1\" e2 -> /1 | 14 May | Shipped | 4") == "~ row: checkbox \"LM-1\" e1 | … | Shipped (was Paid) | …"
+    assert new_in("x\nitem: Total | €15.90 | 1:02:03", "x\nitem: Total | €33.52 | 1:02:04") == "~ item: Total | €33.52 (was €15.90) | 1:02:04"
+    // What was in something with a single line in it is no secret.
+    assert new_in("status:\n  Saved\ny", "y") == "- status: Saved"
+    // What is under a new heading may have been elsewhere before.
+    assert new_in("heading 2 \"Mon 9\"\nTea\nheading 2 \"Tue 10\"\nx", "heading 2 \"Mon 16\"\nheading 2 \"Tue 17\"\nTea").contains("+ heading 2 \"Tue 17\"\n  Tea")
+    assert new_in("a\nb\nc\nd", "heading 1 \"All\"\na\nb\nc\nd") == "+ heading 1 \"All\"\n  a\n  b\n  c\n  …"
     // A clock goes on.
     assert new_in("a\n9:43:17 PM\nb", "a\n9:43:19 PM\nb") == "~ 9:43:19 PM" && new_in("21:18:13.888", "21:18:14.002") == "~ 21:18:14.002" && new_in("2:30", "2:31") == "~ 2:31 (was 2:30)"
     // Between new things of a list are those that were there.
@@ -882,7 +927,7 @@ test "long lists are told in part" {
     assert few == ["~ heading 1 \"All\"", "+   row: 0 | x", "+   row: 1 | x", "+   row: 2 | x", "+   row: 3 | x", "+   (95 more like these: \"snapshot\" shows all)", "+   row: 99 | x"]
     // It has to be worth a line.
     assert fewer(rows[..8].to_vec(), 5).len() == 8 && fewer(["", "+", "+ a"], 1).len() == 3
-    assert on_the_way(std.text.join(rows, "\n")).lines().len() == 7
+    assert on_the_way(std.text.join(rows, "\n")).lines().len() == 10
 }
 
 test "whoever comes back hears what the page says anew" {
@@ -925,6 +970,7 @@ test "what is made anew is known by what nothing else is" {
         ("item: textbox \"What\" e1 = \"Wood (dry)\" (required) | spinbutton \"How many\" e2 = \"3\"", "+textbox \"What\" = \"Wood (dry)\" | spinbutton \"How many\" | /p textbox \"What\", -/p textbox \"What\""),
         ("item: checkbox \"Yes\" e1 (invalid) | We need this.", "+checkbox \"Yes\" | We need this. | /p checkbox \"Yes\", +/p checkbox \"Yes\""),
         ("row: Tea | 2 € | button \"Pay\" e1 | x", "+row: Tea | 2 € | /p button \"Pay\""),
+        ("row: Tea | button \"More\" e1 | 2 | button \"More\" e2", "+row: Tea | /p button \"More\" 1 of 2"),
         ("item: button \"Menu\" e1 | link \"Tea\" e2 -> /tea | 2 €", "+link \"Tea\" -> /tea | /p button \"Menu\", +button \"Menu\" | link \"Tea\" -> /tea | /p button \"Menu\", -/p button \"Menu\""),
     ] {
         let said = std.text.join([("${if w.1 { "+" } else { "-" }}${w.0}") for w in lines_for(line)[0].ways(0, "/p")], ", ")
@@ -952,5 +998,13 @@ test "of a new page only what is new in it" {
     assert whole(b, .Some((a, paired(a, b)))) == ["banner: as before", "main:", "  y"]
     assert whole(b, .None).len() == 6
     let c = lines_for("banner:\n  link \"A\" e1\n  link \"B\" e2\n  link \"C\" e3\n  link \"D\" e4\nmain:\n  x")
-    assert whole(b, .Some((c, paired(c, b)))).len() == 6
+    assert whole(b, .Some((c, paired(c, b)))) == ["banner: as before, but for:", "  - link \"D\" e4", "main:", "  y"]
+    // One of many more would be all of it.
+    assert whole(b, .Some((lines_for("banner:\n  link \"E\" e5\nmain:\n  x"), [1, 0, 0, 0, 3, 0]))).len() == 6
+}
+
+test "the paths of pages are behind a # in some apps, and links with the query of their page stay the same" {
+    for (address, path) in [("http://a/x?q=1#top", "http://a/x"), ("http://a/#/chat/1?x=2", "http://a/#/chat/1"), ("http://a/?b#!/chat", "http://a/#!/chat"), ("http://a/", "http://a/")] { assert path_of(address) == path }
+    let (a, b) = (lines_for("link \"Tea\" e1 -> /?(same query)"), lines_for("link \"Tea\" e1 -> /?category=tea"))
+    assert paired(in_full(a, "http://a/?category=tea#x"), in_full(b, "http://a/?q=milk")) == [1] && paired(in_full(a, "http://a/?q=milk"), in_full(b, "http://a/")) == [0]
 }
