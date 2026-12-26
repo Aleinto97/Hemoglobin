@@ -5,7 +5,7 @@ namespace web
 /// - `ask(kind, ...)`: a promise for what the browser answers; the kinds are below. `tell(kind, ...)`: the same without an answer.
 /// - `registrationOf(state)`: the object for one.
 /// - `itself(id, url)`: the object for the service worker that runs here, and `isSet()`: whether that is installed.
-/// - `workerOf(id)`: the object for one, or null.
+/// - `workerOf(id)`: the object for one, or null. `noticeOf([id, bytes])`: the object for a notification.
 /// - `setEvents(f)`: who gets the events.
 pub const SOURCE_SERVICE: str = r##"
 const { Map, List, TypeError, KEY, define, described, illegal, need, options, word, resolved, rejected, then } = $.use('base')
@@ -13,14 +13,14 @@ const { EventTarget, Event, handlers, fire } = $.use('events')
 const { pack, receive, transferIn, sendAway, portsFrom } = $.use('messages')
 
 // `page.ServiceAsk`
-const REGISTER = 0, FIND = 1, ALL = 2, UPDATE = 3, UNREGISTER = 4, TELL = 5
+const REGISTER = 0, FIND = 1, ALL = 2, UPDATE = 3, UNREGISTER = 4, TELL = 5, SHOW = 11, SHOWN = 12, END = 13
 // `page.ServiceState`
 const STATES = ['installing', 'installed', 'activating', 'activated'], INSTALLING = 0, INSTALLED = 1
 
 const waiting = new Map
-const ask = (kind, a = undefined, b = undefined, c = undefined, d = undefined) => {
+const ask = (kind, a = undefined, b = undefined, c = undefined, d = undefined, e = undefined, f = undefined) => {
   const out = $.promise()
-  waiting.set($.askService(true, kind, a, b, c, d), out)
+  waiting.set($.askService(true, kind, a, b, c, d, e, f), out)
   return out
 }
 const tell = (kind, to, bytes, ports) => { $.askService(false, kind, to, bytes, ports) }
@@ -102,6 +102,20 @@ class ServiceWorkerRegistration extends EventTarget {
     })
   }
   unregister() { return promised(() => ask(UNREGISTER, this.#id)) }
+  showNotification(title, options = undefined) {
+    return promised(() => {
+      need(arguments, 1, 'execute \'showNotification\' on \'ServiceWorkerRegistration\'')
+      const is = $.use('notices').read(title, options), actions = new List
+      for (const { action, title } of is.actions) actions.push(action, title)
+      return then(ask(SHOW, this.#id, is.title, is.body, is.tag, actions, $.pack(is, [])[0]), () => undefined)
+    })
+  }
+  getNotifications(filter = undefined) {
+    return promised(() => {
+      const { tag = '' } = options(filter)
+      return then(ask(SHOWN, this.#id, `${tag}`), all => all.map(noticeOf))
+    })
+  }
   static {
     setSlots = (registration, slots, imports) => {
       registration.#slots = slots
@@ -110,6 +124,7 @@ class ServiceWorkerRegistration extends EventTarget {
   }
 }
 handlers(ServiceWorkerRegistration, 'updatefound')
+const noticeOf = ([id, bytes]) => $.use('notices').kept($.unpack(bytes), () => tell(END, id))
 
 // By their numbers.
 const registrations = new Map, workers = new Map
@@ -259,7 +274,7 @@ const itself = (id, url) => {
 }
 const isSet = () => own.state !== 'parsed' && own.state !== 'installing', workerOf = id => workers.get(id) ?? null
 
-$.part({ ServiceWorker, ServiceWorkerRegistration, ServiceWorkerContainer, NavigationPreloadManager, serviceWorker, ask, tell, registrationOf, itself, isSet, workerOf, promised, promiseOf, setEvents(f) { events = f } })
+$.part({ ServiceWorker, ServiceWorkerRegistration, ServiceWorkerContainer, NavigationPreloadManager, serviceWorker, ask, tell, registrationOf, itself, isSet, workerOf, noticeOf, promised, promiseOf, setEvents(f) { events = f } })
 "##
 
 /// The global object of a service worker, and the events that it gets.
@@ -267,13 +282,13 @@ pub const SOURCE_SERVICE_WORKER: str = r##"
 const { Map, Object, Symbol, TypeError, Uint8Array, KEY, define, illegal, isObject, need, options, resolved, rejected, then } = $.use('base')
 const { Event, handlers, fire } = $.use('events')
 const { pack, transferIn, sendAway, portsFrom, shownPorts } = $.use('messages')
-const { ask, tell, registrationOf, itself, workerOf, promised, promiseOf, setEvents } = $.use('service')
+const { ask, tell, registrationOf, itself, workerOf, noticeOf, promised, promiseOf, setEvents } = $.use('service')
 const { abort } = $.use('abort')
 const { makeRequest, isResponse, responseOf } = $.use('fetch')
 const { Body } = $.use('http')
 const self = globalThis, { console } = self
 
-const SKIP = 6, CLAIM = 7, CLIENTS = 8, TELL_CLIENT = 9, SEND_CLIENT = 10
+const SKIP = 6, CLAIM = 7, CLIENTS = 8, TELL_CLIENT = 9, SEND_CLIENT = 10, OPEN = 14, FOCUS = 15
 // `page.Served`
 const PASS = 0, UNSEEN = 1, HEAD = 2, BODY = 3, FAILED = 4
 
@@ -306,8 +321,8 @@ class WindowClient extends Client {
   }
   get visibilityState() { return this.#c[4] ? 'visible' : 'hidden' }
   get focused() { return this.#c[5] }
-  // Only a click on a notification allows that, and there are none.
-  focus() { return rejected($.domError('InvalidAccessError', 'Not allowed to focus a window.')) }
+  // A click on a notification allows one of these, or to open a window.
+  focus() { return promised(() => then(ask(FOCUS, this.#c[0]), all => clientOf(all[0]))) }
   navigate(url) {
     return promised(() => {
       need(arguments, 1, 'execute \'navigate\' on \'WindowClient\'')
@@ -340,7 +355,14 @@ class Clients {
       return then(ask(CLIENTS), all => Object.freeze(all.filter(c => (type === 'all' || c[2] === type) && (includeUncontrolled || c[6])).map(clientOf)))
     })
   }
-  openWindow() { return rejected($.domError('InvalidAccessError', 'Not allowed to open a window.')) }
+  openWindow(url) {
+    return promised(() => {
+      need(arguments, 1, 'execute \'openWindow\' on \'Clients\'')
+      const parts = $.resolveUrl($.usv(url))
+      if (!parts || parts[0].startsWith('about:')) throw new TypeError(`'${url}' cannot be opened.`)
+      return then(ask(OPEN, parts[0]), all => all.length ? clientOf(all[0]) : null)
+    })
+  }
   claim() { return promised(() => then(ask(CLAIM), () => undefined)) }
 }
 const clients = new Clients(KEY)
@@ -432,6 +454,19 @@ class ExtendableMessageEvent extends ExtendableEvent {
   get ports() { return this.#more.ports }
 }
 
+class NotificationEvent extends ExtendableEvent {
+  #more
+  constructor(type, init) {
+    need(arguments, 2, 'construct \'NotificationEvent\'')
+    super(type, init)
+    const { action = '', notification } = options(init)
+    if (!isObject(notification)) throw new TypeError('Failed to construct \'NotificationEvent\': Failed to read the \'notification\' property from \'NotificationEventInit\': Required member is undefined.')
+    this.#more = { action: `${action}`, notification }
+  }
+  get notification() { return this.#more.notification }
+  get action() { return this.#more.action }
+}
+
 // --- Requests
 
 const DESTINATIONS = ['document', 'script', 'style', 'image', 'font', 'video', 'track', '', 'json', 'text', '']
@@ -485,7 +520,7 @@ const give = (id, { mode, redirect }, response, handled) => {
   return out
 }
 
-const INSTALL = 0, ACTIVATE = 1, FETCH = 2, UNWANTED = 4
+const INSTALL = 0, ACTIVATE = 1, FETCH = 2, UNWANTED = 4, NOTICE = 5
 setEvents((id, kind, ...rest) => {
   if (kind === UNWANTED) return stops.get(id)?.($.domError('AbortError', 'The page doesn\'t want this any more'))
   const over = ok => {
@@ -494,6 +529,7 @@ setEvents((id, kind, ...rest) => {
   }
   if (kind === INSTALL) return begin(new InstallEvent('install'), over)
   if (kind === ACTIVATE) return begin(new ExtendableEvent('activate'), over)
+  if (kind === NOTICE) return begin(new NotificationEvent(rest[0] ? 'notificationclose' : 'notificationclick', { action: rest[1], notification: noticeOf(rest[2]) }), over)
   if (kind === FETCH) {
     const [[url, method, headers, bytes, purpose, mode, credentials, redirect, cache, referrer, policy, integrity, keepalive], clientId, resultingClientId, destination] = rest
     const request = makeRequest(url, headers, {
@@ -548,7 +584,7 @@ Reflect.setPrototypeOf(self, ServiceWorkerGlobalScope.prototype)
 const own = { clients, registration, serviceWorker }
 for (const name in own) define(self, name, { get: () => own[name], enumerable: true, configurable: true })
 define(self, 'skipWaiting', { value: { skipWaiting() { return promised(() => then(ask(SKIP), () => undefined)) } }.skipWaiting, writable: true, enumerable: true, configurable: true })
-for (const Class of [ServiceWorkerGlobalScope, Client, WindowClient, Clients, ExtendableEvent, InstallEvent, FetchEvent, ExtendableMessageEvent]) {
+for (const Class of [ServiceWorkerGlobalScope, Client, WindowClient, Clients, ExtendableEvent, InstallEvent, FetchEvent, ExtendableMessageEvent, NotificationEvent]) {
   define(self, Class.name, { value: Class, writable: true, configurable: true })
   define(Class.prototype, Symbol.toStringTag, { value: Class.name, configurable: true })
 }

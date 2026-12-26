@@ -22,6 +22,8 @@ struct Registration {
     gone: bool = false
     /// When its scripts were last compared with those of the server. 0: not since the browser started.
     checked: u64 = 0
+    /// The notifications that it shows: `grants.blood`.
+    notices: Vec<ServiceNotice> = []
 }
 
 struct ServiceWorker {
@@ -35,6 +37,8 @@ struct ServiceWorker {
     /// It doesn't wait for the pages of the old one: `skipWaiting()`.
     skips: bool = false
     embedder: net.Embedder = .Anything
+    /// When the user clicked on one of its notifications, until it brings up a window for that.
+    clicked: u64 = 0
 }
 
 /// What a registration needs, one after the other for each scope.
@@ -145,7 +149,7 @@ priv fn ServiceStore.fits(s: ServiceStore, address: str) -> Option<u64> {
     best
 }
 
-priv fn Registration.active(r: Registration) -> Option<u64> { r.workers.find_index({ w => w.state is .Activating | .Activated }) }
+fn Registration.active(r: Registration) -> Option<u64> { r.workers.find_index({ w => w.state is .Activating | .Activated }) }
 
 /// The one that came last.
 priv fn Registration.newest(r: Registration) -> Option<u64> {
@@ -247,6 +251,36 @@ fn Browser.ask_service(mut b: Browser, number: u32, id: u32, move ask: page.Serv
             }
             b.answer_service(number, id, .Done(done))
         }
+        .ShowNotice { registration, title, text, tag, actions, data } => {
+            let why = b.show_notice(k, registration, title, text, tag, move actions, move data)
+            b.answer_service(number, id, if why == "" { .Done(true) } else { .Failed { name: "TypeError", why } })
+        }
+        .Notices { registration, tag } => {
+            let all: Vec<(u32, Vec<u8>)> = []
+            for r in b.services[k].all { if r.id == registration { for n in r.notices { if tag == "" || n.tag == tag { all.push((n.id, n.data.clone())) } } } }
+            b.answer_service(number, id, .Notices(move all))
+        }
+        .EndNotice(notice) => {
+            for r in 0..b.services[k].all.len() {
+                let at = b.services[k].all[r].notices.find_index({ n => n.id == notice }) ?? continue
+                let _ = b.services[k].all[r].notices.try_remove(at)
+                b.news.push(.NotifyEnds { page: 0, id: notice })
+            }
+        }
+        .OpenWindow(address) => {
+            if !b.may_show_window(own) { return b.answer_service(number, id, .Failed { name: "InvalidAccessError", why: "Not allowed to open a window." }) }
+            let tab = b.open_tab(address, true, owner_parts(owner).0)
+            // Its page is still to come, and one of another website is nothing to it.
+            if b.tab(tab) is .Some(t) && b.is_ours(number, address) { b.tabs[t].tells = .Some((number, id)) } else { b.answer_service(number, id, .Clients([])) }
+        }
+        .FocusClient(client) => {
+            let to = b.client_number(owner, client) ?? 0
+            if to == 0 { return b.answer_service(number, id, .Failed { name: "TypeError", why: "The client was not found." }) }
+            if !b.may_show_window(own) { return b.answer_service(number, id, .Failed { name: "InvalidAccessError", why: "Not allowed to focus a window." }) }
+            if b.top_of(to) is .Some((_, tab)) { b.select(tab) }
+            let shown = b.client(to) ?? return
+            b.answer_service(number, id, .Clients([shown]))
+        }
         .Ready { fetches } => b.service_ready(own, fetches)
         .Keep(file) => {
             let (k, r, w) = b.service_at(own) ?? return
@@ -259,6 +293,20 @@ fn Browser.ask_service(mut b: Browser, number: u32, id: u32, move ask: page.Serv
 }
 
 priv fn Browser.answer_service(mut b: Browser, number: u32, id: u32, move answer: page.ServiceAnswer) { if id != 0 && b.page(number) is .Some(i) { b.pages[i].send(.Serviced { id, answer }) } }
+
+/// The page in a tab has loaded, and a service worker may wait for that: `clients.openWindow()`.
+fn Browser.tell_service_opener(mut b: Browser, t: u64) {
+    let (number, id) = b.tabs[t].tells ?? return
+    b.tabs[t].tells = .None
+    b.answer_service(number, id, .Clients(if b.is_ours(number, b.tabs[t].url) && b.client(b.tabs[t].live) is .Some(c) { [c] } else { [] }))
+}
+
+/// Whether the user has just clicked on a notification of this service worker. That is good for one window.
+priv fn Browser.may_show_window(mut b: Browser, worker: u32) -> bool needs { Machine } {
+    let (k, r, w) = b.service_at(worker) ?? return false
+    let clicked = std.mem.replace(mut b.services[k].all[r].workers[w].clicked, 0)
+    clicked != 0 && std.sys.Clock.now() - clicked < 10 * SECOND
+}
 
 /// Whether an address is one of the origin of a page, and of a server.
 priv fn Browser.is_ours(b: Browser, number: u32, address: str) -> bool {
@@ -567,6 +615,13 @@ priv fn Browser.clear_registrations(mut b: Browser, k: u64) needs { Machine } {
 
 fn Browser.service_page(b: Browser, worker: u32) -> Option<u32> { .Some(b.pages[b.pages.find_index({ p => p.role == .Service(worker) })?].number) }
 
+/// The user in the name of a storage, the origin, and the website around it: `Browser.of_user`, and what `commit_child` adds.
+fn owner_parts(owner: str) -> (u32, str, str) {
+    let parts = owner.split("^")
+    let words = parts[0].split(" ")
+    (if words.len() > 1 { (std.num.parse_u64(words[0]) ?? 0).to_u32() } else { 0 }, words[words.len() - 1].clone(), if parts.len() > 1 { parts[1].clone() } else { "" })
+}
+
 /// The page of a service worker, which starts if it doesn't run.
 priv fn Browser.wake_service(mut b: Browser, worker: u32) -> Option<u32> needs { Machine } {
     let known = b.service_page(worker)
@@ -579,17 +634,15 @@ priv fn Browser.wake_service(mut b: Browser, worker: u32) -> Option<u32> needs {
 priv fn Browser.start_service(mut b: Browser, number: u32, worker: u32) -> bool needs { Machine } {
     let (k, r, w) = b.service_at(worker) ?? return false
     let owner = b.services[k].owner.clone()
-    // `Browser.of_user`, and what `commit_child` adds.
-    let parts = owner.split("^")
-    let words = parts[0].split(" ")
-    let origin = words[words.len() - 1].clone()
-    let who = net.Who { user: if words.len() > 1 { (std.num.parse_u64(words[0]) ?? 0).to_u32() } else { 0 } }
+    let (user, origin, around) = owner_parts(owner)
+    let who = net.Who { user }
+    let costume = page.Costume { grants: [(x.clone(), b.grant_of(user, origin, x)) for x in WISHES] }
     let files = b.services[k].all[r].workers[w].files.clone()
     let (address, module, state) = (files[0].url.clone(), b.services[k].all[r].workers[w].module, b.services[k].all[r].shown())
     let own = files.remove(0) ?? return false
     let policies = own.policies.clone()
     let embedder = b.services[k].all[r].workers[w].embedder
-    if !b.net.place(number, address, b.services[k].all[r].space, .None, who, if parts.len() > 1 { parts[1].clone() } else { "" }) || !b.give_process(number, .None) {
+    if !b.net.place(number, address, b.services[k].all[r].space, .None, who, around) || !b.give_process(number, .None) {
         b.drop_page(number)
         return false
     }
@@ -603,7 +656,7 @@ priv fn Browser.start_service(mut b: Browser, number: u32, worker: u32) -> bool 
     b.net.set_embedder(number, embedder)
     b.pages[i].send(.Open(page.Opening {
         url: address.clone(), origin, referrer: "", cookies: "", local: [], session: [], history_length: 1, state: .None, scroll_y: 0.0, user_agent: USER_AGENT,
-        languages: b.languages.clone(), zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: [], trusted: false, kind: .Worker, module, worker, service: .Some(state), files, policies,
+        languages: b.languages.clone(), zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: [], trusted: false, kind: .Worker, module, worker, service: .Some(state), files, policies, costume,
     }))
     b.pages[i].send(.Head(text_head(address, "text/javascript;charset=utf-8")))
     b.pages[i].send(.Body { id: 0, data: own.data, done: true })
@@ -611,7 +664,7 @@ priv fn Browser.start_service(mut b: Browser, number: u32, worker: u32) -> bool 
 }
 
 /// Gives an event to a service worker. Answers its number, or 0 if that can't start.
-priv fn Browser.call_service(mut b: Browser, worker: u32, kind: CallKind, move event: page.ServiceEvent) -> u32 needs { Machine } {
+fn Browser.call_service(mut b: Browser, worker: u32, kind: CallKind, move event: page.ServiceEvent) -> u32 needs { Machine } {
     let number = b.wake_service(worker) ?? return 0
     let i = b.page(number) ?? return 0
     let id = b.take_number()
@@ -724,6 +777,7 @@ fn Browser.takes(b: Browser, number: u32, r: page.Request) -> bool {
 /// Gives a request of a page to its service worker. Answers it if there is none that listens.
 fn Browser.serve(mut b: Browser, number: u32, move r: page.Request, hops: u32 = 0) -> Option<page.Request> needs { Machine } {
     let i = b.page(number) ?? return .Some(r)
+    if !r.url.starts_with("http") { return .Some(r) }
     let worker = b.listener(b.pages[i].controller) ?? return .Some(r)
     if !b.takes(number, r) {
         b.hear_for(number, .Failed { id: r.id, message: net.TOO_MUCH })
