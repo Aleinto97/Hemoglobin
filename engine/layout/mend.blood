@@ -27,26 +27,26 @@ priv enum Placer {
     Out
 }
 
-/// Lays out only what the nodes `changed` are about: `stale` marks them and all around them. Answers what looks different, or nothing if that isn't
-/// enough. Then what has been done until then is right, but not all.
+/// Lays out only what the nodes `changed` are about: `stale` marks them and all around them. Answers whether that is enough. If not, what has been
+/// done until then is right, and what looks different by that is in `news`, but not all.
 fn Tree.mend(
     mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Images, view: css.Viewport, stale: Vec<bool>, changed: Vec<dom.NodeId>,
-    sees: bool,
-) -> Option<Changes> {
-    if changed.contains(dom.NONE) || view.print || t.sheets > 0 || !t.anchored.is_empty() || !t.groups.is_empty() || !m.took.is_empty() || d.curtain_shows || has_turns(c) { return .None }
+    sees: bool, mut news: Changes,
+) -> bool {
+    if changed.contains(dom.NONE) || view.print || t.sheets > 0 || !t.anchored.is_empty() || !t.groups.is_empty() || !m.took.is_empty() || d.curtain_shows || has_turns(c) { return false }
     // Now and then it is time to tidy up, and a whole layout does that.
-    if t.glyphs.len() > m.glyphs * 2 + 10_000 || m.sizes.len() > m.info.len() * 8 + 10_000 || t.cuts.len() > t.boxes.len() + 1000 || t.rules.len() > t.boxes.len() + 1000 { return .None }
+    if t.glyphs.len() > m.glyphs * 2 + 10_000 || m.sizes.len() > m.info.len() * 8 + 10_000 || t.cuts.len() > t.boxes.len() + 1000 || t.rules.len() > t.boxes.len() + 1000 { return false }
     // What is on top shows only if all that is around it in the document does, though its box is elsewhere.
     for x in d.top {
         let at = flat_up(d, x.node)
         while at.is_some() {
             let (old, new) = (m.of_node.get_cloned(at.i.to_u64()) ?? 0, c.of_node.get_cloned(at.i.to_u64()) ?? 0)
-            if c.styles[old].display != c.styles[new].display || skips(c.styles[old]) != skips(c.styles[new]) { return .None }
+            if c.styles[old].display != c.styles[new].display || skips(c.styles[old]) != skips(c.styles[new]) { return false }
             at = flat_up(d, at)
         }
     }
     while t.of_node.len() < d.nodes.len() { t.of_node.push(NO_BOX) }
-    let (done, news): (Vec<dom.NodeId>, Changes) = ([], Changes {})
+    let done: Vec<dom.NodeId> = []
     let most = std.num.max(t.boxes.len().to_u32() / 3, FEW_BOXES)
     let all: Vec<dom.NodeId> = if changed.len() > MOST_CHANGES { [around_all(d, changed)] } else { changed.clone() }
     let is_much = t.is_much(d, c, changed)
@@ -61,7 +61,7 @@ fn Tree.mend(
         loop {
             // Nothing of it is on the page.
             if at.is_none() { break }
-            if at == d.html() { return .None }
+            if at == d.html() { return false }
             let up = box_up(d, at)
             if d.kind(at) != .Element || at.i >= c.of_node.len() {
                 at = up
@@ -76,7 +76,7 @@ fn Tree.mend(
                 continue
             }
             if t.way_to(m, d, c, at, at == n) is .Some(way) {
-                if m.info[b.i].size > most || tries == MOST_TRIES { return .None }
+                if m.info[b.i].size > most || tries == MOST_TRIES { return false }
                 if is_much && way != .Out && c.style(at).overflow_y == .Visible {
                     at = up
                     continue
@@ -90,7 +90,7 @@ fn Tree.mend(
             at = up
         }
     }
-    .Some(move news)
+    true
 }
 
 /// Whether much of what changed is new and shows.
@@ -265,6 +265,7 @@ priv fn here(chain: Vec<BoxId>, o: BoxId) -> BoxId { if chain.find_index({ x => 
 
 /// Lays out box `b` of the last layout alone, and answers its number here if it is the same from outside.
 priv fn Work.mend(mut w: Work, b: BoxId, way: Placer) -> Option<BoxId> {
+    if way is .Flow | .Apart && w.had_two_heights(b) { return .None }
     // The boxes around it stand here as they were, without what else is in them.
     let chain: Vec<BoxId> = []
     let at = w.old.boxes[b.i].parent
@@ -333,6 +334,9 @@ priv fn Work.mend(mut w: Work, b: BoxId, way: Placer) -> Option<BoxId> {
         // Whatever somebody around asked about it has to have the same answer.
         w.info[n.i].held = i.held_for
         if !w.is_as_wide(n, i.widths, i.inside) { return .None }
+        // Its margins count for how wide those around are by their content.
+        let (old, new) = (w.c.styles[x.style].margin, w.c.styles[style].margin)
+        if i.widths.is_some() && (old.left != new.left || old.right != new.right) { return .None }
         let k = i.known
         while k != 0 {
             let known = w.sizes[k - 1]
@@ -380,6 +384,30 @@ priv fn Work.mend(mut w: Work, b: BoxId, way: Placer) -> Option<BoxId> {
     }
     .Some(n)
 }
+
+/// Whether the height of a box is a share of one that somebody around only got once its content had said how high it is alone, as with a card in
+/// a column that is as high as those beside it. How high this one was at that time nobody noted.
+priv fn Work.had_two_heights(w: Work, b: BoxId) -> bool {
+    let at = b
+    // Its style may be another one now.
+    let by_height = goes_by_height(w.c.styles[w.old.boxes[b.i].style]) || goes_by_height(w.c.styles[w.c.of_node[w.old.boxes[b.i].node.i]])
+    while by_height {
+        at = w.old.boxes[at.i].parent
+        if at.is_none() { return false }
+        let i = w.old_info[at.i]
+        let (k, last) = (i.known, i.last ?? return false)
+        while k != 0 {
+            let x = w.sizes[k - 1]
+            k = x.before
+            if x.round >= i.round && x.space.width >= 0.0 && (x.space.height, x.space.fixed_height) != (last.height, last.fixed_height) { return true }
+        }
+        by_height = goes_by_height(w.c.styles[w.old.boxes[at.i].style])
+    }
+    false
+}
+
+/// Whether the height around it says how high such a box is.
+priv fn goes_by_height(s: css.Style) -> bool { s.calculated || [s.height, s.min_height, s.max_height].any({ x => has_percent(x) || x is .Stretch }) }
 
 /// Whether the content of a box around was laid out for no other width than the one that it has, or nobody goes by that.
 priv fn Work.fits_rooms(w: Work, b: BoxId) -> bool {

@@ -1,0 +1,164 @@
+/// Servers that forget a certificate between their own and the root we trust. Each certificate says where the one of whoever signed it can be had, so we
+/// ask there, as Chrome does. Nothing is trusted for coming from there: the whole chain has to hold against the roots, as always.
+namespace hemo.net
+
+/// No certificate is larger.
+priv const MAX_ISSUER: u64 = 64 * 1024
+/// So long one may take, and so many may be missing.
+priv const ISSUER_TIME: u64 = 5 * SECOND
+priv const MAX_ISSUERS: u64 = 2
+/// So many of them are remembered, and as many hosts that lack one.
+priv const MAX_KNOWN: u64 = 100
+
+/// How `tls_error` ends when nobody we trust signed the last certificate that is there.
+const UNKNOWN_ISSUER: str = "nobody we trust has signed its certificate"
+
+/// Certificates one behind the other, and where each lies.
+struct Chain { bytes: Vec<u8> = [], spans: Vec<std.bytes.Span> = [] }
+
+fn Chain.push(mut c: Chain, der: [u8]) {
+    c.spans.push(std.bytes.Span { off: c.bytes.len().to_u32(), len: der.len.to_u32() })
+    c.bytes.push_bytes(der)
+}
+
+priv fn Chain.at(c: Chain, i: u64) -> [u8] from { c } { bytes_at(c.bytes, c.spans[i]) }
+
+priv fn bytes_at(bytes: [u8], s: std.bytes.Span) -> [u8] from { bytes } { bytes[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()] }
+
+/// The last certificate on the way from that of the server to the roots, as far as they are there.
+fn Chain.last(c: Chain) -> Option<u64> {
+    let names: Vec<(Vec<u8>, Vec<u8>)> = []
+    for i in 0..c.spans.len() {
+        let der = c.at(i)
+        let one = tls.Cert.parse_anchor(der) catch { tls.CertRejected { .. } => if i == 0 { return .None } else { names.push(([], [])); continue } }
+        names.push((bytes_at(der, one.subject).to_vec(), bytes_at(der, one.issuer).to_vec()))
+    }
+    let at: u64 = 0
+    // They may go round in circles.
+    for _ in 0..names.len() { at = names.find_index({ x => x.0 == names[at].1 && x.0 != names[at].0 }) ?? break }
+    if names.is_empty() { .None } else { .Some(at) }
+}
+
+/// The first address of the web behind `caIssuers` (RFC 5280, 4.2.2.1), if it leads to the usual port.
+priv fn issuer_address(der: [u8]) -> Option<url.Url> {
+    let about: [u8; 10] = [6, 8, 0x2B, 6, 1, 5, 5, 7, 0x30, 2]
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(der, at, der.len, about) + about.len
+        // A name of the kind "URI", whose length has one byte, or a mark and one byte.
+        if at + 3 > der.len { return .None }
+        let from = if der[at + 1] == 0x81 { at + 3 } else { at + 2 }
+        let end = from + der[from - 1].to_u64()
+        if der[at] != 0x86 || end > der.len { continue }
+        let u = url.parse(latin(der[from..end]), .None) catch { url.BadUrl { .. } => continue }
+        if u.scheme == "http" && u.port.is_none() { return .Some(u) }
+    }
+}
+
+/// The certificates that a server sends, whatever they are worth.
+// shortcut: with TLS 1.2, or on the curve P-384, as the package `tls` shows them to nobody; ask it once a server has neither
+priv fn Net.chain_of(n: Net, mut h: Hand, address: std.sys.SocketAddr, host: str, until: u64) -> Chain needs { Outside } fails { Error } {
+    let name = tls.ServerName.parse(host) catch { tls.BadServerName { .. } => fail .Failed("$host is not a name a server can have") }
+    let random = std.sys.Random.bytes(192) ?? []
+    if random.len() != 192 { fail .Failed("The system gives no random numbers") }
+    let out = Chain {}
+    let older = Shake { host: name.clone(), random: random[..80].to_vec(), now: std.sys.Clock.wall(), any: true, suite: SUITES[0] }
+    let tx = std.bytes.Bytes.new()
+    older.begin(mut tx)
+    let (fd, _) = n.race(mut h, [address], until)?
+    let wire = tls.io.Wire.new(move fd)
+    let r = try n.greet(mut h, mut wire, host, until, mut tx, { roots, bytes, mut out => try { older.hear(roots, bytes, mut out)? || !older.certificates.is_empty() } })
+    wire.close()
+    if r is .Err(.Aborted) { fail .Aborted }
+    let all = older.certificates.clone()
+    if all.is_empty() {
+        let (fd, _) = n.race(mut h, [address], until)?
+        let wire = tls.io.Wire.new(move fd)
+        let curved = CurvedShake.new(move name, random[80..].to_vec(), std.sys.Clock.wall())
+        curved.any = true
+        tx.clear()
+        curved.begin(mut tx)
+        let r = try n.greet(mut h, mut wire, host, until, mut tx, { roots, bytes, mut out => try { curved.hear(roots, bytes, mut out)? || !curved.certificates.is_empty() } })
+        wire.close()
+        all = curved.certificates.clone()
+        curved.wipe()
+        if r is .Err(.Aborted) { fail .Aborted }
+    }
+    let at: u64 = 0
+    while length_in(all[at..]) is .Some(size) {
+        out.push(all[at..at + size])
+        at += size
+    }
+    out
+}
+
+/// How long the certificate is that `bytes` begin with.
+priv fn length_in(bytes: [u8]) -> Option<u64> {
+    if bytes.len < 4 || bytes[0] != 0x30 { return .None }
+    let size: u64 = match bytes[1] { 0x81 => 3 + bytes[2].to_u64(), 0x82 => 4 + (bytes[2].to_u64() << 8 | bytes[3].to_u64()), x => if x < 0x80 { 2 + x.to_u64() } else { return .None } }
+    if size <= bytes.len { .Some(size) } else { .None }
+}
+
+/// The certificate at an address that another one names. Nobody learns there who asks, but for our address.
+priv fn Net.issuer_at(n: Net, mut h: Hand, u: url.Url, from: Space) -> Vec<u8> needs { Outside } fails { Error } {
+    let (address, until) = (u.text(), std.sys.Clock.now() + ISSUER_TIME)
+    if std.sync.Shared.with_mutex(n.state, { mut s => s.issuers.get_cloned(address) }) is .Some(known) { return known }
+    let c = n.connect(mut h, u, from, false, ISSUER_TIME)?
+    let r = try {
+        c.send(n, mut h, write_request("GET", u, [("Accept", "*/*"), ("Connection", "close")]).view_of())?
+        let (seen, out) = (0u64, std.bytes.Bytes.new())
+        let body = Body { ends: .Nowhere }
+        while !body.done {
+            if body.ends == .Nowhere && read_answer(mut c.rx, mut seen)? is .Some(a) {
+                if a.status != 200 { fail Error.Failed("there is no certificate at $address") }
+                body = Body.of(a, "GET")?
+            }
+            body.take(mut c.rx, mut out)?
+            if out.len() > MAX_ISSUER { fail Error.Failed("this is too long for a certificate") }
+            if body.done { break }
+            match if std.sys.Clock.now() < until { c.receive(n, mut h, until)? } else { Got.Late } {
+                .Late => fail Error.Failed("$address doesn't answer")
+                .End => { if body.ends == .Nowhere { fail Error.Failed("$address doesn't answer") } else { body.end()? } }
+                _ => {}
+            }
+        }
+        out.into_vec()
+    }
+    c.close()
+    let der = r?
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.issuers.len() < MAX_KNOWN { s.issuers.insert(address, der.clone()) } })
+    der
+}
+
+/// Looks for what a server has forgotten between its certificate and the roots. Answers whether it holds with that. Then the next connection to this host
+/// knows it. `space` is where the server is: a certificate leads no farther in.
+fn Net.complete(n: Net, mut h: Hand, address: std.sys.SocketAddr, host: str, space: Space, until: u64) -> bool needs { Outside } fails { Error } {
+    let r: Result<bool, Error> = try {
+        let name = tls.ServerName.parse(host) catch { tls.BadServerName { .. } => return false }
+        let chain = n.chain_of(mut h, address, host, until)?
+        let sent = chain.spans.len()
+        let holds = false
+        for step in 0..MAX_ISSUERS + 1 {
+            let roots = n.roots()?
+            let fault = std.sync.Shared.with(roots, { r => (try tls.verify_server_chain(r, chain.bytes, chain.spans, name, std.sys.Clock.wall())).err() })
+            roots.release()
+            holds = fault.is_none()
+            if holds || step == MAX_ISSUERS || !(fault is .Some(e) && e.fault is .UnknownIssuer) { break }
+            let Some(u) = issuer_address(chain.at(chain.last() ?? break)) else { break }
+            chain.push(n.issuer_at(mut h, u, space)?)
+        }
+        let more = [chain.at(i).to_vec() for i in sent..chain.spans.len()]
+        // Without any it was one from last time that no longer fits.
+        if holds { std.sync.Shared.with_mutex(n.state, { mut s => if more.is_empty() || s.completed.len() == MAX_KNOWN { let _ = s.completed.remove(host) } else { s.completed.insert(host.clone(), more.clone()) } }) }
+        holds
+    }
+    match r { .Ok(x) => x, .Err(.Aborted) => fail .Aborted, .Err(_) => false }
+}
+
+/// What the certificates of a host may end with: the roots, or for one that forgets some those that `complete` found. They only count for this name.
+fn Net.roots_for(n: Net, host: str) -> std.sync.Shared<tls.TrustStore> from {} needs { std.sys.TlsRoots } fails { Error } {
+    let found = std.sync.Shared.with_mutex(n.state, { mut s => s.completed.get_cloned(host) }) ?? return n.roots()?
+    let store = tls.TrustStore.new()
+    for der in found { store.insert_der(der) ?? () }
+    std.sync.Shared.new(move store)
+}

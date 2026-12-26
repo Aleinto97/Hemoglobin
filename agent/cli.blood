@@ -46,21 +46,20 @@ fn help() -> str {
           --plugin DIR     a plugin besides those in ~/.config/hemo/plugins; "commands" lists what they add
           --json           answers as JSON
 
-        Answers tell what is new since the last one: + came, - went, ~ is different now, ! went wrong,
-        and meanwhile: what showed only until the page had an answer. Of long lists only the start is told.
+        Each command waits until the page is at rest, 5 s at most, and tells what is new since the last answer:
+        + came, - went, ~ is different now, ! went wrong, and meanwhile: what showed only until then.
+        Of long lists only the start is told.
 
         Commands. A TARGET is a reference from an answer (e12), a name or text as it stands there ("Sign in"),
         a CSS selector, or a point of a screenshot (120,300).
 
         """
-    for i in 0..COMMANDS.len() {
-        let left = usage(i)
-        out.push("  $left")
-        for _ in left.len()..46 { out.push(" ") }
-        out.push(" ${COMMANDS[i].help}\n")
-    }
+    for i in 0..COMMANDS.len() { out.push(help_line(usage(i), COMMANDS[i].help)) }
+    out.push(help_line("quit", "Ends the browser in the background, with all its tabs"))
     out
 }
+
+priv fn help_line(left: str, right: str) -> str { "  $left${" ".repeat(46u64.saturating_sub(left.len()))} $right\n" }
 
 /// Runs `args`. The answer is the exit status.
 fn command_line(args: [str]) -> u8 needs { ui.Desk, Jail, std.sys.Unix, std.sys.Stdio, std.sys.FsSys, std.tasks.Tasks } {
@@ -113,25 +112,31 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, Jail, std.sys.Unix, std.sys.
     }
     if words.is_empty() || spec_of(words[0]).is_none() && read_address(words[0]).is_some() { return show_window(mut way, words) }
     if way.private { return complain("--private is for windows. Without one, only what has a --profile is kept") }
-    let ends = words == ["quit"]
+    if words == ["quit"] { return quit(way, false) }
     let quits = words.len() > 2 && words[words.len() - 2..] == ["then", "quit"]
     if quits { words.truncate(words.len() - 2) }
-    let steps: Vec<Step> = []
-    if !ends { steps = parse_steps(words) catch { Wrong { why } => return complain(why) } }
+    let steps = parse_steps(words) catch { Wrong { why } => return complain(why) }
     let here = std.sys.cwd() ?? "/"
     for s in mut steps { s.find_files(here) }
     let ok = true
     let many = steps.len() > 1
     // A session that runs already has a size of its own.
-    let resizes = !way.once && !ends && way.view != DEFAULT_VIEW
+    let resizes = !way.once && way.view != DEFAULT_VIEW
     if resizes { steps.insert(0, way.resize()) ?? () }
     let r = try {
         if way.once { run_once(way, steps, { i, t => ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many) && ok })? }
-        else { run_in_session(way, steps, ends, { i, t => if t.failed || !resizes || i > 0 { ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many) && ok } })? }
+        else { let _ = run_in_session(way, steps, false, { i, t => if t.failed || !resizes || i > 0 { ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many) && ok } })? }
     }
     if r is .Err(e) { return complain(e.why) }
-    if ok && quits && !way.once { run_in_session(way, [], true, { _, _ => () }) catch { Wrong { why } => return complain(why) } }
+    if ok && quits && !way.once { return quit(way, true) }
     if ok { 0 } else { 1 }
+}
+
+/// Ends the browser of a session. `many`: other commands were in front of this one.
+priv fn quit(way: Way, many: bool) -> u8 needs { ui.Desk, Jail, std.sys.Unix, std.sys.Stdio, std.sys.FsSys, std.tasks.Tasks } {
+    let was_there = run_in_session(way, [], true, { _, _ => () }) catch { Wrong { why } => return complain(why) }
+    let _ = show_told(Step { name: "quit", params: "" }, Told { text: if was_there { "The browser has ended." } else { "No browser was running." }, data: [], failed: false }, way.json, 0, many)
+    0
 }
 
 /// The last command in a line.
