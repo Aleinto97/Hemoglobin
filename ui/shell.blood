@@ -75,6 +75,10 @@ priv struct Shell {
     turned: f32 = 0.0
     turned_at: u64 = 0
     pinches: bool = false
+    /// The fingers on the screen: which, on what page each came down, and where in the window it is. And how far two of them went together
+    /// since the page last left that to us, in the measure of the wheel.
+    fingers: Vec<(u8, u32, f32, f32)> = []
+    pinched: f32 = 0.0
     /// A shortcut of which the page heard first, as it may have its own for that, and when we do ours whatever it does. The number of
     /// that question, and what the user typed meanwhile.
     hope: Option<(str, u64)> = .None
@@ -316,6 +320,11 @@ priv fn Shell.hear(mut s: Shell, mut b: hemo.Browser, move n: hemo.News) needs {
             s.d.paste(s.w, .Primary)
         }
         .Took { ask, used } => if ask == s.hopes { s.end_hope(mut b, used) }
+        .Zooms(by) if by == 0.0 => {
+            s.pinches = true
+            let far = std.mem.replace(mut s.pinched, 0.0)
+            s.turn_zoom(mut b, far)
+        }
         .Zooms(by) => if std.sys.Clock.now() < s.turned_at + THINKING { s.turn_zoom(mut b, by * s.zoom(b)) }
         .DroppedAbove(text) => {
             let (address, _) = lead(text, b.search())
@@ -327,7 +336,7 @@ priv fn Shell.hear(mut s: Shell, mut b: hemo.Browser, move n: hemo.News) needs {
             s.is_read = true
             s.d.paste(s.w, .Clipboard)
         }
-        .Notify { page: number, id, key, title, text } => s.notices.show((number, id), key, title, text)
+        .Notify { page: number, id, key, title, text, buttons } => s.notices.show((number, id), key, title, text, buttons)
         .NotifyEnds { page: number, id } => s.notices.end((number, id))
         .Asked { id, name, params } => {
             let answer = s.serve(mut b, name, std.json.Value.parse(params) ?? std.json.Value.Null)
@@ -1071,7 +1080,42 @@ priv fn Shell.move_locked(mut s: Shell, mut b: hemo.Browser, m: page.Mouse) need
     if !s.goes_back && ((m.x - middle.0).abs() > view.width / 4.0 || (m.y - middle.1).abs() > view.height / 4.0) { s.middle() }
 }
 
+/// A finger is the business of the page that it came down on, wherever it goes.
+priv fn Shell.move_finger(mut s: Shell, mut b: hemo.Browser, m: page.Mouse) needs { Desk } {
+    if m.kind == .Down {
+        let is_face = s.covers(m.x, m.y)
+        s.fingers.retain({ f => f.0 != m.finger })
+        s.fingers.push((m.finger, if is_face { s.face } else { s.shown }, m.x, m.y))
+        s.note_hint(mut b, "")
+        s.press_on(mut b, is_face)
+    }
+    let k = s.fingers.find_index({ f => f.0 == m.finger }) ?? return
+    let (to, was) = (s.fingers[k].1, spread(s.fingers, s.face))
+    s.fingers[k] = (m.finger, to, m.x, m.y)
+    s.pinched = if m.kind == .Move { s.pinched + (was / spread(s.fingers, s.face)).ln() * 100.0 } else { 0.0 }
+    let is_gone = m.kind is .Up | .Gone
+    if is_gone { let _ = s.fingers.try_remove(k) }
+    let (x, y) = if to == s.face { (m.x, m.y) } else { s.in_page(b, m.x, m.y) }
+    b.send(to, .Mouse(page.Mouse { x, y, ..m }))
+    // No button looks as if the mouse were still there.
+    if is_gone && to == s.face { b.send(to, .MouseLeft) }
+}
+
+/// How far the first two fingers that aren't on the interface are from each other, or 1.
+priv fn spread(fingers: [(u8, u32, f32, f32)], face: u32) -> f32 {
+    let on = [(f.2, f.3) for f in fingers if f.1 != face]
+    if on.len() < 2 { 1.0 } else { (on[0].0 - on[1].0).hypot(on[0].1 - on[1].1).max(1.0) }
+}
+
+/// Somebody presses the mouse or a finger on the interface or on the page, which gets the keyboard, too.
+priv fn Shell.press_on(mut s: Shell, mut b: hemo.Browser, face: bool) needs { Desk } {
+    s.leave_draft()
+    if !face && s.is_typing { tell(mut b, "leave", "null") }
+    s.focus(mut b, face)
+}
+
 priv fn Shell.move_mouse(mut s: Shell, mut b: hemo.Browser, m: page.Mouse) needs { Desk } {
+    if m.finger != 0 { return s.move_finger(mut b, m) }
     if s.locked != 0 { return s.move_locked(mut b, m) }
     s.mouse_at = (m.x, m.y)
     s.leave_files(mut b)
@@ -1083,11 +1127,7 @@ priv fn Shell.move_mouse(mut s: Shell, mut b: hemo.Browser, m: page.Mouse) needs
     s.follow_mouse(mut b, m.x, m.y)
     s.is_held = m.buttons != 0
     if s.is_held { s.note_hint(mut b, "") } else if s.hint_at != std.u64.MAX { s.hint_at = std.sys.Clock.now() + HINT_AFTER }
-    if m.kind == .Down {
-        s.leave_draft()
-        if !s.over_face && s.is_typing { tell(mut b, "leave", "null") }
-        s.focus(mut b, s.over_face)
-    }
+    if m.kind == .Down { s.press_on(mut b, s.over_face) }
     let (x, y) = s.place(b, m.x, m.y)
     b.send(s.under(), .Mouse(page.Mouse { x, y, ..m }))
 }
@@ -1198,7 +1238,7 @@ priv fn Shell.hear_notices(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
         return
     }
     for (number, id, what) in news {
-        if what == "click" { s.d.raise(s.w, std.mem.take(mut s.notices.token)) }
+        if what.starts_with("click") { s.d.raise(s.w, std.mem.take(mut s.notices.token)) }
         b.notified(number, id, what)
     }
 }
@@ -1285,7 +1325,7 @@ priv fn Shell.view(s: Shell) -> page.View {
     let scale = s.d.scale
     let (width, height) = s.d.screen_size()
     page.View {
-        width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, scale, rate: s.d.rate, dark: s.look.dark, reduced_motion: s.look.still, touch: false,
+        width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, scale, rate: s.d.rate, dark: s.look.dark, reduced_motion: s.look.still, touch: false, fingers: s.d.has_touch(),
         left: s.left, top: s.above, screen_width: width.to_f32() / scale, screen_height: height.to_f32() / scale,
     }
 }

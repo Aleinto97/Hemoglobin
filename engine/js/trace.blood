@@ -75,8 +75,8 @@ priv fn Exec.place_text(mut x: Exec, code: u32, pc: u32) -> str {
 /// Traces show this many calls, unless the page changes `Error.stackTraceLimit`.
 priv const TRACE_LIMIT: u64 = 10
 
-/// `header`, then one `    at name (url:line:column)` line per running call.
-pub fn stack_trace(mut p: page.Page, header: str) -> str {
+/// `header`, then one `    at name (url:line:column)` line per running call. With `above` only for those below the call of that function.
+pub fn stack_trace(mut p: page.Page, header: str, above: Object = NO_OBJECT) -> str {
     let out = header.clone()
     let limit = TRACE_LIMIT
     let ctor = p.vm.ctor(.Error)
@@ -88,28 +88,35 @@ pub fn stack_trace(mut p: page.Page, header: str) -> str {
     let (pc, base) = (p.vm.exec.pc, p.vm.exec.base)
     let i = p.vm.exec.frames.len()
     let last: Option<u32> = .None
+    let shows = above.is_none()
     while i > 0 && shown < limit {
         i -= 1
         let f = p.vm.exec.frames[i]
         let c = p.vm.exec.codes[f.code]
-        // Of the engine's own functions, only those a page can call show up.
-        if c.flags & CODE_BUILTIN == 0 || c.flags & (CODE_METHOD | CODE_ARROW) == CODE_METHOD {
-            let name = frame_name(mut p, c, base, f.kind)
+        // Of the engine's own functions, only those of the language that a page can call show up, as elsewhere.
+        if shows && (c.flags & CODE_BUILTIN == 0 || c.flags & (CODE_METHOD | CODE_ARROW) == CODE_METHOD && !p.vm.exec.sources[c.source].url.starts_with("builtin:web/")) {
+            let name = frame_name(mut p, f.code, f.f, p.vm.exec.stack[base + THIS_REGISTER], f.kind)
             let place = if c.flags & CODE_BUILTIN != 0 { "<anonymous>" } else { p.vm.exec.place_text(f.code, pc) }
             out.push(if name == "" { "\n    at $place" } else { "\n    at $name ($place)" })
             shown += 1
         }
+        shows = shows || f.f == above
         let cell = p.vm.exec.stack[base + c.hidden]
         last = if c.flags & CODE_ASYNC != 0 && cell.is_obj() && p.vm.objs[cell.index()].kind is .Generator(id) { .Some(id) } else { .None }
         pc = f.pc
         base = f.base
     }
-    // Who waits for the async function that was resumed, and who for that.
-    let promise = if last is .Some(id) { p.vm.suspended.cells[id].promise } else { NO_OBJECT }
-    while shown < limit {
+    // Who waits for the async function that was resumed or for what a promise called, and who for that. Promises can wait for each other.
+    let promise = if last is .Some(id) { p.vm.suspended.cells[id].promise } else { p.vm.exec.settles }
+    for _ in 0..100 {
+        if shown >= limit { break }
         let .Promise(waited) = p.vm.objs[promise.id].kind else { break }
         let found: Option<Reaction> = .None
-        for r in p.vm.promises.cells[waited].reactions { if found.is_none() && !(r is .Then { .. }) { found = .Some(r) } }
+        for r in p.vm.promises.cells[waited].reactions { if found.is_none() || found is .Some(.Then { .. }) && !(r is .Then { .. }) { found = .Some(r) } }
+        if found is .Some(.Then { next, .. }) {
+            promise = next
+            continue
+        }
         if found is .Some(.Part { list, index }) {
             out.push("\n    at async Promise.${if p.vm.element(list, 2) == TRUE { "allSettled" } else { "all" }} (index $index)")
             promise = p.vm.element(list, 0).as_obj()
@@ -120,8 +127,8 @@ pub fn stack_trace(mut p: page.Page, header: str) -> str {
         let .Generator(next) = p.vm.objs[waiter.id].kind else { break }
         promise = p.vm.suspended.cells[next].promise
         let code = p.vm.suspended.cells[next].code
-        let c = p.vm.exec.codes[code]
-        let name = if c.name == NO_KEY { "" } else { p.vm.key_text(c.name) }
+        let this = p.vm.suspended.cells[next].registers.get_cloned(THIS_REGISTER.to_u64()) ?? UNDEFINED
+        let name = frame_name(mut p, code, NO_OBJECT, this, .Plain)
         let place = p.vm.exec.place_text(code, p.vm.suspended.cells[next].pc)
         out.push(if name == "" { "\n    at async $place" } else { "\n    at async $name ($place)" })
         shown += 1
@@ -144,24 +151,81 @@ pub fn running(p: page.Page) -> Vec<u32> {
 /// A function and where it starts: `name (url:line:column)`.
 pub fn code_text(mut p: page.Page, code: u32) -> str {
     let c = p.vm.exec.codes[code]
-    let name = if c.flags & CODE_TOP != 0 { "(top level)" } else if c.name == NO_KEY { "(anonymous)" } else { p.vm.key_text(c.name) }
+    let name = if c.flags & CODE_TOP != 0 { "(top level)" } else if c.name == NO_KEY { p.vm.exec.assigned_to(code) } else { p.vm.key_text(c.name) }
+    if name == "" { name = "(anonymous)" }
     let (line, column) = p.vm.exec.line_column_of(c.source, c.from)
     "$name (${p.vm.exec.sources[c.source].url}:$line:$column)"
 }
 
-/// How a trace names a call: `f`, `Type.method`, `new Type`.
-priv fn frame_name(mut p: page.Page, c: Code, base: u32, kind: FrameKind) -> str {
+/// How a trace names a call: `f`, `Type.method [as other]`, `new Type`. `f` can be `NO_OBJECT`, and `this` is what it was called on.
+priv fn frame_name(mut p: page.Page, code: u32, f: Object, this: Value, kind: FrameKind) -> str {
+    let c = p.vm.exec.codes[code]
     if c.flags & CODE_TOP != 0 { return if p.vm.exec.sources[c.source].evaluated { "eval" } else { "" } }
-    let name = if c.name == NO_KEY { "" } else { p.vm.key_text(c.name) }
+    // Until somebody asked for its properties, it is called what the script calls it.
+    let name = if f.is_some() && p.vm.objs[f.id].flags & LAZY == 0 { function_name(mut p, f.value()) } else { "" }
+    if name == "" && c.name != NO_KEY { name = "${if c.flags & CODE_GETTER != 0 { "get " } else if c.flags & CODE_SETTER != 0 { "set " } else { "" }}${p.vm.key_text(c.name)}" }
     if kind == .Construct || c.flags & CODE_CLASS != 0 { return "new ${if name == "" { "<anonymous>" } else { name }}" }
-    if c.flags & CODE_GETTER != 0 { name = "get $name" }
-    if c.flags & CODE_SETTER != 0 { name = "set $name" }
-    if c.flags & CODE_ARROW != 0 { return name }
-    let this = p.vm.exec.stack[base + THIS_REGISTER]
-    if !this.is_obj() || this.as_obj() == p.vm.global { return name }
-    let class = if p.vm.is_callable(this) { function_name(mut p, this) } else { function_name(mut p, p.vm.peek(this.as_obj(), Name.Constructor.key())) }
-    if name == "" { name = "<anonymous>" }
-    if class == "" { name } else { "$class.$name" }
+    if name == "" { name = p.vm.exec.assigned_to(code) }
+    // Only plain names go with a class: `get x`, `#x` and `[Symbol.iterator]` stand alone.
+    if this.is_nullish() || this == p.vm.global.value() || name != "" && (word_at(name, 0) != name || name[..1] is "#" | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") { return name }
+    let class = class_text(mut p, this)
+    let held = if this.is_obj() { p.vm.name_on(this.as_obj(), name, f) } else { "" }
+    if name == "" { "$class.${if held == "" { "<anonymous>" } else { held }}" } else if held == "" || held == name { "$class.$name" } else { "$class.$name [as $held]" }
+}
+
+/// The class of a value, as far as its constructor tells.
+priv fn class_text(mut p: page.Page, v: Value) -> str {
+    if !v.is_obj() { return match v.type() { .String => "String", .Symbol => "Symbol", .Boolean => "Boolean", .BigInt => "BigInt", _ => "Number" } }
+    if p.vm.objs[v.index()].kind is .Proxy { .. } { return "Proxy" }
+    let maker = if p.vm.is_callable(v) { v.as_obj() } else { p.vm.peek(v.as_obj(), Name.Constructor.key()).obj_or_none() }
+    // A class without a name goes by that of the one it extends.
+    for _ in 0..100 {
+        if !p.vm.is_callable(maker.value()) { break }
+        let name = function_name(mut p, maker.value())
+        if name != "" { return name }
+        maker = p.vm.proto_of(maker)
+    }
+    if p.vm.is_callable(v) { "Function" } else { "Object" }
+}
+
+/// What the properties of `o` and its prototypes call the function `f`, which has this name itself. Not more than a hundred are looked at.
+priv fn Vm.name_on(mut vm: Vm, o: Object, name: str, f: Object) -> str {
+    if f.is_none() { return "" }
+    if name != "" {
+        let k = vm.key(name)
+        if vm.peek(o, k) == f.value() { return name.clone() }
+    }
+    let at = o
+    let left: u64 = 100
+    while at.is_some() && !(vm.objs[at.id].kind is .Proxy { .. }) {
+        let shape = vm.objs[at.id].shape
+        for i in 0..vm.shapes[shape].props.len() {
+            if left == 0 { return "" }
+            left -= 1
+            let x = vm.shapes[shape].props[i]
+            if x.flags & ACCESSOR == 0 && vm.slots[vm.objs[at.id].base.to_u64() + i] == f.value() { return vm.key_text(x.key) }
+        }
+        at = vm.proto_of(at)
+    }
+    ""
+}
+
+/// `a.b` for a function without a name that the script puts there: `a.b = () => 1`. Empty for others.
+priv fn Exec.assigned_to(mut x: Exec, code: u32) -> str {
+    let c = x.codes[code]
+    x.unpack(c.source.to_u64())
+    let text: view str = x.sources[c.source].text
+    let b: [u8] = text
+    let end = std.num.min(c.from.to_u64(), b.len())
+    while end > 0 && b[end - 1] <= ' ' { end -= 1 }
+    if end == 0 || b[end - 1] != '=' { return "" }
+    end -= 1
+    while end > 0 && b[end - 1] <= ' ' { end -= 1 }
+    let start = end
+    while start > 0 && (is_word_byte(b[start - 1]) || b[start - 1] == '.') { start -= 1 }
+    if text[start..end].starts_with("this.") { start += 5 }
+    let path = text[start..end].clone()
+    path.replace(".prototype.", ".")
 }
 
 /// Where an error was made, or what isn't one was thrown: URL, line and column, from 1. Empty when nobody knows.
@@ -184,10 +248,11 @@ pub fn error_calls(mut p: page.Page, v: Value) -> Vec<(str, str, u32, u32)> {
     let text = p.vm.text(p.vm.element(o, 0).as_str())
     for line in text.lines() {
         if !line.starts_with("    at ") || line.ends_with("<anonymous>)") { continue }
-        let (name, place) = ("", line[7..].clone())
+        let from: u64 = if line[7..].starts_with("async ") { 13 } else { 7 }
+        let (name, place) = ("", line[from..].clone())
         if line.ends_with(")") {
             let at = line.find(" (") ?? 5
-            name = line[7..std.num.max(at, 7)].clone()
+            name = line[from..std.num.max(at, from)].clone()
             place = line[at + 2..line.len() - 1].clone()
         }
         let parts = place.split(":")
@@ -208,14 +273,14 @@ priv fn Exec.current_mark(x: Exec) -> (Mark, u32) {
     (x.mark_of(code, x.pc), x.codes[code].source)
 }
 
+priv fn is_word_byte(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c == '\\' || c >= 0x80 }
+
 /// The name at `at`, with a `#` in front if there is one.
 priv fn word_at(text: str, at: u32) -> str {
     let b: [u8] = text
     let end = at.to_u64()
     while end < b.len() {
-        let c = b[end]
-        let fits = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c == '\\' || c >= 0x80
-        if !fits && !(c == '#' && end == at) { break }
+        if !is_word_byte(b[end]) && !(b[end] == '#' && end == at.to_u64()) { break }
         end += 1
     }
     text[at.to_u64()..end]
