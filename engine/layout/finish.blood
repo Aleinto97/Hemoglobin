@@ -372,16 +372,17 @@ fn new_run(item: Item, parent: BoxId, x: f32, y: f32, width: f32, back: bool) ->
     Run { node: item.node, parent, style: item.style, text: "", from: 0, to: 0, x, y, width, ascent: 0.0, descent: 0.0, glyphs: NOTHING, back }
 }
 
-/// Makes the first word of a line as wide as it is there.
+/// Makes the first word of a line as wide as it is there. A space that an element begins with is nothing: see `fill_line`.
 fn Work.open_line(mut w: Work, p: Passage, from: Spot) {
     for i in from.item..p.items.len().to_u32() {
         let item = p.items[i]
         if item.kind is .Open | .Close | .Wrap | .Float | .Absolute | .Hyphen { continue }
         if item.kind != .Text || item.words.len == 0 || from.glyph > 0 { return }
         let k = if i == from.item { from.word } else { 0 }
-        let lead = p.words[item.words.from + k].lead * w.fit
+        let (word, g) = (p.words[item.words.from + k], p.glyph_at(Spot { item: i, word: k, glyph: 0 }))
+        if word.is_bare(g) && i > from.item && p.items[i - 1].kind == .Open { for j in g..word.end { w.t.glyphs[j].advance = 0.0 } }
+        let lead = word.lead * w.fit
         if lead != 0.0 {
-            let g = p.glyph_at(Spot { item: i, word: k, glyph: 0 })
             // What runs to the left begins at the right.
             if item.level & 1 == 0 { w.t.glyphs[g].x += lead }
             w.t.glyphs[g].advance += lead
@@ -390,16 +391,22 @@ fn Work.open_line(mut w: Work, p: Passage, from: Spot) {
     }
 }
 
-/// Makes the last letter of a line as wide as it is there, if the line ends in the middle of text.
+/// Makes the last letter of a line as wide as it is there, if the line ends in the middle of text, and the first of the next one if no space is between them.
 fn Work.close_line(mut w: Work, p: Passage, to: Spot) {
-    if to.glyph == 0 && to.word == 0 || p.items[to.item].kind != .Text { return }
-    let item = p.items[to.item]
-    let end = if to.glyph > 0 { to.glyph } else {
-        let word = p.words[item.words.from + to.word - 1]
-        if word.gap > 0.0 { return }
-        word.space
+    // Elements may end behind the last space.
+    let (i, inside) = (to.end(), to.word > 0 || to.glyph > 0)
+    while !inside && i > 0 && p.items[i - 1].kind == .Close { i -= 1 }
+    if i == 0 || p.items[i - 1].kind != .Text || p.items[i - 1].words.len == 0 { return }
+    let item = p.items[i - 1]
+    let (end, parts) = (to.glyph, true)
+    if end == 0 {
+        let word = p.words[item.words.from + (if inside { to.word } else { item.words.len }) - 1]
+        if if word.gap > 0.0 { !w.ends_exactly(p.style) } else { !inside } { return }
+        end = word.space
+        parts = word.gap == 0.0
     }
-    if end > item.glyphs { w.t.glyphs[end - 1].advance += w.let_go(p, item, end - 1) }
+    if end > item.glyphs { w.free_glyph(p, item, end - 1, false) }
+    if parts { w.free_glyph(p, item, end, true) }
 }
 
 /// The glyphs of text item `i` on a line, and where those of the whole item end.
@@ -513,6 +520,7 @@ pub fn Work.own_glyphs(mut w: Work, from: u32, to: u32, begin: u32, back: bool) 
 /// text does. `back`: the paragraph runs from right to left.
 pub fn Work.add_dots(mut w: Work, p: Passage, line: Broken, at: Line, item: Item, around: Begun, x: f32, back: bool) {
     let _ = w.add_sign(p, w.cut_sign(p.style, line), p.style, item, around, x, at.baseline + w.levels[0].shift + around.moved_y, back)
+    w.t.runs[w.t.runs.len() - 1].dots = true
 }
 
 /// Adds a hyphen or an ellipsis after the text of `item`, and answers its width.
