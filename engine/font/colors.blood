@@ -186,6 +186,47 @@ priv fn Font.find_picture(f: Font, glyph: u64, depth: u32, mut turns: bool) -> O
     .Some((part(x, 8, x.len()), size.to_f32(), i16_at(x, 0).to_f32(), i16_at(x, 2).to_f32()))
 }
 
+/// The first font of a file whose pictures are in `sbix`, as a file of its own that has them in one size only: the least with `size` pixels
+/// to the em, or the largest there is. macOS has emoji in nine sizes, which take 190 MB. Nothing for other files.
+// shortcut: a page gets all of that size, 36 MB, even for one of them; send single pictures once that is too much
+pub fn in_one_size(data: [u8], size: u64) -> Option<Vec<u8>> {
+    let starts = font_starts(data) catch { BadFont { .. } => return .None }
+    if starts.is_empty() { return .None }
+    let tables = find_tables(data, starts[0])
+    let (d, glyphs) = (span(data, tables, SBIX), u16_at(span(data, tables, MAXP), 4))
+    let (best, at): (u64, u64) = (0, 0)
+    for i in 0..std.num.min(u32_at(d, 4), 64) {
+        let x = u32_at(d, 8 + 4 * i)
+        let has = u16_at(d, x)
+        if if best < size { has > best } else { has >= size && has < best } {
+            best = has
+            at = x
+        }
+    }
+    if best == 0 { return .None }
+    let one: Vec<u8> = part(d, 0, 4).to_vec()
+    one.push_u32_be(1)
+    one.push_u32_be(12)
+    one.push_bytes(part(d, at, u32_at(d, at + 4 + 4 * glyphs)))
+    let tags: [u8] = TAGS
+    let own = [t for t in 0..tables.len() if tables[t].1 > tables[t].0]
+    let out: Vec<u8> = [0, 1, 0, 0]
+    out.push_u16_be(own.len().to_u16())
+    for _ in 0..3 { out.push_u16_be(0) }
+    let to = 12 + 16 * own.len()
+    for t in own {
+        let n = if t == SBIX { one.len() } else { tables[t].1 - tables[t].0 }
+        out.push_bytes(tags[4 * t..4 * t + 4])
+        for x in [0u64, to, n] { out.push_u32_be(x.to_u32()) }
+        to += (n + 3) / 4 * 4
+    }
+    for t in own {
+        out.push_bytes(if t == SBIX { one.view_of() } else { span(data, tables, t) })
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    .Some(out)
+}
+
 // --- Which text is pictures ---------------------------------------------------------------------
 
 /// Characters that are pictures in colour unless the text says otherwise.
