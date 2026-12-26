@@ -332,6 +332,14 @@ fn Lab.hear(mut l: Lab) {
                 .Keep(file) => l.said.push("keeps ${file.url}")
                 .Tell { worker, data, .. } => l.posts.push((worker, data))
                 .TellClient { data, .. } => l.posts.push((0, data))
+                .ShowNotice { title, text, tag, actions, data, .. } => {
+                    l.said.push("shows $title, $text, $tag, ${std.text.join(["${x.0} ${x.1}" for x in actions], "+")}")
+                    l.posts.push((0, data))
+                    l.p.hear(.Serviced { id, answer: .Done(true) }, l.now)
+                }
+                .Notices { tag, .. } => l.p.hear(.Serviced { id, answer: .Notices([(7, x.1.clone()) for x in l.posts if tag == "t"]) }, l.now)
+                .EndNotice(notice) => l.said.push("ends $notice")
+                .OpenWindow(url) => l.p.hear(.Serviced { id, answer: if url.ends_with("/room") { .Clients([ClientInfo { id: "c", url, kind: "window", frame: "top-level", visible: true, focused: true }]) } else { .Clients([]) } }, l.now)
                 _ => l.p.hear(.Serviced { id, answer: .Done(true) }, l.now)
             }
             .EventDone { id, ok } => l.said.push("done $id $ok")
@@ -984,6 +992,32 @@ test "a service worker installs itself and answers requests" {
     l.p.hear(.Event { id: 40, event: .Message { data: p.posts[0].1.clone(), origin: "https://a.example", client: .Some(client), worker: 0, ports: [] } }, l.now)
     l.run(100.0)
     assert l.log() == "hi c visible" && l.posts.len() == 1 && l.said.is_empty()
+}
+
+test "a service worker shows notifications, and hears what the user does with them" {
+    let l = service_lab(r##"
+        const say = (...x) => console.log(x.join(' '))
+        onactivate = async () => {
+          say(typeof Notification, typeof Notification.requestPermission, await registration.showNotification('Ann', { body: 'Hi', tag: 't', data: { room: 5 }, actions: [{ action: 'yes', title: 'Yes' }, { action: 'no', title: 'No' }, { action: 'more', title: '' }] }))
+          const [n] = await registration.getNotifications({ tag: 't' })
+          say(n instanceof Notification, n.title, n.data.room, n.actions[1].title, Object.isFrozen(n.actions), (await registration.getNotifications()).length)
+          n.close()
+          for (const f of [() => new Notification('x'), () => new NotificationEvent('x', {})]) try { f() } catch (e) { say(e.name) }
+        }
+        onnotificationclick = async e => { say(e.constructor.name, e.action, e.notification.data.room); for (const to of ['/room', 'https://b.example/', 'http://[']) say(await clients.openWindow(to).then(c => c?.url, e => e.name)) }
+        onnotificationclose = e => say(e.type, e.notification.body)"##)
+    l.p.hear(.Registration { state: registered("https://a.example/", "https://a.example/sw.js", [.Activated]), controls: false }, l.now)
+    l.p.hear(.Event { id: 6, event: .Activate }, l.now)
+    l.run(100.0)
+    assert l.said.contains("shows Ann, Hi, t, yes Yes+no No") && l.said.contains("ends 7")
+    assert l.log() == "function undefined \ntrue Ann 5 No true 0\nTypeError\nTypeError"
+    let data = l.posts[0].1.clone()
+    l.p.hear(.Event { id: 7, event: .Notice { notice: 7, data: data.clone(), action: "no", closed: false } }, l.now)
+    l.run(100.0)
+    l.p.hear(.Event { id: 8, event: .Notice { notice: 7, data, action: "", closed: true } }, l.now)
+    l.run(100.0)
+    assert l.said.contains("done 8 true")
+    assert l.log() == "NotificationEvent no 5\nhttps://a.example/room\n\nTypeError\nnotificationclose Hi"
 }
 
 test "a service worker whose script throws is none, and one that comes back has its scripts" {
