@@ -3,8 +3,10 @@ namespace hemo
 /// What processes ask the system and the C library for, for themselves.
 extern service Jail {
     fn calloc(count: u64, size: u64) -> std.ffi.MutPtr<u64> = "calloc"
+    @target(os: "linux")
     fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
     fn setrlimit(resource: i32, limit: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
+    @target(os: "linux")
     fn mallopt(what: i32, value: i32) -> i32 = "mallopt"
     fn madvise(from: u64, bytes: u64, advice: i32) -> i32 = "madvise"
     /// Moves nothing: it only says where something is.
@@ -13,7 +15,7 @@ extern service Jail {
 
 @repr(C)
 @derive(Copy)
-priv struct Limit {
+struct Limit {
     soft: u64
     hard: u64
 }
@@ -133,29 +135,35 @@ priv fn filter() -> Vec<u64> {
 
 /// If this process crashes, the system doesn't keep its memory on the disk, where it would have what the user saw.
 fn leave_no_dump() needs { Jail } fails { std.os.Errno } {
-    let dumpable: i32 = 4
-    let _ = Jail.prctl(dumpable, 0, 0, 0, 0)?
+    let (dumpable, core_size) = (4i32, 4i32)
+    let _ = if std.os.target() is .MacOs { Jail.setrlimit(core_size, Limit { soft: 0, hard: 0 })? } else { Jail.prctl(dumpable, 0, 0, 0, 0)? }
 }
+
+/// The smallest piece of memory that the system gives and takes, in bytes.
+const PAGE_SIZE: u64 = if std.os.macos() { 16384 } else { 4096 }
 
 /// Gives the system back the memory of instructions that are packed. Only whole pages can go.
 fn give_back(x: js.Exec) needs { Jail } {
-    let dont_need: i32 = 4
+    // `MADV_FREE_REUSABLE` is what counts as given back on macOS.
+    let dont_need: i32 = if std.os.macos() { 7 } else { 4 }
     for i in 0..x.naps.len() {
         let (from, to) = (x.naps[i].from, x.naps[i].to)
         let at = Jail.place(x.code[from..to], 0, 0).raw()
-        let (first, end) = ((at + 4095) / 4096 * 4096, (at + (to - from) * 8) / 4096 * 4096)
+        let (first, end) = ((at + PAGE_SIZE - 1) / PAGE_SIZE * PAGE_SIZE, (at + (to - from) * 8) / PAGE_SIZE * PAGE_SIZE)
         if end > first { let _ = Jail.madvise(first, end - first, dont_need) }
     }
 }
 
 /// Gives this process as much stack as it takes to read the scripts that other browsers read. Answers whether the system agrees.
 fn grow_stack() -> bool needs { Jail } {
-    let (stack, size): (i32, u64) = (3, 64 * 1024 * 1024)
+    // 16 KB less is the most that macOS gives.
+    let (stack, size): (i32, u64) = (3, 64 * 1024 * 1024 - if std.os.macos() { 16384 } else { 0 })
     (try Jail.setrlimit(stack, Limit { soft: size, hard: size })).is_ok()
 }
 
 /// Locks this process in, for good. Call it before reading anything a page can influence.
-fn lock_in() needs { Jail, std.Unsafe } fails { std.os.Errno } {
+fn lock_in() needs { Jail, Seatbelt, std.Unsafe } fails { std.os.Errno } {
+    if std.os.target() is .MacOs { return fasten(MAX_MEMORY)? }
     let rules = filter()
     let die_with_parent: i32 = 1
     let no_new_privileges: i32 = 38

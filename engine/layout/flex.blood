@@ -72,7 +72,7 @@ priv struct FlexLine {
 pub fn Work.place_flex(mut w: Work, b: BoxId, inner: Inner) -> f32 {
     let at = settled_inner(mut w, b, w.style(b), inner)
     let (_, need) = flex_run(mut w, b, at, false)
-    if inner.height is .None { at.height ?? need } else { need }
+    if inner.height is .None { at.full() ?? need } else { need }
 }
 
 /// Answers the width and the height that the items need. With `trial`, they don't get their places.
@@ -89,7 +89,7 @@ priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32)
     for i in ordered_items(w, b) { items.push(flex_item(mut w, i, f)) }
 
     // 9.3: the lines, and the size they fill.
-    let room = if f.row { inner.width } else { inner.height ?? inner.held ?? held_height(w, s, inner, NO_LIMIT, down) }
+    let room = if f.row { inner.width } else { inner.full() ?? inner.held ?? held_height(w, s, inner, NO_LIMIT, down) }
     let lines = flex_lines(items, f, gap, room)
     let longest = 0.0f32
     for l in lines {
@@ -97,7 +97,7 @@ priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32)
         for i in l.from..l.to { used += hold(items[i].bounds, items[i].base) + items[i].margins }
         longest = longest.max(used)
     }
-    let main = if f.row { inner.width } else { inner.height ?? inner.held ?? held_height(w, s, inner, longest, down) }
+    let main = if f.row { inner.width } else { inner.full() ?? inner.held ?? held_height(w, s, inner, longest, down) }
     for l in lines { flex_lengths(mut items, l.from, l.to, main - gap * (l.to - l.from - 1).to_f32()) }
 
     // 9.4: the cross size of the items and the lines.
@@ -119,7 +119,7 @@ priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32)
         l.cross = l.cross.max(l.first + first_rest).max(l.last + last_rest)
         crosses += l.cross
     }
-    let height = if f.row { inner.height ?? inner.held ?? held_height(w, s, inner, crosses, down) } else { main }
+    let height = if f.row { inner.full() ?? inner.held ?? held_height(w, s, inner, crosses, down) } else { main }
     if trial { return if !f.row { (crosses, longest) } else if f.wraps || inner.height is .Some(_) { (longest, crosses) } else { (longest, height) } }
     let cross = if f.row { height } else { inner.width }
     let left_over = cross - crosses
@@ -406,7 +406,7 @@ priv fn flex_item(mut w: Work, b: BoxId, f: FlexBox) -> FlexItem {
             .MinContent | .FitContent if x.ratio > 0.0 && out.known => .None
             _ => item_width(mut w, b, s, .FlexBasis, .Some(f.inner.width), x)
         }
-        out.base = if basis is .Some(size) { size } else if x.ratio > 0.0 && out.known { ratio_width(x, out.cross) } else { shape_width(mut w, b, x, f.inner.width - out.margins) ?? content_widths(mut w, b, s, x).max }
+        out.base = if basis is .Some(size) { size } else if x.ratio > 0.0 && out.known { ratio_width(x, out.cross) } else { shape_width(mut w, b, x, f.inner.width - out.margins) ?? asked_widths(mut w, b, s, x).max }
         out.base = flex_calced(w, b, s, out.base, basis, .Width, .Some(f.inner.width), x.across)
         out.bounds = x.wide
         if s.min_width is .Auto && !clips(s) {
@@ -438,7 +438,7 @@ priv fn flex_item(mut w: Work, b: BoxId, f: FlexBox) -> FlexItem {
             all
         } else {
             // Sized by its content, an item is as wide as if it had no height of its own.
-            let own = content_widths(mut w, b, s, if basis is .None { Wish { height: .None, ..x } } else { x })
+            let own = asked_widths(mut w, b, s, if basis is .None { Wish { height: .None, ..x } } else { x })
             own.max.min(room.max(own.min))
         }
         if x.width is .None { width = w.calced(b, .Width, width, .Some(f.inner.width), x.across) }
@@ -454,7 +454,7 @@ priv fn flex_item(mut w: Work, b: BoxId, f: FlexBox) -> FlexItem {
         out.bounds = x.high
         if s.min_height is .Auto && !clips(s) {
             // How much room the content needs isn't up to the ratio, or items that fill it would hide it.
-            let least = if replaced && x.ratio > 0.0 { 0.0 } else if w.is_crossed(b) { w.heights_crossed(b).min } else { auto_height(mut w, b, if x.ratio > 0.0 { css.Style { aspect_ratio: .None, ..s } } else { s }, out.cross, f.inner.width) }
+            let least = if x.ratio > 0.0 && (replaced || x.height is .None && !w.outgrows_ratio(b, s)) { 0.0 } else if w.is_crossed(b) { w.heights_crossed(b).min } else { auto_height(mut w, b, if x.ratio > 0.0 { css.Style { aspect_ratio: .None, ..s } } else { s }, out.cross, f.inner.width) }
             if x.ratio > 0.0 {
                 // An item with a height of its own only follows its ratio when the width is settled.
                 let width = if out.known || x.height is .None { out.cross } else { hold(x.wide, framed_widths(mut w, b, s, x).min) }
@@ -476,6 +476,7 @@ priv fn flex_calced(w: Work, b: BoxId, s: css.Style, base: f32, basis: Option<f3
 
 /// Whether an item takes the cross size of its line.
 priv fn is_stretched(s: css.Style, f: FlexBox) -> bool {
+    if f.row && s.height is .Stretch && f.inner.height is .None { return true }
     let (before, after) = ends(s.margin, !f.row, false)
     (if s.align_self == .Auto { f.align } else { s.align_self }) is .Normal | .Stretch
         && (if f.row { s.height } else { s.width }) is .Auto && !(before is .Auto || after is .Auto)
@@ -485,7 +486,7 @@ priv fn is_stretched(s: css.Style, f: FlexBox) -> bool {
 priv fn known_height(w: Work, b: BoxId, x: Wish, f: FlexBox, stretch: bool) -> Option<f32> {
     if !f.row { return .None }
     if x.height is .Some(h) { return .Some(hold(x.high, h)) }
-    let .Some(h) = f.inner.height else { return .None }
+    let .Some(h) = f.inner.full() else { return .None }
     if stretch && !f.wraps { .Some(hold(x.high, w.calced(b, .Height, h - x.margin.top - x.margin.bottom, .Some(h), x.down))) } else { .None }
 }
 
@@ -504,7 +505,7 @@ priv fn flex_least(mut w: Work, b: BoxId, s: css.Style, x: Wish, height: Option<
     let least = framed_widths(mut w, b, s, x).min
     if x.ratio > 0.0 && height is .Some(h) {
         let by_ratio = ratio_width(x, h)
-        least = if w.t.boxes[b.i].kind == .Replaced { if x.height is .Some(_) { by_ratio } else { least.min(by_ratio) } } else { (inside_widths(mut w, b, s, x.inside).min + x.across).max(by_ratio) }
+        least = if w.t.boxes[b.i].kind == .Replaced { by_ratio } else { (inside_widths(mut w, b, s, x.inside).min + x.across).max(by_ratio) }
     }
     w.least = asked
     w.calced(b, .MinWidth, least.min(x.width ?? least).min(x.wide.most), .None, x.across).max(x.wide.least)
@@ -589,7 +590,7 @@ priv fn flex_cross(mut w: Work, mut x: FlexItem, s: css.Style, f: FlexBox) {
         }
     } else if !x.known {
         let s = w.style(x.b)
-        let least = if ratio && (clips(s) || !(s.min_height is .Auto) || w.t.boxes[x.b.i].kind == .Replaced) { 0.0 } else { auto_height(mut w, x.b, s, x.size, f.inner.width) }
+        let least = if ratio && (!w.outgrows_ratio(x.b, s) || w.t.boxes[x.b.i].kind == .Replaced) { 0.0 } else { auto_height(mut w, x.b, s, x.size, f.inner.width) }
         x.cross = hold(x.wish.high, w.calced(x.b, .Height, if ratio { least.max(ratio_height(x.wish, x.size)) } else { least }, f.inner.height, x.wish.down))
     }
     if x.align is .Baseline | .LastBaseline {
@@ -616,11 +617,12 @@ priv fn flex_space(w: Work, x: FlexItem, f: FlexBox, cross: f32, natural: f32) -
     // A box doesn't know what its `flex-basis` makes of its height.
     if own && !f.row && w.c.styles[w.t.boxes[x.b.i].style].calculated { own = false }
     let set = w.heights_set(x.b)
-    let relative = has_percent(set.0) || has_percent(set.1) || has_percent(set.2)
+    let relative = needs_room(set.0) || needs_room(set.1) || needs_room(set.2)
     Space {
         width: f.inner.width, height: if relative { f.inner.height } else { .None },
         fixed_width: .Some(if f.row { x.size } else { cross }), fixed_height: if own { .None } else { .Some(height) },
-        loose: !own && !f.row && f.inner.height is .None && !x.definite,
+        // One that is as high as its ratio and its content make it is no more than its ratio for percentages in it.
+        loose: if f.row { x.wish.ratio > 0.0 && !x.known && cross == x.cross } else { !own && f.inner.height is .None && !x.definite },
     }
 }
 

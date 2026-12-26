@@ -272,25 +272,46 @@ pub fn Work.break_lines(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: In
         let last = w.t.lines[w.t.lines.len() - 1]
         f.y = (last.y + last.height - last_gap(last, edges, flips)).max(cleared)
     }
-    let ghost = false
-    for i in at.item.to_u64()..p.items.len() {
-        let item = p.items[i]
-        if item.kind == .Float && i >= floated { w.float(item.box, mut f, left, inner) }
-        ghost = ghost || item.kind is .Open | .Absolute
-    }
-    w.t.boxes[b.i].lines = Range { from: first.to_u32(), len: (w.broken.len() - first).to_u32() }
-    if ghost {
+    // Lines that nothing in the flow is in, by their first item. What is out of it stands beside the floats before it, and elements beside
+    // all of them.
+    let (ghosts, opens, beside): (Vec<(Spot, f32, u64)>, bool, bool) = ([], false, true)
+    for i in at.item.to_u64()..p.items.len() { opens = opens || p.items[i].kind == .Open }
+    for i in at.item.to_u64()..=p.items.len() {
+        let is_end = i == p.items.len()
+        if !is_end && p.items[i].kind == .Float && i >= floated {
+            w.float(p.items[i].box, mut f, left, inner)
+            beside = true
+        }
+        if if opens { !is_end } else { is_end || !beside || p.items[i].kind != .Absolute } { continue }
         f.ask_floats()
         let (l, r) = f.floats.room(f.line_top(), 0.0, left, right)
-        w.t.lines.push(Line { x: w.aligned(p.style, p.level_at(at) == 1, l, r, indent, 0.0, true), y: f.y, width: 0.0, height: 0.0, baseline: 0.0, runs: NOTHING })
-        w.broken.push(Broken {
-            from: at, to: Spot { item: p.items.len().to_u32(), ..START }, trim: NOWHERE, room: 0.0, free: (0.0, 0.0), hyphen: false, ghost: true, clamped: false,
-        })
+        ghosts.push((if ghosts.is_empty() { at } else { Spot { item: i.to_u32(), ..START } }, w.aligned(p.style, p.level_at(at) == 1, l, r, indent, 0.0, true), f.waiting.len()))
+        beside = false
+    }
+    w.t.boxes[b.i].lines = Range { from: first.to_u32(), len: (w.broken.len() - first).to_u32() }
+    let added: u64 = 0
+    for k in 0..ghosts.len() {
+        let to = if k + 1 < ghosts.len() { ghosts[k + 1].0 } else { Spot { item: p.items.len().to_u32(), ..START } }
+        // Floats that have no place yet move it when they get one.
+        if ghosts[k].2 > 0 {
+            f.waiting.insert(ghosts[k].2 + added, Waiting { box: b, left, right, line: .Some(w.t.lines.len().to_u32()) }) catch { NotFound {} => {} }
+            added += 1
+        }
+        w.t.lines.push(Line { x: ghosts[k].1, y: f.y, width: 0.0, height: 0.0, baseline: 0.0, runs: NOTHING })
+        w.broken.push(Broken { from: ghosts[k].0, to, trim: NOWHERE, room: 0.0, free: (0.0, 0.0), hyphen: false, ghost: true, clamped: false })
     }
     w.info[b.i].lines = Range { from: first.to_u32(), len: (w.broken.len() - first).to_u32() }
     if !p.rubies.is_empty() { w.part_readings(p) }
     p.edges = if lead.is_some() { w.text_edges(p.style, goes_by_middle(w.c.styles[p.style])) } else { edges }
     w.passages[n] = move p
+}
+
+/// Puts line `i` of `b`, which nothing in the flow is in, beside the floats that got their place just now.
+fn Work.stand_beside(mut w: Work, b: BoxId, i: u32, f: Flow, y: f32, left: f32, right: f32) {
+    let (l, r) = f.floats.room(y, 0.0, left, right)
+    let .Some(n) = w.info[b.i].passage else { return }
+    let (style, rtl) = (w.passages[n].style, w.passages[n].level_at(w.broken[i].from) == 1)
+    w.t.lines[i].x = w.aligned(style, rtl, l, r, w.indents(b, style, right - left).first, 0.0, true)
 }
 
 /// Fills a line, and cuts up text with a reading that is too long for it. Places in `plan` stay where they are in the text. `whole` is
@@ -671,8 +692,8 @@ fn Work.fill_line(
     // Where the piece of text begins that this is in.
     let piece_x = x
     let room = r.min(most) - l - indent - tail
-    // Where nothing wraps, lines don't go below a float either.
-    let moves = goal == .Room && wraps_lines(w.white_space(p, p.style))
+    // Where nothing wraps, lines don't go below a float either. Nor do they in a box without any width, as in Chrome.
+    let moves = goal == .Room && right > left && wraps_lines(w.white_space(p, p.style))
     // The spaces at its end, and whether those stay when the line ends here.
     let hang = 0.0f32
     let trim = NOWHERE
