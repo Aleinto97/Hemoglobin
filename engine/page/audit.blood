@@ -56,7 +56,7 @@ priv fn is_in_front(p: Page, n: dom.NodeId) -> bool { p.dom.attr_or_empty(n, "ar
 /// How answers call it: its line in a snapshot, or its tag.
 priv fn Audit.line(a: Audit, p: Page, n: dom.NodeId) -> str {
     let role = role_of(p, n)
-    if is_used(role) { a.r.describe(p, n, role).replace(FOCUS, "") } else { web.describe(p, n) }
+    if is_used(role) { a.r.describe(p, n, role).replace(FOCUS, "").replace(" ($BEYOND)", "") } else { web.describe(p, n) }
 }
 
 /// Adds one line for all that have the same fault.
@@ -86,7 +86,7 @@ priv fn Audit.covered(mut a: Audit, mut p: Page) {
         let by = web.covered_by(mut p, n) ?? continue
         if by.is_some() && is_open(p, by, n) { continue }
         if by.is_none() {
-            if web.is_beyond_edge(mut p, n) { out.push(n) }
+            if web.is_beyond_edge(p, n) { out.push(n) }
             continue
         }
         // It keeps people from everything, such as the page behind a menu.
@@ -114,7 +114,7 @@ priv fn Audit.on_top(mut a: Audit, mut p: Page) {
             for r in p.tree.text_rects(p.dom, p.css, c, 0, p.dom.nodes[c.i].text.len().to_u32()) { if r.intersect(view).w > 3.0 && r.intersect(view).h > 5.0 { texts.push((n, r)) } }
         }
     }
-    let found: Vec<(str, str, Vec<dom.NodeId>)> = []
+    let (found, told): (Vec<(str, str, Vec<dom.NodeId>)>, Vec<dom.NodeId>) = ([], [])
     for i in 0..texts.len() {
         for j in i + 1..texts.len() {
             let ((m, r), (n, q)) = (texts[i], texts[j])
@@ -130,6 +130,9 @@ priv fn Audit.on_top(mut a: Audit, mut p: Page) {
             if cover.is_some() && (may_cover(p, cover, lower) || (size.w > 100.0 || size.h > 100.0) && !shows_an_end(mut p, lower, if lower == m { r } else { q })) { continue }
             let what = if cover.is_none() { "text on text: ${a.quoted(p, upper)} over ${a.quoted(p, lower)}" } else { "covered text: ${a.quoted(p, lower)} under ${web.describe(p, cover)}" }
             let kind = "${cover.is_none()} ${kind_of(p, upper)} over ${kind_of(p, lower)}"
+            // A text can lie under two others.
+            if told.contains(lower) { continue }
+            told.push(lower)
             if found.find_index({ f => f.0 == kind }) is .Some(f) { found[f].2.push(lower) } else { found.push((kind, what, [])) }
         }
     }
@@ -164,11 +167,12 @@ priv fn is_open(p: Page, by: dom.NodeId, n: dom.NodeId) -> bool {
     false
 }
 
-/// Whether what lies over `lower` is made to lie over things: it stays where it is, can be used, or says what it is.
+/// Whether what lies over `lower` is made to lie over things: it stays where it is, can be used, or says what it is. The initials of somebody
+/// often say that they are a picture, and that is no reason to lie on a number.
 priv fn may_cover(p: Page, cover: dom.NodeId, lower: dom.NodeId) -> bool {
     let at = cover
     while at.is_some() && !p.dom.is_inside(lower, at) {
-        if p.css.style(at).position is .Fixed | .Sticky || role_of(p, at) != "" || !used_inside(p, at).is_empty() { return true }
+        if p.css.style(at).position is .Fixed | .Sticky || !(role_of(p, at) is "" | "image") || !used_inside(p, at).is_empty() { return true }
         at = p.dom.parent_element(at)
     }
     false
@@ -226,9 +230,10 @@ priv fn Audit.cut_off(mut a: Audit, mut p: Page) {
     for n in a.all.clone() {
         let (x, y) = web.overflow_of(p, n)
         let s: view css.Style = p.css.style(n)
-        let text = one_line(p.dom.text_content(n))
-        if x > 2.0 && p.dom.nodes[n.i].tag is .Input | .Textarea && web.content_width(p, n) < s.font_size * NARROW { narrow.push(n) }
-        if text == "" || p.dom.is_labelable(n) { continue }
+        let is_text = p.dom.is_tag(n, .Textarea)
+        let text = one_line(if is_text { p.dom.value(n) } else { p.dom.text_content(n) })
+        if x > 2.0 && p.dom.nodes[n.i].tag is .Input | .Textarea && p.dom.input_type(n) != .File && web.content_width(p, n) < s.font_size * NARROW { narrow.push(n) }
+        if text == "" || p.dom.is_labelable(n) && !is_text { continue }
         let what = if x > 2.0 && has_own_text(p, n) && s.overflow_x == .Visible { "runs over: ${x.round().to_u32()} pixels of" }
             else if x > 2.0 && has_own_text(p, n) && s.overflow_x is .Hidden | .Clip && s.text_overflow == .Clip { "cut off: ${x.round().to_u32()} pixels of" }
             else if y > 10.0 && s.overflow_y is .Hidden | .Clip && s.clamp() == 0 && web.rects(mut p, n).any({ r => r.h > 5.0 && r.w > 5.0 }) { "cut off at the bottom: ${y.round().to_u32()} pixels of" }
@@ -270,8 +275,10 @@ priv fn Audit.nameless(mut a: Audit, p: Page) {
     }
     for n in a.all { if p.dom.is_tag(n, .Img) && !p.dom.has_attr(n, "alt") && given_name(p, n) == "" && p.dom.attr_or_empty(n, "role") == "" { pictures.push(n) } }
     // Where there are just two in one place, one of them does something else: a "+" with the name of the "-".
-    let buttons = [(p.dom.nodes[n.i].parent, name_of(p, n, "button"), n) for n in a.used if role_of(p, n) == "button"]
-    let twins = [x.2 for x in buttons if x.1 != "" && buttons.count({ y => y.0 == x.0 && y.1 == x.1 }) == 2]
+    // In the row of a table, fields have to tell what they are for, too: "Quantity" for the price.
+    let some: Vec<(dom.NodeId, str, dom.NodeId)> = [(p.dom.nodes[n.i].parent, name_of(p, n, "button"), n) for n in a.used if role_of(p, n) == "button"]
+    for n in a.used { if role_of(p, n) is "textbox" | "spinbutton" | "combobox" && web.row_of(p, n) is .Some(row) { some.push((row, name_of(p, n, role_of(p, n)), n)) } }
+    let twins = [x.2 for x in some if x.1 != "" && some.count({ y => y.0 == x.0 && y.1 == x.1 }) == 2]
     a.tell(p, "two side by side with the same name", twins)
     a.tell(p, "no name", none)
     a.tell(p, "no label, only a placeholder", hints)

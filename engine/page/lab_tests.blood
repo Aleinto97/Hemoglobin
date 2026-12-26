@@ -3065,6 +3065,13 @@ test "an agent hears of a heading that keeps the focus and says something else, 
     let _ = l.click("#b")
     assert without_numbers(l.ask(.Press { key: "Tab 3" })).starts_with("On the way the focus was at button \"B\" e | dialog \"Cart\".")
     assert !l.ask(.Press { key: "a b" }).contains("On the way")
+    // Nor does everybody know that Tab goes through the parts of a date, or where letters go that no field gets.
+    let l = played("<input type=date id=d><button id=b>Go</button><p>x</p><p>y</p>")
+    let _ = l.click("#d")
+    assert l.ask(.Press { key: "Tab" }).starts_with("The focus is still in the field: a date has several parts.")
+    let _ = l.eval("b.focus()")
+    assert without_numbers(l.ask(.Type { target: "", text: "hi" })).starts_with("button \"Go\" e has the focus, and it is no field, so the keys went to the page as a whole.")
+    assert l.ask(.Snapshot { target: "p" }).starts_with("2 elements match p; this was the first, e") && l.click("button 'Go'").contains("button \"Go\"")
 }
 
 test "a snapshot says which step it is, what moves without words, and what there is to choose in a field alone" {
@@ -3083,6 +3090,30 @@ test "of two things with one name an agent hears, and what is only a part of a n
     assert l.click("More of Tea").starts_with("2 elements have the text \"More of Tea\"; this was the first, e") && l.click("button \"rules\"").starts_with("button \"rules\" is a part of e") && l.eval("log.textContent") == "\"ac\""
     assert l.click("button \"Nothing\"").starts_with("failed: Nothing matches button \"Nothing\".") && l.click("Head").starts_with("failed: Nothing matches Head.")
     assert l.ask(.Scroll { target: "#far", dx: 0.0, dy: 0.0 }).ends_with("is outside of the view and can't be scrolled into it.") && l.ask(.Scroll { target: "#log", dx: 0.0, dy: 0.0 }).contains("It was in view already.")
+}
+
+test "names made of several parts are found, and whoever presses or waits hears why nothing came of it" {
+    let l = played(r##"<table><tr><td id=r1>Ladders<td><input aria-label=Amount><input aria-label=Amount><td><button id=x1 aria-labelledby="x1 r1">Remove</button><tr><td id=r2>Ropes<td><button id=x2 aria-labelledby="x2 r2" onclick="this.closest('tr').remove()">Remove</button></table>
+        <button id=no onkeydown="event.preventDefault()">Go</button><button id=own onkeydown="event.preventDefault(); this.textContent = 'Gone'">Way</button>"##)
+    assert l.ask(.Audit).contains("two side by side with the same name: textbox \"Amount\" e") && !l.click("Remove Ropes").contains("Ropes") && l.reply.contains("Ladders")
+    let _ = l.eval("no.focus()")
+    assert l.ask(.Press { key: "Enter" }).starts_with("The page prevented what Enter does here, and nothing came of it that can be read.")
+    let _ = l.eval("own.focus()")
+    assert !l.ask(.Press { key: "Enter" }).contains("prevented") && l.reply.contains("Gone")
+    assert l.ask(.Wait { condition: .Text("Ladders"), timeout: 1000 }) == "That was so already."
+    // Whoever waits for a button can press it then.
+    let _ = l.eval("setTimeout(() => { document.body.append(Object.assign(document.createElement('button'), { id: 'late', textContent: 'Stay' })); setTimeout(() => late.onclick = () => late.textContent = 'Stays', 20) }, 200)", 50.0)
+    assert l.ask(.Wait { condition: .Text("Stay"), timeout: 1000 }) == "" && l.click("Stay").contains("Stays")
+}
+
+test "the text of an option has the colour that its option has now" {
+    let l = played("<select multiple size=3 id=m><option selected>One<option>Two</select>")
+    for script in ["1", "m.focus()", "m.blur()"] {
+        let _ = l.eval(script)
+        l.run(100.0)
+        let own = l.p.css.styles[l.p.css.of_node[l.p.dom.options(l.p.dom.by_id("m", dom.DOCUMENT))[0].i]].color
+        assert l.p.tree.runs.any({ r => r.from == 0 && r.to == 3 && l.p.css.styles[r.style].color == own }) && (own.rgba == 0xFFFFFFFF) == (script == "m.focus()")
+    }
 }
 
 test "what gets hidden loses the focus and says so, also when a script looked at it before the next frame" {
@@ -3109,10 +3140,10 @@ test "what is held at the edge of a list takes it along" {
     assert l.eval("list.scrollTop") == "500"
 }
 
-test "a drop that nothing takes is refused, and a double click takes its time" {
+test "a drop that nothing takes is told, and a double click takes its time" {
     let l = played(r##"<div draggable=true id=card>Card</div><p id=no>No</p><ul id=yes style="height: 50px" ondragover="event.preventDefault()" ondrop="this.append(card)"></ul>
         <button id=b onclick="times.push(performance.now())">b</button><script>var times = []</script>"##)
-    assert l.ask(.Drag { from: "#card", to: "#no" }).contains("<p id=\"no\"> takes no drop, nor does anything around it.")
+    assert l.ask(.Drag { from: "#card", to: "#no" }).contains("<p id=\"no\"> takes no drop, nor does anything around it.") && !l.reply.starts_with("failed")
     assert !l.ask(.Drag { from: "#card", to: "#yes" }).contains("failed") && l.eval("yes.firstElementChild.id") == "\"card\""
     let _ = l.ask(.Click { target: "#b", button: 0, clicks: 2, mods: 0 })
     assert l.eval("times.length + ' ' + (times[1] - times[0] >= 80)") == "\"2 true\""
@@ -3147,9 +3178,10 @@ test "an audit finds what a snapshot can't show" {
     assert said.starts_with("Only in e") && said.contains("which is in front of everything:\nthe focus isn't in it: e") && said.contains("\nsmall: 9 x 9 pixels") && said.split("\n").len() == 3
     // Headings that stay need something behind them, and a badge hides what is under it.
     let shelf = played("<style>.head { position: sticky; top: 0 }</style><div class=head aria-hidden=true>Name</div><ul><li>Plan.pdf</li></ul><div class=head style='background: white'>More</div><p>x</p><p style='position: relative'>4 comments<i style='position: absolute; left: 0; top: 0; width: 60px; height: 20px; background: red'>2</i></p>
+        <p style='position: relative; width: 50px'>12 of 20<b role=img aria-label=Ada style='position: absolute; left: 10px; top: 0; width: 28px; height: 28px; background: teal'>AL</b></p><textarea style='height: 20px; overflow: hidden; display: block'>1&#10;2&#10;3&#10;4</textarea>
         <style>.seal { position: absolute; left: 180px; top: 0; width: 160px; height: 160px; background: green }</style><p style='position: relative; font-size: 40px; width: 400px'>AF-2026-0042<i class=seal>Received</i></p><p style='position: relative; font-size: 40px; width: 400px; margin-top: 200px'>Beside a menu<i class=seal role=menu>Copy</i></p>")
     let shelf = shelf.ask(.Audit)
-    assert shelf.contains("see-through: what scrolls below it shows in: e") && !shelf.contains("More") && shelf.contains("covered text: \"4 comments\" in e") && shelf.contains("covered text: \"AF-2026-0042\" in e") && !shelf.contains("Beside")
+    assert shelf.contains("see-through: what scrolls below it shows in: e") && !shelf.contains("More") && shelf.contains("covered text: \"4 comments\" in e") && shelf.contains("covered text: \"12 of 20\" in e") && shelf.contains("pixels of \"1 2 3 4\" in e") && shelf.contains("covered text: \"AF-2026-0042\" in e") && !shelf.contains("Beside")
     // What lies beyond the edge can't be reached, but a drawer that is shut waits there on purpose. And the reason why something is
     // covered is what lies over it in the middle of the view.
     let far = played("<style>body { margin: 0 } aside { position: fixed; width: 200px; height: 100px; top: 0 } aside div { height: 700px }</style><div class=card style='position: relative; height: 40px'><button>Pick</button><a href=/a style='position: absolute; inset: 0'>a</a></div><p style='height: 2000px'></p><aside style='left: 0'><div></div><button>Pay</button></aside><aside style='left: -300px'><button>Shut</button></aside><footer style='position: fixed; bottom: 0; width: 100%; height: 60px; background: white'>x</footer>")

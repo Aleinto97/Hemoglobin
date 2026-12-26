@@ -182,7 +182,7 @@ priv fn act_help(mut p: page.Page, f: ActHelper, a: js.Args) -> js.Value fails {
             if said == "" { js.UNDEFINED } else { text_value(mut p, move said) }
         }
         .TakeNote => {
-            let note = std.mem.replace(mut p.web.input.note, "")
+            let note = take_note(mut p)
             if note == "" { js.UNDEFINED } else { text_value(mut p, move note) }
         }
         .Called => text_value(mut p, p.called(n))
@@ -204,6 +204,9 @@ pub fn select_in_field(mut p: page.Page, n: dom.NodeId, from: u32, to: u32) { se
 /// The rank of what has more than the text that was asked for.
 const PARTLY: u64 = 3
 pub const GONE: str = "is not on the page any more. \"snapshot\" shows what there is."
+
+/// What there is to say about the last thing that was looked for or done, once.
+pub fn take_note(mut p: page.Page) -> str { std.mem.replace(mut p.web.input.note, "") }
 
 priv fn add_note(mut p: page.Page, text: str) { p.web.input.note = if p.web.input.note == "" { text.clone() } else { "${p.web.input.note} $text" } }
 
@@ -289,7 +292,7 @@ pub fn find_target(mut p: page.Page, target: str, field: bool = false) -> dom.No
 /// The same, or nothing when nothing on the page is called so.
 pub fn look_up(mut p: page.Page, target: str, field: bool = false) -> Option<dom.NodeId> fails { js.Throw } {
     p.update_layout()
-    let wanted = target.trim()
+    let wanted = target.trim().clone()
     if wanted == "" { fail refusal(mut p, "Say what: a reference such as e12, text=Sign in, or a CSS selector.") }
     let lead = lead_called(mut p, wanted)?
     if lead.part != .None { return .Some(p.dom.behind_column(lead.node)) }
@@ -303,7 +306,9 @@ pub fn look_up(mut p: page.Page, target: str, field: bool = false) -> Option<dom
         return .Some(if there.is_some() { there } else { p.dom.html() })
     }
     if wanted.starts_with("text=") { return find_text(mut p, one_line(unquoted(wanted[5..].trim())), field) }
-    // As answers have it: `button "Send"`.
+    // As answers have it: `button "Send"`, or with the quotes that a shell leaves alone.
+    let at = wanted.find(" '") ?? 0
+    if at > 0 && wanted.ends_with("'") && at + 2 < wanted.len() && is_role(wanted[..at]) { wanted = "${wanted[..at]} \"${wanted[at + 2..wanted.len() - 1]}\"" }
     let quoted = wanted.find(" \"") ?? 0
     if quoted > 0 && wanted.ends_with("\"") && is_role(wanted[..quoted]) {
         let (all, is_part) = p.said_so(wanted)
@@ -420,6 +425,8 @@ priv fn names_of(p: page.Page, n: dom.NodeId) -> Vec<str> {
         let by = p.dom.by_id(id, p.dom.root(n))
         if by.is_some() { out.push(one_line(p.dom.text_content(by))) }
     }
+    // Several together are one name: "Remove" and what the row is about.
+    if out.len() > 1 && p.dom.has_attr(n, "aria-labelledby") { out.push(p.label_of(n)) }
     for x in labels_of(p.dom, n) { out.push(one_line(label_text(p, x))) }
     if p.dom.is_tag(n, .Input) && p.dom.input_type(n) is .Submit | .Reset | .Button { out.push(one_line(p.dom.value(n))) }
     if p.dom.is_tag(n, .Select) && p.dom.selected_option(n).is_some() { out.push(one_line(p.dom.option_text(p.dom.selected_option(n)))) }
@@ -535,7 +542,9 @@ priv fn nothing_like(mut p: page.Page, what: str, wanted: str) -> js.Throw {
             if score > (if best is .Some(b) { b.0 } else { least }) { best = .Some((score, n)) }
         }
     }
-    let hint = if best is .Some(b) { " Did you mean ${describe(p, b.1)}?" } else { "" }
+    // Whoever wrote a selector wants to see that it is about the id or the class.
+    let is_name = std.text.is_ascii_alnum(wanted.byte(0)) || wanted.byte(0) >= 128
+    let hint = if best is .Some(b) { " Did you mean ${if is_name { p.called(b.1) } else { describe(p, b.1) }}?" } else { "" }
     refusal(mut p, "$what$hint")
 }
 
@@ -570,14 +579,36 @@ priv fn scrolled_note(mut p: page.Page) -> str {
     p.update_layout()
     let (view, was) = std.mem.take(mut p.web.input.places)
     let out: Vec<str> = []
-    let seen = p.shows()
-    add_moves(mut out, "The view", view, view_place(p), (seen.w, seen.h), scroll_size(p, page_scroller(p.dom)))
+    let (seen, (left, top)) = (p.shows(), view_place(p))
+    let port = paint.Rect { x: left, y: top, w: seen.w, h: seen.h }
+    add_moves(mut out, "The view", view, (left, top), (seen.w, seen.h), scroll_size(p, page_scroller(p.dom)))
+    let is_page = !out.is_empty()
     for i in 1..p.dom.nodes.len() {
         let (n, k) = (dom.NodeId { i: i.to_u32() }, p.dom.nodes[i].control.to_u64())
         if k == 0 || n == p.dom.html() || !p.dom.is_connected(n) || (p.dom.controls[k].scroll_x, p.dom.controls[k].scroll_y) == (was.get_cloned(k) ?? (0.0, 0.0)) { continue }
         add_moves(mut out, describe(p, n), was.get_cloned(k) ?? (0.0, 0.0), scroll_of(p.dom, n), port_size(p, n), scroll_size(p, n))
+        if !is_page { port = box_bounds(p, n).intersect(port) }
     }
+    let there = if out.is_empty() { "" } else { headings_in(p, port, is_page) }
+    if there != "" { out.push("In view: $there.") }
     std.text.join(out, " ")
+}
+
+/// The headings of the highest rank that show in a part of the page, a few of them: where somebody is. `moved`: without what stays in the view.
+priv fn headings_in(p: page.Page, port: paint.Rect, moved: bool) -> str {
+    let (all, most): (Vec<(str, u64)>, u64) = ([], 7)
+    for n in shown_elements(p.dom, p.dom.html()) {
+        let tag = p.dom.tag_name(n)
+        let level = if tag.len() == 2 && tag.starts_with("h") { std.num.parse_u64(tag[1..]) ?? 7 } else if p.dom.attr_or_empty(n, "role") == "heading" { std.num.parse_u64(p.dom.attr_or_empty(n, "aria-level").trim()) ?? 2 } else { 7 }
+        if level > 6 || !is_visible(p, n) || moved && chain(p.dom, n).any({ x => p.css.style(x).position is .Fixed | .Sticky }) { continue }
+        let r = box_bounds(p, n)
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+        if r.w < 2.0 || x < port.x || y < port.y || x >= port.x + port.w || y >= port.y + port.h { continue }
+        most = std.num.min(most, level)
+        all.push((p.called(n), level))
+    }
+    let some = [x.0.clone() for x in all if x.1 == most]
+    "${std.text.join(some[..std.num.min(some.len(), MOST_OTHERS)].to_vec(), ", ")}${if some.len() > MOST_OTHERS { " and others" } else { "" }}"
 }
 
 priv fn add_moves(mut out: Vec<str>, name: str, was: (f32, f32), now: (f32, f32), port: (f32, f32), all: (f32, f32)) {
@@ -616,7 +647,7 @@ priv fn reachable(mut p: page.Page, n: dom.NodeId, anywhere: bool) -> (f32, f32)
 pub fn covered_by(mut p: page.Page, n: dom.NodeId) -> Option<dom.NodeId> {
     p.update_layout()
     if css.is_inert(p.css, p.dom, n) || p.css.style(n).pointer_events == .None { return .None }
-    let places = [(c.scroll_x, c.scroll_y) for c in p.dom.controls]
+    let places = [(c.scroll_x, c.scroll_y, c.snap_x, c.snap_y) for c in p.dom.controls]
     let (scrolled, rolled, adrift) = (p.scrolled.clone(), p.rolled.clone(), p.adrift)
     let blocker: Option<dom.NodeId> = .None
     for target in [n, if p.dom.is_labelable(n) { label_of(p, n) } else { dom.NONE }] {
@@ -628,9 +659,12 @@ pub fn covered_by(mut p: page.Page, n: dom.NodeId) -> Option<dom.NodeId> {
     }
     // Boxes that were never scrolled before have no place to go back to but their start.
     for i in 0..p.dom.controls.len() {
-        let (x, y) = if i < places.len() { places[i] } else { (0.0f32, 0.0f32) }
+        let (x, y, across, down) = if i < places.len() { places[i] } else { (0.0f32, 0.0f32, dom.NONE, dom.NONE) }
         p.dom.controls[i].scroll_x = x
         p.dom.controls[i].scroll_y = y
+        // Or the next layout would go back to where this led.
+        p.dom.controls[i].snap_x = across
+        p.dom.controls[i].snap_y = down
     }
     p.scrolled = move scrolled
     p.rolled = move rolled
@@ -655,12 +689,21 @@ priv fn find_way(mut p: page.Page, target: dom.NodeId, n: dom.NodeId, anywhere: 
     if way is .Ok(_) { way } else { .Err(blocker) }
 }
 
-/// Whether `n` lies beyond the edge of the view in something fixed that shows, so that nobody gets there. What waits outside as a whole,
-/// such as a drawer that is shut, does so on purpose.
-pub fn is_beyond_edge(mut p: page.Page, n: dom.NodeId) -> bool {
-    let fixed = chain(p.dom, n).find({ x => p.css.style(x).position == .Fixed }) ?? return false
-    let (r, seen, (left, top)) = (bounds(mut p, fixed), p.shows(), view_place(p))
-    r.x < left + seen.w && r.x + r.w > left && r.y < top + seen.h && r.y + r.h > top
+/// Whether `n` lies beyond the edge of the view in something fixed that shows, where nothing scrolls, so that nobody gets there. What waits
+/// outside as a whole, such as a drawer that is shut, does so on purpose.
+pub fn is_beyond_edge(p: page.Page, n: dom.NodeId) -> bool {
+    let all = chain(p.dom, n)
+    let k = all.find_index({ x => p.css.style(x).position == .Fixed }) ?? return false
+    k > 0 && !is_on_screen(p, n) && is_on_screen(p, all[k]) && !all[..k].any({ x => is_scroller(p, x) })
+}
+
+/// The row of a table that `n` is in.
+pub fn row_of(p: page.Page, n: dom.NodeId) -> Option<dom.NodeId> { chain(p.dom, n).find({ x => p.dom.is_tag(x, .Tr) }) }
+
+/// Whether a part of `n` is in the view, whatever lies over it.
+priv fn is_on_screen(p: page.Page, n: dom.NodeId) -> bool {
+    let (seen, (left, top)) = (p.shows(), view_place(p))
+    p.tree.rects(p.dom, p.css, n).any({ r => r.x < left + seen.w && r.x + r.w > left && r.y < top + seen.h && r.y + r.h > top })
 }
 
 /// Where in the view the mouse gets to `target`, which stands for `n`, among so many points of it, the middle first.
