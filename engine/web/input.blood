@@ -647,7 +647,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
                 let (now, c, told) = (scroll_of(p.dom, target), p.dom.control(target), p.scrolled.clone())
                 p.dom.controls[c].scroll_x = from.0
                 p.dom.controls[c].scroll_y = from.1
-                let _ = scroll_on(mut p, n, now.0, now.1, onward)
+                let _ = scroll_on(mut p, n, now.0, now.1, if onward { .Onward } else { .To })
                 // What stays where the finger left it hasn't scrolled once more. Headers hide or show by the way of the last event.
                 p.scrolled = move told
                 if scroll_of(p.dom, target) != now && !p.scrolled.contains(target) { p.scrolled.push(target) }
@@ -1462,7 +1462,7 @@ priv fn is_rolling(p: page.Page, n: dom.NodeId) -> bool {
 /// The wheel turns over `n`. Answers whether that is all that anything does with it.
 priv fn roll(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32, mods: u8) -> bool {
     let held = if is_rolling(p, n) { p.web.input.rolling.0 } else { dom.NONE }
-    let node = scroll_from(mut p, n, dx, dy, false, if mods & page.NOTCH != 0 { .Wheel } else { .Fingers }, held)
+    let node = scroll_from(mut p, n, dx, dy, if mods & page.NOTCH != 0 { .Wheel } else { .Fingers }, held)
     if node.is_none() { node = held }
     p.web.input.rolling = (node, p.vm.now + ROLLING)
     node.is_some()
@@ -1482,7 +1482,7 @@ priv fn pull_along(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, edge: f32) -
             r = paint.Rect { x: r.x - left, y: r.y - top, ..r }
         }
         let (dx, dy) = (beyond(x, r.x, r.x + r.w, edge), beyond(y, r.y, r.y + r.h, edge))
-        if (dx != 0.0 || dy != 0.0) && scroll_from(mut p, el, dx, dy, false, .Fingers, el).is_some() { return true }
+        if (dx != 0.0 || dy != 0.0) && scroll_from(mut p, el, dx, dy, .Fingers, el).is_some() { return true }
     }
     false
 }
@@ -1491,25 +1491,22 @@ priv fn pull_along(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, edge: f32) -
 priv fn beyond(at: f32, from: f32, to: f32, edge: f32) -> f32 { if at < from + edge { (at - from).min(-10.0) } else if at > to - edge { (at - to).max(10.0) } else { 0.0 } }
 
 /// Scrolls the nearest thing around `n` that can go that way, for each axis alone, or only `held`, and answers which. The distance is
-/// in pixels, or in screens of whatever scrolls.
-priv fn scroll_from(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32, screens: bool, hand: Turner, held: dom.NodeId = dom.NONE) -> dom.NodeId {
+/// in pixels, or in pages of whatever scrolls.
+priv fn scroll_from(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32, hand: Turner, held: dom.NodeId = dom.NONE) -> dom.NodeId {
     p.update_layout()
-    let across = if dx != 0.0 { scroll_axis(mut p, n, dx, true, screens, hand, held) } else { dom.NONE }
-    let down = if dy != 0.0 { scroll_axis(mut p, n, dy, false, screens, hand, held) } else { dom.NONE }
+    let across = if dx != 0.0 { scroll_axis(mut p, n, dx, true, hand, held) } else { dom.NONE }
+    let down = if dy != 0.0 { scroll_axis(mut p, n, dy, false, hand, held) } else { dom.NONE }
     if down.is_some() { down } else { across }
 }
 
-priv fn scroll_axis(mut p: page.Page, n: dom.NodeId, distance: f32, across: bool, screens: bool, hand: Turner, held: dom.NodeId) -> dom.NodeId {
+priv fn scroll_axis(mut p: page.Page, n: dom.NodeId, distance: f32, across: bool, hand: Turner, held: dom.NodeId) -> dom.NodeId {
     let page = page_scroller(p.dom)
     let around: Vec<dom.NodeId> = if held.is_some() { [held] } else { chain(p.dom, n) }
     // What is fixed lies on the page, whatever else is around it.
     if around.find_index({ x => p.css.style(x).position == .Fixed }) is .Some(i) { around.truncate(i + 1) }
     if held.is_none() && !around.contains(page) { around.push(page) }
     for x in around {
-        let (width, height) = port_size(p, x)
-        let room = if across { width } else { height }
-        // A little of the old screen stays, to read on from.
-        let by = if screens { distance * (room * 0.875).max(room - 100.0) } else { distance }
+        let by = if hand == .Page { distance * page_step(p, x, across) } else { distance }
         let glass = p.phone.at
         if x == page {
             // On a phone the glass moves first, whatever the page says about scrolling.
@@ -1524,7 +1521,7 @@ priv fn scroll_axis(mut p: page.Page, n: dom.NodeId, distance: f32, across: bool
         let way = if across { (by, 0.0f32) } else { (0.0f32, by) }
         let moves = if can_glide(p) { turn(mut p, x, way, hand) } else {
             let before = scroll_of(p.dom, target)
-            scroll_on(mut p, x, before.0 + way.0, before.1 + way.1, hand != .Fingers) != before
+            scroll_on(mut p, x, before.0 + way.0, before.1 + way.1, match hand { .Fingers => .To, .Page => .Page, _ => .Onward }) != before
         }
         if moves || p.phone.at != glass { return x }
         if keeps_scrolling(p, x, across) { return x }
@@ -1588,7 +1585,7 @@ priv fn scroll_by_key(mut p: page.Page, n: dom.NodeId, key: str, mods: u8) {
         _ => { return }
     }
     let from = if p.dom.focus.is_some() || p.dom.start.is_none() || !p.dom.is_connected(p.dom.start) { n } else { p.dom.start }
-    let _ = scroll_from(mut p, from, dx, dy, key is "PageUp" | "PageDown" | " ", .Key)
+    let _ = scroll_from(mut p, from, dx, dy, if key is "PageUp" | "PageDown" | " " { .Page } else { .Key })
 }
 
 // --- The keyboard -------------------------------------------------------------------------------

@@ -498,6 +498,24 @@ priv fn has_words(text: str, part: str) -> bool {
 
 priv fn is_letter(b: u8) -> bool { std.text.is_ascii_alnum(b) || b >= 128 }
 
+/// Whether a text has a word or a number that another one lacks. Single letters and signs are pictures on buttons.
+pub fn says_more(text: str, than: str) -> bool {
+    let known = only_words(than)
+    for w in text.split_whitespace() {
+        let word = only_words(w)
+        if (word.char_count() > 1 || word != "" && std.text.is_ascii_digit(word.byte(0))) && !known.contains(word) { return true }
+    }
+    false
+}
+
+priv fn only_words(text: str) -> str {
+    let out = ""
+    for c in text.lower().chars() {
+        if if c < 128 { std.text.is_ascii_alnum(c.to_u8()) } else { c >= 0xC0 && c != 0xD7 && !(c >= 0x2000 && c < 0x2C00 || c >= 0xE000 && c < 0xF900 || c >= 0x1F000) } { out.push_scalar(c) }
+    }
+    out
+}
+
 /// The smallest visible element with this text, or a field with this name. The whole text counts more
 /// than a part of it, and something to use more than something to read. Most of all counts what fits: a field for whoever wants one, and
 /// otherwise what shows the text itself.
@@ -659,8 +677,10 @@ priv fn reachable(mut p: page.Page, n: dom.NodeId, anywhere: bool) -> (f32, f32)
 pub fn covered_by(mut p: page.Page, n: dom.NodeId) -> Option<dom.NodeId> {
     p.update_layout()
     if css.is_inert(p.css, p.dom, n) || p.css.style(n).pointer_events == .None { return .None }
-    let places = [(c.scroll_x, c.scroll_y, c.snap_x, c.snap_y) for c in p.dom.controls]
+    let places = [(c.scroll_x, c.scroll_y) for c in p.dom.controls]
     let (scrolled, rolled, adrift) = (p.scrolled.clone(), p.rolled.clone(), p.adrift)
+    // Without these the next layout would go back to where this led.
+    let (snapped, starts) = (p.web.snapped.clone(), p.web.starts.clone())
     let blocker: Option<dom.NodeId> = .None
     for target in [n, if p.dom.is_labelable(n) { label_of(p, n) } else { dom.NONE }] {
         if target.is_none() || !has_size(mut p, target) { continue }
@@ -671,16 +691,15 @@ pub fn covered_by(mut p: page.Page, n: dom.NodeId) -> Option<dom.NodeId> {
     }
     // Boxes that were never scrolled before have no place to go back to but their start.
     for i in 0..p.dom.controls.len() {
-        let (x, y, across, down) = if i < places.len() { places[i] } else { (0.0f32, 0.0f32, dom.NONE, dom.NONE) }
+        let (x, y) = if i < places.len() { places[i] } else { (0.0f32, 0.0f32) }
         p.dom.controls[i].scroll_x = x
         p.dom.controls[i].scroll_y = y
-        // Or the next layout would go back to where this led.
-        p.dom.controls[i].snap_x = across
-        p.dom.controls[i].snap_y = down
     }
     p.scrolled = move scrolled
     p.rolled = move rolled
     p.adrift = adrift
+    p.web.snapped = move snapped
+    p.web.starts = move starts
     blocker
 }
 
@@ -702,11 +721,14 @@ priv fn find_way(mut p: page.Page, target: dom.NodeId, n: dom.NodeId, anywhere: 
 }
 
 /// Whether `n` lies beyond the edge of the view in something fixed that shows, where nothing scrolls, so that nobody gets there. What waits
-/// outside as a whole, such as a drawer that is shut, does so on purpose.
+/// outside as a whole, such as a drawer that is shut, does so on purpose, and a whole page is only held still behind a dialog.
 pub fn is_beyond_edge(p: page.Page, n: dom.NodeId) -> bool {
     let all = chain(p.dom, n)
     let k = all.find_index({ x => p.css.style(x).position == .Fixed }) ?? return false
-    k > 0 && !is_on_screen(p, n) && is_on_screen(p, all[k]) && !all[..k].any({ x => is_scroller(p, x) })
+    if k == 0 || all[k] == p.dom.body() || !is_on_screen(p, all[k]) || all[..k].any({ x => is_scroller(p, x) }) { return false }
+    // Links that skip the menu wait above the view or to the left of it, and come with the focus.
+    let (seen, (left, top), rects) = (p.shows(), view_place(p), p.tree.rects(p.dom, p.css, n))
+    !rects.is_empty() && !rects.any({ r => r.x < left + seen.w && r.y < top + seen.h })
 }
 
 /// The row of a table that `n` is in.

@@ -114,6 +114,23 @@ test "the cache" {
             assert ask(net, mut l, move r).body == "x"
             let before = count(seen).0
             assert ask(net, mut l, request(5, fresh)).body == "x" && count(seen).0 == before + 1
+            // A request that says no-store forgets what was there.
+            let r = request(11, fresh)
+            r.headers = [("Cache-Control", "no-store")]
+            let before = count(seen).0
+            assert ask(net, mut l, move r).body == "x" && count(seen).0 == before + 1
+            let before = count(seen).0
+            assert ask(net, mut l, request(12, fresh)).body == "x" && count(seen).0 == before + 1
+            // So does an answer that says it.
+            let replaceable = "$site${say([("cache-control", "max-age=60"), ("body", "p"), ("no-store-if", "1")])}"
+            assert ask(net, mut l, request(13, replaceable)).body == "p"
+            let r = request(14, replaceable)
+            r.headers = [("Cache-Control", "no-cache"), ("X-Test", "1")]
+            let before = count(seen).0
+            assert ask(net, mut l, move r).body == "p" && count(seen).0 == before + 1
+            let before = count(seen).0
+            assert ask(net, mut l, request(15, replaceable)).body == "p" && count(seen).0 == before + 1
+
 
             // The server says whether what we have is still good.
             let checked = "$site${say([("etag", "\"v1\""), ("body", "y")])}"
@@ -126,6 +143,15 @@ test "the cache" {
             r.headers = [("If-None-Match", "\"v1\"")]
             let a = ask(net, mut l, move r)
             assert a.body == "" && a.head.status == 304
+            // A 304 that says no-store takes the answer out of the cache.
+            let forgotten = "$site${say([("etag", "\"v2\""), ("body", "z"), ("on304", "cache-control: no-store")])}"
+            assert ask(net, mut l, request(8, forgotten)).body == "z"
+            let r = request(9, forgotten)
+            r.headers = [("Cache-Control", "no-cache")]
+            let before = count(seen).0
+            assert ask(net, mut l, move r).body == "z" && count(seen).0 == before + 1 && field(last(seen), "if-none-match") == "\"v2\""
+            let before = count(seen).0
+            assert ask(net, mut l, request(10, forgotten)).body == "z" && count(seen).0 == before + 1 && field(last(seen), "if-none-match") == ""
 
             let varied = "$site${say([("vary", "X-Lang"), ("cache-control", "max-age=60"), ("echo", "1")])}"
             for (language, asks) in [("a", 1u64), ("a", 0), ("b", 1), ("b", 0), ("a", 1)] {
@@ -145,6 +171,18 @@ test "the cache" {
                 let _ = ask(net, mut l, request(9, address))
                 let before = count(seen).0
                 assert ask(net, mut l, request(9, address)).body == "ok" && count(seen).0 == before + 1
+            }
+            // A server may want gone what it left here, but not what others did.
+            net.clear_cookies("")
+            let other = "${site.replace("localhost", "127.0.0.1")}${say([("cache-control", "max-age=60"), ("access-control-allow-origin", "*")])}"
+            for x in [fresh.clone(), other.clone()] { let _ = ask(net, mut l, request(11, x)) }
+            for (kinds, asks, cookies, storage) in [("storage", 0u64, 2u64, 0u64), ("\"storage\"", 0, 2, 1), ("\"x\", \"cookies\"", 0, 0, 0), ("\"cache\"", 1, 2, 0), ("\"*\"", 1, 0, 1)] {
+                let _ = ask(net, mut l, request(11, "$site${say([("set-cookie", "a=1")])}"))
+                let _ = ask(net, mut l, request(11, "$site${say([("set-cookie", "b=1"), ("clear-site-data", kinds.clone()), ("cache-control", "max-age=60")])}"))
+                assert net.cookies().len() == cookies && net.take_clearings().len() == storage
+                let before = count(seen).0
+                for x in [fresh.clone(), other.clone()] { let _ = ask(net, mut l, request(11, x)) }
+                assert count(seen).0 == before + asks
             }
             // What a cookie decides about isn't in the cache for everybody, and cookies come only once.
             let _ = ask(net, mut l, request(10, "$site${say([("cache-control", "max-age=60"), ("set-cookie", "once=1")])}"))
@@ -180,6 +218,16 @@ test "answers outlast the browser" {
             } else { assert false }
             // It is only for the same cookies, which the file doesn't tell.
             assert net.stored("0 a", "https://a.example/x", [("Cookie", "who=you")]).is_none()
+            // A 304 writes what the server says now into the file, too.
+            if net.stored("0 a", "https://a.example/x", sent) is .Some(s) {
+                let fresh = s.clone()
+                fresh.renew(Answer { status: 304, reason: "", headers: [("cache-control", "max-age=30"), ("x-n", "2")], keeps: true }, now + 5, false)
+                net.store(move fresh)
+            } else { assert false }
+            net.restart()
+            if net.stored("0 a", "https://a.example/x", sent) is .Some(s) {
+                assert s.stale == now + 35 && header(s.answer.headers, "x-n") == .Some("2")
+            } else { assert false }
             let bytes = std.sys.Fs.read("$folder/${files[0]}") ?? []
             assert !(std.text.from_utf8_lossy(bytes)).contains("who=me")
             // A file that somebody broke is none, wherever it ends.
@@ -190,6 +238,7 @@ test "answers outlast the browser" {
             }
             std.sys.Fs.write("$folder/${files[0]}", bytes) ?? ()
             assert net.stored("0 a", "https://a.example/x", sent).is_some()
+            assert files[0].starts_with(files_of("0 a", "https://a.example")) && !files[0].starts_with(files_of("0 b", "https://a.example"))
             net.forget_stored("0 a", "https://a.example/x")
             net.restart()
             assert net.stored("0 a", "https://a.example/x", sent).is_none() && (std.sys.Fs.list(folder) ?? []).is_empty()
@@ -241,6 +290,11 @@ test "how long answers stay fresh" {
             ("min-fresh=20", 19, true), ("min-fresh=20", 21, false), ("max-stale=10", 45, true), ("max-stale=10", 51, false), ("max-stale", 9999, true)] {
             assert s.will_do(says, now + later) == does
         }
+        // A file that somebody broke has numbers that are not of this world.
+        let bad = Stored { came: std.i64.MIN, stale: std.i64.MIN, ..s.clone() }
+        assert !bad.will_do("", now) && !bad.will_do("max-age=1", now) && !bad.will_do("max-stale", now)
+        let far = Stored { came: std.i64.MAX, stale: std.i64.MAX, ..s.clone() }
+        assert far.will_do("", now) && far.will_do("max-stale", now)
     }
 
     // When there is no more room, what nobody used for the longest time goes.

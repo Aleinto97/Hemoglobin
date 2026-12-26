@@ -268,6 +268,60 @@ test "a box keeps showing what it stopped for" {
     assert l.eval("s.scrollLeft") == "60"
 }
 
+test "where a box stops, and what it holds on to after a layout" {
+    // As in Chrome. Each part: x, y, width, height, and how it wants to be seen.
+    let l = played(r##"<!doctype html><style>body { margin: 0 } .s { position: relative; width: 500px; height: 400px; overflow: auto; scrollbar-width: none } .s * { position: absolute; margin: 0 }</style><body><script>
+        let s
+        const box = (type, ...parts) => {
+          document.body.innerHTML = `<div class=s style="scroll-snap-type:${type}"><p style="width:2000px;height:2000px"></p>` + parts.map(([x, y, w, h, how = 'start'], i) => `<i id=${'abc'[i]} tabindex=-1 style="left:${x}px;top:${y}px;width:${w}px;height:${h}px;scroll-snap-align:${how}"></i>`).join('')
+          s = document.body.firstChild
+        }
+        const at = () => s.scrollLeft + ' ' + s.scrollTop, go = (...to) => to.map(([x, y = 0]) => (s.scrollTo(x, y), at())).join(), by = (x, y) => (s.scrollBy(x, y), at())
+        const moved = (el, side) => { const before = parseFloat(el.style[side]); el.style[side] = before + 100 + 'px'; const v = at(); el.style[side] = before + 'px'; return v }
+        </script>"##)
+    for (what, want) in [
+        // Others in a large part divide it. What is long enough between them can be anywhere in the window, the rest shows as the large one wants to.
+        ("box('x mandatory', [200, 0, 1800, 50], [400, 0, 200, 50], [1000, 0, 200, 50]); go([0], [450], [560], [750], [860], [1150], [1250], [1600])", "200 0,400 0,600 0,600 0,1000 0,1200 0,1250 0,1500 0"),
+        ("box('x mandatory', [200, 0, 1800, 50, 'end'], [400, 0, 200, 50], [1000, 0, 200, 50]); go([0], [460], [720], [1250])", "200 0,500 0,500 0,1250 0"),
+        // What it stops for shows on both sides at the end.
+        ("box('both mandatory', [0, 0, 200, 200], [0, 800, 200, 200], [800, 0, 200, 200]); go([0, 0], [500, 600], [600, 500], [1400, 1500])", "0 0,0 800,800 0,0 800"),
+        ("box('both mandatory', [200, 200, 450, 450], [600, 600, 50, 50, 'end']); go([0, 0], [100, 150], [300, 300], [150, 100])", "200 200,200 200,200 250,200 200"),
+        ("box('pair mandatory', [400, 400, 100, 100], [300, 300, 100, 100, 'none start'], [900, 100, 100, 100]); at() + ',' + go([500, 300], [800, 300]) + ',' + by(-50, -10)", "400 400,400 400,900 100,400 400"),
+        // What goes on along one axis leaves the other alone.
+        ("box('both mandatory', [900, 700, 100, 300], [1000, 200, 300, 50]); go([900, 700]) + ',' + by(0, -270)", "900 700,900 200"),
+        // Of those that are at the same place the first, that with the focus, an inner one, and the one that counts for both sides.
+        ("box('y mandatory', [0, 0, 50, 50], [0, 500, 50, 50], [100, 500, 50, 50]); go([0, 500]); moved(b, 'top')", "0 600"),
+        ("go([0, 0]); c.focus({ preventScroll: true }); go([0, 500]); moved(c, 'top') + ',' + at()", "0 600,0 500"),
+        ("go([0, 0]); b.append(c); c.style.top = '0'; c.blur(); go([0, 500]); moved(c, 'top')", "0 600"),
+        ("box('both mandatory', [0, 500, 50, 50], [500, 0, 50, 50], [500, 500, 50, 50]); go([500, 500]); moved(c, 'top') + ',' + moved(a, 'top')", "500 600,500 500"),
+        // Where both can't show any more, the focus counts, or else the way of the blocks.
+        ("box('both mandatory', [450, 0, 50, 50], [0, 350, 50, 50]); go([0, 0]); moved(a, 'left')", "550 0"), ("go([0, 0]); b.focus({ preventScroll: true }); moved(a, 'left')", "0 350"),
+        // Anywhere in a large part it stays there, unless something else is in the way.
+        ("box('y mandatory', [0, 0, 100, 1000], [0, 100, 100, 100]); go([0, 190]) + ',' + (b.style.height = '490px', at()) + ',' + (b.style.height = '510px', at())", "0 200,0 190,0 190"),
+    ] { assert "$what: ${l.eval(what)}" == "$what: \"$want\"" }
+    // Beyond the last one it goes back, and something that scales the box doesn't matter.
+    assert l.eval("box('y mandatory', [0, 0, 50, 50], [0, 500, 50, 50]); document.body.style.transform = 'scale(2)'; const last = go([0, 500]) + ',' + by(0, 90) + ',' + by(0, -90); document.body.style.transform = ''; last") == "\"0 500,0 500,0 0\""
+    // A page down stops within a page if something is there.
+    let _ = l.eval("box('y mandatory', [0, 0, 50, 50], [0, 210, 50, 50], [0, 420, 50, 50]); a.focus()")
+    let _ = l.ask(.Press { key: "PageDown" })
+    assert l.eval("at()") == "\"0 210\""
+    // It goes along with a part at once, but to another one as it always scrolls.
+    let _ = l.eval("box('y mandatory', [0, 0, 50, 50], [0, 500, 50, 50]); go([0, 500]); s.style.scrollBehavior = 'smooth'")
+    let _ = l.eval("let seen; setTimeout(() => { seen = [moved(b, 'top'), at()]; b.style.scrollSnapAlign = 'none'; seen.push(at()) }, 20)")
+    l.run(1000.0)
+    assert l.eval("seen + ',' + at()") == "\"0 600,0 500,0 500,0 0\""
+}
+
+test "a box begins at its first target until somebody scrolls it, and can stop for ::after" {
+    let l = played("""
+        <!doctype html><style>body { margin: 0 } .s { width: 200px; height: 100px; overflow: auto; scroll-padding-top: 10px } .s > * { display: block; height: 300px; margin: 0 } b { scroll-initial-target: nearest; scroll-margin-top: 5px } #m::after { content: ''; display: block; scroll-snap-align: end }</style>
+        <div class=s id=a><p></p><b id=t></b><b></b></div><div class=s id=m style='scroll-snap-type: y mandatory'><p></p></div>
+        """)
+    assert l.eval("[a.scrollTop, m.scrollTop, getComputedStyle(t).scrollInitialTarget].join()") == "\"285,200,nearest\""
+    assert l.eval("a.firstChild.style.height = '400px'; m.append(document.createElement('p')); [a.scrollTop, m.scrollTop].join()") == "\"385,500\""
+    assert l.eval("t.style.display = 'none'; const x = a.scrollTop; t.style.display = ''; const y = a.scrollTop; a.scrollTop = 50; a.firstChild.style.height = '300px'; [x, y, a.scrollTop].join()") == "\"385,385,50\""
+}
+
 test "what a frame says about scrolling and margins counts for the page in it" {
     let l = played("<iframe id=f scrolling=No marginwidth=0 marginheight=3></iframe><iframe id=g marginwidth=x></iframe><body style='height: 5000px'>")
     assert l.eval("[f, g].map(x => x.contentWindow.getComputedStyle(x.contentDocument.body).margin).join()") == "\"3px 0px,8px\""
@@ -310,8 +364,9 @@ test "what comes into view keeps its scroll-margin and the scroll-padding around
     assert l.eval("['start', 'center', 'end', 'nearest'].map(block => { scrollTo(0, 0); t.scrollIntoView({ block }); return scrollY }).join()") == "\"1910,${2027 - h / 2},${2144 - h},${2144 - h}\""
     assert l.eval("scrollTo(0, 0); location.hash = 't'; scrollY") == "1910"
     assert l.eval("t.scrollIntoView({ block: 'needed' }).catch(e => e.name)") == "\"TypeError\""
-    // What is around a box only has to show what shows in there.
+    // What is around a box only has to show what shows in there, and the margin for which there is no room in it.
     assert l.eval("scrollTo(0, 0); tall.scrollIntoView({ block: 'nearest' }); scrollY + ' ' + s.scrollTop") == "\"${5233 - h} 300\""
+    assert l.eval("s.prepend(t); t.style.top = '10px'; t.scrollIntoView(); scrollY + ' ' + s.scrollTop") == "\"4920 0\""
 }
 
 test "what gets the focus comes to the middle when nobody saw it" {
@@ -402,4 +457,45 @@ test "what the mouse selects goes on beyond the view" {
     l.run(500.0)
     l.hold(.Up, 410.0, 130.0)
     assert l.eval("t.scrollTop > 100 && t.selectionEnd - t.selectionStart > 20") == "true"
+}
+
+test "scripts hear what a box snaps to, and before it is there where it goes" {
+    // What Chrome tells of the same page, but for how many times it says `scroll` on the way.
+    let l = played(r##"<!DOCTYPE html><style>
+        body { margin: 0 } #s { width: 300px; height: 60px; overflow: auto hidden; scrollbar-width: none; white-space: nowrap; font-size: 0; scroll-snap-type: x mandatory }
+        #s > div { display: inline-block; width: 300px; height: 50px; scroll-snap-align: start; font-size: 13px }
+        #v { width: 300px; height: 100px; overflow: auto; scroll-snap-type: y proximity } #v > div { height: 100px; scroll-snap-align: start }
+        </style><script>
+        const log = [], id = x => x === null ? '-' : x.id
+        for (const t of ['scroll', 'scrollend', 'scrollsnapchange', 'scrollsnapchanging']) document.addEventListener(t, e => {
+          const said = t.replace('scroll', '') + '@' + e.target.id + (e instanceof SnapEvent ? `(${id(e.snapTargetBlock)},${id(e.snapTargetInline)}${e.bubbles || e.cancelable ? '!' : ''})` : '')
+          if (log.at(-1) !== said) log.push(said)
+        }, true)
+        const took = () => log.splice(0).join(' ')
+        </script><div id=s><div id=a>a</div><div id=b>b</div><div id=c>c</div><div id=d>d</div></div>
+        <div id=v><div id=p>p</div><div id=q>q</div><div id=r>r</div></div>"##)
+    let first = l.eval("took()")
+    assert first is "\"snapchange@v(p,-) snapchange@s(-,a)\"" | "\"snapchange@s(-,a) snapchange@v(p,-)\""
+    for (what, want) in [
+        ("s.scrollLeft = 290", "snapchanging@s(-,b) @s snapchange@s(-,b) end@s"), ("s.scrollTo({ left: 900, behavior: 'smooth' })", "snapchanging@s(-,d) @s snapchange@s(-,d) end@s"),
+        ("s.scrollLeft = 890", ""), ("d.remove()", "snapchanging@s(-,c) @s snapchange@s(-,c) end@s"), ("s.style.scrollSnapType = 'none'", "snapchange@s(-,-)"),
+        ("s.style.scrollSnapType = ''", "snapchange@s(-,c)"), ("v.scrollTop = 150", "snapchanging@v(-,-) @v snapchange@v(-,-) end@v"), ("v.scrollTop = 100", "snapchanging@v(q,-) @v snapchange@v(q,-) end@v"),
+    ] {
+        let _ = l.eval(what)
+        l.run(1500.0)
+        assert "$what: ${l.eval("took()")}" == "$what: \"$want\""
+    }
+    assert l.eval("[onscrollsnapchange, document.onscrollsnapchanging, new SnapEvent('x', { snapTargetBlock: s }).snapTargetBlock.id, new SnapEvent('x').snapTargetInline].join()") == "\",,s,\""
+    // What a script puts elsewhere has come to its end in the same frame.
+    let _ = l.eval("let k = 0; const tick = () => { k++; requestAnimationFrame(tick) }, when = []; tick(); for (const t of ['scroll', 'scrollend']) v.addEventListener(t, () => when.push(k)); v.scrollTop = 0")
+    l.run(100.0)
+    assert l.eval("when.length === 2 && when[0] === when[1]") == "true"
+    // Something smooth ends a frame later, so that whoever waits for a frame first still hears it.
+    let _ = l.eval("let ended = 0; v.scrollTo({ top: 100, behavior: 'smooth' }); requestAnimationFrame(() => v.addEventListener('scrollend', () => ended++))")
+    l.run(1000.0)
+    assert l.eval("ended") == "1"
+    // One that answers each by going elsewhere doesn't keep the page from anything else.
+    let _ = l.eval("s.onscrollsnapchanging = () => { s.scrollLeft = s.scrollLeft ? 0 : 600 }; s.scrollLeft = 0")
+    l.run(300.0)
+    assert l.eval("1 + 1") == "2"
 }

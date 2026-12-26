@@ -31,6 +31,9 @@ pub struct Images {
     pub shots: Map<u32, Shot> = Map.new()
     /// Each `<img>` whose picture is still on its way.
     pub awaited: Set<u32>
+    /// Each `paint()` that a script can draw, and what it has drawn so far, by `Painting.key`.
+    pub painters: Set<str> = Set.new()
+    pub painted: Map<str, paint.Bitmap> = Map.new()
     /// One, once there was a drawing.
     pub blank: Vec<Blank> = []
 }
@@ -75,6 +78,15 @@ pub struct Picture {
     /// `css.Style.unturned`
     pub plain: bool = false
     pub shot: Option<Shot> = .None
+    pub painting: Option<Painting> = .None
+}
+
+/// A picture that a script draws: `paint()`. It has pixels of its own for each size and each style that it is for.
+@derive(Copy)
+pub struct Painting {
+    name: view str
+    style: view css.Style
+    made: view Map<str, paint.Bitmap>
 }
 
 pub fn Images.new() -> Images {
@@ -164,12 +176,16 @@ pub fn Images.at(i: Images, url: str) -> Picture from { i } {
     Picture { pixels: i.urls.get_view(url), drawing: i.drawings.get_view(url) }
 }
 
-/// What a style names, by its number in `css.Css.strings`.
-fn Images.named(i: Images, c: css.Css, k: u32) -> Picture from { i } { Picture { dots: c.dots.get_cloned(k) ?? 1.0, ..i.at(c.strings[k]) } }
+/// What style `s` names, by its number in `css.Css.strings`.
+fn Images.named(i: Images, c: css.Css, k: u32, s: css.Style) -> Picture from { i, c, s } {
+    let name: view str = c.strings[k]
+    if name.starts_with(css.PAINT) { return Picture { pixels: .None, drawing: .None, painting: if i.painters.contains(name) { .Some(Painting { name, style: s, made: i.painted }) } else { .None } } }
+    Picture { dots: c.dots.get_cloned(k) ?? 1.0, plain: s.unturned, ..i.at(name) }
+}
 
 /// The file where a style names something, if that is a `tag` there. One that scripts may not read counts for nothing.
 pub fn Images.part(i: Images, c: css.Css, k: u32, tag: str) -> Option<view Drawing> from { i } {
-    let file = i.named(c, k).drawing?
+    let file = i.at(c.strings[k]).drawing?
     let n = file.d.target
     if file.secret || n.is_none() || file.d.tag_name(n) != tag { .None } else { .Some(file) }
 }
@@ -215,7 +231,7 @@ pub fn Images.file_of(i: Images, n: dom.NodeId) -> Option<view Vec<u8>> from { i
     if i.drawn.get_view(n.i) is .Some(url) && !(i.at(url).pixels is .Some(b) && b.opaque) { i.files.get_view(url) } else { .None }
 }
 
-pub fn Picture.is_missing(x: Picture) -> bool { x.pixels.is_none() && x.drawing.is_none() && x.shot.is_none() }
+pub fn Picture.is_missing(x: Picture) -> bool { x.pixels.is_none() && x.drawing.is_none() && x.shot.is_none() && x.painting.is_none() }
 
 /// How its pixels have to be turned back, as in `paint.Bitmap.turned`. What another website doesn't let one read stays as it is.
 fn Picture.way(x: Picture) -> u8 { if x.plain && x.pixels is .Some(b) && !b.secret { b.turned } else { 1 } }
@@ -391,23 +407,46 @@ pub fn Drawing.links(d: Drawing) -> Vec<(u32, str)> {
     out
 }
 
+/// A picture that a script draws has no more pixels than this. A larger one gets coarse.
+priv const MOST_PAINTED: f32 = 1.6e7
+
+/// Where in `made` is what a script drew for a picture of that size that goes into `whole`. As long as nothing is, the canvas notes that it is
+/// asked for.
+priv fn Painter.painted(mut p: Painter, x: Painting, size: (f32, f32), whole: Area) -> str {
+    let (m, (scale_x, scale_y)) = (p.canvas.now.matrix, p.scales())
+    let (across, down) = (((whole.right - whole.left) * m.a.hypot(m.b)).round().max(1.0), ((whole.bottom - whole.top) * m.c.hypot(m.d)).round().max(1.0))
+    let less = (MOST_PAINTED / (across * down)).sqrt().min(1.0)
+    // It is as large as the pixels that it gets, unless something stretches it.
+    let (wide, high) = (across / (scale_x * x.style.zoom), down / (scale_y * x.style.zoom))
+    let size = (if (wide - size.0).abs() < 1.0 { wide } else { size.0 }, if (high - size.1).abs() < 1.0 { high } else { size.1 })
+    let (width, height) = ((across * less).ceil().to_u32(), (down * less).ceil().to_u32())
+    let key = "${x.name} $width $height ${size.0} ${size.1} ${x.style.hash()}"
+    if !x.made.contains(key) && !p.canvas.wishes.any({ w => w.key == key }) { p.canvas.wishes.push(paint.Wish { key: key.clone(), name: x.name.to_owned(), style: x.style.to_owned(), width, height, size }) }
+    key
+}
+
+/// Draws the part `shown` of pixels that go into `whole`.
+priv fn Painter.stretch(mut p: Painter, b: paint.Bitmap, whole: Area, shown: paint.Rect, crisp: bool) {
+    let (kx, ky) = (b.width.to_f32() / (whole.right - whole.left), b.height.to_f32() / (whole.bottom - whole.top))
+    p.canvas.draw_bitmap(b, paint.Rect { x: (shown.x - whole.left) * kx, y: (shown.y - whole.top) * ky, w: shown.w * kx, h: shown.h * ky }, shown, 1.0, crisp)
+}
+
 /// Draws all of the picture into `whole`, as far as `part` shows it. `size` is what that would be if it didn't end between pixels and
 /// nothing were zoomed. `crisp`: larger pixels keep their edges.
 pub fn Painter.show(mut p: Painter, mut fonts: font.Fonts, x: Picture, size: (f32, f32), whole: Area, part: Area, crisp: bool) {
     let shown = whole.meet(part).rect()
     if shown.is_empty() { return }
-    if x.pixels is .Some(b) && x.way() > 1 {
+    if x.painting is .Some(w) {
+        let key = p.painted(w, size, whole)
+        if w.made.get_view(key) is .Some(b) { p.stretch(b, whole, shown, crisp) }
+    } else if x.pixels is .Some(b) && x.way() > 1 {
         let to = whole.rect()
         p.canvas.save()
         p.canvas.clip_rect(shown)
         p.canvas.transform(paint.Matrix { a: to.w, d: to.h, e: to.x, f: to.y, ..paint.IDENTITY }.after(paint.turned_back(x.way())))
         p.canvas.draw_bitmap(b, b.area().rect(), paint.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, 1.0, crisp)
         p.canvas.restore()
-    } else if x.pixels is .Some(b) {
-        let (kx, ky) = (b.width.to_f32() / (whole.right - whole.left), b.height.to_f32() / (whole.bottom - whole.top))
-        let from = paint.Rect { x: (shown.x - whole.left) * kx, y: (shown.y - whole.top) * ky, w: shown.w * kx, h: shown.h * ky }
-        p.canvas.draw_bitmap(b, from, shown, 1.0, crisp)
-    } else if x.drawing is .Some(d) {
+    } else if x.pixels is .Some(b) { p.stretch(b, whole, shown, crisp) } else if x.drawing is .Some(d) {
         p.canvas.save()
         p.canvas.clip_rect(shown)
         d.draw_as(mut p.canvas, mut fonts, size, whole.rect())

@@ -133,7 +133,7 @@ pub enum SoundHelper {
     SoundMade
     /// `()`: the global object of a realm that has only the language. `(global, address, credentials)`: a promise for the module that runs there,
     /// which gives a list with the promise of what it does.
-    SoundScope
+    WorkletScope
     /// `(node, element)`: the film of an element is heard through that node from now on.
     SoundFilm
     /// `(object, rate, channels, frames)`: makes it a clip of silence.
@@ -350,7 +350,7 @@ priv fn sound_help(mut p: page.Page, f: SoundHelper, a: js.Args) -> js.Value fai
             for v in p.vm.objs[p.vm.arg(a, 1).obj_or_none().id].items { outputs.push([floats_in(p, c) for c in p.vm.objs[v.obj_or_none().id].items]) }
             p.web.api.sounds.graphs.cells[g].graph.nodes[n].take_made(outputs)
         }
-        .SoundScope => {
+        .WorkletScope => {
             let home = p.vm.realm
             if x.is_obj() {
                 let (address, credentials) = (text_arg(mut p, a, 1)?, credentials_of(text_arg(mut p, a, 2)?))
@@ -502,6 +502,7 @@ priv fn unpack_sound(bytes: [u8]) -> Option<audio.Clip> {
     let out = audio.Clip { rate: 0.0 }
     let voice: Option<media.Voice> = .None
     let track: u32 = 0
+    let start: f64 = 0.0
     while f.wants() is .Some(at) && at < bytes.len() {
         let all = (try f.feed(at, bytes[at..std.num.min(at + (1 << 20), bytes.len())])).ok() ?? break
         for s in all {
@@ -511,6 +512,7 @@ priv fn unpack_sound(bytes: [u8]) -> Option<audio.Clip> {
                 if f.tracks()[s.track].is_video { continue }
                 voice = (try media.Voice.new(f.tracks()[s.track])).ok()
                 track = s.track
+                start = s.time
                 out.rate = f.tracks()[s.track].rate.to_f64()
             }
             if s.track != track { continue }
@@ -523,7 +525,13 @@ priv fn unpack_sound(bytes: [u8]) -> Option<audio.Clip> {
             voice = .Some(move v)
         }
     }
-    if out.rate == 0.0 || out.channels.is_empty() || out.channels[0].is_empty() { .None } else { .Some(out) }
+    if out.rate == 0.0 || out.channels.is_empty() || out.channels[0].is_empty() { return .None }
+    // Encoders put some silence in front, and those of MP3 some at the end. A loop would have a gap there.
+    let n = out.channels[0].len()
+    let from = std.num.min((-start * out.rate).max(0.0).round().to_u64(), n)
+    let whole = if f.tracks()[track].codec == .Mp3 { (f.tracks()[track].duration * out.rate).round().to_u64() } else { n }
+    for c in mut out.channels { c = c.slice(from, std.num.min(from + whole, n)) }
+    if from < n && whole > 0 { .Some(out) } else { .None }
 }
 
 /// When the next bit of sound has to be made.
