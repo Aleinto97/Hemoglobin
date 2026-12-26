@@ -1,5 +1,6 @@
 #!/bin/sh
-# Puts the newest release of Hemoglobin into ~/.local, or wherever PREFIX says. The same line again updates it.
+# Puts the newest release of Hemoglobin into ~/.local, or wherever PREFIX says, and on a Mac the app into ~/Applications. The same line again
+# updates it.
 #
 #     curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 set -eu
@@ -9,34 +10,45 @@ stop() {
     exit 1
 }
 
+fetch() {
+    curl -fL --progress-bar -o "$new/file" "https://github.com/G-man3207/Hemoglobin/releases/latest/download/$1" && tar -xf "$new/file" -C "$new"
+}
+
 # In a function, so that nothing runs of a script that arrived in part.
 main() {
     to=${PREFIX:-$HOME/.local}
-    needs='glibc 2.34 or later'
+    needs='glibc 2.34 or later' app=
     case "$(uname -sm)" in
-        'Linux x86_64') build=linux-x86_64; grep -qw avx2 /proc/cpuinfo || stop 'It needs a processor with AVX2, as those since 2015 have it.' ;;
-        'Linux aarch64') build=linux-aarch64 ;;
-        'Darwin arm64') build=macos-arm64 needs='macOS 15 or later' ;;
+        'Linux x86_64') file=hemoglobin-linux-x86_64.tar.gz; grep -qw avx2 /proc/cpuinfo || stop 'It needs a processor with AVX2, as those since 2015 have it.' ;;
+        'Linux aarch64') file=hemoglobin-linux-aarch64.tar.gz ;;
+        'Darwin arm64') file=Hemoglobin-macos-arm64.zip app=Hemoglobin.app/Contents/MacOS needs='macOS 15 or later' ;;
         *) stop 'So far there are only builds for Linux on x86-64 and arm64, and for Macs with a chip of Apple.' ;;
     esac
     new=$(mktemp -d)
     trap 'rm -rf "$new"' EXIT
-    curl -fL --progress-bar "https://github.com/G-man3207/Hemoglobin/releases/latest/download/hemoglobin-$build.tar.gz" | tar -xz -C "$new" || stop 'The download failed.'
-    version=$("$new/bin/hemo" --version) || stop "It does not run here. It needs $needs."
+    # Up to 0.1.3 releases had only the program for a Mac. This goes once there is one with the app.
+    fetch "$file" || { [ -n "$app" ] && app= && fetch hemoglobin-macos-arm64.tar.gz; } || stop 'The download failed.'
+    version=$("$new/${app:-bin}/hemo" --version) || stop "It does not run here. It needs $needs."
     mkdir -p "$to/bin"
     # A browser that is running keeps the file that it was started from.
-    mv -f "$new/bin/hemo" "$to/bin/"
-    cp -R "$new/share" "$to/"
-    ! command -v update-desktop-database > /dev/null || update-desktop-database -q "$to/share/applications" || true
-    echo "$version is in $to/bin."
+    if [ -n "$app" ]; then
+        apps=${PREFIX:-$HOME}/Applications
+        mkdir -p "$apps"
+        [ ! -e "$apps/Hemoglobin.app" ] || mv "$apps/Hemoglobin.app" "$new/old"
+        mv "$new/Hemoglobin.app" "$apps/"
+        ln -sf "$apps/$app/hemo" "$to/bin/hemo"
+        echo "$version: Hemoglobin is in $apps, and hemo in $to/bin."
+    else
+        mv -f "$new/bin/hemo" "$to/bin/"
+        cp -R "$new/share" "$to/"
+        ! command -v update-desktop-database > /dev/null || update-desktop-database -q "$to/share/applications" || true
+        echo "$version is in $to/bin."
+    fi
     case ":$PATH:" in
         *":$to/bin:"*) ;;
         *) echo "That folder isn't in your PATH yet: export PATH=\"$to/bin:\$PATH\"" ;;
     esac
-    case $build in
-        macos*) echo 'There is no window on macOS yet. "hemo help" says what agents and scripts can do.' ;;
-        *) echo 'Run "hemo" for the window, or "hemo help" for what agents and scripts can do.' ;;
-    esac
+    echo 'Run "hemo" for the window, or "hemo help" for what agents and scripts can do.'
 }
 
 main

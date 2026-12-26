@@ -18,8 +18,8 @@ pub struct Process {
 /// The longest message a page may send. A longer one means the page went mad, and it is stopped.
 const MAX_MESSAGE: u64 = 256 * 1024 * 1024
 
-/// What it takes to start a process and to talk to it.
-pub bundle Sockets = { Pairs, Win32 }
+/// What the browser process asks the system for besides: starting processes, talking to them, and being heard.
+pub bundle Sockets = { Pairs, Win32, hemo.sound.CoreAudio }
 
 /// `std.sys.Unix` can't go where other threads run, as the network's do.
 shareable extern service Pairs {
@@ -35,7 +35,7 @@ const KEEPS_LITTLE: str = "MallocLargeCache=0"
 
 /// Starts this program again, as `how` says: `--page` for a page. `sheet` is the descriptor of its `Sheet`, or -1.
 fn Process.start(program: str, how: str, env: [str], sheet: i32 = -1) -> Process
-    needs { std.os.Libc, std.sys.ProcSys, Sockets, std.sys.Random, std.sys.Env }
+    needs { std.os.Libc, std.sys.ProcSys, Sockets }
     fails { std.sys.IoError } {
     if std.os.target() is .Windows { return start_on_windows(program, how, env, sheet, how == "--page")? }
     let ends = std.sys.PipePair { read: -1, write: -1 }
@@ -107,8 +107,8 @@ fn start_alone(program: str, argv: Vec<str>, token: str = "") -> Option<i32> nee
     let actions = std.sys.SpawnActions { words: [0; 12] }
     let attrs = std.sys.SpawnAttrs { words: [0; 48] }
     let pid = std.sys.SpawnPid { value: 0 }
-    // Ours counted once.
-    let envp = [("${x.0}=${x.1}") for x in std.sys.Env.vars() if !TOKENS[..].any({ name => name == x.0 })]
+    // Ours counted once. And another one of us has to `settle` for itself.
+    let envp = [("${x.0}=${x.1}") for x in std.sys.Env.vars() if !TOKENS[..].any({ name => name == x.0 }) && "${x.0}=${x.1}" != KEEPS_LITTLE]
     if token != "" { for name in TOKENS { envp.push("$name=$token") } }
     // It ends like any other program when somebody asks it to, whatever we do with such signals.
     let mask = std.sys.SigSet { words: [0; 16] }
@@ -208,7 +208,7 @@ fn Process.read(mut c: Process) -> Heard needs { std.os.Libc, Sockets } {
                 0
             }
         }
-        if n == 0 { return .Ended(c.last_words()) }
+        if n == 0 { return .Ended(if std.os.target() is .Windows { last_words_on_windows(c.errors) } else { c.last_words() }) }
     }
     .Open
 }
@@ -216,8 +216,7 @@ fn Process.read(mut c: Process) -> Heard needs { std.os.Libc, Sockets } {
 /// Lets go of the room for what comes next: a page that sent a picture has room for as much again.
 fn Process.make_small(mut c: Process) { if c.inbox.is_empty() { c.inbox = std.bytes.Bytes.new() } }
 
-fn Process.last_words(c: Process) -> str needs { std.os.Libc, Sockets } {
-    if std.os.target() is .Windows { return last_words_on_windows(c.errors) }
+fn Process.last_words(c: Process) -> str needs { std.os.Libc } {
     let out: Vec<u8> = Vec.zeroed_u8(4096)
     let n = try { std.sys.read_raw(c.errors, mut out)? } catch { std.os.Errno { .. } => 0 }
     std.text.from_utf8_lossy(out[..n])

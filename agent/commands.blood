@@ -519,7 +519,8 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
             let frame = b.resolve(t, mut p)?
             let .Some(command) = page_command(name, p)? else { fail Wrong { why: unknown(name) } }
             if b.tabs[t].crashed != "" { fail Wrong { why: "The page crashed (${b.tabs[t].crashed}). \"reload\" starts it again." } }
-            let patience = if command is .Wait { timeout, .. } { timeout.to_u64() * 1_000_000 } else { 0 }
+            // When a promise takes too long the page says so itself. Only one that doesn't is stuck.
+            let patience = match command { .Wait { timeout, .. } => timeout.to_u64() * 1_000_000, .Eval { .. } => 5 * SECOND, _ => 0u64 }
             if frame != 0 && !(b.top_of(frame) is .Some((top, _)) && top == b.tabs[t].live && b.pages[b.page(frame) ?? 0].is_open) { fail Wrong { why: "There is no frame f$frame. \"snapshot\" shows what is there." } }
             let run = Run { id, tab, frame, stage: .Loading, due: now + DOING_TIME + patience, again: .Some((name.clone(), params.clone())) }
             // Who asks while another page is on its way means that one.
@@ -1315,7 +1316,7 @@ fn Browser.next_due(b: Browser) -> u64 {
     for j in b.judged { due = std.num.min(due, j.due) }
     for t in b.tabs { if t.stale_until != 0 { due = std.num.min(due, t.stale_until) } }
     if b.driver is .Some(d) { due = std.num.min(due, d.next_due()) }
-    for x in [b.service_due(), b.save_at, b.trim_at, b.next_leave(), b.next_waking(), b.host.joined.wake, b.newer.due] { due = std.num.min(due, x) }
+    for x in [b.service_due(), b.save_at, b.trim_at, b.next_leave(), b.next_waking(), b.host.joined.wake, b.newer.due, b.next_offer()] { due = std.num.min(due, x) }
     for f in b.fronts { due = std.num.min(due, b.stuck_at(f.active)) }
     due
 }
@@ -1337,6 +1338,7 @@ fn Browser.tick(mut b: Browser) needs { Machine } {
         b.finish(id, tab, why, [], true)
     }
     b.wait_no_more(now)
+    b.tend_offers(now)
     if b.newer.due <= now { b.look_for_newer() }
     b.work_joined()
     for (id, live) in [(t.id, t.live) for t in b.tabs if t.stale_until != 0 && t.stale_until <= now] { b.show_new(id, live) }
