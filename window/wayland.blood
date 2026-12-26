@@ -1,4 +1,4 @@
-/// The same window on a desktop that speaks Wayland, straight over the compositor's socket. The functions of `Display` come here
+/// The same windows on a desktop that speaks Wayland, straight over the compositor's socket. The functions of `Display` come here
 /// when `way.is_on`; what is the same for both is in `events.blood`, `keyboard.blood` and `pointers.blood`.
 ///
 /// Everything is an object with a number: the window, a picture, the mouse. A message has the number of the one it is about, which
@@ -39,22 +39,30 @@ struct Way {
     /// Memory for what the kernel wants to have in C structs: `carry`.
     priv block: u64 = 0
     priv outputs: Vec<Output> = []
+    tops: Vec<Top> = []
+    priv seat: Seat
+}
 
-    // The window.
-    // shortcut: one window, a list of these when the browser opens several
-    priv surface: u32 = 0
+/// One of our windows there, and what it is made of. The surface has the number of the window.
+struct Top {
+    surface: u32
     priv shell: u32 = 0
     priv top: u32 = 0
     priv viewport: u32 = 0
+    /// Who says how large its pixels are, and whether the desktop draws a frame around it.
+    priv scaler: u32 = 0
+    priv frame: u32 = 0
+    /// The screens it is on.
+    priv screens: Vec<u32> = []
     /// Its size in CSS pixels, and the one it has as long as the desktop leaves that to us.
-    priv size: (u32, u32)
-    priv own: (u32, u32)
+    size: (u32, u32)
+    own: (u32, u32)
     /// `own` is another one now, and `size` shall be that.
     wants_own: bool = false
     /// The largest that the desktop thinks good, the size and the states that it wants, a bit for each, and the states it has.
     priv most: (u32, u32)
     priv wish: (u32, u32, u32)
-    priv state: u32 = 0
+    state: u32 = 0
     /// The wish that the next picture answers, by its number, and one that came meanwhile.
     priv answers: Option<u32> = .None
     priv later: Option<((u32, u32, u32), u32)> = .None
@@ -70,17 +78,14 @@ struct Way {
     is_coming: bool = false
     patience: u64 = 0
     is_hidden: bool = false
-    priv leaves: Vec<Leaf>
+    leaves: Vec<Leaf> = [Leaf {}, Leaf {}]
     /// The one that shows, or will once all of it was drawn: these parts are new since the last time.
     priv front: u64 = 0
     priv fresh: Vec<hemo.ui.Part> = []
-    /// The desktop draws a frame around it.
-    priv has_frame: bool = false
+    has_frame: bool = false
     priv shade: Shade = Shade {}
     /// The compositor says the scale itself, so nobody has to guess it from the screens.
     priv knows_scale: bool = false
-
-    priv seat: Seat
 }
 
 /// A picture of the window, in memory that the compositor reads.
@@ -111,15 +116,16 @@ priv struct Output {
     scale: u32 = 1
     /// Pictures a second, if somebody says.
     rate: f32 = 0.0
-    /// Our window is there.
-    has_us: bool = false
 }
 
 fn Way.new() -> Way {
-    Way { kinds: [.Nothing, .Display], globals: Map.new(), size: (0, 0), own: (0, 0), most: (0, 0), wish: (0, 0, 0), leaves: [Leaf {}, Leaf {}], seat: Seat.new() }
+    Way { kinds: [.Nothing, .Display], globals: Map.new(), seat: Seat.new() }
 }
 
-/// Bits of `Way.state`, by the numbers of `xdg_toplevel.state`.
+/// The window that this object belongs to.
+fn Way.find(w: Way, id: u32) -> Option<u64> { w.tops.find_index({ t => t.surface == id || t.shell == id || t.top == id || t.scaler == id || t.frame == id || t.next == id }) }
+
+/// Bits of `Top.state`, by the numbers of `xdg_toplevel.state`.
 const LARGE: u32 = 1 << 1
 const FULL: u32 = 1 << 2
 /// The desktop chose the size: also where the window lies at an edge of the screen.
@@ -224,7 +230,6 @@ priv fn digest_way(mut d: Display, mut events: Vec<Event>) {
 priv fn hear_object(mut d: Display, mut events: Vec<Event>, m: [u8]) {
     let (id, what, a, b) = (word_at(m, 0), half_at(m, 4), word_at(m, 8), word_at(m, 12))
     let kind: Kind = if id >= FIRST_OFFER { .Offer } else { d.way.kinds.get_cloned(id.to_u64()) ?? .Nothing }
-    let us = d.way.surface
     if d.way.ended.contains(id) {
         // A keymap, or a pipe for what we copied, comes along all the same.
         let has_file = kind == .Keyboard && what == 0 || kind == .Source && what == 1 || kind == .PrimarySource && what == 0
@@ -242,45 +247,16 @@ priv fn hear_object(mut d: Display, mut events: Vec<Event>, m: [u8]) {
         }
         .Registry => if what == 0 { take_global(mut d, a, words_at(m, 12), word_at(m, m.len() - 4)) } else { d.way.outputs.retain({ o => o.name != a }) }
         .Synced => d.way.waits = false
-        .Drawn => if id == d.way.next {
-            d.way.next = 0
-            d.way.is_coming = false
-            d.way.is_hidden = false
-            d.way.began = .Some(a)
-        }
-        .Buffer => {
-            for l in mut d.way.leaves { if l.buffer == id { l.is_taken = false } }
+        .Buffer => for t in 0..d.way.tops.len() {
+            let k = d.way.tops[t].leaves.find_index({ l => l.buffer == id }) ?? continue
+            d.way.tops[t].leaves[k].is_taken = false
             // Nothing else would tell.
-            if d.way.next == 0 { d.way.is_hidden = false }
+            if d.way.tops[t].next == 0 { d.way.tops[t].is_hidden = false }
         }
         .Base => say(mut d, id, 3, [a]) // ping, which a pong answers
-        .Shell => take_wish(mut d, mut events, d.way.wish, a)
-        .Top => match what {
-            0 => { // configure
-                let state: u32 = 0
-                for i in 0..std.num.min(word_at(m, 16) / 4, 32).to_u64() { state |= 1 << (word_at(m, 20 + i * 4) & 31) }
-                d.way.wish = (std.num.min(a, MOST), std.num.min(b, MOST), state)
-            }
-            1 => add(d, mut events, us, .Close)
-            2 => d.way.most = (a, b) // configure_bounds
-            _ => {}
-        }
-        .Frame => {
-            d.way.has_frame = a == 2
-            add(d, mut events, us, .Framed)
-        }
-        .Scale => {
-            d.way.knows_scale = true
-            rescale(mut d, mut events, std.num.clamp(a, 60, 1200).to_f32() / 120.0)
-        }
-        .Surface => if id == us {
-            match what {
-                0 | 1 => for o in mut d.way.outputs { if o.id == a { o.has_us = what == 0 } } // enter, leave
-                // preferred_buffer_scale
-                2 => if !d.way.knows_scale && d.way.viewport == 0 { rescale(mut d, mut events, std.num.clamp(a, 1, 10).to_f32()) }
-                _ => {}
-            }
-            if what < 2 { follow_screen(mut d, mut events) }
+        .Drawn | .Shell | .Top | .Frame | .Scale | .Surface => {
+            let t = d.way.find(id) ?? return
+            hear_top(mut d, mut events, t, kind, what, m)
         }
         .Output | .Place => {
             for o in mut d.way.outputs {
@@ -297,9 +273,51 @@ priv fn hear_object(mut d: Display, mut events: Vec<Event>, m: [u8]) {
                     }
                 } else if o.place == id && what == 1 { o.across = a } // logical_size
             }
-            follow_screen(mut d, mut events)
+            follow_screens(mut d, mut events)
         }
         _ => hear_seat(mut d, mut events, kind, id, what, m)
+    }
+}
+
+/// The same for the objects of window `t`.
+priv fn hear_top(mut d: Display, mut events: Vec<Event>, t: u64, kind: Kind, what: u16, m: [u8]) {
+    let (a, b, us) = (word_at(m, 8), word_at(m, 12), d.way.tops[t].surface)
+    match kind {
+        .Drawn => {
+            d.way.tops[t].next = 0
+            d.way.tops[t].is_coming = false
+            d.way.tops[t].is_hidden = false
+            d.way.tops[t].began = .Some(a)
+        }
+        .Shell => take_wish(mut d, mut events, t, d.way.tops[t].wish, a)
+        .Top => match what {
+            0 => { // configure
+                let state: u32 = 0
+                for i in 0..std.num.min(word_at(m, 16) / 4, 32).to_u64() { state |= 1 << (word_at(m, 20 + i * 4) & 31) }
+                d.way.tops[t].wish = (std.num.min(a, MOST), std.num.min(b, MOST), state)
+            }
+            1 => add(d, mut events, us, .Close)
+            2 => d.way.tops[t].most = (a, b) // configure_bounds
+            _ => {}
+        }
+        .Frame => {
+            d.way.tops[t].has_frame = a == 2
+            add(d, mut events, us, .Framed)
+        }
+        .Scale => {
+            d.way.tops[t].knows_scale = true
+            rescale(mut d, mut events, t, std.num.clamp(a, 60, 1200).to_f32() / 120.0)
+        }
+        _ => match what { // of the surface
+            0 | 1 => { // enter, leave
+                d.way.tops[t].screens.retain({ o => o != a })
+                if what == 0 { d.way.tops[t].screens.push(a) }
+                follow_screens(mut d, mut events)
+            }
+            // preferred_buffer_scale
+            2 => if !d.way.tops[t].knows_scale && d.way.tops[t].viewport == 0 { rescale(mut d, mut events, t, std.num.clamp(a, 1, 10).to_f32()) }
+            _ => {}
+        }
     }
 }
 
@@ -317,7 +335,7 @@ priv fn take_global(mut d: Display, name: u32, what: str, newest: u32) {
         d.way.outputs.push(Output { id, name, place })
     }
     // Somebody plugged in the first keyboard.
-    if what == "wl_seat" && d.way.surface != 0 { sit_down(mut d) }
+    if what == "wl_seat" && !d.way.tops.is_empty() { sit_down(mut d) }
 }
 
 // --- Opening ------------------------------------------------------------------------------------
@@ -357,41 +375,65 @@ priv fn Display.catch_up(mut d: Display) needs { std.os.Libc, Memory } fails { N
 /// Opens the window. Its size is in device pixels.
 priv fn open_top(mut d: Display, title: str, width: u32, height: u32) -> Window {
     let surface = get_from(mut d, global(d, "wl_compositor"), 0, .Surface, [])
-    d.way.surface = surface
-    let scaler = global(d, "wp_fractional_scale_manager_v1")
+    let own = ((width.to_f32() / d.scale).round().to_u32(), (height.to_f32() / d.scale).round().to_u32())
+    let x = Top { surface, size: own, own, most: (0, 0), wish: (0, 0, 0) }
+    let scales = global(d, "wp_fractional_scale_manager_v1")
     // Only the two together give pictures any other scale than whole numbers.
-    if scaler != 0 { d.way.viewport = get_from(mut d, global(d, "wp_viewporter"), 1, .Nothing, [surface]) }
-    if d.way.viewport != 0 { let _ = get_from(mut d, scaler, 1, .Scale, [surface]) }
-    d.way.shell = get_from(mut d, global(d, "xdg_wm_base"), 2, .Shell, [surface])
-    d.way.top = get_from(mut d, d.way.shell, 1, .Top, [])
-    let frame = get_from(mut d, global(d, "zxdg_decoration_manager_v1"), 1, .Frame, [d.way.top])
+    if scales != 0 { x.viewport = get_from(mut d, global(d, "wp_viewporter"), 1, .Nothing, [surface]) }
+    if x.viewport != 0 { x.scaler = get_from(mut d, scales, 1, .Scale, [surface]) }
+    x.shell = get_from(mut d, global(d, "xdg_wm_base"), 2, .Shell, [surface])
+    x.top = get_from(mut d, x.shell, 1, .Top, [])
+    x.frame = get_from(mut d, global(d, "zxdg_decoration_manager_v1"), 1, .Frame, [x.top])
     // Until it says something else.
-    d.way.has_frame = frame != 0
-    if frame != 0 { say(mut d, frame, 1, [2]) } // set_mode: the desktop shall draw it
-    let w = Window { id: surface }
-    d.windows.push(Shown { id: surface, width, height, focused: false, cursor: .None })
+    x.has_frame = x.frame != 0
+    if x.frame != 0 { say(mut d, x.frame, 1, [2]) } // set_mode: the desktop shall draw it
     // Desktops look for the app of a window by the name of its file: `packaging/hemoglobin.desktop`.
-    say_text(mut d, d.way.top, 3, [], "hemoglobin", [])
+    say_text(mut d, x.top, 3, [], "hemoglobin", [])
+    d.way.tops.push(move x)
+    let w = Window { id: surface }
+    d.windows.push(Shown { id: surface, width, height, scale: d.scale, rate: d.rate })
     d.set_title(w, title)
-    d.way.own = ((width.to_f32() / d.scale).round().to_u32(), (height.to_f32() / d.scale).round().to_u32())
-    d.way.size = d.way.own
     say(mut d, surface, COMMIT, [])
     w
 }
 
-/// Brings the window to the front by the right that a token gives. Compositors hang up on messages of more than 4 KB.
-fn Display.activate(mut d: Display, token: str) {
-    let by = global(d, "xdg_activation_v1")
-    if by != 0 && token.len() < 1024 { say_text(mut d, by, 2, [], token, [d.way.surface]) }
+/// Takes window `t` off the desktop, with all that it was made of.
+priv fn close_top(mut d: Display, t: u64) needs { hemo.Paper, std.os.Libc } {
+    let x = d.way.tops.try_remove(t) ?? return
+    for (surface, place, view) in x.shade.pieces { for id in [view, place, surface] { end_object(mut d, id, DESTROY) } }
+    if x.shade.buffer != 0 { end_object(mut d, x.shade.buffer, DESTROY) }
+    // What is made of something goes before that.
+    for id in [x.frame, x.top, x.shell, x.scaler, x.viewport, x.surface] { if id != 0 { end_object(mut d, id, DESTROY) } }
+    for l in mut x.leaves {
+        if l.buffer != 0 { end_object(mut d, l.buffer, DESTROY) }
+        // The file may still have to go to the compositor. Whoever sends it closes it.
+        for g in mut d.way.goes {
+            if g.0 == l.sheet.fd {
+                g.1 = true
+                l.sheet.fd = -1
+            }
+        }
+        l.sheet.close()
+    }
+    if d.way.seat.over == x.surface { d.way.seat.over = 0 }
+    if d.way.seat.typed == x.surface { d.way.seat.typed = 0 }
 }
 
-/// Asks the desktop for such a token: for us, since nobody gave us one, or for another program (`.Right`). It knows whether the user has to
-/// see the window now.
-priv fn ask_token(mut d: Display, kind: Kind) -> bool {
+/// Brings the window to the front by the right that a token gives. Compositors hang up on messages of more than 4 KB.
+fn Display.activate(mut d: Display, w: Window, token: str) {
+    let by = global(d, "xdg_activation_v1")
+    if by != 0 && token.len() < 1024 { say_text(mut d, by, 2, [], token, [w.id]) }
+}
+
+/// Asks the desktop for such a token: for this window, since nobody gave us one, or for another program (`.Right`). It knows whether the user
+/// has to see the window now.
+priv fn ask_token(mut d: Display, w: Window, kind: Kind) -> bool {
     let token = get_from(mut d, global(d, "xdg_activation_v1"), 1, kind, [])
     if token == 0 { return false }
+    d.way.seat.asks = w.id
     say(mut d, token, 0, [d.way.seat.serial, global(d, "wl_seat")]) // set_serial
-    say(mut d, token, 2, [d.way.surface]) // set_surface
+    // The right comes from the window that the user is in.
+    say(mut d, token, 2, [if d.way.seat.typed != 0 { d.way.seat.typed } else { w.id }]) // set_surface
     say(mut d, token, 3, []) // commit
     true
 }
@@ -399,74 +441,93 @@ priv fn ask_token(mut d: Display, kind: Kind) -> bool {
 // --- Its size and its scale ---------------------------------------------------------------------
 
 /// `xdg_surface.configure`: what `xdg_toplevel.configure` said counts now.
-priv fn take_wish(mut d: Display, mut events: Vec<Event>, wish: (u32, u32, u32), serial: u32) {
+priv fn take_wish(mut d: Display, mut events: Vec<Event>, t: u64, wish: (u32, u32, u32), serial: u32) {
     // One size after the other, or a page would begin again and again while somebody pulls the window larger. Once this one shows, only the
     // newest counts: `work`.
-    if d.way.answers.is_some() && !d.way.is_hidden {
-        d.way.later = .Some((wish, serial))
+    if d.way.tops[t].answers.is_some() && !d.way.tops[t].is_hidden {
+        d.way.tops[t].later = .Some((wish, serial))
         return
     }
     let (a, b, state) = wish
-    let size = (if a == 0 { d.way.own.0 } else { a }, if b == 0 { d.way.own.1 } else { b })
+    let size = (if a == 0 { d.way.tops[t].own.0 } else { a }, if b == 0 { d.way.tops[t].own.1 } else { b })
     // At first the size was only our idea.
-    if d.way.is_new && a == 0 && d.way.most.0 > 0 { size = (std.num.min(size.0, d.way.most.0), std.num.min(size.1, d.way.most.1)) }
-    if state & PLACED == 0 { d.way.own = size }
+    if d.way.tops[t].is_new && a == 0 && d.way.tops[t].most.0 > 0 { size = (std.num.min(size.0, d.way.tops[t].most.0), std.num.min(size.1, d.way.tops[t].most.1)) }
+    if state & PLACED == 0 { d.way.tops[t].own = size }
     // Where a hidden window didn't answer yet, only a picture can, and only to the newest.
-    let is_same = !d.way.is_new && d.way.answers.is_none() && size == d.way.size
-    d.way.is_new = false
-    let changed = std.mem.replace(mut d.way.state, state) ^ state
-    if changed & LARGE != 0 { add(d, mut events, d.way.surface, .Framed) }
-    if changed & SUSPENDED != 0 { add(d, mut events, d.way.surface, .Seen(state & SUSPENDED == 0)) }
+    let is_same = !d.way.tops[t].is_new && d.way.tops[t].answers.is_none() && size == d.way.tops[t].size
+    d.way.tops[t].is_new = false
+    let changed = std.mem.replace(mut d.way.tops[t].state, state) ^ state
+    let us = d.way.tops[t].surface
+    if changed & LARGE != 0 { add(d, mut events, us, .Framed) }
+    if changed & SUSPENDED != 0 { add(d, mut events, us, .Seen(state & SUSPENDED == 0)) }
     // Whoever hides it says nothing more, so it may be back.
-    if state & SUSPENDED == 0 { d.way.is_hidden = false }
+    if state & SUSPENDED == 0 { d.way.tops[t].is_hidden = false }
     if is_same {
-        say(mut d, d.way.shell, 4, [serial]) // ack_configure
-        say(mut d, d.way.surface, COMMIT, [])
+        say(mut d, d.way.tops[t].shell, 4, [serial]) // ack_configure
+        say(mut d, us, COMMIT, [])
         return
     }
     // The first picture of that size answers, and doesn't have to wait for the last one.
-    d.way.answers = .Some(serial)
-    d.way.is_coming = false
-    resize(mut d, mut events, size)
+    d.way.tops[t].answers = .Some(serial)
+    d.way.tops[t].is_coming = false
+    resize(mut d, mut events, t, size)
 }
 
-/// So many pixels of the screen are `length` in CSS pixels.
-priv fn pixels_of(d: Display, length: u32) -> u32 { std.num.clamp((length.to_f32() * d.scale).round().to_u32(), 1, MOST) }
-
-priv fn resize(mut d: Display, mut events: Vec<Event>, size: (u32, u32)) {
-    d.way.size = size
-    let (width, height) = (pixels_of(d, size.0), pixels_of(d, size.1))
-    let i = find(d, d.way.surface) ?? return
+priv fn resize(mut d: Display, mut events: Vec<Event>, t: u64, size: (u32, u32)) {
+    d.way.tops[t].size = size
+    let us = d.way.tops[t].surface
+    let i = find(d, us) ?? return
+    let scale = d.windows[i].scale
+    // So many pixels of the screen.
+    let (width, height) = (std.num.clamp((size.0.to_f32() * scale).round().to_u32(), 1, MOST), std.num.clamp((size.1.to_f32() * scale).round().to_u32(), 1, MOST))
     if (d.windows[i].width, d.windows[i].height) != (width, height) {
         d.windows[i].width = width
         d.windows[i].height = height
-        add(d, mut events, d.way.surface, .Resized { width, height })
+        add(d, mut events, us, .Resized { width, height })
     }
-    add(d, mut events, d.way.surface, .Exposed { x: 0, y: 0, width, height })
+    add(d, mut events, us, .Exposed { x: 0, y: 0, width, height })
 }
 
 /// The window is as large as before, but with more pixels or fewer.
-priv fn rescale(mut d: Display, mut events: Vec<Event>, scale: f32) {
-    if std.mem.replace(mut d.scale, scale) == scale { return }
-    forget_pointers(mut d)
-    let size = d.way.size
-    resize(mut d, mut events, size)
-    add(d, mut events, d.way.surface, .Rescaled)
+priv fn rescale(mut d: Display, mut events: Vec<Event>, t: u64, scale: f32) {
+    d.scale = scale
+    let us = d.way.tops[t].surface
+    let i = find(d, us) ?? return
+    if std.mem.replace(mut d.windows[i].scale, scale) == scale { return }
+    resize(mut d, mut events, t, d.way.tops[t].size)
+    add(d, mut events, us, .Rescaled)
 }
 
-/// The screen where the window is, or will be as far as we know.
-priv fn screen_of(d: Display) -> Option<Output> { d.way.outputs.get_cloned(d.way.outputs.find_index({ o => o.has_us }) ?? 0) }
+/// The screen where a window is, or will be as far as we know.
+priv fn screen_of(d: Display, w: Window) -> Option<Output> {
+    let on = if d.way.find(w.id) is .Some(t) && !d.way.tops[t].screens.is_empty() { d.way.tops[t].screens[0] } else { 0 }
+    d.way.outputs.get_cloned(d.way.outputs.find_index({ o => o.id == on }) ?? 0)
+}
 
-/// Takes the rate from the screen, and the scale as long as the compositor doesn't say it.
-priv fn follow_screen(mut d: Display, mut events: Vec<Event>) {
-    let o = screen_of(d) ?? return
-    let rate = if o.rate > 0.0 { o.rate.clamp(20.0, 1000.0) } else { 60.0 }
-    if std.mem.replace(mut d.rate, rate) != rate { add(d, mut events, d.way.surface, .Rescaled) }
-    if d.way.knows_scale { return }
+/// Takes the rates of the windows from their screens, and the scales as long as the compositor doesn't say those. The first screen counts
+/// for a window that isn't there yet.
+priv fn follow_screens(mut d: Display, mut events: Vec<Event>) {
+    if d.way.tops.is_empty() && screen_of(d, Window { id: 0 }) is .Some(o) {
+        d.rate = rate_on(o)
+        d.scale = scale_on(d, o)
+    }
+    for t in 0..d.way.tops.len() {
+        let us = d.way.tops[t].surface
+        let o = screen_of(d, Window { id: us }) ?? return
+        let i = find(d, us) ?? continue
+        d.rate = rate_on(o)
+        if std.mem.replace(mut d.windows[i].rate, d.rate) != d.rate { add(d, mut events, us, .Rescaled) }
+        if !d.way.tops[t].knows_scale { rescale(mut d, mut events, t, scale_on(d, o)) }
+    }
+}
+
+priv fn rate_on(o: Output) -> f32 { if o.rate > 0.0 { o.rate.clamp(20.0, 1000.0) } else { 60.0 } }
+
+priv fn scale_on(d: Display, o: Output) -> f32 {
     let width = if o.is_turned { o.height } else { o.width }
     let can_be_between = global(d, "wp_viewporter") != 0 && global(d, "wp_fractional_scale_manager_v1") != 0
     let scale = if can_be_between && o.across > 0 && width > 0 { (width.to_f32() * 120.0 / o.across.to_f32()).round() / 120.0 } else { o.scale.to_f32() }
-    rescale(mut d, mut events, scale.max(0.5).min(10.0))
+    scale.max(0.5).min(10.0)
 }
 
 // --- Pictures -----------------------------------------------------------------------------------
@@ -476,11 +537,11 @@ const SEE_THROUGH: u32 = 0
 const OPAQUE: u32 = 1
 
 /// Whether the next picture has to wait.
-fn Way.is_busy(w: Way) -> bool { w.is_new || w.is_coming || w.leaves.all({ l => l.is_taken }) }
+fn Top.is_busy(w: Top) -> bool { w.is_new || w.is_coming || w.leaves.all({ l => l.is_taken }) }
 
 /// The last picture has a second to get to the screen, and the compositor to give one back. Some keep them as long as nobody sees the window.
 /// Answers until when to wait.
-fn Way.wait_for_screen(mut w: Way, now: u64) -> u64 {
+fn Top.wait_for_screen(mut w: Top, now: u64) -> u64 {
     if w.is_hidden || w.is_new || !w.is_busy() {
         w.patience = 0
         return std.u64.MAX
@@ -493,7 +554,7 @@ fn Way.wait_for_screen(mut w: Way, now: u64) -> u64 {
 }
 
 /// Whether the one that doesn't show is free to take over what the other one has.
-fn Way.can_slide(w: Way) -> bool { !w.leaves[1 - w.front].is_taken && w.leaves[w.front].width > 0 }
+fn Top.can_slide(w: Top) -> bool { !w.leaves[1 - w.front].is_taken && w.leaves[w.front].width > 0 }
 
 /// Offers the pixels at the start of a file to the compositor. Answers our number for the picture. `closes`: the file is only for that.
 priv fn share_sheet(mut d: Display, fd: i32, closes: bool, width: u32, height: u32, format: u32) -> u32 {
@@ -515,7 +576,7 @@ priv fn share_pixels(mut d: Display, width: u32, height: u32, pixels: [u32]) -> 
 }
 
 /// `Display.set_icon`, where the desktop takes one. That of the user's theme counts more.
-priv fn show_icon(mut d: Display, sizes: [u32]) needs { hemo.Paper, std.os.Libc } {
+priv fn show_icon(mut d: Display, t: u64, sizes: [u32]) needs { hemo.Paper, std.os.Libc } {
     let manager = global(d, "xdg_toplevel_icon_manager_v1")
     let icon = get_from(mut d, manager, 1, .Nothing, [])
     if icon == 0 { return }
@@ -528,41 +589,41 @@ priv fn show_icon(mut d: Display, sizes: [u32]) needs { hemo.Paper, std.os.Libc 
         let buffer = share_pixels(mut d, side, side, [if x >> 24 == 255 { x } else { x & 0xFF00_0000 } for x in sizes[from..at]])
         if buffer != 0 { say(mut d, icon, 2, [buffer, 1]) } // add_buffer
     }
-    say(mut d, manager, 2, [d.way.top, icon]) // set_icon
+    say(mut d, manager, 2, [d.way.tops[t].top, icon]) // set_icon
 }
 
 /// Finds the place for a part of the next picture, which `Display.put` fills. With the first one it has everything there that didn't change.
-priv fn begin_leaf(mut d: Display) needs { hemo.Paper, std.os.Libc, Memory } {
+priv fn begin_leaf(mut d: Display, t: u64) needs { hemo.Paper, std.os.Libc, Memory } {
     let g = d.drawing
     d.drawing.rows = 0
     let k = find(d, g.window) ?? return
     let w = d.windows[k]
     let new = hemo.ui.Part.of(g.x, g.y, g.width.to_u32(), g.rows.to_u32())
-    if d.way.fresh.is_empty() && !turn_leaf(mut d, w.width, w.height, [new], false) { return }
-    let i = d.way.front
-    note_fresh(mut d, new)
+    if d.way.tops[t].fresh.is_empty() && !turn_leaf(mut d, t, w.width, w.height, [new], false) { return }
+    let i = d.way.tops[t].front
+    note_fresh(mut d, t, new)
     let across = w.width.to_u64()
-    d.drawing = Drawing { from: .Some(d.way.leaves[i].sheet.address + (g.y.to_u64() * across + g.x.to_u64()) * 4), across, ..g }
+    d.drawing = Drawing { from: .Some(d.way.tops[t].leaves[i].sheet.address + (g.y.to_u64() * across + g.x.to_u64()) * 4), across, ..g }
 }
 
 /// This part of the next picture isn't as in the last one.
-priv fn note_fresh(mut d: Display, p: hemo.ui.Part) {
-    let other = 1 - d.way.front
-    d.way.fresh.push(p)
-    d.way.leaves[other].old = .Some(if d.way.leaves[other].old is .Some(o) { o.with(p) } else { p })
+priv fn note_fresh(mut d: Display, t: u64, p: hemo.ui.Part) {
+    let other = 1 - d.way.tops[t].front
+    d.way.tops[t].fresh.push(p)
+    d.way.tops[t].leaves[other].old = .Some(if d.way.tops[t].leaves[other].old is .Some(o) { o.with(p) } else { p })
 }
 
 /// What `Display.slide` does: the picture goes from one to the other, but these parts of it come from elsewhere in there.
-priv fn slide_leaf(mut d: Display, right: i32, down: i32, parts: [hemo.ui.Part]) -> Vec<hemo.ui.Part> needs { hemo.Paper, std.os.Libc, Memory } {
-    let (last, width, height) = (d.way.front, d.way.leaves[d.way.front].width, d.way.leaves[d.way.front].height)
+priv fn slide_leaf(mut d: Display, t: u64, right: i32, down: i32, parts: [hemo.ui.Part]) -> Vec<hemo.ui.Part> needs { hemo.Paper, std.os.Libc, Memory } {
+    let (last, width, height) = (d.way.tops[t].front, d.way.tops[t].leaves[d.way.tops[t].front].width, d.way.tops[t].leaves[d.way.tops[t].front].height)
     let holes: Vec<hemo.ui.Part> = []
-    if !d.way.can_slide() || !turn_leaf(mut d, width, height, parts, true) { return parts.to_vec() }
-    let (to, from, across) = (d.way.leaves[d.way.front].sheet.address, d.way.leaves[last].sheet.address, width.to_u64())
+    if !d.way.tops[t].can_slide() || !turn_leaf(mut d, t, width, height, parts, true) { return parts.to_vec() }
+    let (to, from, across) = (d.way.tops[t].leaves[d.way.tops[t].front].sheet.address, d.way.tops[t].leaves[last].sheet.address, width.to_u64())
     for part in parts {
         let p = part.inside(width, height) ?? continue
         // Where the window slid to is all that there is something for.
         let there = hemo.ui.Part { x0: moved(p.x0, 0, right), y0: moved(p.y0, 0, down), x1: std.num.min(p.x1, moved(0, width, right)), y1: std.num.min(p.y1, moved(0, height, down)) }
-        note_fresh(mut d, p)
+        note_fresh(mut d, t, p)
         holes.append_move(there.taken_from([p]))
         for y in there.y0..there.y1 {
             if there.x0 >= there.x1 { break }
@@ -578,54 +639,56 @@ priv fn moved(least: u32, edge: u32, by: i32) -> u32 { std.num.clamp(edge.to_i64
 
 /// Makes one that the compositor doesn't read the front, with what the last one shows. `new` is drawn right after that. `other`: it can't be
 /// the same one again. Answers whether there is one.
-priv fn turn_leaf(mut d: Display, width: u32, height: u32, new: [hemo.ui.Part], other: bool) -> bool needs { hemo.Paper, std.os.Libc, Memory } {
-    let last = d.way.front
-    let i = if other || d.way.leaves[last].is_taken { 1 - last } else { last }
-    if d.way.leaves[i].is_taken { return false }
-    if (d.way.leaves[i].width, d.way.leaves[i].height) != (width, height) {
+priv fn turn_leaf(mut d: Display, t: u64, width: u32, height: u32, new: [hemo.ui.Part], other: bool) -> bool needs { hemo.Paper, std.os.Libc, Memory } {
+    let last = d.way.tops[t].front
+    let i = if other || d.way.tops[t].leaves[last].is_taken { 1 - last } else { last }
+    if d.way.tops[t].leaves[i].is_taken { return false }
+    if (d.way.tops[t].leaves[i].width, d.way.tops[t].leaves[i].height) != (width, height) {
         let size = width.to_u64() * height.to_u64()
-        if d.way.leaves[i].sheet.fd < 0 { d.way.leaves[i].sheet = hemo.Sheet.new() }
+        if d.way.tops[t].leaves[i].sheet.fd < 0 { d.way.tops[t].leaves[i].sheet = hemo.Sheet.new() }
         // Room to grow, so that resizing the window doesn't come back here every time.
-        if d.way.leaves[i].sheet.room < size && !d.way.leaves[i].sheet.grow(size + size / 2) { return false }
-        if d.way.leaves[i].buffer != 0 { say(mut d, d.way.leaves[i].buffer, DESTROY, []) }
-        d.way.leaves[i].buffer = share_sheet(mut d, d.way.leaves[i].sheet.fd, false, width, height, OPAQUE)
-        d.way.leaves[i].width = width
-        d.way.leaves[i].height = height
-        d.way.leaves[i].old = .Some(hemo.ui.Part.of(0, 0, width, height))
+        if d.way.tops[t].leaves[i].sheet.room < size && !d.way.tops[t].leaves[i].sheet.grow(size + size / 2) { return false }
+        if d.way.tops[t].leaves[i].buffer != 0 { say(mut d, d.way.tops[t].leaves[i].buffer, DESTROY, []) }
+        d.way.tops[t].leaves[i].buffer = share_sheet(mut d, d.way.tops[t].leaves[i].sheet.fd, false, width, height, OPAQUE)
+        d.way.tops[t].leaves[i].width = width
+        d.way.tops[t].leaves[i].height = height
+        d.way.tops[t].leaves[i].old = .Some(hemo.ui.Part.of(0, 0, width, height))
     }
-    let (to, from) = (d.way.leaves[i].sheet.address, d.way.leaves[last].sheet.address)
-    let has_all = i != last && (d.way.leaves[last].width, d.way.leaves[last].height) == (width, height)
-    if has_all && d.way.leaves[i].old is .Some(o) {
+    let (to, from) = (d.way.tops[t].leaves[i].sheet.address, d.way.tops[t].leaves[last].sheet.address)
+    let has_all = i != last && (d.way.tops[t].leaves[last].width, d.way.tops[t].leaves[last].height) == (width, height)
+    if has_all && d.way.tops[t].leaves[i].old is .Some(o) {
         for y in o.y0..o.y1 {
             if new.any({ p => y >= p.y0 && y < p.y1 && o.x0 >= p.x0 && o.x1 <= p.x1 }) { continue }
             let at = (y.to_u64() * width.to_u64() + o.x0.to_u64()) * 4
             let _ = Memory.copy(to + at, from + at, (o.x1 - o.x0).to_u64() * 4)
         }
     }
-    d.way.leaves[i].old = .None
-    d.way.front = i
-    cast_shade(mut d)
+    d.way.tops[t].leaves[i].old = .None
+    d.way.tops[t].front = i
+    cast_shade(mut d, t)
     true
 }
 
-/// Everything that was drawn since the last time goes to the screen as one picture. Asks when that begins with another one, if somebody wants
-/// to know.
-fn show(mut d: Display) {
-    let (parts, surface, i) = (std.mem.take(mut d.way.fresh), d.way.surface, d.way.front)
-    let asks = d.way.next == 0 && (!parts.is_empty() || d.way.wants_beat && !d.way.is_new)
-    if asks { d.way.next = get_from(mut d, surface, 3, .Drawn, []) } // frame
+/// Everything that was drawn since the last time goes to the screen as one picture for each window. Asks when that begins with another one,
+/// if somebody wants to know.
+fn show(mut d: Display) { for t in 0..d.way.tops.len() { show_top(mut d, t) } }
+
+priv fn show_top(mut d: Display, t: u64) {
+    let (parts, surface, i) = (std.mem.take(mut d.way.tops[t].fresh), d.way.tops[t].surface, d.way.tops[t].front)
+    let asks = d.way.tops[t].next == 0 && (!parts.is_empty() || d.way.tops[t].wants_beat && !d.way.tops[t].is_new)
+    if asks { d.way.tops[t].next = get_from(mut d, surface, 3, .Drawn, []) } // frame
     if !parts.is_empty() {
-        if std.mem.replace(mut d.way.answers, .None) is .Some(serial) { say(mut d, d.way.shell, 4, [serial]) } // ack_configure
-        if d.way.viewport != 0 {
-            say(mut d, d.way.viewport, 2, [d.way.size.0, d.way.size.1]) // set_destination
+        if std.mem.replace(mut d.way.tops[t].answers, .None) is .Some(serial) { say(mut d, d.way.tops[t].shell, 4, [serial]) } // ack_configure
+        if d.way.tops[t].viewport != 0 {
+            say(mut d, d.way.tops[t].viewport, 2, [d.way.tops[t].size.0, d.way.tops[t].size.1]) // set_destination
         } else {
-            say(mut d, surface, 8, [d.scale.to_u32()]) // set_buffer_scale
+            say(mut d, surface, 8, [d.scale_of(Window { id: surface }).to_u32()]) // set_buffer_scale
         }
-        d.way.leaves[i].is_taken = true
-        say(mut d, surface, 1, [d.way.leaves[i].buffer, 0, 0]) // attach
+        d.way.tops[t].leaves[i].is_taken = true
+        say(mut d, surface, 1, [d.way.tops[t].leaves[i].buffer, 0, 0]) // attach
         for p in parts { say(mut d, surface, 9, [p.x0, p.y0, p.x1 - p.x0, p.y1 - p.y0]) } // damage_buffer
-        d.way.is_coming = true
-        d.way.patience = 0
+        d.way.tops[t].is_coming = true
+        d.way.tops[t].patience = 0
         d.due = 0
     }
     if asks || !parts.is_empty() { say(mut d, surface, COMMIT, []) }
