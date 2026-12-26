@@ -67,6 +67,9 @@ pub struct Player {
     voice: Option<media.Voice>
     voice_of: (u32, u32)
     heard: f64
+    keeps_pitch: bool = true
+    /// What sound goes through that keeps its pitch at another speed, and when that began, in seconds of the film.
+    stretch: Option<(media.Stretch, f64)> = .None
     pub volume: f32
     /// It is of another website, which doesn't let this one read it.
     pub is_secret: bool
@@ -194,11 +197,14 @@ priv fn Player.comes_to(x: Player, time: f64, now: f64) -> f64 {
     if left > 0.0 { now + left + 0.01 } else { now }
 }
 
-/// Lets it run or stops it.
-pub fn Page.run_film(mut p: Page, i: u64, on: bool, rate: f64) {
+/// Lets it run or stops it. `keeps_pitch`: at another speed it sounds no higher and no lower.
+pub fn Page.run_film(mut p: Page, i: u64, on: bool, rate: f64, keeps_pitch: bool) {
+    // Sound that goes on as it is needn't be sent again.
+    if p.films.players[i].wants == on && p.films.players[i].rate == rate && p.films.players[i].keeps_pitch == keeps_pitch { return }
     p.hold_film(i)
     p.films.players[i].wants = on
     p.films.players[i].rate = rate
+    p.films.players[i].keeps_pitch = keeps_pitch
 }
 
 /// The page slept so long, in milliseconds. A film that ran is still where it was then, and stops, as in other browsers.
@@ -813,14 +819,28 @@ priv fn Page.speak(mut p: Page, i: u64) -> bool {
     let track_rate = p.films.reels.cells[r].tracks[x.voice_of.1].rate
     let node = x.node
     let volume = x.volume
+    let is_stretched = x.keeps_pitch && rate != 1.0 && count != 0 && track_rate != 0
+    if is_stretched {
+        if heard == NEVER || !(x.stretch is .Some(s) && s.0.channels == count.to_u64()) { x.stretch = .Some((media.Stretch.new(rate, count, track_rate), first)) }
+        let known = std.mem.replace(mut x.stretch, .None)
+        if move known is .Some(k) {
+            let (s, since) = move k
+            first = since + s.place() / track_rate.to_f64()
+            pcm = s.push(pcm)
+            if x.is_whole && next >= p.films.reels.cells[r].sound.samples.len() { pcm.append_copy(s.finish()) }
+            x.stretch = .Some((move s, since))
+        }
+    } else { x.stretch = .None }
     p.films.players[i] = move x
     if count == 0 || track_rate == 0 { return true }
+    // So many frames go out for a second of the film.
+    let dense = track_rate.to_f64() / if is_stretched { rate } else { 1.0 }
     // What was before the start isn't for anybody.
     let late = (now.max(0.0) - first).max(0.0)
-    let skip = std.num.min((late * track_rate.to_f64()).to_u64(), pcm.len() / count.to_u64())
+    let skip = std.num.min((late * dense).to_u64(), pcm.len() / count.to_u64())
     let samples = stereo(pcm, count.to_u64(), skip, volume)
-    let at = p.now + (first + skip.to_f64() / track_rate.to_f64() - now) / rate * 1000.0
-    web.play_film(mut p, node, (track_rate.to_f64() * rate).to_u32(), at, if p.reel_with(i, true).is_none() { .Whole } else { .InTime }, samples)
+    let at = p.now + (first + skip.to_f64() / dense - now) / rate * 1000.0
+    if !samples.is_empty() { web.play_film(mut p, node, (dense * rate).round().to_u32(), at, if p.reel_with(i, true).is_none() { .Whole } else { .InTime }, samples) }
     true
 }
 
