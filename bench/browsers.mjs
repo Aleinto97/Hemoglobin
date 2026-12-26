@@ -102,4 +102,4 @@ const what = ['The program on the disk', 'Start, read a page, end', 'Memory with
 what.forEach((text, i) => console.log(`| ${text} | ${rows.map(row => row[i]).join(' | ')} |`))
 // Whoever leaves something out is quick.
 const odd = pages.filter(page => texts.some(all => JSON.stringify(all[page]) != JSON.stringify(texts[0][page])))
-console.log(odd.length ? `\nThey read something else on ${odd.length} pages: ${odd.map(page => new URL(page).pathname).join(' ')}` : '\nTitles, numbers of links and lengths of the texts are the same on all pages.')
+console.log(odd.length ? `\nThey read something else on ${odd.length} pages: ${odd.slice(0, 9).map(page => new URL(page).pathname).join(' ')}` : '\nTitles, numbers of links and lengths of the texts are the same on all pages.')
