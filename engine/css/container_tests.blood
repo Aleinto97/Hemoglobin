@@ -120,7 +120,7 @@ test "rules ask for custom properties" {
            p#d
         """)
     let _ = p.sheet("""
-        #a { --x: one  two; container-name: top } #c { --y: 1 }
+        #a { --x: one two; container-name: top } #c { --y: 1 }
         @container style(--x: one two) { p { width: 1px } } @container style((--y) and (not (--x: 3))) { p { height: 1px } }
         @container top (not style(--y: 1)) { p { opacity: 0.5 } } @container style(color: red) { p { opacity: 0 } }
         @property --z { syntax: "<length>"; inherits: true; initial-value: 3px } @container style(--z) { p { margin-left: 1px } } @container (not style(--none > 1)) and (not style(--x = one)) { p { margin-top: 1px } }
@@ -257,7 +257,7 @@ priv fn holds(condition: str, state: u16, style: str = "") -> bool {
     let _ = p.sheet("#a { container-type: scroll-state; $style } @container $condition { p { width: 7px } }")
     p.update()
     let _ = p.scroll([("a", state)])
-    p.style("b").width == wide(7.0)
+    p.style("b").width != .Auto
 }
 
 test "scroll-state() names sides by the lines of the container, and knows nothing else" {
@@ -286,6 +286,51 @@ test "scroll-state() names sides by the lines of the container, and knows nothin
     assert valid(["container-type: scroll-state scroll-state", "container-type: normal scroll-state", "container-type: size inline-size", "container-type: size inline-size scroll-state", "container: a / scroll-state size"]) == "00001"
 }
 
+test "style() asks for the text of a value, or for what its type makes of it" {
+    let typed = "} @property --z { syntax: '<length>'; inherits: false; initial-value: 10px"
+    // As Chrome has it.
+    for (condition, style, answer) in [
+        ("style(--x: one two)", "--x: one  two", "no"), ("style(--x:one  two )", "--x: one  two", "yes"), ("style(--x: 100.0)", "--x: 100.00", "no"), ("style(--x: A)", "--x: a", "no"),
+        ("style(--x: a ! IMPORTANT )", "--x: a", "yes"), ("style(--x: !important)", "--x: ;", "yes"), ("style(--x: a>b)", "--x: a>b", "yes"),
+        ("style(--x: var(--none))", "", "yes"), ("style(--x: var(--none))", "--x: ;", "no"), ("style(--x: a var(--none))", "--x: a", "no"), ("style(--x: var(--none, a))", "--x: a", "yes"),
+        ("style(--x: a  var(--y))", "--x: a  b; --y: b", "yes"), ("style(--x: if(style(--y: b): c))", "--x: c; --y: b", "yes"), ("style(--x: var(--none)) or style(--y: 1)", "--x: a; --y: 1", "yes"),
+        ("style(--x: inherit)", "--x: b } html { --x: a", "no"), ("style(--x: unset)", "--x: b } html { --x: a", "no"), ("style(--x: inherit)", "} html { --x: a", "yes"), ("style(--x: inherit)", "", "yes"),
+        ("style(--z: unset)", "} html { --z: 5px $typed", "yes"), ("style(--z: inherit)", "} html { --z: 5px $typed", "no"), ("style(--z)", "--z: 11px $typed", "yes"), ("style(--z)", "$typed", "no"),
+        ("style(--z: 1em)", "font-size: 20px; --z: 20px $typed", "yes"), ("style(--z: calc(5PX + 5px))", "zoom: 2 $typed", "yes"), ("style(--z: 10cqw)", "--z: 80px $typed", "yes"), ("style(--z: var(--none))", "$typed", "no"),
+        ("style(--z: foo)", "--z: foo $typed", "no"), ("style(--x > [1])", "--x: 2", "no"), ("style(var(--x) > 1)", "--x: 2", "yes"), ("style(var(--none) > 1)", "", "no"),
+        ("style(--x: a;)", "--x: a", "unknown"), ("style(--x: a !importan)", "--x: a", "unknown"), ("style(--x: a])", "--x: a", "unknown"), ("style(--: a)", "", "unknown"), ("style(--x a)", "--x: a", "unknown"),
+        ("style(1px < 1em !)", "", "unknown"), ("style( < 1em)", "", "unknown"), ("style(--x > )", "--x: 1", "unknown"), ("style((--x: a;) or (--x: a))", "--x: a", "unknown"),
+    ] {
+        let found = match (holds(condition, 0, style), holds("not ($condition)", 0, style)) { (true, false) => "yes", (false, true) => "no", (false, false) => "unknown", _ => "both" }
+        assert "$condition $style $found" == "$condition $style $answer"
+    }
+}
+
+test "without a box only the size of a container is unknown" {
+    let p = paper("html\n div#a\n  p#b")
+    let _ = p.sheet("""
+        #a { container-type: inline-size; --x: a } @container (width >= 0px) or style(--x: a) { p { width: 1px } } @container (width >= 0px) or style(--x: b) { p { height: 1px } } @container not ((width >= 0px) and style(--x: b)) { p { opacity: 0.5 } }
+        @container (width >= 0px) or foo(bar) or style(--x: a) { p { margin-left: 1px } } @container not (width >= 0px) { p { margin-top: 1px } }
+        """)
+    p.update()
+    for _ in 0..2 {
+        assert p.answers() == [true, false, true, false, false]
+        let _ = p.resize([("a", -1.0, 0.0)])
+    }
+    assert p.resize([("a", 5.0, 0.0)]) && p.answers() == [true, true, true, false, false]
+}
+
+test "style() is asked again when a container around it is another size, and when a property gets a type" {
+    let p = paper("html\n div#o\n  div#a\n   p#b")
+    let _ = p.sheet("#o { container-type: inline-size } #a { --z: 200px } @container style(--z: 100cqw) { p { width: 1px } } p { height: if(style(--z > 100cqw): 1px; else: 2px) }")
+    p.update()
+    assert p.resize([("o", 200.0, 9.0)]) && p.style("b").width == .Auto && p.style("b").height == wide(2.0)
+    let _ = p.sheet("@property --z { syntax: '<length>'; inherits: true; initial-value: 0px }")
+    p.update()
+    assert p.style("b").width == wide(1.0)
+    assert p.resize([("o", 150.0, 9.0)]) && p.style("b").width == .Auto && p.style("b").height == wide(1.0)
+}
+
 /// Which of five rules hold for `#b`.
 priv fn Paper.answers(p: Paper) -> Vec<bool> {
     let (s, one) = (p.style("b"), wide(1.0))
@@ -312,7 +357,7 @@ test "what a condition is about can change without the size of the container" {
     p.update()
     assert p.answers() == [false, false, true, true, false]
     assert p.resize([("a", 81.0, 9.0)]) && p.style("b").margin.top == wide(1.0) && p.style("b").inset.top != .Auto && p.c.pseudo(p.id("a"), .Before).is_none()
-    p.d.set_attr(p.id("a"), "style", "--y: '3'")
+    p.d.set_attr(p.id("a"), "style", "--y: \"3\"")
     p.update()
     assert p.c.pseudo(p.id("a"), .Before).is_some()
 }
