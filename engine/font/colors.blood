@@ -36,7 +36,7 @@ priv const MAX_STAMPS: u64 = 8_000_000
 
 pub fn Stamps.new() -> Stamps { Stamps { index: Map.new(), list: [], pixels: 0 } }
 
-priv fn colors_of(data: [u8], tables: [(u64, u64); 30]) -> Colors {
+priv fn colors_of(data: [u8], tables: [(u64, u64); 31]) -> Colors {
     if !span(data, tables, CBDT).is_empty() && !span(data, tables, CBLC).is_empty() { .Strikes }
     else if !span(data, tables, SBIX).is_empty() { .Pictures }
     else if !span(data, tables, COLR).is_empty() && !span(data, tables, CPAL).is_empty() { .Layers } else { .None }
@@ -101,10 +101,13 @@ priv fn palette_color(colors: [u8], palette: u64, entry: u64) -> Option<css.Colo
 
 /// Finds and decodes the picture of a glyph.
 priv fn Font.read_stamp(f: Font, glyph: u32) -> Option<Stamp> {
-    let found = match f.colors { .Strikes => f.find_strike(glyph.to_u64()), .Pictures => f.find_picture(glyph.to_u64(), 0), _ => return .None }
+    let turns = false
+    let found = match f.colors { .Strikes => f.find_strike(glyph.to_u64()), .Pictures => f.find_picture(glyph.to_u64(), 0, mut turns), _ => return .None }
     let .Some((file, size, left, top)) = found else { return .None }
     if size == 0.0 { return .None }
     let .Some(picture) = paint.Bitmap.decode(file) else { return .None }
+    let across = picture.width.to_u64()
+    if turns { for y in 0..picture.height.to_u64() { for x in 0..across / 2 { picture.pixels.swap(y * across + x, (y + 1) * across - 1 - x) } } }
     let (w, h) = (picture.width.to_f32() / size, picture.height.to_f32() / size)
     // `sbix` says where the lower edge is.
     let y = if f.colors == .Strikes { -top / size } else { -top / size - h }
@@ -161,8 +164,8 @@ fn Font.find_strike(f: Font, glyph: u64) -> Option<([u8], f32, f32, f32)> from {
     .None
 }
 
-/// The same from `sbix`, with the lower left corner.
-priv fn Font.find_picture(f: Font, glyph: u64, depth: u32) -> Option<([u8], f32, f32, f32)> from { f } {
+/// The same from `sbix`, with the lower left corner. `turns`: left and right have to change places.
+priv fn Font.find_picture(f: Font, glyph: u64, depth: u32, mut turns: bool) -> Option<([u8], f32, f32, f32)> from { f } {
     let d = f.table(SBIX)
     let (best, size) = (0u64, 0u64)
     for i in 0..std.num.min(u32_at(d, 4), 64) {
@@ -175,8 +178,11 @@ priv fn Font.find_picture(f: Font, glyph: u64, depth: u32) -> Option<([u8], f32,
     if size == 0 || glyph >= f.glyphs.to_u64() { return .None }
     let (from, to) = (u32_at(d, best + 4 + 4 * glyph), u32_at(d, best + 8 + 4 * glyph))
     let x = part(d, best + from, to - from)
-    // `dupe`: the picture of another glyph.
-    if u32_at(x, 4) == 0x6475_7065 { return if depth > 4 { .None } else { f.find_picture(u16_at(x, 8), depth + 1) } }
+    // `dupe`: the picture of another glyph. `flip`: the same seen in a mirror.
+    if u32_at(x, 4) is 0x6475_7065 | 0x666C_6970 {
+        if u32_at(x, 4) == 0x666C_6970 { turns = !turns }
+        return if depth > 4 { .None } else { f.find_picture(u16_at(x, 8), depth + 1, mut turns) }
+    }
     .Some((part(x, 8, x.len()), size.to_f32(), i16_at(x, 0).to_f32(), i16_at(x, 2).to_f32()))
 }
 
