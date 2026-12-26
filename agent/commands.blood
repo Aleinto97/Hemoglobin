@@ -45,7 +45,7 @@ pub const COMMANDS: [Spec; 43] = [
     Spec { name: "downloads", params: "", help: "The files that were saved, and where: \"open /path/of.csv\" shows one" },
     Spec { name: "dialog", params: "do text?", help: "What the next alert, confirm or prompt gets: accept, with a text for it, or dismiss, as without this. \"dialog dismiss\" also keeps a page that asks before it is left" },
     Spec { name: "tabs", params: "", help: "The open tabs" },
-    Spec { name: "new", params: "url", help: "Opens an address in a new tab" },
+    Spec { name: "new", params: "url user?", help: "Opens an address in a new tab. \"new /inbox ada\" does so for another user, whose cookies and storage nobody else has: to see what two people do at the same time" },
     Spec { name: "select", params: "tab", help: "Shows another tab" },
     Spec { name: "move", params: "tab to", help: "Moves a tab to another place" },
     Spec { name: "close", params: "tab?", help: "Closes a tab" },
@@ -381,11 +381,13 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
         "open" | "new" => {
             let address = address_of(p.need("url")?, "")
             let is_new = name == "new" || p.flag("new_tab") || b.tab(tab).is_none()
+            let who = if name == "new" { p.text("user") ?? "" } else { "" }
+            let user = b.user_called(who)?
             // As when a person types it, another place behind the # needs no new page.
-            if is_new { tab = b.open_tab(address, true) } else if is_joined { b.open_joined(tab, address) } else if b.tab(tab) is .Some(t) && b.tabs[t].url == address { b.load(tab, .None, typed(address), .Push) } else { b.visit(tab, address) }
+            if is_new { tab = b.open_tab(address, true, user) } else if is_joined { b.open_joined(tab, address) } else if b.tab(tab) is .Some(t) && b.tabs[t].url == address { b.load(tab, .None, typed(address), .Push) } else { b.visit(tab, address) }
             b.wait_load(id, tab, false)
             if b.run_at(id) is .Some(r) {
-                if is_new && b.tabs.len() > 1 { b.runs[r].text = "Tab $tab:" }
+                if is_new && b.tabs.len() > 1 { b.runs[r].text = "Tab $tab${if who == "" { "" } else { ", ${one_line(who)}" }}:" }
                 // Whoever was told of the page hears what is different.
                 b.runs[r].is_brief = true
                 b.runs[r].asked_for = p.need("url")?.clone()
@@ -536,16 +538,33 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
     }
 }
 
-priv fn Browser.list_of_tabs(b: Browser) -> str { std.text.join([("${if t.id == b.active { "*" } else { " " }} ${t.id}  ${t.name()}  ${start_of(t.url)}") for t in b.tabs], "\n") }
+priv fn Browser.list_of_tabs(b: Browser) -> str {
+    let out: Vec<str> = []
+    for t in b.tabs { out.push("${if t.id == b.active { "*" } else { " " }} ${t.id}  ${t.name()}  ${start_of(t.url)}${if b.people.find_index({ x => x.1 == t.user }) is .Some(i) { "  (${one_line(b.people[i].0)})" } else { "" }}") }
+    std.text.join(out, "\n")
+}
+
+/// The number of a user that commands call so.
+priv fn Browser.user_called(mut b: Browser, name: str) -> u32 fails { Wrong } {
+    if name == "" { return 0 }
+    if b.people.find_index({ x => x.0 == name }) is .Some(i) { return b.people[i].1 }
+    // Nobody would find what they leave on the disk again.
+    if b.options.window || b.profile.folder != "" { fail Wrong { why: "Other users are only for a browser without a window and without --profile" } }
+    let user = b.take_number()
+    b.users.push((user, Guise {}))
+    b.people.push((name.clone(), user))
+    user
+}
 
 priv fn Browser.run_cookies(mut b: Browser, id: u32, p: Params) needs { Machine } fails { Wrong } {
+    let user = if b.tab(b.active) is .Some(t) { b.tabs[t].user } else { 0 }
     match p.text("do") ?? "" {
         "" | "get" => {
-            let lines = [("${c.name}=${cut(c.value, 200)}  ${c.domain}${c.path}") for c in b.net.cookies()]
+            let lines = [("${c.name}=${cut(c.value, 200)}  ${c.domain}${c.path}") for c in b.net.cookies(user)]
             b.finish(id, 0, if lines.is_empty() { "No cookies" } else { std.text.join(lines, "\n") }, [], false)
         }
         "clear" => {
-            b.net.clear_cookies(p.text("domain") ?? "")
+            b.net.clear_cookies(p.text("domain") ?? "", 0, user)
             b.finish(id, 0, "Cookies cleared", [], false)
         }
         "set" => {
@@ -555,7 +574,7 @@ priv fn Browser.run_cookies(mut b: Browser, id: u32, p: Params) needs { Machine 
                 name: p.need("name")?, value: p.text("value") ?? "", domain: p.text("domain") ?? u.host ?? "", host_only: p.text("domain").is_none(),
                 path: "/", secure: u.scheme == "https", http_only: false, same_site: .Lax, expires: .None,
             }
-            if !b.net.set_cookie(made) { fail Wrong { why: "Cookies can't have such a name or value" } }
+            if !b.net.set_cookie(made, user) { fail Wrong { why: "Cookies can't have such a name or value" } }
             b.finish(id, 0, "Cookie set", [], false)
         }
         x => fail Wrong { why: "\"cookies\" lists them, \"cookies set NAME VALUE\" adds one, \"cookies clear\" removes them; not \"$x\"" }
