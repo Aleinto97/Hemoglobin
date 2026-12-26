@@ -253,6 +253,8 @@ pub struct Reading {
     pub in_cue: bool = false
     /// It is about the states of this pseudo-element.
     part: Pseudo = .None
+    /// The same for any other.
+    takes: Takes = .All
     /// Whether the engine knows all of it counts, as in `@supports selector()`.
     pub strict: bool = false
     pub depth: u32 = 0
@@ -372,6 +374,33 @@ priv struct Ending {
     never: bool
     /// It is about all four `::scroll-button()`.
     all: bool = false
+    /// What may follow the pseudo-element that it came to.
+    takes: Takes = .All
+}
+
+/// Which pseudo-classes may stand after a pseudo-element. With any other the whole rule means nothing, as in Chrome.
+@derive(Copy, Eq)
+enum Takes {
+    All
+    /// It is an element, but nobody says where in its tree.
+    States
+    /// What the user does with it.
+    Hands
+    /// Those of scrollbars.
+    Bars
+    Nothing
+}
+
+priv fn Takes.holds(t: Takes, name: str) -> bool {
+    match t {
+        .All => true
+        .States => !(name is "empty" | "root" | "scope" | "host" | "host-context" | "has" | "-webkit-any" || name.starts_with("nth-") || name.starts_with("first-") || name.starts_with("last-") || name.starts_with("only-"))
+        // Lists in here are of the same, and `:is()` just leaves the others out.
+        _ if name is "is" | "where" | "not" => true
+        .Hands => name is "hover" | "active" | "focus" | "focus-visible" | "focus-within"
+        .Bars => name is "hover" | "active" | "enabled" | "disabled" | "window-inactive" | "horizontal" | "vertical" | "start" | "end" | "increment" | "decrement" | "single-button" | "double-button" | "no-button" | "corner-present"
+        .Nothing => false
+    }
 }
 
 /// The pseudo-element that a selector came to, after which there can't be much more.
@@ -397,7 +426,7 @@ priv fn Selectors.read_chain(mut s: Selectors, mut d: dom.Dom, q: Source, start:
     loop {
         if end.tail != .None || !s.read_compound(mut d, q, mut i, to, how, mut out, mut end) { return .None }
         if i >= to { break }
-        if how.part != .None { return .None }
+        if how.part != .None || how.takes != .All { return .None }
         let next = skip_space(q.v, i, to)
         if join_at(q.v[next]) is .Some(j) {
             out.push(.Join(j))
@@ -493,10 +522,10 @@ priv fn Selectors.read_compound(
 ) -> bool {
     let (from, start) = (i, out.len())
     // A type selector goes first; only `&` may stand before it.
-    let (type_fits, has_type) = (true, i < to && q.v[i].is_delim('&'))
+    let (type_fits, has_type, is_any) = (true, i < to && q.v[i].is_delim('&'), false)
     while i < to {
         let t = q.v[i]
-        if how.part != .None && t.kind != .Colon { return false }
+        if (how.part != .None || how.takes != .All) && t.kind != .Colon { return false }
         if t.is_delim('&') {
             s.push_parent(how, mut out, mut end)
             i += 1
@@ -505,6 +534,7 @@ priv fn Selectors.read_compound(
         if t.kind == .Name || t.is_delim('*') || t.is_delim('|') {
             if !type_fits || !s.read_type(mut d, q, mut i, to, how, mut out, mut end) { return false }
             has_type = true
+            is_any = q.v[i - 1].is_delim('*')
         } else if t.kind == .Hash {
             if t.flags & ID == 0 || end.tail != .None { return false }
             out.push(.Id(s.name_word(mut d, q, i)))
@@ -536,8 +566,14 @@ priv fn Selectors.read_compound(
         }
         type_fits = false
     }
-    // Without a type it is as if there were a `*`.
-    if !has_type && !how.inner && q.space("") is .Some(w) && !out[start..].any({ p => p is .Host(_) | .HostContext(_) | .Named(_) | .Cue { .. } | .Cast(_) }) { out.push(in_space(d, w)) }
+    // The host has no type for its tree, so not even `*` fits, and `:has()` alone doesn't mean it.
+    let of_host = false
+    for p in out[start..] { of_host = of_host || p is .Host(_) | .HostContext(_) || p is .Is(list) && s.lists[list].hosts }
+    if of_host && is_any { out.push(.Never) }
+    for k in start..out.len() { if out[k] is .Has(list) { s.lists[list].hosts = of_host } }
+    // Without a type it is as if there were a `*`, but not for what `:is()` and its kin are about in the end.
+    let is_last = skip_space(q.v, i, to) >= to
+    if !has_type && !(how.inner && is_last) && q.space("") is .Some(w) && !out[start..].any({ p => p is .Host(_) | .HostContext(_) | .Named(_) | .Cue { .. } | .Cast(_) }) { out.push(in_space(d, w)) }
     i > from
 }
 
@@ -630,7 +666,7 @@ priv fn Selectors.read_pseudo(
     if part is .ScrollMarker | .ScrollMarkerGroup || part.index() >= Pseudo.ScrollUp.index() && part != .Highlight {
         if has_args { return name is "is" | "where" | "not" | "-webkit-any" && s.read_function(mut d, q, name, from, stop, Reading { part, ..how }, mut out, mut end) }
         let state = keyword<PartState>(name) ?? return false
-        if state is .Enabled | .Disabled && part is .ScrollMarker | .ScrollMarkerGroup || state is .TargetCurrent | .TargetBefore | .TargetAfter && part != .ScrollMarker { return false }
+        if state is .Enabled | .Disabled && part is .ScrollMarker | .ScrollMarkerGroup || state is .TargetCurrent | .TargetBefore | .TargetAfter && part != .ScrollMarker || part == .ScrollMarkerGroup && !(state is .Hover | .FocusWithin) { return false }
         out.push(.Stands(state))
         end.weight = add_weight(end.weight, ONE_CLASS)
         return true
@@ -640,11 +676,13 @@ priv fn Selectors.read_pseudo(
         return true
     }
     if end.tail is .Slotted | .Column || end.pseudo == .Highlight || end.tail == .Cast && (name != "only-child" || out.any({ p => p is .Cast(w) && d.words.text(w) == " view-transition" })) { return false }
+    let takes = if end.tail == .None { how.takes } else { end.takes }
+    if !takes.holds(name) { return false }
     // Parts are elements, but what the states of other pseudo-elements would be, nobody knows here. A slider lends its own to its
     // handle, and of the button and the sign in a field it is known whether the mouse is over them.
     if end.tail == .Last && end.pseudo is .Button | .Sign && name is "hover" | "active" { out.push(.OnPart(end.pseudo.index().to_u8())) }
     else if end.tail == .Last && !(end.pseudo is .Groove | .Handle && name is "hover" | "active" | "focus" | "focus-visible" | "disabled" || end.pseudo is .Button | .Sign && name == "disabled") { end.never = true }
-    if has_args { return s.read_function(mut d, q, name, from, stop, how, mut out, mut end) }
+    if has_args { return s.read_function(mut d, q, name, from, stop, Reading { takes, ..how }, mut out, mut end) }
     end.weight = add_weight(end.weight, ONE_CLASS)
     let nth = Nth { a: 0, b: 1, from_end: name.contains("last"), of_type: name.ends_with("of-type"), list: NO_LIST }
     match name {
@@ -682,7 +720,7 @@ priv fn Selectors.push_nth(mut s: Selectors, nth: Nth, mut out: Vec<Part>) {
 priv fn Selectors.read_function(
     mut s: Selectors, mut d: dom.Dom, q: Source, name: str, from: u64, to: u64, how: Reading, mut out: Vec<Part>, mut end: Ending,
 ) -> bool {
-    let inner = Reading { parent: how.parent, inner: true, in_has: how.in_has, in_cue: how.in_cue, part: how.part, strict: how.strict, depth: how.depth + 1 }
+    let inner = Reading { parent: how.parent, inner: true, in_has: how.in_has, in_cue: how.in_cue, part: how.part, takes: how.takes, strict: how.strict, depth: how.depth + 1 }
     match name {
         "is" | "where" | "not" | "-webkit-any" | "has" => {
             if name == "has" {
@@ -798,6 +836,7 @@ priv fn Selectors.read_element(
     end.weight = add_weight(end.weight, ONE_NAME)
     let parts = end.tail == .Part
     end.tail = .Last
+    end.takes = .Nothing
     if marks || end.pseudo == .DetailsContent { end.never = true }
     if has_args {
         match name {
@@ -812,6 +851,7 @@ priv fn Selectors.read_element(
             }
             "part" => {
                 end.tail = .Part
+                end.takes = .States
                 let first = s.texts.len()
                 for i in from..to {
                     if q.v[i].kind == .Space { continue }
@@ -847,6 +887,7 @@ priv fn Selectors.read_element(
                 let (a, b) = trim(q.v, from, to)
                 if b != a + 1 || q.v[a].kind != .Name || q.lower(a) != "select" { return false }
                 end.tail = .Part
+                end.takes = .States
                 s.texts.push(dom.PICKER.clone())
                 out.push(.Join(.Shadow))
                 out.push(.Named((s.texts.len() - 1).to_u32()))
@@ -857,6 +898,7 @@ priv fn Selectors.read_element(
     }
     if part_named(name) is .Some((pseudo, tag, type)) {
         end.pseudo = pseudo
+        end.takes = if name is "picker-icon" | "checkmark" { .Nothing } else { .Hands }
         let owner = d.words.word(tag)
         out.push(.Type { name: owner, lower: owner })
         if keyword<State>(type) is .Some(state) { out.push(.State(state)) } else if type != "" {
@@ -870,11 +912,15 @@ priv fn Selectors.read_element(
         "before" => { end.pseudo = .Before }
         "after" => { end.pseudo = .After }
         "marker" => { end.pseudo = .Marker }
-        "placeholder" | "-webkit-input-placeholder" => { end.pseudo = .Placeholder }
+        "placeholder" | "-webkit-input-placeholder" => {
+            end.pseudo = .Placeholder
+            if name != "placeholder" { end.takes = .Hands }
+        }
         "backdrop" => { end.pseudo = .Backdrop }
-        "-webkit-scrollbar" => { end.pseudo = .Scrollbar }
-        "-webkit-scrollbar-thumb" => { end.pseudo = .ScrollbarThumb }
-        "-webkit-scrollbar-track" => { end.pseudo = .ScrollbarTrack }
+        "-webkit-scrollbar" | "-webkit-scrollbar-thumb" | "-webkit-scrollbar-track" => {
+            end.pseudo = if name == "-webkit-scrollbar" { .Scrollbar } else if name.ends_with("thumb") { .ScrollbarThumb } else { .ScrollbarTrack }
+            end.takes = .Bars
+        }
         "scroll-marker" | "scroll-marker-group" => {
             end.pseudo = if name == "scroll-marker" { .ScrollMarker } else { .ScrollMarkerGroup }
             s.scrolls = true
@@ -894,11 +940,13 @@ priv fn Selectors.read_element(
         // shortcut: none of these ever shows, until a page has them
         "details-content" => {
             end.tail = .Part
+            end.takes = .States
             end.pseudo = .DetailsContent
         }
         "cue" | "cue-region" => {
             out.push(.Join(.Cue))
             out.push(.Cue { who: if name == "cue" { .Whole } else { .Region }, list: NO_LIST })
+            end.takes = .Hands
         }
         // shortcut: no text ever is any of the last three, let misspelt words and what was found be once a page wants to style them
         "selection" | "target-text" | "search-text" | "grammar-error" | "spelling-error" => {
@@ -907,6 +955,7 @@ priv fn Selectors.read_element(
         }
         _ => {
             if how.strict || !name.starts_with("-webkit-") { return false }
+            end.takes = if name.starts_with("-webkit-scrollbar") || name == "-webkit-resizer" { .Bars } else { .Hands }
             end.never = true
         }
     }
@@ -1299,6 +1348,7 @@ priv fn Selectors.fits(s: Selectors, d: dom.Dom, mut m: Matcher, p: Part, n: dom
             place != 0 && (if a == 0 { past == 0 } else { past % a == 0 && past / a >= 0 })
         }
         .Has(list) => {
+            if n == m.host && !s.lists[list].hosts { return false }
             if s.looks_after(list) { m.goes_by(n, BY_THOSE_AFTER) }
             s.has(d, mut m, list, n)
         }
@@ -1406,13 +1456,13 @@ fn Selectors.place(s: Selectors, d: dom.Dom, mut m: Matcher, nth: Nth, i: u32, n
     let kind = if nth.list != NO_LIST { i + 4 } else { (if nth.from_end { 1 } else { 0 }) + (if nth.of_type { 2 } else { 0 }) }
     if m.places.get_cloned(pair(kind, n)) is .Some(known) { return known }
     // All siblings at once, since the others are asked about next.
-    let counts: Map<(dom.Word, bool), u32> = Map.new()
+    let counts: Map<(dom.Word, dom.Space, str), u32> = Map.new()
     let parent = d.nodes[n.i].parent
     let at = if parent.is_none() { n } else if nth.from_end { d.nodes[parent.i].last } else { d.nodes[parent.i].first }
     while at.is_some() {
         if d.is_element(at) {
             let e: view dom.Node = d.nodes[at.i]
-            let type = if nth.of_type { (s.name_of(d, e), e.space == .Html) } else { (dom.NO_WORD, true) }
+            let type = if nth.of_type { (s.name_of(d, e), e.space, if e.space == .Other { e.text.clone() } else { "" }) } else { (dom.NO_WORD, dom.Space.Html, "") }
             let place: u32 = 0
             if nth.list == NO_LIST || s.any(d, mut m, nth.list, at) {
                 place = (counts.get_cloned(type) ?? 0) + 1

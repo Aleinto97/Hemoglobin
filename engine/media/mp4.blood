@@ -35,6 +35,8 @@ priv struct More {
     flags: u32
     /// When the next fragment starts, if it doesn't say.
     decode: i64
+    /// `Piece.after` of its next sample.
+    after: u8 = 0
 }
 
 /// Where a sample is, with its times in units of the track. There can be millions, so it is small.
@@ -48,10 +50,14 @@ priv struct Piece {
     later: i32
     track: u16
     is_key: bool
+    /// How many samples right before it last no time at all.
+    after: u8
 }
 
 /// More samples than this are hours of them, and take 64 MB just to list. A few bytes can ask for any number.
 priv const MAX_PIECES: u64 = 2_000_000
+/// Samples for the same moment are unpacked so many seconds after each other. A player tells them apart by that.
+priv const MOMENT: f64 = 0.001
 /// The most samples of one part of a fragment.
 priv const MAX_RUN: u64 = 100_000
 /// More than a stream needs that changes its quality all the time.
@@ -138,7 +144,7 @@ priv fn Mp4.take_samples(mut m: Mp4, mut out: Vec<Sample>) {
             let (scale, shift) = (m.more[p.track].scale, m.more[p.track].shift)
             let i = p.at - m.start
             out.push(Sample {
-                track: p.track.to_u32(), time: (p.decode + p.later.to_i64() - shift).to_f64() / scale, decode: (p.decode - shift).to_f64() / scale, lasts: p.lasts.to_f64() / scale,
+                track: p.track.to_u32(), time: (p.decode + p.later.to_i64() - shift).to_f64() / scale, decode: (p.decode - shift).to_f64() / scale + p.after.to_f64() * MOMENT, lasts: p.lasts.to_f64() / scale,
                 is_key: p.is_key, data: m.held.slice(i, i + p.size.to_u64()),
             })
         }
@@ -449,11 +455,13 @@ priv fn Mp4.read_table(mut m: Mp4, b: [u8], track: u32) fails { Broken } {
     if m.pieces.len() + count > MAX_PIECES { fail Broken { why: "too many samples" } }
 
     m.pieces.reserve(count)
+    let first = m.pieces.len()
     let (run, per_chunk) = (0u64, 0u64)
     let (time_run, time_left, lasts) = (0u64, 0u64, 0u32)
     let (offset_run, offset_left, offset) = (0u64, 0u64, 0i64)
     let key: u64 = 0
     let decode: i64 = 0
+    let after: u8 = 0
     let i: u64 = 0
     for chunk in 0..chunks {
         if run < run_count && be(runs, 8 + run * 12, 4)? == chunk + 1 {
@@ -480,8 +488,9 @@ priv fn Mp4.read_table(mut m: Mp4, b: [u8], track: u32) fails { Broken } {
                 is_key = true
                 key += 1
             }
-            m.pieces.push(Piece { at, decode, size: size.to_u32(), lasts, later: if offset_left > 0 { offset.to_i32() } else { 0 }, track: track.to_u16(), is_key })
+            m.pieces.push(Piece { at, decode, size: size.to_u32(), lasts, later: if offset_left > 0 { offset.to_i32() } else { 0 }, track: track.to_u16(), is_key, after })
             decode += lasts.to_i64()
+            after = if lasts == 0 { after.saturating_add(1) } else { 0 }
             if time_left > 0 { time_left -= 1 }
             if offset_left > 0 { offset_left -= 1 }
             at += size
@@ -489,6 +498,7 @@ priv fn Mp4.read_table(mut m: Mp4, b: [u8], track: u32) fails { Broken } {
             n += 1
         }
     }
+    if i > 0 { m.tracks[track].begins = (m.pieces[first].later.to_i64() - m.more[track].shift).to_f64() / m.more[track].scale }
 }
 
 // --- moof ---------------------------------------------------------------------------------------
@@ -579,8 +589,9 @@ priv fn Mp4.read_run(mut m: Mp4, b: [u8], track: u32, base: u64, after: u64, las
         }
         if own_size.to_u64() > MAX_SAMPLE || at > MAX_PLACE { fail Broken { why: "a sample of $own_size bytes" } }
         let decode = m.more[track].decode
-        m.pieces.push(Piece { at, decode, size: own_size, lasts: own_lasts, later: offset.to_i32(), track: track.to_u16(), is_key: own_flags & 0x10000 == 0 })
+        m.pieces.push(Piece { at, decode, size: own_size, lasts: own_lasts, later: offset.to_i32(), track: track.to_u16(), is_key: own_flags & 0x10000 == 0, after: m.more[track].after })
         m.more[track].decode = decode + own_lasts.to_i64()
+        m.more[track].after = if own_lasts == 0 { m.more[track].after.saturating_add(1) } else { 0 }
         at += own_size.to_u64()
     }
     at
