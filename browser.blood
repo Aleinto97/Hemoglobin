@@ -54,8 +54,7 @@ pub struct Browser {
     profile: Profile
     /// When to save it, on the clock of `wait`.
     save_at: u64 = std.u64.MAX
-    /// How much was heard since free memory went back to the system, and when that happens next.
-    heard: u64 = 0
+    /// When free memory goes back to the system.
     trim_at: u64 = std.u64.MAX
     fonts: SystemFonts = SystemFonts {}
     /// Where the list of fonts comes from.
@@ -456,9 +455,8 @@ const PAGE_TURN: u64 = 4_000_000
 const MAX_WAITING: u64 = 512 * 1024 * 1024
 /// The profile is written to the disk this long after something in it changed.
 const SAVE_AFTER: u64 = 10 * SECOND
-/// What the network and messages of pages leave free goes back to the system this long after they began, if there were so many.
-const TRIM_AFTER: u64 = 5 * SECOND
-const MANY_HEARD: u64 = 20
+/// What the network and messages of pages leave free goes back to the system this long after they began.
+const TRIM_AFTER: u64 = 2 * SECOND
 /// For this long after something the user did, a page may open tabs and use the clipboard.
 const ACTIVATION: u64 = 5 * SECOND
 const MAX_TABS: u64 = 500
@@ -467,7 +465,7 @@ const MAX_ICON: u64 = 256 * 1024
 /// Pictures don't get larger than this, in device pixels.
 const MAX_SIDE: u32 = 16384
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.2"
 
 /// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this starts like the
 /// string of the browser that most know, as in all others, and ends with our own name.
@@ -551,6 +549,13 @@ pub fn Browser.open_private(b: Browser) needs { std.os.Libc, std.sys.ProcSys, st
     let _ = start_alone(first_program(), ["hemo", "--session", "", "--private", "--profile", if b.is_private() { b.options.private_of.clone() } else { b.options.profile.clone() }])
 }
 
+/// Opens addresses in the browser that is the user's, whether that is there already or not.
+pub fn Browser.open_for_user(b: Browser, addresses: Vec<str>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env } {
+    let argv: Vec<str> = ["hemo", "--session", "", "--profile", b.options.private_of.clone()]
+    for a in addresses { argv.push(a.clone()) }
+    let _ = start_alone(first_program(), argv)
+}
+
 /// Writes down what the profile keeps.
 pub fn Browser.save(mut b: Browser) needs { Machine } {
     b.save_at = std.u64.MAX
@@ -586,8 +591,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     let timeout: Option<u64> = if busy { .Some(0) } else if due == std.u64.MAX { .None } else { .Some(due.saturating_sub(now)) }
     let events: Vec<std.sys.PollEvent> = []
     std.sys.Poll.wait(mut b.poll, mut events, timeout) ?? 0
-    b.heard += events.len()
-    if b.heard >= MANY_HEARD && b.trim_at == std.u64.MAX { b.trim_at = now + TRIM_AFTER }
+    if !events.is_empty() && b.trim_at == std.u64.MAX { b.trim_at = now + TRIM_AFTER }
     for e in events {
         if e.token.raw == NETWORK.raw {
             b.hear_network()
@@ -609,7 +613,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
 
 /// Gives the sound server what it wants, and notes which tabs are heard.
 priv fn Browser.feed_speaker(mut b: Browser) needs { Machine } {
-    let now = std.sys.Clock.wall().ns.to_f64() / 1.0e6
+    let now = std.sys.Clock.now().to_f64() / 1.0e6
     if !b.speaker.work(now) {
         b.unwatch(b.speaker.fd)
         b.speaker.close(now)
@@ -1327,7 +1331,7 @@ pub fn Browser.answer(mut b: Browser, id: u32, text: Option<str>, password: str 
             if text is .Some(name) { let _ = b.log_in(id, name, password) }
         } else if b.tabs[t].wish.is_some() { b.keep_grant(id, if text is .Some(x) { x } else { "prompt" }) } else {
             let address = std.mem.take(mut b.tabs[t].outside)
-            if address != "" && text.is_some() { b.news.push(.Start(Start { script: "xdg-open \"$1\"", words: [address] })) }
+            if address != "" && text.is_some() { b.news.push(.Start(Start { script: if std.os.macos() { "open \"$1\"" } else { "xdg-open \"$1\"" }, words: [address] })) }
         }
         return b.news.push(.Tabs)
     }

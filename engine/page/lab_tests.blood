@@ -785,6 +785,13 @@ test "scripts go through a style and change it on the way" {
 20 true font-style left"##
 }
 
+test "what scripts leave with the browser comes back as it was, also strings that are no text" {
+    let l = lab("<body>")
+    assert l.eval(r##"(async () => { const odd = '\uD800a\uDFFF\uDBFF\uDFFF\u{10FFFF}\uDC00\uD800'; localStorage[odd] = odd; localStorage.a = 1; localStorage[odd] = odd + '!'
+        const both = await navigator.locks.request('\uD800', a => navigator.locks.request('\uFFFD', b => a.name === '\uD800' && b.name === '\uFFFD'))
+        return [localStorage.getItem(odd) === odd + '!', localStorage.key(0) === odd, Object.keys(localStorage)[0] === odd, both].join() })()"##) == "\"true,true,true,true\""
+}
+
 test "locks are free once what the page does with them is over" {
     let l = played(r##"<script>
         const { locks } = navigator, say = (...x) => console.log(x.join(' ')), pause = () => new Promise(f => setTimeout(f, 10))
@@ -1229,6 +1236,30 @@ test "pictures have their pixels only while somebody looks at them or reads them
     l.run(100.0)
     // Ten pixels above the lower edge, where the margin of the body ends.
     assert !l.p.images.sleeps(far) && l.p.images.sleeps(blue) && l.picture.pixels[580 * 800 + 50] == 0xFF00_00FF
+}
+
+test "a hidden tab lets go of its layout, shaped words and picture pixels until it shows again" {
+    let blue = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
+    let l = played("<!doctype html><style>body { margin: 0 } p { margin: 20px } img { display: block; width: 100px; height: 100px }</style><p id=hello>some text here</p><img id=pic src='$blue'>")
+    let before = l.eval("[hello.getBoundingClientRect().top, pic.getBoundingClientRect().width].join()")
+    assert l.p.tree.boxes.len() > 2 && !l.p.images.sleeps(blue)
+    l.p.hear(.Shown(false), l.now)
+    l.run(20_000.0)
+    assert l.p.hidden && l.p.tree.boxes.is_empty() && l.p.images.sleeps(blue) && !l.p.vm.exec.naps.is_empty()
+    l.p.hear(.Shown(true), l.now)
+    l.run(500.0)
+    assert !l.p.hidden && l.p.tree.boxes.len() > 2 && !l.p.images.sleeps(blue)
+    assert l.eval("[hello.getBoundingClientRect().top, pic.getBoundingClientRect().width].join()") == before
+}
+
+test "a hidden page lets go of styles while it moves, and shows them again" {
+    let l = played("<!doctype html><style>@keyframes k { from { opacity: 1 } to { opacity: 0 } } div { transition: color 2s; animation: k 10s linear infinite; color: blue }</style><div id=x>moving</div><script>setTimeout(() => x.style.color = 'red', 50)</script>")
+    l.p.hear(.Shown(false), l.now)
+    l.run(20_000.0)
+    assert l.p.hidden
+    l.p.hear(.Shown(true), l.now)
+    l.run(500.0)
+    assert !l.p.hidden && l.eval("getComputedStyle(x).color") == "\"rgb(255, 0, 0)\""
 }
 
 test "pictures go once many came and nobody shows them any more" {
@@ -1783,6 +1814,18 @@ test "between two callbacks for frames there is a whole one, also when it has to
     late.keeps_fonts = true
     late.run(1000.0)
     assert late.eval("heard.join()") == "\"callback,size\""
+}
+
+test "what goes by scrolling waits for fonts, too, when all styles are new" {
+    // Scripts that make thousands of styles have all of them begin anew at some time. Then boxes and styles don't fit until the next layout.
+    let l = lab_with([("https://a.example/", r##"<style>@keyframes a { to { left: 9px } } #s { overflow: auto; height: 50px } #t { position: relative; animation: a linear; animation-timeline: scroll() } #t p { height: 900px }</style><div id=many></div><div id=s><div id=t>text<p></div></div><script>
+        s.scrollTop = 100
+        setTimeout(() => { s.style.paddingLeft = '1px'; many.innerHTML = Array.from({ length: 12000 }, (_, i) => `<p style="height: 1px; color: rgb(${i % 256}, ${i >> 8}, 0)"></p>`).join('') }, 100)
+        setTimeout(() => { many.remove(); t.style.fontFamily = 'Another' }, 500)</script>"##)])
+    l.run(400.0)
+    l.keeps_fonts = true
+    l.run(400.0)
+    assert l.p.css.styles.len() < 1000 && !l.p.memory.is_stale(l.p.css)
 }
 
 test "while a page waits for fonts, its frames hear their size, and what is disabled loses the focus" {
@@ -4228,6 +4271,13 @@ test "embed and object show documents, and what is in an object only if it doesn
     let _ = l.eval("a.type = 'application/x-odd'; c.remove()")
     l.run(1000.0)
     assert l.said.count({ x => x.starts_with("gone ") }) == 2 && l.ask(.Snapshot { target: "" }).contains("no")
+}
+
+// As Chrome does it. Tools that change pages while they load count on that.
+test "observers hear what the parser added before the next script runs" {
+    let l = lab(r##"<body><script>var log = []; new MutationObserver(all => log.push(all.map(r => [...r.addedNodes].map(n => n.id || n.nodeName).join('+')).join(' '))).observe(document, { childList: true, subtree: true }); Promise.resolve().then(() => log.push('job'))</script><p id=a></p><script id=b>log.push('two')</script><p id=c></p><script id=d>log.push('three'); document.body.append(document.createElement('i'))</script><script id=e>log.push('four')</script>"##)
+    l.run(100.0)
+    assert l.eval("log.join()") == "\"job,a b #text,two,c d #text,three,I,e #text,four\""
 }
 
 test "pages of an origin find what others have behind their blob: addresses" {
