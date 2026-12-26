@@ -5,13 +5,18 @@ namespace cocoa
 @derive(Copy)
 priv struct Head { sheet: u64 }
 
-/// Runs until the browser is gone. Descriptor 0 is the socket to it, and `SHEET` memory of so many bytes, from which this process only reads.
-pub fn run(room: u64) -> u8 needs { Kit, std.Unsafe } {
+/// The descriptor for what the browser says when something goes wrong.
+priv const WORDS: i32 = 9
+
+/// Runs until the browser is gone. `socket` leads to it, `sheet` is memory of so many bytes from which this process only reads, and from `words`
+/// comes what the browser says when something goes wrong, unless that is -1.
+pub fn run(socket: i32, sheet: i32, words: i32, room: u64) -> u8 needs { Kit, std.Unsafe } {
+    for (from, to) in [(socket, 0i32), (words, WORDS)] { if from >= 0 && from != to { let _ = Kit.dup2(from, to) } }
     let (now, for_all) = (2i32, 8i32)
     if Kit.dlopen(c"/System/Library/Frameworks/AppKit.framework/AppKit", now | for_all) == 0 { return 1 }
     let pool = Kit.push()
-    let (only_read, shared, sheet_fd) = (1i32, 1i32, 3i32)
-    let sheet = Kit.mmap(0, room, only_read, shared, sheet_fd, 0)
+    let (only_read, shared) = (1i32, 1i32)
+    let sheet = Kit.mmap(0, room, only_read, shared, sheet, 0)
     if sheet == std.u64.MAX { return 1 }
     make_classes()
     let (app, head) = (app(), new(c"HemoHead"))
@@ -31,6 +36,9 @@ pub fn run(room: u64) -> u8 needs { Kit, std.Unsafe } {
     send(app, c"run")
     0
 }
+
+priv const WILL_FILL: std.ffi.CStr = c"windowWillEnterFullScreen:"
+priv const DID_LEAVE: std.ffi.CStr = c"windowDidExitFullScreen:"
 
 priv fn make_classes() needs { Kit } {
     let (event, note, over, by_method) = (Kit.on_event(), Kit.on_note(), Kit.on_over(), c"v@:@")
@@ -53,7 +61,7 @@ priv fn make_classes() needs { Kit } {
         (c"viewDidChangeEffectiveAppearance", note, c"v@:"), (c"windowDidResize:", note, by_method), (c"windowDidMove:", note, by_method),
         (c"windowDidBecomeKey:", note, by_method), (c"windowDidResignKey:", note, by_method), (c"windowDidChangeOcclusionState:", note, by_method),
         (c"windowDidChangeScreen:", note, by_method), (c"windowDidChangeBackingProperties:", note, by_method),
-        (c"windowDidEnterFullScreen:", note, by_method), (c"windowDidExitFullScreen:", note, by_method),
+        (WILL_FILL, note, by_method), (c"windowDidEnterFullScreen:", note, by_method), (DID_LEAVE, note, by_method),
         (c"windowShouldClose:", Kit.on_close(), c"B@:@"),
         (c"insertText:replacementRange:", Kit.on_insert(), c"v@:@{_NSRange=QQ}"),
         (c"setMarkedText:selectedRange:replacementRange:", Kit.on_mark(), c"v@:@{_NSRange=QQ}{_NSRange=QQ}"), (c"unmarkText", Kit.on_unmark(), c"v@:"),
@@ -77,8 +85,7 @@ fn tell(n: News) needs { Kit } {
     let at: u64 = 0
     while at < out.len() {
         let n = Kit.write(0, std.buf.slice_u8(out, at, out.len())) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
-        // Without a browser there is nothing left to do.
-        if n <= 0 { Kit._exit(0) }
+        if n <= 0 { leave() }
         at += n.to_u64()
     }
 }
@@ -89,10 +96,18 @@ priv fn read_all(size: u64) -> Vec<u8> needs { Kit } {
     let at: u64 = 0
     while at < size {
         let n = Kit.read(0, mut out.slice_mut(at, size)) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
-        if n <= 0 { Kit._exit(0) }
+        if n <= 0 { leave() }
         at += n.to_u64()
     }
     out
+}
+
+/// The browser is gone, and so is all that there was to do. What it said about that goes to whoever started this.
+priv fn leave() needs { Kit } {
+    let words = Vec.zeroed_u8(4096)
+    let n = Kit.read(WORDS, mut words) catch { std.os.Errno { .. } => 0 }
+    if n > 0 { let _ = Kit.write(2, words[..n.to_u64()]) catch { std.os.Errno { .. } => 0 } }
+    Kit._exit(if n > 0 { 2 } else { 0 })
 }
 
 /// Whether the browser says something within so many milliseconds.
@@ -204,9 +219,11 @@ priv fn on_equivalent(me: Obj, _name: Sel, event: Obj) -> bool { provide { Kit, 
 /// flickers and nothing trembles while somebody pulls it larger. A page that takes longer than that gets its picture later.
 @target(os: "macos")
 @c_fn("hemo_cocoa_note")
-priv fn on_note(me: Obj, _name: Sel, _note: Option<Obj>) {
+priv fn on_note(me: Obj, name: Sel, _note: Option<Obj>) {
     provide { Kit, std.Unsafe } {
         let w = get(me, c"window") ?? return
+        // On a whole screen the toolbar would lie over our tabs.
+        if get(w, c"toolbar") is .Some(bar) && (name == Kit.sel(WILL_FILL) || name == Kit.sel(DID_LEAVE)) { set_flag(bar, c"setVisible:", name == Kit.sel(DID_LEAVE)) }
         tell_about(w, me)
         if !pane(me).is_out { return }
         let (size, scale) = (rect(me, c"bounds"), real(w, c"backingScaleFactor"))
