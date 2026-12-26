@@ -1,6 +1,8 @@
 #!/bin/sh
 # Uses the hemo of this folder the way agents and test suites do, and leaves pictures in out/.
 set -eux
+sw_vers
+csrutil status
 mkdir -p out site
 cat > site/index.html <<'PAGE'
 <!doctype html><html lang=en><title>Tasks</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 6px 0 }</style>
@@ -25,7 +27,6 @@ for i in 1 2 3; do time ./hemo reload > /dev/null; done
 sleep 6
 # Its processes with their memory, as the system counts it: what is in use, and what is packed.
 top -l 1 -stats pid,ppid,mem,cmprs,command | grep hemo | tee out/processes.txt
-for p in $(pgrep -x hemo); do { ps -o pid,command -p $p; sudo vmmap -summary $p; sudo footprint $p; sudo vmmap $p | grep -E ' [0-9.]+[MG]' | sort -k 4 | tail -60; } > out/memory-$p.txt 2>&1 || true; done
 # A page with large fonts is behind them. What is free again doesn't count as theirs.
 awk '$3 ~ /G/ || $3 ~ /M/ && $3 + 0 > 250 { print "too much memory"; bad = 1 } END { exit bad }' out/processes.txt
 # Films are unpacked by several threads, inside of the locked process.
