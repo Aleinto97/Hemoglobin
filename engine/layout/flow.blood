@@ -189,6 +189,7 @@ fn Work.flow_content(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: Inner
 /// limit.
 fn Work.flow_children(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: Inner, after: BoxId, until: BoxId) {
     let trims = w.trims(b)
+    if after.is_none() { w.info[b.i].pushed_in = -FAR_AWAY }
     // shortcut: not where lines follow each other to the right, until a list there has markers larger than its text
     if after.is_none() && f.beside.is_none() && w.info[b.i].mode != .VerticalLr && w.marker_reach(b).is_some() { f.beside = b }
     // The box ends with the last line of `line-clamp`, if that is in here and something follows it, or with the block that has it.
@@ -197,7 +198,7 @@ fn Work.flow_children(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: Inne
     if w.info[b.i].passage.is_some() {
         w.break_lines(b, mut f, left, inner, trims)
         if !is_over && f.cut { f.y = f.end }
-        f.end_item(b)
+        w.end_item(b, mut f, after.is_none())
         return
     }
     // The margins that reach the edges of the box from inside.
@@ -225,13 +226,17 @@ fn Work.flow_children(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: Inne
         f.above = above
         f.end = y
     }
-    f.end_item(b)
+    w.end_item(b, mut f, after.is_none())
     let _ = w.note_absolute(b, f, left, inner.width, noted, if until.is_some() { until.i } else { NOWHERE })
 }
 
-priv fn Flow.end_item(mut f: Flow, b: BoxId) {
+/// `begun`: the first line in `b` was among what was laid out now.
+priv fn Work.end_item(mut w: Work, b: BoxId, mut f: Flow, begun: bool) {
     f.bare = f.beside == b
     if f.bare { f.beside = NO_BOX }
+    if !begun { return }
+    let line = w.info[b.i].pushed_in
+    if line > -FAR_AWAY { w.push_marker(b, f, line) } else { w.info[b.i].pushed_in = 0.0 }
 }
 
 /// The child of `b` after another one, or the first after `NO_BOX`.
@@ -481,7 +486,9 @@ priv fn Flow.done_since(f: Flow, room: Inner) -> Option<Flowed> {
     .Some(if x.solid {
         let leans: Option<f32> = if x.leans is .Some(low) { .Some(x.y - low) } else { .None }
         let low: Option<f32> = if x.low > -FAR_AWAY { .Some(f.y - x.low) } else { .None }
-        Flowed { room, top: x.top, solid: true, height: f.y - x.y, bottom: f.above, peak: x.peak - x.y, clears: x.clears, leans, under: x.under - x.y, low }
+        // Nowhere stays nowhere, wherever this block is.
+        let under = if x.under == FAR_AWAY { FAR_AWAY } else { x.under - x.y }
+        Flowed { room, top: x.top, solid: true, height: f.y - x.y, bottom: f.above, peak: x.peak - x.y, clears: x.clears, leans, under, low }
     } else { Flowed { room, top: x.top, solid: false, height: 0.0, bottom: NO_MARGINS, peak: 0.0, clears: x.clears, leans: .None, under: FAR_AWAY, low: .None } })
 }
 
@@ -552,6 +559,8 @@ priv fn Work.end_block(mut w: Work, c: BoxId, mut f: Flow, depth: u64, set: Opti
         return
     }
     if empty { w.settle(mut f) }
+    // One without any line has its marker where that would begin.
+    if empty || f.bare { w.push_marker(c, f, w.t.boxes[c.i].y + to_y) }
     f.y = w.t.boxes[c.i].y + height
     if w.t.boxes[c.i].border.bottom > 0.0 { f.touch(f.y) }
     if empty || keeps || set.is_some() || (height - natural).abs() > SLACK || w.block_style(c).aspect_ratio.is_some() {
@@ -568,13 +577,15 @@ pub fn Work.auto_height(w: Work, b: BoxId, natural: f32, basis: Option<f32>, aro
     w.stretch_heights(b, mut s, basis)
     let around = around - w.legend_room(b)
     // A grid without anything in it has its rows, and got these as its height already.
-    let content = if hides_height(s) && !(w.info[b.i].role is .Grid | .InlineGrid) { around + (s.own_height.px ?? 0.0) } else { natural }
+    // Only a layout with what nobody sees has something in the box behind a summary while that is closed.
+    let shut = w.opens && w.info[b.i].role == .FlowRoot && w.t.boxes[b.i].node.is_none() && w.d.is_tag(w.t.boxes[w.t.boxes[b.i].parent.i].node, .Details)
+    let content = if shut || hides_height(s) && !(w.info[b.i].role is .Grid | .InlineGrid) { around + (s.own_height.px ?? 0.0) } else { natural }
     let height = content
     let (cell, table) = (w.info[b.i].role == .TableCell, is_table(w.info[b.i].role))
     let least = 0.0f32
     if s.aspect_ratio is .Some(ratio) && ratio > 0.0 && !cell {
         let (across, down) = w.beside_ratio(b, s)
-        least = bounded((w.t.boxes[b.i].width - across) / ratio) + down
+        least = in_64ths(bounded((w.t.boxes[b.i].width - across) / ratio)) + down
         height = if table { height } else if w.outgrows_ratio(b, s) { w.calced(b, .MinHeight, height, basis, around).max(least) } else { least }
         // For `min-content` and its kin that is what the content asks for.
         content = least
@@ -663,12 +674,12 @@ pub fn Work.align_block(w: Work, c: BoxId, b: BoxId, left: f32, right: f32) -> f
     let (before, after) = (autos.left, autos.right)
     let side = w.side_of(c, b)
     if free > 0.0 {
-        if before && after { return left + x.margin.left + free / 2.0 }
+        if before && after { return left + x.margin.left + in_64ths(free / 2.0) }
         // What the attribute `align` of a `<div>` or a cell asks for.
         if !before && !after && side == .Normal {
             match w.c.styles[w.info[b.i].text_style].text_align {
                 .WebkitLeft => return left + x.margin.left
-                .WebkitCenter => return left + x.margin.left + free / 2.0
+                .WebkitCenter => return left + x.margin.left + in_64ths(free / 2.0)
                 .WebkitRight => return left + x.margin.left + free
                 _ => {}
             }

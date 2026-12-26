@@ -28,6 +28,7 @@ Both find the same. With `hemo` it takes about two thirds of the time, and the a
 - Other agents judged the reports without knowing who had used what, and tried each bug in Chrome that isn't in the key.
 - One rule for the judges came late, after some reports: to do in Chrome what a person does, with the mouse and single keys. All three with `hemo` had found that the first choice in a list is lost in one app, and none with Playwright MCP. It is so in Chrome, but `selectOption` hides it, as it sends `input` and `change` from one script. Without this rule those three could have counted as false.
 - The bugs were too easy to tell the two apart by what they find, and nine testers a side are few. Another model, or other apps, can give other numbers.
+- After the test we read what the nine had been told: 54% of it were lines that the same agent knew already, word for word. Answers say less twice since then. The same calls, sent once more to the build right before that change (76d9f983) and to the one after it (0ab91bad), give 173,000 and 141,000 tokens, 19% less, and all 442 texts and amounts that the reports quote from the answers are still in them. That is a replay and no new test, so the table stays as it was.
 - We had done the same before with five apps with which we had improved `hemo` all day. That says nothing about others, so it isn't here.
 
 ## What answers cost

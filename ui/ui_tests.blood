@@ -62,6 +62,38 @@ test "a window without a frame has a line around it" {
     assert all == [line, line, line, white, white, line, line, line, line] && line != white && over(0xFF00_0000, EDGE) != 0xFF00_0000
 }
 
+/// A window of 12 by 10 pixels with its bar, a hint and a line around it, over a page that is scrolled so far: each place on that has a colour
+/// of its own.
+priv fn window_at(x: i32, y: i32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for row in 0..10u32 {
+        let line: Vec<u32> = [if row < 2 { 0xFFAA_AAAA } else if row >= 8 && i < 5 { 0xFFFF_FFFF } else { 0xFF00_0000 + ((row.to_i32() + y) * 1000 + i.to_i32() + x).to_u32() } for i in 0..12u32]
+        draw_edge(mut line, 0, row, 12, 10)
+        out.append_move(line)
+    }
+    out
+}
+
+test "a page slides, but not what lies over it, nor the line around the window" {
+    for (right, down) in [(0i32, -3i32), (0, 2), (4, 0), (-1, 1), (0, -20)] {
+        let (last, next) = (window_at(50, 50), window_at(50 - right, 50 - down))
+        let shown = last.clone()
+        for y in 2..10i32 { for x in 0..12i32 {
+            let (from, row) = (x - right, y - down)
+            // What comes in is drawn anew.
+            let is_there = from >= 0 && from < 12 && row >= 2 && row < 10
+            shown[(y * 12 + x).to_u64()] = if is_there { last[(row * 12 + from).to_u64()] } else { next[(y * 12 + x).to_u64()] }
+        } }
+        let stays: Vec<Part> = [Part.of(0, 8, 5, 2)]
+        stays.append_move(edges(right, down, 2, 12, 10))
+        for p in left_behind(stays, right, down, 2) {
+            let p = p.inside(12, 10) ?? continue
+            for y in p.y0..p.y1 { for x in p.x0..p.x1 { shown[(y * 12 + x).to_u64()] = next[(y * 12 + x).to_u64()] } }
+        }
+        assert shown == next
+    }
+}
+
 test "a part is cut at the edge of the window" {
     assert Part.of(5, 5, 10, 10).inside(8, 20) == .Some(Part { x0: 5, y0: 5, x1: 8, y1: 15 })
     assert Part.of(9, 5, 10, 10).inside(8, 20) == .None
@@ -78,7 +110,7 @@ test "the state of the tabs is JSON, whatever a page calls itself" {
         id: 7, page: 1, live: 1, url: "https://a.b/?\"", title: "\"}]\n</script>", zoom: 1.5, session: Map.new(), told: Set.new(),
         dialog: .Some(hemo.Dialog { kind: .Prompt, message: "\\ \u{0}", initial: "" }),
     }
-    let v = std.json.Value.parse(describe([t], [7], 7, false, true, false, []))?
+    let v = std.json.Value.parse(describe(0, [t], [7], 7, false, true, false, []))?
     let first = v.get("tabs")?.at(0)?
     assert first.get("title")?.as_str() == .Some("\"}]\n</script>")
     assert first.get("zoom")?.as_f64() == .Some(1.5) && first.get("dialog")?.get("kind")?.as_str() == .Some("prompt")
@@ -163,6 +195,11 @@ priv fn interface_with(states: [str], places: [(f32, f32)], pause: f64 = 1000.0)
     (asked, wrong)
 }
 
+test "no two things in the interface have the same id" {
+    let ids = [x[..x.find("\"") ?? 0].clone() for x in INTERFACE.split(" id=\"")[1..]]
+    for id in ids { assert ids.count({ x => x == id }) == 1 }
+}
+
 test "the interface starts, has its bar, and shows whatever a tab can be" {
     let plain = hemo.Tab { id: 1, page: 1, live: 1, url: "https://a.example/", title: "A", session: Map.new(), told: Set.new() }
     let states: Vec<str> = []
@@ -172,7 +209,7 @@ test "the interface starts, has its bar, and shows whatever a tab can be" {
         hemo.Tab { wish: .Some(hemo.Wish { page: 1, origin: "https://a.example", what: "notifications" }), ..plain.clone() },
         hemo.Tab { dialog: .Some(hemo.Dialog { kind: .Leave, message: "", initial: "" }), ..plain.clone() },
         hemo.Tab { print: .Some(hemo.Print { from: 1, title: "A" }), ..plain.clone() }, hemo.Tab { url: "about:blank", title: "", ..plain.clone() },
-    ] { states.push(describe([plain.clone(), t.clone()], [1], 1, false, false, false, [])) }
+    ] { states.push(describe(0, [plain.clone(), t.clone()], [1], 1, false, false, false, [])) }
     for i in 0..states.len() { states[i] = states[i].replace("\"active\":1", "\"active\":2").replace("},{\"id\":1", "},{\"id\":2") }
     let (asked, wrong) = interface_with(states, [])
     assert wrong == ""
@@ -183,7 +220,7 @@ test "the interface starts, has its bar, and shows whatever a tab can be" {
 
 test "an agent comes in by a click on the question, but not by one that came for something else, and nobody loses the keyboard" {
     let t = hemo.Tab { id: 1, page: 1, live: 1, url: "https://a.example/", title: "A", session: Map.new(), told: Set.new() }
-    let states: Vec<str> = [describe([t.clone()], [], 1, false, false, false, ["{\"is\":\"$is\",\"site\":\"https://a.example\",\"doing\":\"\"}"]) for is in ["out", "asks"]]
+    let states: Vec<str> = [describe(0, [t.clone()], [], 1, false, false, false, ["{\"is\":\"$is\",\"site\":\"https://a.example\",\"doing\":\"\"}"]) for is in ["out", "asks"]]
     let (asked, wrong) = interface_with(states, [(1.0, 1.0)])
     let covers = [x.clone() for x in asked if x.contains("ui.cover")]
     let r = std.json.Value.parse(covers[covers.len() - 1])?.get("params")?.get("rects")?.at(1)?
@@ -197,16 +234,17 @@ test "an agent comes in by a click on the question, but not by one that came for
 }
 
 test "a finger on the bar: a tap goes to a tab, and else it takes one along, scrolls many, or holds the window" {
-    let few: Vec<str> = [describe([hemo.Tab { id, page: 1, live: 1, url: "https://a.example/", title: "$id", session: Map.new(), told: Set.new() } for id in 1..=2u32], [], 1, false, false, false, [])]
-    let many: Vec<str> = [describe([hemo.Tab { id, page: 1, live: 1, url: "https://a.example/", title: "$id", session: Map.new(), told: Set.new() } for id in 1..=40u32], [], 1, false, false, false, [])]
+    let few: Vec<str> = [describe(0, [hemo.Tab { id, page: 1, live: 1, url: "https://a.example/", title: "$id", session: Map.new(), told: Set.new() } for id in 1..=2u32], [], 1, false, false, false, [])]
+    let many: Vec<str> = [describe(0, [hemo.Tab { id, page: 1, live: 1, url: "https://a.example/", title: "$id", session: Map.new(), told: Set.new() } for id in 1..=40u32], [], 1, false, false, false, [])]
     let cases: Vec<(Vec<str>, Vec<(f32, f32)>, str)> = [
         (few.clone(), [(300.0, 20.0)], "select {\"tab\":2}"), (few.clone(), [(100.0, 20.0), (110.0, 20.0), (250.0, 20.0), (400.0, 20.0)], "move {\"tab\":1,\"to\":1}"),
-        (few.clone(), [(700.0, 20.0), (702.0, 20.0), (710.0, 25.0), (740.0, 40.0)], "ui.frame {\"do\":\"move\"}"), (many, [(300.0, 20.0), (280.0, 20.0), (200.0, 20.0), (100.0, 20.0)], ""),
+        (few.clone(), [(700.0, 20.0), (702.0, 20.0), (710.0, 25.0), (740.0, 40.0)], "ui.frame {\"do\":\"move\"}"), (few.clone(), [(100.0, 20.0), (100.0, 55.0), (100.0, 300.0)], "ui.carry {\"tab\":1,\"x\":6,\"y\":5,\"width\":224,\"height\":31}, ui.let_go {\"x\":100,\"y\":300}"),
+        (few.clone(), [(100.0, 20.0), (100.0, 300.0), (100.0, 20.0)], "ui.carry {\"tab\":1,\"x\":6,\"y\":5,\"width\":224,\"height\":31}"), (many, [(300.0, 20.0), (280.0, 20.0), (200.0, 20.0), (100.0, 20.0)], ""),
     ]
     for (states, places, want) in cases {
         let (asked, wrong) = interface_with(states, places)
         let all = [std.json.Value.parse(x)? for x in asked]
-        let found = ["${x.get("name")?.as_str() ?? ""} ${x.get("params")?.encode()}" for x in all if x.get("name")?.as_str() is .Some(name) && name is "select" | "move" | "ui.frame"]
+        let found = ["${x.get("name")?.as_str() ?? ""} ${x.get("params")?.encode()}" for x in all if x.get("name")?.as_str() is .Some(name) && name is "select" | "move" | "ui.frame" | "ui.carry" | "ui.let_go"]
         assert "$wrong${std.text.join(found, ", ")}" == want
         // The keyboard is the page's again.
         assert asked.any({ x => x.contains("ui.focus") })

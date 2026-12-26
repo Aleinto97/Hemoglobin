@@ -214,6 +214,7 @@ priv fn Work.turn_size(w: Work, b: BoxId) -> u64 {
 pub fn Work.finish_mixed(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Line, mut open: Vec<BoxId>, width: f32) {
     let _ = w.align(p, line.from, line.to, open)
     w.open_line(p, line.from)
+    w.close_line(p, line.to)
     let (left, _) = w.corner(b)
     let base = p.level_at(line.from)
     let none = OnLine { box: b, up: 0, level: 0, starts: false, ends: false, before: 0, left: NOWHERE, right: 0, shown: false }
@@ -235,8 +236,8 @@ pub fn Work.finish_mixed(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
     let ((gap, stretched), open_gap) = (w.stretch(p, line, at), true)
     let seat = all.len().to_u32()
     let read = at.x
-    // How much of the line the edges of elements take so far.
-    let edges = 0.0f32
+    // How much of the line the edges of elements take so far, and how wide the piece of text is.
+    let (edges, sum) = (0.0f32, 0.0f32)
     for i in line.from.item..line.to.end().to_u32() {
         let item = p.items[i]
         let part = Part { kind: .Item, item: i, from: 0, to: 0, width: 0.0, level: item.level, inside: now, seat }
@@ -246,7 +247,10 @@ pub fn Work.finish_mixed(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
                 if to <= from { continue }
                 if item.kind == .Tab { w.t.glyphs[item.glyphs].advance = w.tab_width(item, p.style, line.begins + read - at.x + edges) }
                 if gap != 0.0 { open_gap = w.widen_spaces(p.text, item, from, to, stretched, gap, open_gap) }
-                parts.push(Part { from, to, width: w.advance(from, to), ..part })
+                // The end of a piece of text rounds up all of it.
+                let wide = w.advance(from, to)
+                sum = wide + if i > line.from.item && p.is_same_piece(i) { sum } else { 0.0 }
+                parts.push(Part { from, to, width: wide + if p.ends_piece(i, line.to.end()) { up_to_64ths(sum) - sum } else { 0.0 }, ..part })
             }
             .Atom => {
                 open_gap = false
@@ -341,6 +345,8 @@ pub fn Work.finish_mixed(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
     if base == 1 && w.letters_end(p, line) != NOWHERE { pen -= (read - at.x - if gap != 0.0 { line.room } else { at.width }).max(0.0) }
     // Runs of text: their glyphs, where the text begins, and whether it runs from right to left.
     let texts: Vec<(u32, u32, u32, bool)> = []
+    // Those that dots take the place of: the item, its glyphs and the run.
+    let rest: Vec<(u32, u32, u32, Run)> = []
     // For the readings: from where to where each item is, and what is around it.
     let count = if p.rubies.is_empty() { 0u64 } else { line.to.end() - line.from.item.to_u64() }
     let (seen, grounds) = (Vec.filled<(f32, f32)>(count, (FAR_AWAY, -FAR_AWAY)), Vec.filled<Begun>(count, begun[0]))
@@ -372,7 +378,10 @@ pub fn Work.finish_mixed(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
                 .Text | .Tab => {
                     let (from, to, start) = w.part_between(x, pen, lo, hi)
                     let cut = from != x.from || to != x.to
-                    let y = baseline + around.moved_y
+                    let (y, back) = (baseline + around.moved_y, x.level & 1 == 1)
+                    for (a, z) in [(x.from, if to > from { from } else { x.to }), (if to > from { to } else { x.to }, x.to)] {
+                        if z > a { rest.push((x.item, a, z, new_run(item, around.box, pen + (if back { w.advance(z, x.to) } else { w.advance(x.from, a) }) - at.x + around.moved_x, y, up_to_64ths(w.advance(a, z)), back))) }
+                    }
                     hid = hid || cut
                     if hid && !dotted && base == 1 && to > from {
                         // The dots stand before the first thing that is seen.
@@ -380,12 +389,7 @@ pub fn Work.finish_mixed(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
                         w.add_dots(p, line, at, item, around, start - w.cut_width(p.style, line) - at.x + around.moved_x, true)
                     }
                     if to > from {
-                        let (_, _, last) = p.glyphs_on(line, x.item)
-                        let back = x.level & 1 == 1
-                        let begin = w.add_run(p, item, from, to, last, Run {
-                            node: item.node, parent: around.box, style: item.style, text: "", from: 0, to: 0, x: start - at.x + around.moved_x, y,
-                            width: w.advance(from, to), ascent: 0.0, descent: 0.0, glyphs: NOTHING, back,
-                        })
+                        let begin = w.add_run(p, item, from, to, p.glyphs_on(line, x.item).2, new_run(item, around.box, start - at.x + around.moved_x, y, up_to_64ths(w.advance(from, to)), back))
                         texts.push((from, to, begin, back))
                     }
                     if cut && !dotted && base == 0 {
@@ -418,6 +422,8 @@ pub fn Work.finish_mixed(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
     }
     if count > 0 { w.seat_mixed(p, line, at, seen, grounds) }
     while path.len() > 1 { pen = w.leave(all, order.len().to_u32() - 1, pen, mut path, mut begun) }
+    let runs = Range { from: first_run, len: w.t.runs.len().to_u32() - first_run }
+    for (i, from, to, run) in rest { texts.push((from, to, w.add_run(p, p.items[i], from, to, p.glyphs_on(line, i).2, run.clone()), run.back)) }
     for x in texts { w.own_glyphs(x.0, x.1, x.2, x.3) }
 
     // The elements that go on in the next line.
@@ -428,7 +434,6 @@ pub fn Work.finish_mixed(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
     }
     open.reverse()
     if line.ghost { return }
-    let runs = Range { from: first_run, len: w.t.runs.len().to_u32() - first_run }
     w.finished.push(Line { runs, ..at })
 }
 
