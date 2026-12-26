@@ -122,18 +122,16 @@ priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32)
     let height = if f.row { inner.full() ?? inner.held ?? held_height(w, s, inner, crosses, down) } else { main }
     if trial { return if !f.row { (crosses, longest) } else if f.wraps || inner.height is .Some(_) { (longest, crosses) } else { (longest, height) } }
     let cross = if f.row { height } else { inner.width }
-    let free = cross - crosses
-    let (at, between) = (0.0f32, 0.0f32)
+    let left_over = cross - crosses
+    let (at, parts) = (0.0f32, 0u64)
     if !f.wraps {
         for l in mut lines { l.cross = cross }
     } else if s.align_content is .Normal | .Stretch {
-        if free > 0.0 { between = free / lines.len().to_f32() }
-        for l in mut lines { l.cross += between }
-        between = 0.0
+        if left_over > 0.0 { for k in 0..lines.len() { lines[k].cross += step_of(left_over, k, lines.len()) } }
     } else {
-        let (start, space) = share_out(s.align_content, free, lines.len(), f.wrap_reverse)
+        let (start, shares) = share_out(s.align_content, left_over, lines.len(), f.wrap_reverse)
         at = start
-        between = space
+        parts = shares
     }
 
     // 9.5 and 9.6: where everything goes.
@@ -147,15 +145,17 @@ priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32)
     for k in 0..lines.len() {
         let l = lines[k]
         let free = main - gap * (l.to - l.from - 1).to_f32()
-        let autos: u32 = 0
+        let autos: u64 = 0
         for i in l.from..l.to {
             let (before, after) = ends(items[i].autos, f.row, false)
             free -= items[i].size + items[i].margins
-            autos += (if before { 1u32 } else { 0 }) + if after { 1 } else { 0 }
+            autos += (if before { 1u64 } else { 0 }) + if after { 1 } else { 0 }
         }
         need = need.max(main - free)
-        let auto: f32 = if autos > 0 && free > 0.0 { free / autos.to_f32() } else { 0.0 }
-        let (x, space) = share_out(justify, if auto > 0.0 { 0.0 } else { free }, l.to - l.from, f.reverse)
+        if free <= 0.0 { autos = 0 }
+        let (x, shares) = share_out(justify, if autos > 0 { 0.0 } else { free }, l.to - l.from, f.reverse)
+        // How many `auto` margins had their part of it.
+        let had: u64 = 0
         if ruled {
             spans.push((at, at + l.cross))
             seams.push([])
@@ -164,7 +164,11 @@ priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32)
             let item = items[i]
             let (before, after) = ends(item.wish.margin, f.row, f.main_back)
             let (auto_before, auto_after) = ends(item.autos, f.row, f.main_back)
-            x += before + if auto_before { auto } else { 0.0 }
+            x += before
+            if auto_before {
+                x += step_of(free, had, autos)
+                had += 1
+            }
             let y = at + flex_place(mut w, item, f, l)
             let main_at = if f.main_back { main - x - item.size } else { x }
             let placed = w.t.boxes[item.b.i]
@@ -175,10 +179,14 @@ priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32)
             reach = reach.max(w.t.boxes[item.b.i].y - top + placed.height + item.wish.margin.bottom)
             shift_relative(mut w, item.b, inner, f.rtl)
             let end = x + item.size + after
-            x = end + gap + space + if auto_after { auto } else { 0.0 }
+            x = end + gap + step_of(free, i - l.from, shares)
+            if auto_after {
+                x += step_of(free, had, autos)
+                had += 1
+            }
             if ruled && i + 1 < l.to { seams[seams.len() - 1].push((end, x)) }
         }
-        at += l.cross + line_gap + between
+        at += l.cross + line_gap + step_of(left_over, k, parts)
     }
 
     if ruled { rule_flex(mut w, b, s, f, spans, seams, main, cross) }
@@ -530,13 +538,18 @@ priv fn flex_lengths(mut items: Vec<FlexItem>, from: u64, to: u64, room: f32) {
         }
         let first = start ?? left
         start = .Some(first)
-        if factors < 1.0 && (first * factors).abs() < left.abs() { left = first * factors }
+        if factors < 1.0 && (first * factors).abs() < left.abs() { left = in_64ths(first * factors) }
         let total = 0.0f32
-        for i in from..to {
+        // From the last one on, each gets its part of what is still there, as in Chrome.
+        for k in from..to {
+            let i = from + to - 1 - k
             let x = items[i]
             if x.frozen { continue }
             let weight = if grows { x.grow } else { x.shrink * x.soft }
-            let aim = x.base + if weights > 0.0 { left * weight / weights } else { 0.0 }
+            let part = if weights > 0.0 { near_share(left, weight, weights) } else { 0.0 }
+            left -= part
+            weights -= weight
+            let aim = x.base + part
             x.size = hold(x.bounds, aim)
             x.moved = x.size - aim
             total += x.moved
@@ -552,6 +565,11 @@ priv fn flex_lengths(mut items: Vec<FlexItem>, from: u64, to: u64, room: f32) {
         }
         if frozen == 0 { return }
     }
+}
+
+/// Part `k` of `parts` like it that make up `free`, so that each ends at the closest 64th. Nothing without any.
+priv fn step_of(free: f32, k: u64, parts: u64) -> f32 {
+    if parts == 0 { 0.0 } else { near_share(free, (k + 1).to_f32(), parts.to_f32()) - near_share(free, k.to_f32(), parts.to_f32()) }
 }
 
 /// 9.4: the cross size of an item whose main size is settled, and its baseline.
@@ -622,7 +640,7 @@ priv fn flex_place(mut w: Work, x: FlexItem, f: FlexBox, l: FlexLine) -> f32 {
         if room < 0.0 {
             if f.wrap_reverse { room } else { 0.0 }
         } else if auto_before {
-            if auto_after { room / 2.0 } else { room }
+            if auto_after { in_64ths(room / 2.0) } else { room }
         } else {
             0.0
         }
@@ -643,7 +661,7 @@ priv fn fit_line(mut w: Work, x: FlexItem, room: f32) -> f32 {
 priv fn flex_align(f: FlexBox, align: css.Align, back: (bool, bool), room: f32) -> f32 {
     let turned = if f.row { back.1 } else { back.0 != f.rtl }
     match align.with(room) {
-        .Center | .AnchorCenter => room / 2.0
+        .Center | .AnchorCenter => in_64ths(room / 2.0)
         .FlexEnd => room
         .Start | .Baseline if f.wrap_reverse => room
         .End | .LastBaseline if !f.wrap_reverse => room
