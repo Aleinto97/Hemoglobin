@@ -1,0 +1,84 @@
+namespace hemo.net
+
+/// The proxy for an address, as `kind host:port name:password`.
+priv fn way(p: Proxies, address: str) -> str {
+    let x = p.find(at(address)) ?? return "direct"
+    "${x.kind} ${x.host}:${x.port}${if x.name == "" { "" } else { " ${x.name}:${x.password}" }}"
+}
+
+test "the environment says which proxy is for what" {
+    let p = Proxies.of("http://me:p%40ss@Proxy.example:3128/", "other.example:8080", "socks5h://[::1]", "corp.example, .inner.example *.star.example,10.0.0.0/8 192.0.2.7 shop.example:8443 2001:db8::/33")
+    for (address, want) in [
+        ("https://a.example/", "http proxy.example:3128 me:p@ss"), ("http://a.example/", "http other.example:8080"),
+        ("https://corp.example/", "direct"), ("https://a.corp.example/", "direct"), ("https://notcorp.example/", "http proxy.example:3128 me:p@ss"),
+        ("http://a.inner.example/", "direct"), ("http://a.star.example/", "direct"),
+        ("http://10.250.1.2/", "direct"), ("http://11.0.0.1/", "http other.example:8080"), ("http://192.0.2.7/", "direct"), ("http://192.0.2.70/", "http other.example:8080"),
+        ("http://[2001:db8:7fff::1]/", "direct"), ("http://[2001:db8:8000::1]/", "http other.example:8080"),
+        ("https://shop.example:8443/", "direct"), ("https://shop.example/", "http proxy.example:3128 me:p@ss"),
+        // This computer is near, whatever the environment says.
+        ("http://localhost:3000/", "direct"), ("http://127.0.0.1/", "direct"), ("http://[::1]/", "direct"),
+    ] { assert "$address ${way(p, address)}" == "$address $want" }
+    let all = Proxies.of("", "", "socks://proxy.example", "")
+    assert way(all, "https://a.example/") == "socks5 proxy.example:1080" && way(all, "http://a.example/") == "socks5 proxy.example:1080"
+    assert way(Proxies.of("a:1", "", "", "*"), "https://a.example/") == "direct" && way(Proxies.of("a:1", " ", "", ""), "http://a.example/") == "direct"
+    for odd in ["/", "x/y/z", "10.0.0.0/", "10.0.0.0/999", ":", ":80", ".", "*.", "[", "[]:1", "::/0"] { assert way(Proxies.of("a:1", "", "", odd), "https://a.example/") == "http a:1" }
+}
+
+/// What we say to a SOCKS proxy that says these things one after the other, and how it ends.
+priv fn chat(p: Proxy, host: str, said: Vec<Vec<u8>>) -> str {
+    let (s, out) = (Socks {}, "")
+    let road = Road { address: std.sys.SocketAddr.localhost(1), host: host.clone(), port: 443, proxy: .None }
+    for bytes in said {
+        let tx = std.bytes.Bytes.new()
+        match try s.hear(p, road, bytes, mut tx) {
+            .Ok(true) => return "${out}open"
+            .Ok(false) => for b in tx.view_of() { out.push("$b ") }
+            .Err(.Failed(why)) => return "$out$why"
+            .Err(.Aborted) => return "aborted"
+        }
+    }
+    out
+}
+
+test "a SOCKS proxy leads on to a name, an address, or nowhere" {
+    let open = Proxy { kind: "socks5", host: "x", port: 1 }
+    let known = Proxy { name: "me", password: "pw", ..open.clone() }
+    let good: Vec<u8> = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    assert chat(open, "a.b", [[5, 0], good.clone()]) == "5 1 0 3 3 97 46 98 1 187 open"
+    assert chat(open, "192.0.2.7", [[5], [0], good[..4].to_vec(), good[4..].to_vec()]) == "5 1 0 1 192 0 2 7 1 187 open"
+    assert chat(open, "2001:db8::1", [[5, 0], [5, 0, 0, 3, 1, 97, 0, 0]]) == "5 1 0 4 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 1 1 187 open"
+    assert chat(known, "a.b", [[5, 2], [1, 0], good]) == "1 2 109 101 2 112 119 5 1 0 3 3 97 46 98 1 187 open"
+    let bad: Vec<(Proxy, Vec<Vec<u8>>, str)> = [
+        (open.clone(), [b"HTTP/1.1"], "it doesn't speak SOCKS 5"), (open.clone(), [[5, 2]], "it wants another name and password"), (known, [[5, 2], [1, 1]], "it wants another name and password"),
+        (open.clone(), [[5, 0], [5, 5, 0, 1]], "connection refused"), (open, [[5, 0], [5, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7]], "it says more than it should"),
+    ]
+    for (p, said, want) in bad { assert chat(p, "a.b", said).ends_with(want) }
+    // A page chooses the name.
+    assert chat(Proxy { kind: "socks5", host: "x", port: 1 }, "a".repeat(300), [[5, 0]]) == "this name is too long for it"
+}
+
+test "requests and sockets go through an HTTP proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let port = at("$site/").port ?? 0
+            net.use_proxies(Proxies.of("127.0.0.1:$port", "http://me:pw@127.0.0.1:$port", "", ""))
+            assert open(net, mut l, 1, "http://far.example/say?body=hi").body == "hi"
+            let heard = last(seen)
+            assert heard.starts_with("GET http://far.example/say?body=hi HTTP/1.1\r\nHost: far.example\r\n") && field(heard, "proxy-authorization") == "Basic bWU6cHc="
+            // What is on this computer goes there directly, and pages from elsewhere don't get there through a proxy either.
+            assert open(net, mut l, 2, "$site/say?body=near").body == "near" && last(seen).starts_with("GET /say") && field(last(seen), "proxy-authorization") == ""
+            assert ask(net, mut l, request(5, "http://10.1.2.3/")).failed.contains("in a private network")
+
+            net.open_socket(1, 3, "ws://far.example/socket", [])
+            while !l.inbox.any({ x => x.1 is .SocketText { text: "welcome", .. } }) { wait_more(net, mut l) }
+            assert std.sync.Shared.with_mutex(seen, { mut s => s.requests.any({ x => x.starts_with("CONNECT far.example:80 HTTP/1.1\r\nHost: far.example:80\r\n") && field(x, "proxy-authorization") == "Basic bWU6cHc=" }) })
+
+            let no = ask(net, mut l, request(6, "https://closed.example/")).failed
+            assert no == "Could not connect to closed.example through the proxy 127.0.0.1:$port: it answers 403 Not there"
+            net.use_proxies(Proxies.of("127.0.0.1:${free_port()}", "https://proxy.example", "", ""))
+            assert ask(net, mut l, request(7, "https://a.example/")).failed.contains("Could not connect to the proxy 127.0.0.1:")
+            // Nobody goes there directly who counts on a proxy.
+            assert ask(net, mut l, request(8, "http://a.example/")).failed.contains("a proxy that this browser can't use")
+        }
+    }
+}

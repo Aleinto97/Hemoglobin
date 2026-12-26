@@ -14,6 +14,7 @@
 - `hemo audit` finds what the text can't show: things that are covered, out of reach, cut off, hard to read, too small, broken or without a name. `hemo resize 390x844 --touch then audit` does it for a phone.
 - `hemo network /api` shows what was sent there and what came back, and the messages of a WebSocket. `hemo network slow 8000 /api` has the answers from there come 8 s later, to look at the page while it waits, and `hemo network fail /api` has none come and cuts open connections, until `hemo network ok`. `hemo location America/New_York then reload` shows the page as people there see it.
 - The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.
+- In a sandbox whose only way out is a proxy, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` count, and `SSL_CERT_FILE` for the certificate of a proxy that reads along.
 - `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say.
 - A PDF file is a page, too: `snapshot` gives its text and links, page by page, and `pdf` saves the file itself.
 - `hemo mcp` offers the same over MCP. `hemo help` lists all commands.
