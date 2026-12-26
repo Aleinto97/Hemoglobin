@@ -22,9 +22,9 @@ priv struct Flow {
     reads: bool = false
 }
 
-/// `Unseen`: it belongs to something that is no text of the page, but takes in the spaces after it.
+/// `Unseen`: it belongs to something that is no text of the page, but takes in the spaces after it. `Early`: seen before the line ends that are due.
 @derive(Copy, Eq)
-priv enum Gap { None, Seen, Unseen }
+priv enum Gap { None, Seen, Unseen, Early }
 
 pub fn inner_text(mut p: page.Page, n: dom.NodeId) -> str {
     p.update_styles()
@@ -200,7 +200,7 @@ priv fn enter(p: page.Page, n: dom.NodeId, mut f: Flow) -> bool {
     // The choices of a menu are text of the page, but nobody selects them.
     if draws_itself(p, n) || layout.skips(s) || tag == .Object || tag == .Select && f.within.is_some() { return false }
     if tag == .Option {
-        f.end_line(1)
+        f.end_line(1, false)
         return true
     }
     if p.dom.is_tag(n, .Br) {
@@ -211,7 +211,7 @@ priv fn enter(p: page.Page, n: dom.NodeId, mut f: Flow) -> bool {
     }
     // What somebody selects has an empty line only behind a paragraph.
     let breaks = f.breaks_around(p, n, s)
-    f.end_line(if f.within.is_some() { std.num.min(breaks, 1) } else { breaks })
+    f.end_line(if f.within.is_some() { std.num.min(breaks, 1) } else { breaks }, s.display is .Inline | .Contents)
     if tag == .P { f.bare = true }
     if f.reads && is_formula(p.dom, n) {
         f.add(formula_text(p, n), .Normal, .None, true, .Other)
@@ -227,18 +227,18 @@ priv fn leave(p: page.Page, n: dom.NodeId, mut f: Flow) {
     let display = s.display
     if display == .None { return }
     f.add_made(p, n, .After)
-    if p.dom.is_tag(n, .Option) { f.end_line(1) }
+    if p.dom.is_tag(n, .Option) { f.end_line(1, false) }
     if is_box_in_line(p, n) {
         f.space = .None
         f.fresh = false
     }
     let breaks = f.breaks_around(p, n, s)
     if f.within.is_some() && breaks == 2 { breaks = if f.bare { 1 } else { std.num.max(f.ends_there(), 1) + 1 } }
-    f.end_line(breaks)
+    f.end_line(breaks, display is .Inline | .Contents)
     if !(display is .TableCell | .TableRow) || !comes_again(p, n, display) { return }
     // Blocks in cells end the line, too.
     if display == .TableCell && f.within.is_some() && (f.breaks > 0 || f.ends_there() > 0) { return }
-    if display == .TableRow && (f.plain || f.within.is_some()) { return f.end_line(1) }
+    if display == .TableRow && (f.plain || f.within.is_some()) { return f.end_line(1, false) }
     // Those between rows and cells are text, and there are as many as there are rows.
     f.flush()
     f.out.push(if display == .TableRow { "\n" } else if f.plain { " " } else { "\t" })
@@ -281,11 +281,17 @@ priv fn Flow.add_made(mut f: Flow, p: page.Page, n: dom.NodeId, which: css.Pseud
     }
 }
 
-/// Ends the line, if there is one, with this many line ends in all.
-priv fn Flow.end_line(mut f: Flow, breaks: u32) {
+/// Ends the line, if there is one, with this many line ends in all. Around a paragraph that stands in its line scripts get them, too, but the line
+/// `goes_on`, and so do its spaces.
+priv fn Flow.end_line(mut f: Flow, breaks: u32, goes_on: bool) {
     if breaks == 0 { return }
+    if goes_on && f.within.is_none() && !f.reads {
+        if f.space == .Seen && f.breaks > 0 { f.write_space() }
+        if f.space == .Seen { f.space = .Early }
+    } else {
+        f.start_line()
+    }
     f.breaks = std.num.max(f.breaks, breaks)
-    f.start_line()
 }
 
 priv fn Flow.start_line(mut f: Flow) {
@@ -295,6 +301,7 @@ priv fn Flow.start_line(mut f: Flow) {
 
 /// Writes the space that waits, since something comes after it on the line.
 priv fn Flow.write_space(mut f: Flow) {
+    if f.space == .Early { f.out.push(" ") }
     if f.space == .Seen {
         f.flush()
         f.out.push(" ")
