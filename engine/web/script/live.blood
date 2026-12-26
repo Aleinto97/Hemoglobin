@@ -1,0 +1,284 @@
+namespace web
+
+/// Sound that goes from one place to another while it is made: streams with their tracks, the nodes that Web Audio has for them, and what records them.
+/// `$.use('live')` has `isStream(value)`, and `playing(stream, loud)` for what an `<audio>` plays: it has `roll(on)`, `loud(volume)` and `detach()`.
+// shortcut: only sound, and only what Web Audio makes. Pictures need `captureStream()` of a canvas and an encoder for films once somebody records those
+pub const SOURCE_LIVE: str = r##"
+const { Set, Symbol, TypeError, Math, Infinity, Float32Array, isObject, options, need, KEY, illegal, resolved } = $.use('base')
+const { Event, EventTarget, fire, handlers } = $.use('events')
+const { AudioNode, AudioContext, GainNode, hostOf, serve, keep, SCRIPT, FILM } = $.use('audio')
+const { Blob } = $.use('blob')
+const { Int16Array, Uint32Array } = globalThis
+const { max, min } = Math
+
+// --- Streams and tracks --------------------------------------------------------------------------
+
+let isTrack, isStream, follow
+class MediaStreamTrack extends EventTarget {
+  #id = $.uuid()
+  // Where its sound comes from: `{ label, rate, ears }`. Tracks that are copies of each other share that.
+  #from
+  #isOn = true
+  #hasEnded = false
+  #followers = new Set
+  contentHint = ''
+  constructor(key, from) {
+    illegal(key)
+    super()
+    this.#from = from
+  }
+  get kind() { return 'audio' }
+  get id() { return this.#id }
+  get label() { return this.#from.label }
+  get enabled() { return this.#isOn }
+  set enabled(on) { this.#isOn = !!on }
+  get muted() { return false }
+  get readyState() { return this.#hasEnded ? 'ended' : 'live' }
+  stop() {
+    this.#hasEnded = true
+    for (const [ear, ended] of [...this.#followers]) {
+      this.#from.ears.delete(ear)
+      ended?.()
+    }
+    this.#followers.clear()
+  }
+  clone() {
+    const copy = new MediaStreamTrack(KEY, this.#from)
+    copy.#isOn = this.#isOn
+    copy.#hasEnded = this.#hasEnded
+    return copy
+  }
+  getSettings() { return { channelCount: 2, sampleRate: this.#from.rate, sampleSize: 16 } }
+  getCapabilities() { return {} }
+  getConstraints() { return {} }
+  applyConstraints() { return resolved() }
+  static {
+    isTrack = value => isObject(value) && #from in value
+    // `heard(left, right, rate)` gets all that the track brings from now on, until it ends or somebody calls what this gives.
+    follow = (track, heard, ended) => {
+      if (track.#hasEnded) return () => {}
+      const ear = (left, right) => {
+        if (!track.#isOn) left = right = new Float32Array(left.length)
+        heard(left, right, track.#from.rate)
+      }
+      const both = [ear, ended]
+      track.#from.ears.add(ear)
+      track.#followers.add(both)
+      return () => {
+        track.#from.ears.delete(ear)
+        track.#followers.delete(both)
+      }
+    }
+  }
+}
+handlers(MediaStreamTrack, 'ended mute unmute')
+
+class MediaStream extends EventTarget {
+  #id = $.uuid()
+  #tracks = new Set
+  constructor(from = undefined) {
+    super()
+    if (from === undefined) return
+    const all = isStream(from) ? from.#tracks : from
+    if (typeof all?.[Symbol.iterator] !== 'function' || typeof all === 'string') throw new TypeError('Failed to construct \'MediaStream\': Overload resolution failed.')
+    for (const track of [...all]) {
+      if (!isTrack(track)) throw new TypeError('Failed to construct \'MediaStream\': Failed to convert value to \'MediaStreamTrack\'.')
+      this.#tracks.add(track)
+    }
+  }
+  get id() { return this.#id }
+  get active() { return [...this.#tracks].some(x => x.readyState === 'live') }
+  getTracks() { return [...this.#tracks] }
+  getAudioTracks() { return [...this.#tracks] }
+  getVideoTracks() { return [] }
+  getTrackById(id) { return [...this.#tracks].find(x => x.id === `${id}`) ?? null }
+  addTrack(track) { this.#tracks.add(checked(track, 'addTrack')) }
+  removeTrack(track) { this.#tracks.delete(checked(track, 'removeTrack')) }
+  clone() { return new MediaStream([...this.#tracks].map(x => x.clone())) }
+  static { isStream = value => isObject(value) && #tracks in value }
+}
+handlers(MediaStream, 'addtrack removetrack')
+const checked = (track, name) => {
+  if (!isTrack(track)) throw new TypeError(`Failed to execute '${name}' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'.`)
+  return track
+}
+
+// --- Into a stream, and out of it ----------------------------------------------------------------
+
+// So many frames go on at a time.
+const PIECE = 1024
+class MediaStreamAudioDestinationNode extends AudioNode {
+  #stream
+  constructor(context, given = undefined) {
+    const from = { label: 'MediaStreamAudioDestinationNode', rate: 0, ears: new Set }
+    super(KEY, context, {
+      kind: SCRIPT, outputs: 0, setting: PIECE, mode: 'explicit', numbers: [0],
+      rule(name, value) { if (name === 'count' && value > 2) $.fail('NotSupportedError', 'This node can\'t have a channel count of more than two.') },
+    }, options(given))
+    from.rate = context.sampleRate
+    this.#stream = new MediaStream([new MediaStreamTrack(KEY, from)])
+    serve(this, () => {
+      const host = hostOf(this)
+      if (from.ears.size) {
+        const [left, right] = [0, this.channelCount - 1].map(c => new Float32Array($.soundTake(host, c).buffer))
+        for (const ear of [...from.ears]) ear(left, right)
+      }
+      $.soundGive(host, [])
+    })
+  }
+  get stream() { return this.#stream }
+}
+
+// What comes is a bit ahead of what it is played for: contexts go on in turns, some hundredths of a second at a time.
+const LATE = 0.06
+class MediaStreamAudioSourceNode extends AudioNode {
+  #stream
+  constructor(context, given) {
+    need(arguments, 2, 'construct \'MediaStreamAudioSourceNode\'')
+    const stream = given?.mediaStream
+    if (!isStream(stream)) throw new TypeError('Failed to construct \'MediaStreamAudioSourceNode\': required member mediaStream is not of type \'MediaStream\'.')
+    const [track] = stream.getAudioTracks()
+    if (!track) $.fail('InvalidStateError', 'Failed to construct \'MediaStreamAudioSourceNode\': MediaStream has no audio track')
+    super(KEY, context, { kind: FILM, inputs: 0 })
+    this.#stream = stream
+    keep(this)
+    let next = 0
+    follow(track, (left, right, rate) => {
+      const now = context.currentTime
+      // It begins, or was left behind.
+      if (next < now) next = now + LATE
+      // A context that stands still would have all of it afterwards.
+      if (next > now + 0.5) return
+      $.soundPour(hostOf(this), next, rate, left, right)
+      next += left.length / rate
+    })
+  }
+  get mediaStream() { return this.#stream }
+}
+
+const playing = (stream, volume) => {
+  const context = new AudioContext, gain = new GainNode(context, { gain: volume })
+  gain.connect(context.destination)
+  if (stream.getAudioTracks().length) new MediaStreamAudioSourceNode(context, { mediaStream: stream }).connect(gain)
+  return {
+    duration: Infinity,
+    isOpen: () => false,
+    roll: on => { on ? context.resume() : context.suspend() },
+    loud: volume => { gain.gain.value = volume },
+    detach: () => { context.close() },
+  }
+}
+
+// --- What records --------------------------------------------------------------------------------
+
+class BlobEvent extends Event {
+  #data
+  #timecode
+  constructor(type, init) {
+    need(arguments, 2, 'construct \'BlobEvent\'')
+    super(type, init)
+    this.#data = init.data
+    this.#timecode = +(init.timecode ?? 0)
+  }
+  get data() { return this.#data }
+  get timecode() { return this.#timecode }
+}
+
+const TYPE = 'audio/wav'
+const records = type => /^\s*(?:audio\/(?:wav|wave|x-wav)\s*(?:;\s*codecs="?1"?\s*)?)?$/i.test(type)
+// The start of a WAV file for both ears with 16 bits, and `size` bytes of sound, or -1 when nobody knows yet.
+const start = (rate, size) => new Uint32Array([0x46464952, size < 0 ? 0xFFFFFFFF : size + 36, 0x45564157, 0x20746D66, 16, 0x20001, rate, rate * 4, 0x100004, 0x61746164, size < 0 ? 0xFFFFFFFF : size])
+
+class MediaRecorder extends EventTarget {
+  #stream
+  #type
+  #state = 'inactive'
+  #parts = []
+  #size = 0
+  #slice = Infinity
+  #isFirst = true
+  #rate = 48000
+  #begun = 0
+  #leave
+  constructor(stream, init = undefined) {
+    need(arguments, 1, 'construct \'MediaRecorder\'')
+    if (!isStream(stream)) throw new TypeError('Failed to construct \'MediaRecorder\': parameter 1 is not of type \'MediaStream\'.')
+    const { mimeType = '' } = options(init)
+    if (!records(mimeType)) $.fail('NotSupportedError', `Failed to construct 'MediaRecorder': Failed to initialize native MediaRecorder the type provided (${mimeType}) is not supported.`)
+    super()
+    this.#stream = stream
+    this.#type = `${mimeType}`
+  }
+  static isTypeSupported(type) {
+    need(arguments, 1, 'execute \'isTypeSupported\' on \'MediaRecorder\'')
+    return records(`${type}`)
+  }
+  get stream() { return this.#stream }
+  get mimeType() { return this.#type }
+  get state() { return this.#state }
+  get audioBitsPerSecond() { return this.#rate * 32 }
+  get videoBitsPerSecond() { return 0 }
+  get audioBitrateMode() { return 'constant' }
+  start(slice = undefined) {
+    if (this.#state !== 'inactive') this.#fail('start')
+    this.#state = 'recording'
+    this.#type ||= TYPE
+    this.#isFirst = true
+    this.#begun = $.now()
+    this.#slice = slice === undefined ? Infinity : slice >>> 0
+    this.#later('start')
+    const track = this.#stream.getAudioTracks().find(x => x.readyState === 'live')
+    if (!track) return this.#end()
+    this.#leave = follow(track, (left, right, rate) => {
+      this.#rate = rate
+      if (this.#state !== 'recording') return
+      const both = new Int16Array(left.length * 2)
+      for (let i = 0; i < left.length; i++) {
+        both[i * 2] = max(-1, min(1, left[i])) * 32767
+        both[i * 2 + 1] = max(-1, min(1, right[i])) * 32767
+      }
+      this.#parts.push(both)
+      this.#size += both.byteLength
+      if (this.#size / (rate * 4) * 1000 >= this.#slice) this.#hand(false)
+    }, () => { this.#end() })
+  }
+  stop() { if (this.#state !== 'inactive') this.#end() }
+  pause() {
+    if (this.#state === 'inactive') this.#fail('pause')
+    if (this.#state === 'paused') return
+    this.#state = 'paused'
+    this.#later('pause')
+  }
+  resume() {
+    if (this.#state === 'inactive') this.#fail('resume')
+    if (this.#state === 'recording') return
+    this.#state = 'recording'
+    this.#later('resume')
+  }
+  requestData() {
+    if (this.#state === 'inactive') this.#fail('requestData')
+    this.#hand(false)
+  }
+  #fail(name) { $.fail('InvalidStateError', `Failed to execute '${name}' on 'MediaRecorder': The MediaRecorder's state is '${this.#state}'.`) }
+  #later(type) { $.later(() => { fire(this, new Event(type)) }) }
+  // Gives the page what there is since the last time.
+  #hand(isLast) {
+    const all = this.#isFirst ? [start(this.#rate, isLast ? this.#size : -1), ...this.#parts] : this.#parts
+    this.#isFirst = false
+    this.#parts = []
+    this.#size = 0
+    const data = new Blob(all, { type: this.#type }), timecode = $.now() - this.#begun
+    $.later(() => { fire(this, new BlobEvent('dataavailable', { data, timecode })) })
+  }
+  #end() {
+    this.#state = 'inactive'
+    this.#leave?.()
+    this.#leave = undefined
+    this.#hand(true)
+    this.#later('stop')
+  }
+}
+handlers(MediaRecorder, 'dataavailable error pause resume start stop')
+
+$.part({ MediaStream, MediaStreamTrack, MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode, MediaRecorder, BlobEvent, isStream, playing })
+"##

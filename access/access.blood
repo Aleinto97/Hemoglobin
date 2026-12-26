@@ -32,6 +32,8 @@ pub struct Access {
     priv is_ready: bool = false
     /// The calls of ours that somebody answers.
     priv asked: Vec<(u32, Wish)> = []
+    /// Something changed there while we were asking.
+    priv is_stale: bool = false
     /// What our application is in, once we are known there, and the number that it has for us.
     priv desktop: (str, str)
     priv is_known: bool = false
@@ -78,6 +80,7 @@ priv const ROOT: str = "/org/a11y/atspi/accessible/root"
 /// For so long a call waits for a page, in nanoseconds. Most programs give up after 800 milliseconds.
 const PATIENCE: u64 = 400_000_000
 priv const PAUSE: u64 = 3_000_000_000
+priv const MOST_CALLS: u64 = 10_000
 /// Orca passes over what follows sooner than that.
 const STAYS: u64 = 300_000_000
 
@@ -153,7 +156,8 @@ priv fn Access.hear_session(mut a: Access, mut b: hemo.Browser) needs { hemo.Mac
     }
     for m in news {
         if m.kind == hemo.window.SIGNAL {
-            a.ask_status()
+            // One question at a time, however many signals there are.
+            if a.asked.any({ x => x.1 == .Status }) { a.is_stale = true } else { a.ask_status() }
             continue
         }
         let wish = a.asked.find_index({ x => x.0 == m.answers && x.1 != .Desktop }) ?? continue
@@ -164,6 +168,7 @@ priv fn Access.hear_session(mut a: Access, mut b: hemo.Browser) needs { hemo.Mac
             if a.is_wanted && a.bus.fd < 0 && m.kind == hemo.window.ANSWERED { a.bus = hemo.window.Bus.open(g.text()) }
             continue
         }
+        if std.mem.replace(mut a.is_stale, false) { a.ask_status() }
         let on = false
         if m.kind == hemo.window.ANSWERED {
             let end = g.list(8)
@@ -208,7 +213,11 @@ priv fn Access.hear_bus(mut a: Access, mut b: hemo.Browser) needs { hemo.Machine
         a.asked.push((a.bus.call(REGISTRY, ROOT, "org.a11y.atspi.Socket", "Embed", "(so)", v.bytes), .Desktop))
     }
     for m in move news {
-        if m.kind == hemo.window.CALLED { a.calls.push_back(move m); continue }
+        if m.kind == hemo.window.CALLED {
+            // Who asks for so much at once, or doesn't take the answers, gets none.
+            if a.calls.len() < MOST_CALLS && a.bus.outbox.len() <= MOST_WAITING { a.calls.push_back(move m) }
+            continue
+        }
         let wish = a.asked.find_index({ x => x.0 == m.answers && x.1 == .Desktop }) ?? continue
         let _ = a.asked.try_remove(wish)
         if m.kind != hemo.window.ANSWERED { continue }
@@ -297,7 +306,7 @@ pub fn Access.hear_page(mut a: Access, mut b: hemo.Browser, number: u32, move ne
             a.answer_calls(mut b)
         }
         .Place { ask, area } => {
-            if ask != a.question.ask || a.question.ask == 0 { return }
+            if !a.question.is_open(number, ask) { return }
             let .Some(r) = area else { return a.found(mut b, .None) }
             // In the view of the page, so in that of the one around it once we know where the frame is.
             if a.question.area is .Some(in_frame) { r = page.ItemArea { x: r.x + in_frame.x, y: r.y + in_frame.y, width: in_frame.width, height: in_frame.height } }
@@ -309,7 +318,7 @@ pub fn Access.hear_page(mut a: Access, mut b: hemo.Browser, number: u32, move ne
             a.found(mut b, .Some(r))
         }
         .There { ask, item, letter, x, y } => {
-            if ask != a.question.ask || a.question.ask == 0 { return }
+            if !a.question.is_open(number, ask) { return }
             let i = a.tree(number) ?? return a.found(mut b, .None)
             let inner: Option<u32> = if a.trees[i].at(item) is .Some(found) { page_in(b, number, found) } else { .None }
             if inner is .Some(n) { return a.ask(mut b, n, .At { ask: a.question.ask + 1, x, y }) }
@@ -399,9 +408,10 @@ fn Access.refer(a: Access, mut v: hemo.window.Values, x: Thing) {
 // --- Questions to pages -------------------------------------------------------------------------
 
 /// Something about places that only a page knows, for the first of `calls`.
-priv struct Question {
-    /// The number of the last one, 0 before the first, and until when it counts.
+struct Question {
+    /// The number of the last one, 0 before the first, which page has it, and until when it counts.
     ask: u32 = 0
+    page: u32 = 0
     until: u64 = std.u64.MAX
     is_asked: bool = false
     is_answered: bool = false
@@ -413,8 +423,12 @@ priv struct Question {
     letter: Option<u32> = .None
 }
 
+/// Whether this page may answer this question: it was asked that, and nobody has answered.
+fn Question.is_open(q: Question, number: u32, ask: u32) -> bool { q.is_asked && !q.is_answered && q.page == number && q.ask == ask }
+
 priv fn Access.ask(mut a: Access, mut b: hemo.Browser, number: u32, move what: page.AccessAsk) needs { std.sys.Clock } {
     a.question.ask += 1
+    a.question.page = number
     a.question.is_asked = true
     if a.question.until == std.u64.MAX { a.question.until = std.sys.Clock.now() + PATIENCE }
     b.send(number, .Access(what))

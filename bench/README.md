@@ -5,6 +5,31 @@ Two scripts that anybody can run. Their first lines say how.
 - `browsers.mjs`: how long browsers take to start and to read a website, with how much memory, and how quick their scripts are. Each release is measured with it, in the summary of its workflow run.
 - `answers.mjs`: how much an agent reads for a first look at a page and after a click, with `hemo mcp` and with Playwright MCP.
 
+## Finding bugs
+
+Agents test a small web app that they have never seen, some with `hemo mcp` and some with Playwright MCP and Chrome. Ten bugs are hidden in each app. Means of nine testers a side, three for each of three apps, on 26 December 2026:
+
+| | `hemo mcp` | Playwright MCP |
+|---|--:|--:|
+| Hidden bugs found, of 10 | 9.8 | 9.9 |
+| Other real bugs, all nine testers together | 11 | 9 |
+| False reports | 0 | 0 |
+| Minutes | 17.8 (11.6 to 22.9) | 27.8 (24.1 to 31.4) |
+| Calls | 94 | 129 |
+| Tokens written for the calls | 19,000 | 39,000 |
+| Tokens read as text | 177,000 | 118,000 |
+| Pictures looked at, and their tokens, about | 41 (52,000) | 22 (21,000) |
+
+Both find the same. With `hemo` it takes about two thirds of the time, and the agent writes half as much but reads half as much again. Those with Playwright MCP mostly wrote scripts for it, which wait for fixed times, and for 30 seconds when something isn't there: 7 of the 10 minutes between them are time in which the tools worked.
+
+- The apps are a library, a tool for invoices and a planner for meals: React, Vue, and pages without a framework, 1,600 to 1,800 lines each. Three agents wrote them and chose the bugs. Their brief named neither browser. [agent-bugs.tar.gz](https://github.com/G-man3207/Hemoglobin/releases/download/v0.1.1/agent-bugs.tar.gz) has the apps, the lists of their bugs, all briefs, and what connects a tester to a browser, to do the same again.
+- Hemoglobin 7281a97a was built before a line of the apps was written and stayed as it was until the last report was in. Nobody who works on it looked at an app or the list of its bugs before that. Playwright MCP 0.0.88 with Chrome 159.0.8154.112 was the newest. Both had their default settings, but for `--headless` and `--no-sandbox`.
+- All testers were Claude Opus 5.6 with the same brief and 40 minutes at most, and began at the same time for each app on the same machine. No run was left out. The time is from the first to the last call, with what the agent thinks in between.
+- Other agents judged the reports without knowing who had used what, and tried each bug in Chrome that isn't in the key.
+- One rule for the judges came late, after some reports: to do in Chrome what a person does, with the mouse and single keys. All three with `hemo` had found that the first choice in a list is lost in one app, and none with Playwright MCP. It is so in Chrome, but `selectOption` hides it, as it sends `input` and `change` from one script. Without this rule those three could have counted as false.
+- The bugs were too easy to tell the two apart by what they find, and nine testers a side are few. Another model, or other apps, can give other numbers.
+- We had done the same before with five apps with which we had improved `hemo` all day. That says nothing about others, so it isn't here.
+
 ## What answers cost
 
 Measured on 26 December 2026 with `answers.mjs`: Hemoglobin b2775df6, Playwright MCP 0.0.88 with Chrome 159.0.8154.112, Node 24.22.3, on a rented server in Helsinki (Debian 13, 16 cores).

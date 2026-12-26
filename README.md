@@ -16,7 +16,9 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
     curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 
-This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is. A version for macOS is in the works.
+This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is.
+
+On a Mac with a chip of Apple and macOS 15 or later the same line installs a first version. It has no window yet, but all that works without one: the commands, MCP, and suites for Playwright, Puppeteer and WebDriver.
 
 ## Share a tab with your agent
 
@@ -55,7 +57,9 @@ Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/b
 | How many of their words that has | 94% | 100% |
 | The description of the tools | 700 tokens | 4,700 tokens |
 
-[`bench/`](bench) has the scripts, the pages one by one, and how we chose them.
+Agents that looked for bugs hidden in three web apps found as many with `hemo mcp` as with Playwright MCP, 88 and 89 of 90, in two thirds of the time, but they read half as much again.
+
+[`bench/`](bench) has the scripts, the pages one by one, how we chose them, and the hunt for bugs.
 
 ## Browse
 
@@ -67,7 +71,7 @@ Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/b
     <img src="docs/assets/window-light.png" alt="An empty tab in the Hemoglobin window: the logo, the address bar in the middle, and below it five sites that the user often goes to.">
 </picture>
 
-An empty tab lists where you often go, and after a start it can bring back the tabs of the last time. It is drawn by the window, so no website can open or read it. PDF files open like pages, and what you print shows as sheets first. Searches go to DuckDuckGo, or wherever you choose in the menu. What websites sent stays on the disk to have it at hand the next time, 256 MB at most, and goes with the history. A private window (`hemo --private`) keeps nothing but downloads and bookmarks. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask, and the same button takes that back. Files and text from other programs can be dropped on pages, and the middle button pastes what was selected last. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself: under Wayland it is sharp at any scale, also when it moves to another screen, and draws its own frame where the desktop draws none; `HEMO_X11=1` takes the X server all the same.
+An empty tab lists where you often go, and after a start it can bring back the tabs of the last time. It is drawn by the window, so no website can open or read it. PDF files open like pages, and what you print shows as sheets first. Searches go to DuckDuckGo, or wherever you choose in the menu. What websites sent stays on the disk to have it at hand the next time, 256 MB at most, and goes with the history. A private window (`hemo --private`) keeps nothing but downloads and bookmarks. Once a day a window asks GitHub for the address of the newest release, without cookies, and an empty tab says so if that is a newer version; "About" has a switch for it. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask, and the same button takes that back. Files and text from other programs can be dropped on pages, and the middle button pastes what was selected last. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself: under Wayland it is sharp at any scale, also when it moves to another screen, and draws its own frame where the desktop draws none; `HEMO_X11=1` takes the X server all the same. Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
 
 Screen readers such as Orca read the pages and the window itself, over AT-SPI. Nothing of that runs until somebody has one. For the keys with which Orca goes through websites, and to hear what changes on them by itself, copy `packaging/Hemoglobin.py` to `~/.local/share/orca/orca-scripts`, or from version 49 on to `orca/scripts` where Python has Orca; 50 and later have most of the keys without.
 
@@ -145,7 +149,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version.
+Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once.
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo
