@@ -1,33 +1,40 @@
 <h1><img src="docs/assets/hero.svg" alt="Hemoglobin"></h1>
 
-A web browser written from scratch in [Blood](https://blood-lang.org), for Linux. The command is `hemo`.
-
-Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own. It builds to one program of about 26 MB that needs nothing but the C library.
-
-It is made for people and for agents. People get a small, quiet window. Agents get any page as short text, and act on it with commands that say what they changed.
+**A browser that you can share with your agent**, written from scratch in [Blood](https://blood-lang.org). The command is `hemo`.
 
 <img src="docs/assets/readers.png" alt="A to-do list in the Hemoglobin window, next to the same page as the text that hemo snapshot prints and the changes that a click answers with.">
 
+You are on a page, and something about it is wrong. Tell Claude Code or Codex to look at it. Usually the agent then starts a browser of its own, which isn't signed in and isn't where you are. Here it comes into the tab that you have open, once you said yes. It sees what you see and clicks along, while you watch and go on using the page.
+
+Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and every command says what it changed.
+
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 26 MB that needs nothing but the C library.
+
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
-## Build
+## Install
 
-Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version.
+    curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 
-    blood pkg fetch
-    blood build hemo.main --lto thin -o ./hemo
+This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux on x86-64 with glibc 2.34, from 2021, or later, and a processor with AVX2. The AppImage there runs as it is. A version for macOS is in the works.
 
-`tools/pack.py` makes what others download: an archive and an AppImage of 13 MB each, which also run on older systems, any with glibc 2.34. All need a processor with AVX2.
+## Next to Chrome
 
-GNOME knows an app and its icon only by a desktop file. With `hemo` in the `PATH`:
+| | Hemoglobin | Chrome 158 |
+|---|---:|---:|
+| The program on the disk | 26 MB | 481 MB |
+| Start, read a page, end | 75 ms | 327 ms |
+| Memory with one page open | 40 MB | 335 MB |
+| Read a website of 597 pages in 4 tabs | 14.5 s | 25.6 s |
+| Most memory for that | 749 MB | 1,659 MB |
+| Speedometer 3.1, more is better | 11.6 | 23.8 |
 
-    install -Dm644 packaging/hemoglobin.desktop -t ~/.local/share/applications
-    install -Dm644 brand/icon.svg ~/.local/share/icons/hicolor/scalable/apps/hemoglobin.svg
+Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 ## Browse
 
-    ./hemo                          # opens a window
-    ./hemo news.ycombinator.com
+    hemo                            # opens a window
+    hemo news.ycombinator.com
 
 <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">
@@ -66,43 +73,17 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
     ~ 3 left (was 2)
     sent: POST /api/todos 201
 
-- Commands wait until the page is at rest, 5 s at most. `wait Saved 20000` waits longer for a text or a target, and `wait 8000` for 8 s.
-- Answers tell what is new since the last one: `+` came, `-` went, and `~` is different now, also in frames and in the page around a frame. `sent:` and `copied:` say what went to the server and to the clipboard. Of a page that you come back to, or load again, only what is different is told; `snapshot` shows all of it. Where the focus went is told when it isn't where the command was, and what showed only until an answer came as `meanwhile: Loading…`. Of long lists only the first lines and the last one are told.
-- `e1` is a reference. It never means another thing later, and stays when the page makes the same thing anew. Commands also take a name or a text as answers have it, such as `Add` or `'button "Add"'`, a CSS selector, or a point of a screenshot such as `120,300`. What the page doesn't have they look for in its frames.
-- What looks like the row of a table is told as one, whatever it is made of: `row: Tea | 2 € | button "Pay" e7`. So are short items of lists, and boxes of one kind: `item: Tea | 4.5 of 5`.
+- Commands wait until the page is at rest, and answers tell what is new since the last one: `+` came, `-` went, `~` is different now.
+- `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
-- `--size 390x844@3 --touch` makes it a phone: pages are as wide as their `<meta name=viewport>` asks for, clicks are taps, and `drag` swipes. `resize` changes that later.
-- Lines with `!` say what went wrong meanwhile: errors in the console, failed requests with what the server said, those that got no answer yet, a lost focus, a page that scrolls sideways, dialogs, crashes. The exit status is 1 when a step failed.
-- `hemo audit` finds what the text can't show: things that are covered, out of reach, cut off, hard to read, too small, broken or without a name. `hemo resize 390x844 --touch then audit` does it for a phone.
-- `hemo network /api` shows what was sent there and what came back, and the messages of a WebSocket. `hemo network slow 8000 /api` has the answers from there come 8 s later, to look at the page while it waits, and `hemo network fail /api` has none come and cuts open connections, until `hemo network ok`. `hemo location America/New_York then reload` shows the page as people there see it.
-- The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.
-- `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say.
-- A PDF file is a page, too: `snapshot` gives its text and links, page by page, and `pdf` saves the file itself.
-- `hemo mcp` offers the same over MCP. `hemo help` lists all commands.
+- Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name.
+- `hemo mcp` offers the same over MCP: `claude mcp add hemo -- hemo mcp`, or `codex mcp add hemo -- hemo mcp`.
+- Playwright and Puppeteer start `hemo` themselves, and Selenium and WebdriverIO find a driver at `hemo driver`:
 
-### With Playwright, Puppeteer, Selenium or WebdriverIO
+      use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: 'hemo' } }    // playwright.config.js
+      puppeteer.launch({ browser: 'firefox', executablePath: 'hemo' })
 
-Existing test suites run as they are. Playwright and Puppeteer start `hemo` themselves, the way they start browsers that speak [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/):
-
-    use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
-    puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })
-
-Suites for [WebDriver](https://w3c.github.io/webdriver/) need a driver, and `hemo` as their `browserName`:
-
-    ./hemo driver                   # http://127.0.0.1:4444
-
-    options = ArgOptions()          # selenium.webdriver.common.options
-    options.set_capability("browserName", "hemo")
-    driver = webdriver.Remote("http://127.0.0.1:4444", options=options)
-
-The driver takes BiDi, too, at `ws://127.0.0.1:4444/session`.
-
-- Every session is a browser of its own, with its own cookies, so suites can run side by side.
-- `hemo:options` can have `window` (true shows one), `width`, `height`, `scale`, `dark` and `touch`.
-- `acceptInsecureCerts` and `ignoreHTTPSErrors` count for servers on this computer. From elsewhere pages with bad certificates never open.
-- Only programs on this computer can connect, and no website can.
-- Of BiDi, screencasts, extensions, `setBypassCSP` and the emulation of forced colours, scrollbars, text layout and the viewport tag are missing, and a new window is a new tab.
-- Playwright and Puppeteer can't do everything over BiDi yet, whatever the browser. In Playwright touch, `postData()` of requests, `emulateMedia` for more than the colour scheme and transparent screenshots are missing, in Puppeteer `resourceType()`, `emulateMediaFeatures()`, `metrics()` and `accessibility`.
+[For agents and test suites](docs/agents.md) has the rest: phones, slow networks, other time zones, printing, and what is missing over BiDi.
 
 ## Plugins
 
@@ -122,8 +103,6 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 - The interface of the window is itself a page, drawn by the engine.
 - The user agent starts like Chrome's and ends with `Hemoglobin/0.1`: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name. Nothing else pretends to be Chrome.
 
-`AGENTS.md` has the map of the code and the rules for changing it.
-
 ## What it lacks
 
 - A second window: where other browsers open one, this one opens a tab.
@@ -137,6 +116,15 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 - Dictionaries: `hyphens: auto` divides words of English and German only, and lines in Lao, Khmer and Burmese end between syllables, not always between words.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.
 - HTTP/3; requests go over HTTP/2 and HTTP/1.1.
+
+## Build
+
+Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version.
+
+    blood pkg fetch
+    blood build hemo.main --lto thin -o ./hemo
+
+`tools/pack.py` makes what others download, which also runs on older systems. GitHub does that for each tag, and `gh attestation verify FILE -R G-man3207/Hemoglobin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
 
 ## License
 

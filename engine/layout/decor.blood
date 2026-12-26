@@ -128,20 +128,21 @@ pub fn Painter.frame(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId) 
         let (all, before) = uncut(w.s.t, b)
         p.canvas.save()
         p.canvas.clip_rect(snapped(Area { left: if x.begins { p.seen.left } else { seat.x }, right: if x.ends { p.seen.right } else { seat.x + x.width }, ..p.seen }, p.m).rect())
-        p.frame_of(w, mut fonts, b, all, s, Area { left: seat.x - before, top: seat.y, right: seat.x - before + all.width, bottom: seat.y + x.height }, border, ground)
+        p.frame_of(w, mut fonts, b, all, s, Area { left: seat.x - before, top: seat.y, right: seat.x - before + all.width, bottom: seat.y + x.height }, border, ground, .None)
         p.canvas.restore()
         return
     }
     if x.cuts.len == 0 {
-        p.frame_of(w, mut fonts, b, x, s, Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }, border, ground)
+        p.frame_of(w, mut fonts, b, x, s, Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }, border, ground, .None)
         if is_part { p.field_part(w, x, own, p.shape(w, b)) }
     }
     for i in x.cuts.from..x.cuts.from + x.cuts.len {
         let cut = w.s.t.cuts[i]
+        if i > x.cuts.from && (cut.height <= 0.0 || cut.width <= 0.0) { continue }
         let (left, top) = (seat.x + cut.x, seat.y + cut.y)
         p.canvas.save()
         p.canvas.clip_rect(cut.shown.moved(seat.x, seat.y).rect())
-        p.frame_of(w, mut fonts, b, x, s, Area { left, top, right: left + cut.width, bottom: top + cut.height }, border, ground)
+        p.frame_of(w, mut fonts, b, x, s, Area { left, top, right: left + cut.width, bottom: top + cut.height }, border, ground, .Some(cut.area().moved(seat.x, seat.y)))
         p.canvas.restore()
     }
     if !ruled { return }
@@ -191,36 +192,41 @@ priv fn uncut(t: Tree, b: BoxId) -> (Box, f32) {
     (Box { border, padding, width, begins: true, ends: true, ..x }, before)
 }
 
-/// The cells that the background of a row, a column or a group of them shows in: those that begin there, however far they reach. `None` for other
-/// boxes, and if these are all of it.
-priv fn Scene.cells_under(w: Scene, b: BoxId) -> Option<Vec<BoxId>> {
+/// Where the background of a row, a column or a group of them shows: in the cells that begin there, however far they reach. `None` for other
+/// boxes, and if these are all of it. `piece`: this part of the box is on its own, in one of several panes.
+priv fn Scene.cells_under(w: Scene, b: BoxId, piece: Option<Area>) -> Option<Vec<(BoxId, Area)>> {
     let (x, seat, s) = (w.s.t.boxes[b.i], w.s.seats[b.i], w.style(b))
     let is_column = s.display is .TableColumn | .TableColumnGroup
     // Pictures, buttons and fieldsets are no part of a table, whatever they say.
-    if !is_column && !holds_cells(s.display) || x.cuts.len > 0 || x.kind == .Replaced || x.pseudo == .None && w.s.d.nodes[x.node.i].tag is .Button | .Input | .Fieldset { return .None }
-    let own = Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }
-    let cells: Vec<BoxId> = []
+    if !is_column && !holds_cells(s.display) || x.kind == .Replaced || x.pseudo == .None && w.s.d.nodes[x.node.i].tag is .Button | .Input | .Fieldset { return .None }
+    let own = piece ?? Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }
+    let (all, down, back): (Vec<BoxId>, bool, bool) = ([], false, false)
     if is_column {
         let table = if w.style(x.parent).display == .TableColumnGroup { w.s.t.boxes[x.parent.i].parent } else { x.parent }
-        w.add_cells(table, 2, mut cells)
+        w.add_cells(table, 2, mut all)
         // Which way the table runs. One that only the layout needed goes the way of what is around it.
         while w.s.t.boxes[table.i].style == 0 && w.s.t.boxes[table.i].parent.is_some() { table = w.s.t.boxes[table.i].parent }
         let (mode, dir) = (w.style(table).writing_mode, w.style(table).direction)
-        let (down, back) = (mode.is_vertical(), (dir == .Rtl) != (mode == .SidewaysLr))
-        cells.retain { c =>
-            let (y, at) = (w.s.t.boxes[c.i], w.s.seats[c.i])
-            let (from, size) = if down { (at.y - own.top, y.height) } else { (at.x - own.left, y.width) }
-            let start = if back { (if down { x.height } else { x.width }) - from - size } else { from }
-            start > -SLACK && start < (if down { x.height } else { x.width }) - SLACK
-        }
-    } else { w.add_cells(b, if s.display == .TableRow { 0 } else { 1 }, mut cells) }
-    let (fits, covered) = (true, 0.0f64)
-    for c in cells {
+        down = mode.is_vertical()
+        back = (dir == .Rtl) != (mode == .SidewaysLr)
+    } else { w.add_cells(b, if s.display == .TableRow { 0 } else { 1 }, mut all) }
+    let (out, fits, covered): (Vec<(BoxId, Area)>, bool, f64) = ([], true, 0.0)
+    for c in all {
         let (y, at) = (w.s.t.boxes[c.i], w.s.seats[c.i])
-        fits = fits && !radii_some(radii_of(w.s.c, w.style(c), y, y.width, y.height)) && at.x > own.left - SLACK && at.y > own.top - SLACK && at.x + y.width < own.right + SLACK && at.y + y.height < own.bottom + SLACK
-        covered += y.width.to_f64() * y.height.to_f64()
+        let parts: Vec<Area> = if y.cuts.len == 0 { [Area { left: at.x, top: at.y, right: at.x + y.width, bottom: at.y + y.height }] } else { [w.s.t.cuts[i].area().moved(at.x, at.y) for i in y.cuts.from..y.cuts.from + y.cuts.len] }
+        for one in parts {
+            if piece.is_some() && !one.touches(own) { continue }
+            if is_column {
+                let (from, to, room) = if down { (one.top - own.top, one.bottom - own.top, own.bottom - own.top) } else { (one.left - own.left, one.right - own.left, own.right - own.left) }
+                let start = if back { room - to } else { from }
+                if start <= -SLACK || start >= room - SLACK { continue }
+            }
+            fits = fits && (y.cuts.len > 0 || !radii_some(radii_of(w.s.c, w.style(c), y, y.width, y.height))) && one.left > own.left - SLACK && one.top > own.top - SLACK && one.right < own.right + SLACK && one.bottom < own.bottom + SLACK
+            covered += (one.right - one.left).to_f64() * (one.bottom - one.top).to_f64()
+            out.push((c, one))
+        }
     }
-    if fits && covered > x.width.to_f64() * x.height.to_f64() * 0.9999 { .None } else { .Some(cells) }
+    if fits && covered > (own.right - own.left).to_f64() * (own.bottom - own.top).to_f64() * 0.9999 { .None } else { .Some(out) }
 }
 
 /// Adds the cells of a row (`level` 0), of a group of rows (1) or of a table (2), as far as they are to be seen.
@@ -235,7 +241,7 @@ priv fn Scene.add_cells(w: Scene, b: BoxId, level: u32, mut out: Vec<BoxId>) {
     }
 }
 
-priv fn Painter.frame_of(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, x: Box, s: css.Style, at: Area, border: bool, ground: bool) {
+priv fn Painter.frame_of(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, x: Box, s: css.Style, at: Area, border: bool, ground: bool, piece: Option<Area>) {
     let f = p.shape_at(w, x, at)
     if s.backdrop_filter != 0 && x.node != w.s.d.html() { p.canvas.filter_below(f.outer.rect(), f.radii, w.s.effects(mut fonts, w.images, b, s.backdrop_filter, p.m.scale()), p.aside == b) }
     if bend_of(w.s.c, s, x, f) is .Some(bend) { return p.bent_frame(w, mut fonts, b, s, f, bend, ground) }
@@ -244,9 +250,10 @@ priv fn Painter.frame_of(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: Box
         let filled = ground && s.background_color.rgba & 255 == 255 && (layers.is_empty() || layers[layers.len() - 1].clip == .BorderBox && !layers[layers.len() - 1].local)
         p.shadows(w, s.box_shadow, f, false, filled || border && hides(s, f.border))
     }
-    if ground && w.cells_under(b) is .Some(cells) {
-        for c in cells {
-            let cell = p.shape(w, c)
+    if ground && w.cells_under(b, piece) is .Some(cells) {
+        for (c, area) in cells {
+            let cell = p.shape_at(w, w.s.t.boxes[c.i], area)
+            if w.s.t.boxes[c.i].cuts.len > 0 { cell.radii = paint.SQUARE }
             if !cell.outer.touches(p.seen) { continue }
             p.canvas.save()
             p.canvas.clip_rounded(cell.outer.rect(), cell.radii)
@@ -281,7 +288,41 @@ priv fn Painter.frame_of(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: Box
 
 /// The lines around a cell of a table whose borders collapse. `f` is the cell on whole pixels. It paints those pixels of a line
 /// that are on its side, and all of one that it is alone with.
-priv fn Painter.rules(mut p: Painter, at: Area, f: Area, all: [Rule; 4]) {
+priv fn Painter.rules(mut p: Painter, at: Area, f: Area, all: Rules) {
+    p.rule_sides(at, f, all.sides)
+    for k in 0..4u32 { if all.joints[k].wide > 0.0 && !is_clear(all.joints[k].color) { p.joint(at, f, all, k) } }
+}
+
+/// Where lines of other cells meet at corner `k`: the part of that inside of this cell, and those outside that nobody else has.
+priv fn Painter.joint(mut p: Painter, at: Area, f: Area, all: Rules, k: u32) {
+    let (j, is_left, is_top) = (all.joints[k], k == 0 || k == 3, k < 2)
+    let (beside, above) = (all.sides[if is_left { 3u32 } else { 1 }], all.sides[if is_top { 0u32 } else { 2 }])
+    let (from, x, to) = p.halves(if is_left { at.left } else { at.right }, if is_left { f.left } else { f.right }, j.wide, true)
+    let (up, y, down) = p.halves(if is_top { at.top } else { at.bottom }, if is_top { f.top } else { f.bottom }, j.high, false)
+    // As far as its own lines go.
+    let (a, _, b) = p.halves(if is_left { at.left } else { at.right }, x, beside.width, true)
+    let (c, _, d) = p.halves(if is_top { at.top } else { at.bottom }, y, above.width, false)
+    let (inner_x, outer_x) = if is_left { ((b, to), (from, a)) } else { ((from, a), (b, to)) }
+    let (inner_y, outer_y) = if is_top { ((d, down), (up, c)) } else { ((up, c), (d, down)) }
+    let all_y = if is_top { (y, down) } else { (up, y) }
+    let all_x = if is_left { (x, to) } else { (from, x) }
+    let parts: Vec<((f32, f32), (f32, f32))> = [(inner_x, inner_y)]
+    if beside.alone { parts.push((outer_x, all_y)) }
+    if above.alone { parts.push((all_x, outer_y)) }
+    for ((left, right), (top, bottom)) in parts { if right > left && bottom > top { p.canvas.fill_rect(Area { left, top, right, bottom }.rect(), .Color(j.color)) } }
+}
+
+/// From where to where a line on whole pixels goes whose middle is at `exact`, and the edge between its halves, which is `edge` as long as there is a line.
+priv fn Painter.halves(p: Painter, exact: f32, edge: f32, width: f32, across: bool) -> (f32, f32, f32) {
+    if width <= 0.0 { return (edge, edge, edge) }
+    let (scale, by) = if across { (p.m.a, p.m.e) } else { (p.m.d, p.m.f) }
+    let upright = p.m.is_upright() && scale != 0.0
+    let wide = if upright { line_width(width, scale) } else { width }
+    let from = if upright { snap(exact - wide / 2.0, scale, by) } else { exact - wide / 2.0 }
+    (from, edge, from + wide)
+}
+
+priv fn Painter.rule_sides(mut p: Painter, at: Area, f: Area, all: [Rule; 4]) {
     let (exact, edge) = ([at.top, at.right, at.bottom, at.left], [f.top, f.right, f.bottom, f.left])
     let (inside, outside, starts, widths) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4])
     let styles: [css.BorderStyle; 4] = [.None; 4]
@@ -531,7 +572,7 @@ priv fn Painter.clip_ground(
     }
     let (area, radii) = p.ground_area(w, b, f, which)
     // Under a border that hides it anyway it stops halfway, or it would shine through at round corners.
-    if which == .BorderBox && s.border_image == 0 && radii_some(radii) && hides(s, f.border) {
+    if which == .BorderBox && s.border_image == 0 && radii_some(radii) && hides_corners(s, f.border, radii) {
         let half = scaled(f.border, 0.5)
         return (inset(area, half), inner_radii(radii, half))
     }
@@ -548,6 +589,16 @@ priv fn hides(s: css.Style, border: css.Edges<f32>) -> bool {
     let sides = border_sides(s)
     for i in 0..4u32 { if sides.style[i] != .Solid || sides.color[i].rgba & 255 != 255 { return false } }
     border.top > 0.0 && border.right > 0.0 && border.bottom > 0.0 && border.left > 0.0
+}
+
+/// Whether nothing shows through the border at any round corner. Sides without one count if both of their corners are square.
+priv fn hides_corners(s: css.Style, border: css.Edges<f32>, r: paint.Radii) -> bool {
+    let (sides, wide) = (border_sides(s), [border.top > 0.0, border.right > 0.0, border.bottom > 0.0, border.left > 0.0])
+    for i in 0..4u32 {
+        if wide[i] && (sides.style[i] != .Solid || sides.color[i].rgba & 255 != 255) { return false }
+        if r.x[i] > 0.0 && r.y[i] > 0.0 && !(wide[(i + 3) % 4] && wide[i]) { return false }
+    }
+    true
 }
 
 /// How tiles follow each other along one axis. A `step` of 0 means that there is only one.
@@ -567,7 +618,7 @@ pub fn Painter.background_image(
     mut p: Painter, c: css.Css, images: Images, mut fonts: font.Fonts, layer: css.Background, place: Area, area: Area, radii: paint.Radii, s: css.Style,
 ) {
     let seen = area.meet(p.seen)
-    let picture = if layer.image is .Url(k) { Picture { plain: s.unturned, ..images.named(c, k) } } else { Picture { pixels: .None, drawing: .None } }
+    let picture = if layer.image is .Url(k) { images.named(c, k, s) } else { Picture { pixels: .None, drawing: .None } }
     if layer.image is .Url(_) && picture.is_missing() || seen.right <= seen.left || seen.bottom <= seen.top { return }
     let (room_x, room_y) = (place.right - place.left, place.bottom - place.top)
     let (wide, high) = shown_size(c, picture.size().times(s.zoom), layer.size, room_x, room_y)
@@ -597,13 +648,14 @@ pub fn Painter.background_image(
     p.canvas.clip_rounded(area.rect(), radii)
     let (lacks, turns) = (picture.pixels is .Some(b) && p.canvas.lacks(b), picture.way() > 1)
     if picture.pixels is .Some(b) && !lacks && !turns { p.draw_tiles(b, x, y, crisp) }
-    if picture.drawing is .Some(_) || turns && !lacks {
+    if picture.drawing is .Some(_) || picture.painting is .Some(_) || turns && !lacks {
         if aside {
             let tile = paint.Canvas.new(across.to_u32(), down.to_u32())
             let all = Area { left: 0.0, top: 0.0, right: across, bottom: down }
             std.mem.swap(mut p.canvas, mut tile)
             p.show(mut fonts, picture, size, all, all, false)
             std.mem.swap(mut p.canvas, mut tile)
+            p.canvas.wishes.append_move(std.mem.take(mut tile.wishes))
             p.draw_tiles(tile.bitmap, x, y)
         } else {
             for j in 0..y.count {

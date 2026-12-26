@@ -21,6 +21,8 @@ pub struct Board {
     is_secret: bool = false
     /// The OffscreenCanvas, if a `<canvas>` shows its pictures.
     shown: js.Object = js.NO_OBJECT
+    /// The transform that scripts see as none.
+    ground: paint.Matrix = paint.IDENTITY
 }
 
 /// What `save()` keeps.
@@ -93,6 +95,11 @@ pub struct Drawing {
     /// Colours by how scripts write them, as long as `css.Css.restarts` is this.
     pub colors: Map<str, css.Color> = Map.new()
     pub colors_from: u32 = 0
+    /// The style of what a script draws a picture for right now: `paint()`.
+    painted: Option<css.Style> = .None
+    /// It asked for a picture that has yet to come, and those that were drawn without one like that.
+    lacks: bool = false
+    lacking: Vec<str> = []
 }
 
 /// Values of `class` in `js.Kind.Host`: a context (its canvas is in `items`), a Path2D and an
@@ -163,8 +170,8 @@ pub enum CanvasHelper {
     /// `(prototype, class)`: gives a class its builtin members. `class` is `context`, `path`, `gradient` or
     /// `pattern`.
     CanvasMembers
-    /// `(owner, prototype, width, height, opaque)`: the context of a canvas, which is its owner. Null when
-    /// it would be too large.
+    /// `(owner, prototype, width, height, opaque, across, down)`: the context of a canvas, which is its owner. Null when
+    /// it would be too large. The last two say how many pixels something as long as 1 takes, if that isn't one.
     MakeBoard
     /// `(owner)`: its context, or `undefined`.
     BoardOf
@@ -205,6 +212,14 @@ pub enum CanvasHelper {
     TakePicture
     /// `(<canvas>, ImageBitmap)`: it shows that now, and is as large.
     ShowPicture
+    /// `(name)`: how styles name what a script of that name draws: `paint(name)`.
+    PaintName
+    /// `(image)`: there is a script now that draws it.
+    AddPainter
+    /// `(property)`: what the style says that the picture is for which a script draws right now.
+    PaintedText
+    /// `(image)`: the pixels of a picture that a style names, or `undefined` if they aren't there.
+    StyleImage
 }
 
 impl std.Default for Board {
@@ -332,8 +347,9 @@ priv fn resize_board(mut p: page.Page, id: u32, width: u32, height: u32) -> bool
     let canvas = if fits { paint.Canvas.new(width, height) } else { paint.Canvas.new(0, 0) }
     if p.web.api.drawing.boards.cells[id].opaque { canvas.clear(css.BLACK) }
     p.vm.debt += canvas.bitmap.pixels.len() * 4
+    let ground = p.web.api.drawing.boards.cells[id].ground
     p.web.api.drawing.boards.cells[id] = Board {
-        canvas: move canvas, size: (width, height), node: p.web.api.drawing.boards.cells[id].node, opaque: p.web.api.drawing.boards.cells[id].opaque, shown: p.web.api.drawing.boards.cells[id].shown,
+        ground, pen: Pen { matrix: ground, ..Pen.new() }, canvas: move canvas, size: (width, height), node: p.web.api.drawing.boards.cells[id].node, opaque: p.web.api.drawing.boards.cells[id].opaque, shown: p.web.api.drawing.boards.cells[id].shown,
         fresh: true, ..Board.default()
     }
     fits
@@ -369,17 +385,19 @@ fn style_with(mut p: page.Page, id: Option<u32>, prop: css.Prop, text: str) -> O
     let v = css.tokenize(mut p.css.words, text.trim())
     if v.is_empty() { return .None }
     let (n, size) = if id is .Some(i) { (p.web.api.drawing.boards.cells[i].node, p.web.api.drawing.boards.cells[i].pen.size) } else { (dom.NONE, 10.0f32) }
+    // What draws for `paint()` knows neither a font nor a window.
+    let is_painting = p.web.api.drawing.painted.is_some()
     let asks = prop == .Font || word.contains("currentcolor") || word.contains("light-dark")
     let is_styled = asks && n.is_some() && p.dom.is_connected(n)
     if is_styled { p.update_styles() }
     // Whatever `zoom` makes of the canvas, it isn't for what is drawn in it.
     let around = if is_styled { p.css.style(n).to_owned() } else { css.Style.initial() }
     if around.zoom != 1.0 { around = p.css.zoomed(around, 1.0 / around.zoom) }
-    let x = css.Cx.new(around, p.viewport())
+    let x = css.Cx.new(around, if is_painting { css.Viewport { width: 0.0, height: 0.0, ..p.viewport() } } else { p.viewport() })
     if is_styled {
         x.root_size = p.css.style(p.dom.html()).font_size / p.css.style(p.dom.html()).zoom
     } else {
-        x.s.font_size = size
+        x.s.font_size = if is_painting { 16.0 } else { size }
         x.parent.font_size = 10.0
     }
     if !css.apply(mut p.css, mut x, prop, v) { return .None }
@@ -611,7 +629,7 @@ priv fn board_do(mut p: page.Page, x: BoardDo, this: js.Value, a: js.Args) -> js
         }
         .Scale | .Rotate | .Translate | .Transform | .SetTransform | .ResetTransform => {
             let m = board_matrix_arg(mut p, x, a)? ?? return js.UNDEFINED
-            let old = if x is .SetTransform | .ResetTransform { paint.IDENTITY } else { p.web.api.drawing.boards.cells[id].pen.matrix }
+            let old = if x is .SetTransform | .ResetTransform { p.web.api.drawing.boards.cells[id].ground } else { p.web.api.drawing.boards.cells[id].pen.matrix }
             p.web.api.drawing.boards.cells[id].pen.matrix = old.after(m)
         }
         .ClearRect => {
@@ -1530,7 +1548,8 @@ priv fn canvas_help(mut p: page.Page, f: CanvasHelper, a: js.Args) -> js.Value f
             let (w, h) = (js.to_uint32(mut p, p.vm.arg(a, 2))?, js.to_uint32(mut p, p.vm.arg(a, 3))?)
             let n = node_of(p, x)
             if n.is_some() && !p.dom.is_tag(n, .Canvas) { fail illegal(mut p) }
-            let id = p.web.api.drawing.boards.add(Board { node: node_of(p, x), opaque: p.vm.to_bool(p.vm.arg(a, 4)), ..Board.default() })
+            let ground = if a.len > 6 { paint.Matrix { a: js.to_number(mut p, p.vm.arg(a, 5))?.to_f32(), d: js.to_number(mut p, p.vm.arg(a, 6))?.to_f32(), ..paint.IDENTITY } } else { paint.IDENTITY }
+            let id = p.web.api.drawing.boards.add(Board { node: node_of(p, x), opaque: p.vm.to_bool(p.vm.arg(a, 4)), ground, ..Board.default() })
             let o = p.vm.add_obj(p.vm.arg(a, 1).as_obj(), .Host { class: BOARD, id }, js.EXTENSIBLE)
             p.vm.objs[o.id].items = [x]
             p.vm.objs[x.index()].items.push(o.value())
@@ -1558,7 +1577,8 @@ priv fn canvas_help(mut p: page.Page, f: CanvasHelper, a: js.Args) -> js.Value f
             return p.vm.element(x.as_obj(), 0)
         }
         .BoardMatrix => {
-            let m = p.web.api.drawing.boards.cells[this_board(mut p, x)?].pen.matrix
+            let id = this_board(mut p, x)?
+            let m = (p.web.api.drawing.boards.cells[id].ground.inverse() ?? paint.IDENTITY).after(p.web.api.drawing.boards.cells[id].pen.matrix)
             return p.vm.new_array([js.Value.num(n.to_f64()) for n in [m.a, m.b, m.c, m.d, m.e, m.f]]).value()
         }
         .MeasureText => {
@@ -1645,6 +1665,13 @@ priv fn canvas_help(mut p: page.Page, f: CanvasHelper, a: js.Args) -> js.Value f
             p.web.api.drawing.boards.cells[id].canvas.bitmap = move b
             p.web.api.drawing.boards.cells[id].fresh = true
         }
+        .PaintName => { return text_value(mut p, "${css.PAINT}${css.name_text(text_arg(mut p, a, 0)?)})") }
+        .AddPainter => {
+            let _ = p.images.painters.insert(text_arg(mut p, a, 0)?)
+            p.screen.changed = true
+        }
+        .PaintedText => { return text_value(mut p, painted_text(mut p, text_arg(mut p, a, 0)?)) }
+        .StyleImage => { return if style_picture(mut p, text_arg(mut p, a, 0)?) is .Some(b) { new_bitmap(mut p, js.NO_OBJECT, b, []) } else { js.UNDEFINED } }
         .IsBitmap => { return js.Value.bool(p.vm.objs[x.obj_or_none().id].kind is .Host { class: BITMAP, id } && p.web.api.drawing.bitmaps.cells[id].width != 0) }
         .EncodeImage => {
             let source = need_picture(mut p, x)?

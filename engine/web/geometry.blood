@@ -61,6 +61,7 @@ priv fn corner(p: page.Page, n: dom.NodeId) -> (f32, f32) {
         y += p.tree.boxes[b.i].y
         b = p.tree.boxes[b.i].parent
     }
+    if box_of(p, n).is_some() { y -= p.tree.captions_of(p.css, box_of(p, n)).0 }
     (x, y)
 }
 
@@ -72,11 +73,13 @@ priv fn border_size(p: page.Page, n: dom.NodeId) -> (f32, f32) {
         let r = box_bounds(p, n)
         return (r.w, r.h)
     }
-    (p.tree.boxes[b.i].width, p.tree.boxes[b.i].height)
+    let (above, below) = p.tree.captions_of(p.css, b)
+    (p.tree.boxes[b.i].width, above + p.tree.boxes[b.i].height + below)
 }
 
-/// The size of the padding box: `clientWidth` and `clientHeight`, which for the page is what shows of it. Scrollbars take no room.
-priv fn padding_size(p: page.Page, n: dom.NodeId) -> (f32, f32) { if is_page_scroller(p.dom, n) { p.phone.room } else { inner_size(p, n) } }
+/// The size of the padding box: `clientWidth` and `clientHeight`, which for the page is what shows of it. Scrollbars take no room, and the border of a table is
+/// inside of the box that this is about.
+priv fn padding_size(p: page.Page, n: dom.NodeId) -> (f32, f32) { if is_page_scroller(p.dom, n) { p.phone.room } else if p.css.style(n).display is .Table | .InlineTable { border_size(p, n) } else { inner_size(p, n) } }
 
 /// How much room there is for what is in `n`, from side to side.
 pub fn content_width(p: page.Page, n: dom.NodeId) -> f32 {
@@ -303,26 +306,27 @@ priv fn shown_scroll(p: page.Page, n: dom.NodeId) -> (f32, f32) {
 
 /// Scrolls `n` so that this point of its content is at the top left, as far as there is content. The
 /// page itself scrolls with its root element.
-pub fn scroll_to(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, pace: Pace = .Now) { let _ = scroll_on(mut p, n, x, y, false, pace) }
+pub fn scroll_to(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, pace: Pace = .Now) { let _ = scroll_on(mut p, n, x, y, .To, pace) }
 
-/// The same, and answers where it will be. `onward`: where it snaps, it goes on in that direction at least to the next place.
-priv fn scroll_on(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, onward: bool, pace: Pace = .Now) -> (f32, f32) {
+/// The same, and answers where it will be.
+priv fn scroll_on(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, way: SnapWay, pace: Pace = .Now) -> (f32, f32) {
     p.update_layout()
     let node = scroller(p.dom, n)
     if node.is_none() { return (0.0, 0.0) }
     let now = scroll_of(p.dom, node)
     if !scrolls(p, n) { return now }
     forget_aim(mut p, node)
-    let to = snapped(mut p, n, now, (x, y), onward)
-    to = (held_scroll(p, n, to.0, true), held_scroll(p, n, to.1, false))
-    // Where nothing moves it is there with the next frame, whether an agent waits for something or not: scripts notice the difference.
-    if (p.css.still || !p.agent.busy) && !p.hidden && (pace == .Smooth || pace == .Styled && p.css.style(node).smooth_scroll) {
-        send(mut p, node, to, .None)
-        return to
-    }
+    let to = snapped(mut p, n, now, (held_scroll(p, n, x, true), held_scroll(p, n, y, false)), way)
+    go(mut p, n, to, pace)
+    to
+}
+
+/// Scrolls `n` to a place where it can be.
+priv fn go(mut p: page.Page, n: dom.NodeId, to: (f32, f32), pace: Pace) {
+    let node = scroller(p.dom, n)
+    if !p.hidden && (pace == .Smooth || pace == .Styled && p.css.style(node).smooth_scroll) { return send(mut p, node, to, .None) }
     stop(mut p, node)
     put_scroll(mut p, n, to.0, to.1)
-    to
 }
 
 /// The same after a layout, for what can be scrolled.
@@ -334,11 +338,6 @@ priv fn put_scroll(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
     let c = p.dom.control(target)
     p.dom.controls[c].scroll_x = left
     p.dom.controls[c].scroll_y = top
-    // Nothing snaps now, so what it stopped for before is over.
-    if p.css.scrollings[p.css.style(target).scrolling].snaps == .None {
-        p.dom.controls[c].snap_x = dom.NONE
-        p.dom.controls[c].snap_y = dom.NONE
-    }
     p.adrift = true
     if target != p.dom.html() { p.note_node(target) }
     if !p.scrolled.contains(target) { p.scrolled.push(target) }
@@ -355,6 +354,7 @@ priv fn held_scroll(p: page.Page, n: dom.NodeId, x: f32, across: bool) -> f32 {
 
 /// After a layout: what is scrolled moves along with what shows in it, and comes back where it is further than there is content now.
 pub fn hold_scrolls(mut p: page.Page) {
+    for i in 0..p.web.starts.len() { if p.web.starts[i].1 is .Some(at) && at != scroll_of(p.dom, p.web.starts[i].0) { p.web.starts[i].1 = .None } }
     for target in std.mem.take(mut p.rolled) {
         let (x, y) = scroll_of(p.dom, target)
         if (x, y) == (0.0, 0.0) { continue }
@@ -370,7 +370,39 @@ pub fn hold_scrolls(mut p: page.Page) {
         if is_page_scroller(p.dom, n) || box_of(p, n).is_some() && scrolls(p, n) { put_scroll(mut p, n, x, y + anchor_shift(p, target)) }
     }
     p.anchors.clear()
+    show_starts(mut p)
     hold_snaps(mut p)
+    for i in 0..p.web.starts.len() { if p.web.starts[i].1.is_some() { p.web.starts[i].1 = .Some(scroll_of(p.dom, p.web.starts[i].0)) } }
+}
+
+/// `scroll-initial-target`: a box that nobody scrolled yet shows the first element in it that wants that, also after the layout changed.
+priv fn show_starts(mut p: page.Page) {
+    if !p.css.scrollings.any({ x => x.starts }) { return }
+    let (all, done): (Vec<dom.NodeId>, Vec<dom.NodeId>) = ([], [])
+    for i in 0..p.tree.boxes.len() {
+        let b: view layout.Box = p.tree.boxes[i]
+        if b.node.is_some() && b.pseudo == .None && p.css.scrollings[p.css.styles[b.style].scrolling].starts && box_of(p, b.node).i.to_u64() == i { all.push(b.node) }
+    }
+    all.sort_by { a, b => if a == b { .Equal } else if p.dom.is_before(a, b) { .Less } else { .Greater } }
+    for target in all {
+        let n = css.flat_parent(p.dom, target)
+        while n.is_some() && !is_page_scroller(p.dom, n) && (box_of(p, n).is_none() || !scrolls(p, n)) { n = css.flat_parent(p.dom, n) }
+        if n.is_none() { n = page_scroller(p.dom) }
+        let node = scroller(p.dom, n)
+        if node.is_none() || done.contains(node) { continue }
+        done.push(node)
+        let now = scroll_of(p.dom, node)
+        let i = p.web.starts.find_index({ x => x.0 == node }) ?? p.web.starts.len()
+        if i == p.web.starts.len() { p.web.starts.push((node, if now == (0.0, 0.0) { .Some(now) } else { .None })) }
+        // What it snapped to stays as well.
+        if p.web.starts[i].1.is_none() || p.web.snapped.any({ x => x.node == node && x.held != (NOTHING, NOTHING) }) { continue }
+        let (r, own) = (box_bounds(p, target), p.css.scrollings[p.css.style(target).scrolling])
+        let sides = [match x { .Center => "center", .End => "end", _ => "start" } for x in [own.snap_at.0, own.snap_at.1]]
+        let (down, across) = on_page(p.css.style(target), sides[0], sides[1])
+        let view = if is_page_scroller(p.dom, n) { paint.Rect { x: now.0, y: now.1, w: p.view.width, h: p.view.height } } else { opening(p, n) }
+        let by = shifts(p, n, r, own.margin, view, down, across)
+        put_scroll(mut p, n, now.0 + by.0, now.1 + by.1)
+    }
 }
 
 /// Whether the content of what `n` scrolls begins at the right, and at the bottom, so that positions go below 0.
@@ -464,6 +496,12 @@ priv fn scroll_gaps(p: page.Page, n: dom.NodeId, across: bool) -> (f32, f32) {
     (gaps[0], gaps[1])
 }
 
+/// How far a page down leads. A little of the old screen stays, to read on from.
+priv fn page_step(p: page.Page, n: dom.NodeId, across: bool) -> f32 {
+    let gaps = scroll_gaps(p, n, across)
+    ((one_of(across, port_size(p, n)) - gaps.0 - gaps.1) * 0.875).floor().max(1.0)
+}
+
 /// The part of a pair that is about left and right, or about up and down.
 priv fn one_of<T: std.Copy>(across: bool, both: (T, T)) -> T { if across { both.0 } else { both.1 } }
 
@@ -503,13 +541,13 @@ pub fn scroll_into_view(mut p: page.Page, n: dom.NodeId, block: str, inline: str
     p.update_layout()
     // What is fixed doesn't move with anything.
     let s = p.css.style(n)
-    let (down, across) = on_page(s, block, inline)
-    if s.position != .Fixed { show_rect(mut p, css.flat_parent(p.dom, n), with_margin(mut p, n), down, across, pace) }
+    let ((down, across), m) = (on_page(s, block, inline), p.css.scrollings[s.scrolling].margin)
+    if s.position != .Fixed { show_rect(mut p, css.flat_parent(p.dom, n), bounds(mut p, n), down, across, pace, m) }
     aim_at(mut p, n)
     let seen = p.shows()
     if seen.w >= p.view.width && seen.h >= p.view.height { return }
-    let (r, (left, top)) = (with_margin(mut p, n), scroll_of(p.dom, p.dom.html()))
-    p.pan_to(seen.x + shift(r.x - left, r.w, seen.x, seen.w, across), seen.y + shift(r.y - top, r.h, seen.y, seen.h, down))
+    let (r, (left, top)) = (bounds(mut p, n), scroll_of(p.dom, p.dom.html()))
+    p.pan_to(seen.x + shift(r.x - left, r.w, (m.left, m.right), seen.x, seen.w, across), seen.y + shift(r.y - top, r.h, (m.top, m.bottom), seen.y, seen.h, down))
 }
 
 /// Where `n` is, with its `scroll-margin`.
@@ -534,14 +572,16 @@ pub fn show_part(mut p: page.Page, n: dom.NodeId, r: paint.Rect) {
     show_rect(mut p, css.flat_parent(p.dom, n), r, if is_seen { "nearest" } else { "center" }, "nearest")
 }
 
-/// Scrolls `at` and everything around it so that a part of the page shows. `start` is the top and the left here.
-priv fn show_rect(mut p: page.Page, move at: dom.NodeId, move r: paint.Rect, down: str, across: str, pace: Pace = .Now) {
+priv const NO_MARGIN: css.Edges<f32> = css.Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+
+/// Scrolls `at` and everything around it so that a part of the page shows, with a margin. `start` is the top and the left here.
+priv fn show_rect(mut p: page.Page, move at: dom.NodeId, move r: paint.Rect, down: str, across: str, pace: Pace = .Now, margin: css.Edges<f32> = NO_MARGIN) {
     while at.is_some() {
         if box_of(p, at).is_some() && scrolls(p, at) && !is_page_scroller(p.dom, at) {
             let view = opening(p, at)
             let before = scroll_of(p.dom, at)
-            let by = shifts(p, at, r, view, down, across)
-            let after = scroll_on(mut p, at, before.0 + by.0, before.1 + by.1, false, pace)
+            let by = shifts(p, at, r, margin, view, down, across)
+            let after = scroll_on(mut p, at, before.0 + by.0, before.1 + by.1, .To, pace)
             // What is around it only has to show the part that shows in it.
             let ((left, wide), (top, high)) = (seen_part(r.x - after.0 + before.0, r.w, view.x, view.w), seen_part(r.y - after.1 + before.1, r.h, view.y, view.h))
             r = paint.Rect { x: left, y: top, w: wide, h: high }
@@ -551,7 +591,7 @@ priv fn show_rect(mut p: page.Page, move at: dom.NodeId, move r: paint.Rect, dow
     }
     let (left, top) = scroll_of(p.dom, p.dom.html())
     let page = page_scroller(p.dom)
-    let by = shifts(p, page, r, paint.Rect { x: left, y: top, w: p.view.width, h: p.view.height }, down, across)
+    let by = shifts(p, page, r, margin, paint.Rect { x: left, y: top, w: p.view.width, h: p.view.height }, down, across)
     scroll_to(mut p, page, left + by.0, top + by.1, pace)
 }
 
@@ -565,15 +605,15 @@ pub fn show_chosen(mut p: page.Page) {
         if all.is_empty() { continue }
         let r = bounds(mut p, all[all.len() - 1])
         let (now, view) = (scroll_of(p.dom, n), opening(p, n))
-        let by = shifts(p, n, r, view, "nearest", "nearest")
-        if by.1 != 0.0 { let _ = scroll_on(mut p, n, now.0, now.1 + by.1, false) }
+        let by = shifts(p, n, r, NO_MARGIN, view, "nearest", "nearest")
+        if by.1 != 0.0 { let _ = scroll_on(mut p, n, now.0, now.1 + by.1, .To) }
     }
 }
 
-/// How far to scroll `n` to both sides so that `r` shows in its window `view`.
-priv fn shifts(p: page.Page, n: dom.NodeId, r: paint.Rect, view: paint.Rect, down: str, across: str) -> (f32, f32) {
+/// How far to scroll `n` to both sides so that `r` shows in its window `view`, with a margin.
+priv fn shifts(p: page.Page, n: dom.NodeId, r: paint.Rect, m: css.Edges<f32>, view: paint.Rect, down: str, across: str) -> (f32, f32) {
     let ((left, right), (top, bottom)) = (scroll_gaps(p, n, true), scroll_gaps(p, n, false))
-    (shift(r.x, r.w, view.x + left, view.w - left - right, across), shift(r.y, r.h, view.y + top, view.h - top - bottom, down))
+    (shift(r.x, r.w, (m.left, m.right), view.x + left, view.w - left - right, across), shift(r.y, r.h, (m.top, m.bottom), view.y + top, view.h - top - bottom, down))
 }
 
 /// Where what is `size` long at `at` shows in the `room` from `from` on, and how much of it.
@@ -596,13 +636,13 @@ priv fn opening(p: page.Page, n: dom.NodeId) -> paint.Rect {
     paint.Rect { x: r.x + left, y: r.y + top, w: r.w - left - right, h: r.h - top - bottom }
 }
 
-/// How far to scroll so that what is `size` long at `at` shows in the `room` from `from` on.
-priv fn shift(at: f32, size: f32, from: f32, room: f32, how: str) -> f32 {
-    let to_start = at - from
-    let to_end = at + size - from - room
+/// How far to scroll so that what is `size` long at `at` shows in the `room` from `from` on, with a margin before and after it.
+priv fn shift(at: f32, size: f32, margin: (f32, f32), from: f32, room: f32, how: str) -> f32 {
+    let to_start = at - margin.0 - from
+    let to_end = at + size + margin.1 - from - room
     let middle = (to_start + to_end) / 2.0
-    // A caret at an edge shows, although it isn't wide.
-    let is_hidden = if size > 0.0 { to_start + size <= 0.0 || to_end - size >= 0.0 } else { to_start < 0.0 || to_end > 0.0 }
+    // Its margin doesn't make it show. A caret at an edge does, although it isn't wide.
+    let is_hidden = if size > 0.0 { at + size <= from || at >= from + room } else { at < from || at > from + room }
     match how {
         "start" => to_start
         "end" => to_end
@@ -680,7 +720,7 @@ priv fn scroll_do(mut p: page.Page, x: BoxDo, n: dom.NodeId, a: js.Args) fails {
                 left += now.0
                 top += now.1
             }
-            let _ = scroll_on(mut p, n, left, top, x is .ScrollBy, pace)
+            let _ = scroll_on(mut p, n, left, top, if x is .ScrollBy { .Onward } else { .To }, pace)
         }
     }
 }
