@@ -14,10 +14,11 @@ Whatever a website must not be able to do, such as:
 - make the browser process believe something false: a page can only say what is in `engine/page/protocol.blood`,
 - read cookies, storage or answers of another site,
 - pass for another site, or get past the check of certificates,
-- reach the command line, MCP or the driver.
+- reach the command line, MCP or the driver,
+- show or give an agent in somebody's window more than the one tab at the one website that they allowed.
 
 A page that only crashes or hangs its own process is an ordinary bug, for an [issue](https://github.com/G-man3207/Hemoglobin/issues/new/choose).
 
 ## What to expect
 
-One person answers, so give it some days. Fixes go into the newest `main` only. There is no bounty.
+One person answers, so give it some days. Fixes go into `main` and the next release, not into older ones. There is no bounty.
