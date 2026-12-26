@@ -1,0 +1,71 @@
+/// Says when there is a newer version. Nobody else would: this browser is a file that people put somewhere, and what the next one mends can be a
+/// hole. So a window asks GitHub once a day where the newest release is, without cookies or a word about its user. An empty tab tells of it, and
+/// "About" has a switch. The profile has the text file `newer`: `off`, or when it asked last, in seconds since 1970, and what it heard.
+namespace hemo
+
+const RELEASES: str = "https://github.com/G-man3207/Hemoglobin/releases/latest"
+priv const DAY: i64 = 86_400
+
+struct Newer {
+    /// The number of the request that is on its way, or 0.
+    asks: u32 = 0
+    /// When to look again, on the clock of `wait`.
+    due: u64 = std.u64.MAX
+    /// The version that it knows of, if that is newer than this one.
+    found: str = ""
+}
+
+priv fn numbers_in(version: str) -> Option<(u64, u64, u64)> {
+    let parts = version.split(".")
+    if parts.len() != 3 || version.len() > 20 { return .None }
+    .Some((std.num.parse_u64(parts[0]) ?? return .None, std.num.parse_u64(parts[1]) ?? return .None, std.num.parse_u64(parts[2]) ?? return .None))
+}
+
+priv fn is_newer(version: str, than: str) -> bool {
+    let (new, old) = (numbers_in(version) ?? return false, numbers_in(than) ?? return false)
+    new.0 > old.0 || new.0 == old.0 && (new.1 > old.1 || new.1 == old.1 && new.2 > old.2)
+}
+
+/// The version that there is by now, or nothing.
+pub fn Browser.newer(b: Browser) -> str { b.newer.found.clone() }
+
+priv fn Browser.newer_file(b: Browser) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("${b.profile.own}/newer") ?? "").trim() }
+
+pub fn Browser.looks_for_newer(b: Browser) -> bool needs { std.sys.Fs } { b.newer_file() != "off" }
+
+/// The user wants to hear of newer versions, or doesn't.
+pub fn Browser.let_look(mut b: Browser, on: bool) needs { Machine } {
+    if b.profile.own == "" { return }
+    std.sys.Fs.write_atomic("${b.profile.own}/newer", std.bytes.of_str(if on { "" } else { "off" })) ?? ()
+    b.newer.found = ""
+    b.news.push(.Tabs)
+    if on { b.look_for_newer() }
+}
+
+/// For a window that begins, and once a day as long as it is there. A private one asks for nothing by itself.
+pub fn Browser.look_for_newer(mut b: Browser) needs { Machine } {
+    if b.profile.folder == "" || b.is_driven || !b.options.only_opens { return }
+    b.newer.due = std.sys.Clock.now() + DAY.to_u64() * SECOND
+    let known = b.newer_file()
+    if known == "off" { return }
+    let parts = known.split(" ")
+    let version = parts.get_cloned(1) ?? ""
+    if is_newer(version, VERSION) { b.newer.found = version }
+    let since = std.time.wall_ns() / 1_000_000_000 - (std.num.parse_i64(parts[0]) ?? 0)
+    if since >= 0 && since < DAY || b.newer.asks != 0 { return }
+    b.newer.asks = b.take_number()
+    b.net.navigate(b.newer.asks, .None, typed(RELEASES), net.Who { user: b.newer.asks, fresh: true })
+}
+
+/// The answer is the page of the newest release, whose address ends with its version. The rest is of no use.
+fn Browser.hear_newer(mut b: Browser, m: page.In) needs { Machine } {
+    let number = std.mem.replace(mut b.newer.asks, 0)
+    b.net.forget(number)
+    b.net.drop_user(number)
+    let .Head(h) = m else { return }
+    let version = h.url.split("/tag/v").get_cloned(1) ?? return
+    if numbers_in(version).is_none() || !b.looks_for_newer() { return }
+    std.sys.Fs.write_atomic("${b.profile.own}/newer", std.bytes.of_str("${std.time.wall_ns() / 1_000_000_000} $version\n")) ?? ()
+    b.newer.found = if is_newer(version, VERSION) { version } else { "" }
+    b.news.push(.Tabs)
+}
