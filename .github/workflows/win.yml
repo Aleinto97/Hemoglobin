@@ -1,0 +1,74 @@
+# Asks Windows what the port needs to know, for the branch that works on it.
+name: win
+on:
+  push:
+    branches: [win]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: win-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLOOD_CACHE_DIR: C:\blood-cache
+defaults:
+  run:
+    shell: bash
+jobs:
+  facts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
+    name: facts (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The machine
+        run: |
+          cmd //c ver; systeminfo | head -30 || true; clang --version; which lld-link clang node npm python unzip shasum curl || true; node --version; python --version; df -h | head; nproc; whoami //priv //groups | head -60
+          env | cut -d= -f1 | sort | tr '\n' ' '
+      - name: What a locked-in page may do
+        working-directory: .github/probe
+        run: |
+          echo 'int here(void) { return 1; }' > foreign.c
+          clang -shared -o /c/Users/Public/probe-foreign.dll foreign.c
+          clang -O1 -w probe.c -o probe.exe -ladvapi32 -lws2_32 -lbcrypt -luserenv -lsynchronization -ldelayimp -Wl,/DELAYLOAD:userenv.dll
+          python -m http.server 8099 --bind 127.0.0.1 > /dev/null 2>&1 & sleep 2
+          # Where a user's programs are, no AppContainer may read.
+          mkdir -p "$LOCALAPPDATA/HemoProbe" && cp probe.exe "$LOCALAPPDATA/HemoProbe/"
+          "$LOCALAPPDATA/HemoProbe/probe.exe" 2>&1 | tee "$RUNNER_TEMP/probe.txt"
+      - name: Fonts
+        if: '!cancelled()'
+        run: |
+          mkdir -p out && cp "$RUNNER_TEMP/probe.txt" out/ || true
+          python -I .github/probe/fonts.py > out/fonts.txt 2>&1 || true
+          wc out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: '!cancelled()'
+        with:
+          name: facts-${{ matrix.os }}
+          path: out
+  engine:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sh .github/blood.sh
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BLOOD_CACHE_DIR }}
+          key: win-engine-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: win-
+      - run: blood --version && blood pkg fetch
+      - run: blood test engine/url engine/crypto engine/dom engine/html engine/css engine/wasm engine/js engine/font engine/paint engine/pdf engine/media engine/audio engine/gl
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: '!cancelled()'
+        with:
+          path: ${{ env.BLOOD_CACHE_DIR }}
+          key: win-engine-${{ github.sha }}-${{ github.run_attempt }}
