@@ -33,12 +33,13 @@ def runtime():
 
 
 def built(folder):
-    """A release build whose relocations aren't packed, as only glibc 2.36 and later can read that."""
+    """A release build whose relocations aren't packed, as only glibc 2.36 and later can read that, and that has in it what it needs of libgcc,
+    as that is from GCC 12."""
     clang = folder / 'clang'
     # Of two such options the linker follows the last.
     clang.write_text('''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
-exec clang "$@" -Wl,-z,nopack-relative-relocs
+exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs
 ''')
     clang.chmod(0o755)
     hemo = folder / 'hemo'
