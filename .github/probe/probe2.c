@@ -34,7 +34,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static uint64_t map_size(void) { mach_task_basic_info_data_t i; mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT; return task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&i, &n) ? 0 : i.virtual_size; }
 static uint64_t footprint(void) { struct rusage_info_v4 r; return proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r) ? 0 : r.ri_phys_footprint; }
 
-static void end(pid_t p) { int st; waitpid(p, &st, 0); if (WIFSIGNALED(st)) printf("    ended by signal %d\n", WTERMSIG(st)); else if (WEXITSTATUS(st)) printf("    ended with %d\n", WEXITSTATUS(st)); fflush(stdout); }
+static void end(pid_t p) { int st, k = 0; while (waitpid(p, &st, WNOHANG) == 0) { usleep(50000); if (++k == 700) { printf("    HANGS\n"); fflush(stdout); kill(p, SIGKILL); } if (k > 740) { printf("    and can't be killed\n"); fflush(stdout); return; } } if (WIFSIGNALED(st)) printf("    ended by signal %d\n", WTERMSIG(st)); else if (WEXITSTATUS(st)) printf("    ended with %d\n", WEXITSTATUS(st)); fflush(stdout); }
 
 // Who gives memory once the address space has an end?
 static void memory(void) {
@@ -116,7 +116,7 @@ static void find_ops(void) {
 
 static void open_ops(const char *what, const char *rules) {
     fflush(stdout); pid_t p = fork(); if (p) { end(p); return; }
-    char *why = 0; double t = now(); int r = sandbox_init(rules, 0, &why);
+    alarm(10); char *why = 0; double t = now(); int r = sandbox_init(rules, 0, &why);
     printf("  %s: %d %.200s, %.1f ms. Still allowed:", what, r, why ? why : "", now() - t); if (r) { printf("\n"); fflush(stdout); _exit(0); }
     for (int i = 0; i < count; i++) if (sandbox_check(getpid(), ops[i], 0) == 0) printf(" %s", ops[i]);
     printf("\n"); fflush(stdout); _exit(0);
@@ -128,7 +128,7 @@ static void *work(void *q) { void *p = malloc(5 << 20); memset(p, 1, 5 << 20); f
 static void alive(const char *what, const char *rules) {
     int pair[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
     fflush(stdout); pid_t p = fork(); if (p) { close(pair[1]); end(p); close(pair[0]); return; }
-    alarm(20); int q = kqueue(); struct kevent64_s k = { .ident = 1, .filter = EVFILT_USER, .flags = EV_ADD | EV_CLEAR }; kevent64(q, &k, 1, 0, 0, 0, 0);
+    alarm(5); int q = kqueue(); struct kevent64_s k = { .ident = 1, .filter = EVFILT_USER, .flags = EV_ADD | EV_CLEAR }; kevent64(q, &k, 1, 0, 0, 0, 0);
     char *why = 0; double t0 = now(); int r = sandbox_init(rules, 0, &why); printf("  %s: %d %.200s, %.1f ms", what, r, why ? why : "", now() - t0); fflush(stdout); if (r) { printf("\n"); fflush(stdout); _exit(0); }
     pthread_t t[8]; int bad = 0; for (int i = 0; i < 8; i++) bad += pthread_create(&t[i], 0, work, &q) != 0;
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; pthread_cond_t c = PTHREAD_COND_INITIALIZER; struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
