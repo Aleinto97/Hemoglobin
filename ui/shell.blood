@@ -3,7 +3,7 @@
 namespace hemo.ui
 
 /// What the window needs from the system.
-pub bundle Desk = { hemo.Machine, hemo.window.Memory, std.Unsafe, std.sys.Signals, cocoa.Kit }
+pub bundle Desk = { hemo.Machine, hemo.window.Memory, std.Unsafe, std.sys.Signals }
 
 /// What all windows have in common.
 priv struct Desktop {
@@ -116,7 +116,7 @@ priv struct Shell {
     title: str = ""
     /// What the interface knows of the tabs, and of the frame that it has to be.
     told: str = ""
-    /// The newer version that it knows of.
+    /// The newer version that it knows of, and how an update to that goes.
     newer: str = ""
     framed: str = ""
     icons: Map<u32, Vec<u8>>
@@ -199,7 +199,7 @@ const FOR_SIZE: u64 = 100_000_000
 const FREE: u64 = 1_250_000_000
 
 /// Shows the browser in windows until the user closes the last one.
-pub fn open(move options: hemo.Options, addresses: [str])
+pub fn open(move options: hemo.Options, addresses: [str]) -> bool
     needs { Desk, std.tasks.Tasks }
     fails { hemo.window.NoDisplay, std.sys.IoError } {
     let d = Desktop { display: hemo.window.Display.open()?, wishes: hemo.window.Wishes.none() }
@@ -211,6 +211,7 @@ pub fn open(move options: hemo.Options, addresses: [str])
     d.wishes = hemo.window.Wishes.open()
     shells[0].find_method(d)
     options.view = shells[0].page_view(d)
+    let (again, goes_on) = (options.again, false)
     // Whoever ends the session says so with a signal, and what the user did last is still to be saved.
     let signals = std.sys.Signals.open([.Term, .Hup, .Int])?
     let ends = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
@@ -218,6 +219,7 @@ pub fn open(move options: hemo.Options, addresses: [str])
         shells[0].begin(mut d, mut b, b.front())
         for a in addresses { let _ = b.open_tab(a, true) }
         if b.tabs.is_empty() { shells[0].act(mut d, mut b, "new tab") }
+        if again { shells[0].reopen(mut b) }
         b.look_for_newer()
         read(mut shells, mut d, mut b)
         while !d.done {
@@ -251,10 +253,12 @@ pub fn open(move options: hemo.Options, addresses: [str])
             if shells.all({ s => s.done }) { break }
             while !b.is_ending() && shells.find_index({ s => s.done }) is .Some(i) { if shells.try_remove(i) is .Some(s) { s.close(mut d, mut b) } }
         }
+        goes_on = d.done && b.newer.again
     }? }
     std.sys.Signals.close(move signals) ?? ()
     ended?
     if d.lost != "" { fail hemo.window.NoDisplay { why: d.lost.clone() } }
+    goes_on
 }
 
 /// Opens a window, where `size` is for its page. It has nothing in it yet.
@@ -543,7 +547,8 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
     }
     let agents: Vec<str> = []
     for t in 0..b.tabs.len() { if b.tabs[t].window == s.id { agents.push(if b.agent_in(t) is .Some((is, site, doing)) { "{\"is\":\"$is\",\"site\":${quote(site)},\"doing\":${quote(doing)}}" } else { "null" }) } }
-    if std.mem.replace(mut s.newer, b.newer()) != b.newer() { s.tell(mut b, "newer", quote(s.newer)) }
+    let newer = "[${quote(b.newer())},\"${b.update_goes()}\"]"
+    if std.mem.replace(mut s.newer, newer.clone()) != newer { s.tell(mut b, "newer", newer) }
     let state = describe(s.id, b.tabs, [t.id for t in b.tabs if b.is_starred(t.url)], active, s.lacks_place() || full, b.can_reopen(), b.is_driven, agents)
     if state != s.told {
         s.tell(mut b, "state", state)
@@ -756,12 +761,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             let address = word(p, "url")
             if address == "" { b.forget_last() } else if is_on(p, "starred") { b.set_star(address, "", false) } else { b.forget(address) }
         }
-        "ui.reopen" => {
-            let empty = b.active_in(s.id)
-            let is_fresh = b.tabs.any({ t => t.id == empty && t.is_fresh() })
-            b.reopen_last()
-            if is_fresh && b.active_in(s.id) != empty { b.close_tab(empty) }
-        }
+        "ui.reopen" => s.reopen(mut b)
         "ui.file" => s.do_file(mut d, mut b, number(p.get_view("id")).to_u32(), word(p, "do"))
         "ui.site" => {
             let (cookies, bytes) = b.kept_for(s.site(b))
@@ -796,6 +796,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             if p.get_view("on").is_some() { b.let_look(is_on(p, "on")) }
             return "{\"result\":${b.looks_for_newer()}}"
         }
+        "ui.update" => if b.update_goes() != "there" { b.update() } else if s.may_quit(mut b) { b.start_again() }
         "ui.keep" => b.keep_icon(word(p, "url"), word(p, "icon"))
         "ui.print" => {
             let i = b.tabs.find_index({ t => t.id == b.active_in(s.id) }) ?? return "{}"
@@ -1060,6 +1061,14 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
             if to < n { b.select(strip[to]) }
         }
     }
+}
+
+/// Opens the tabs of the last time, in the place of an empty one.
+priv fn Shell.reopen(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
+    let empty = b.active_in(s.id)
+    let is_fresh = b.tabs.any({ t => t.id == empty && t.is_fresh() })
+    b.reopen_last()
+    if is_fresh && b.active_in(s.id) != empty { b.close_tab(empty) }
 }
 
 /// Closes the window, once no page objects or the user agrees to leave those that do. The last one ends the browser.

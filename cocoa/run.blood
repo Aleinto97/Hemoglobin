@@ -18,18 +18,16 @@ fn Head.is_clip_of(h: Head, changes: u64) -> bool { h.clip == changes + 1 }
 fn head() -> Head needs { Kit, std.Unsafe } { std.ffi.Ptr.from_raw<Head>(room_of(sure(get(app(), c"delegate")))).read() }
 fn keep_head(h: Head) needs { Kit, std.Unsafe } { std.ffi.MutPtr.from_raw<Head>(room_of(sure(get(app(), c"delegate")))).write(h) }
 
-/// The descriptor for what the browser says when something goes wrong.
-priv const WORDS: i32 = 9
-
-/// Runs until the browser is gone. `socket` leads to it, `sheet` is memory of so many bytes from which this process only reads, and from `words`
-/// comes what the browser says when something goes wrong, unless that is -1.
-pub fn run(socket: i32, sheet: i32, words: i32, room: u64) -> u8 needs { Kit, std.Unsafe } {
-    for (from, to) in [(socket, 0i32), (words, WORDS)] { if from >= 0 && from != to { let _ = Kit.dup2(from, to) } }
+/// Runs until the browser is gone. Descriptor 0 is the socket to it, and 3 memory of so many bytes, from which this process only reads.
+pub fn run(room: u64) -> u8 needs { Kit, std.Unsafe } {
+    // Control+C at a terminal means the browser, which still wants to save something, and takes this process along.
+    let (hang_up, interrupt, ignore) = (1i32, 2i32, 1u64)
+    for sign in [hang_up, interrupt] { let _ = Kit.signal(sign, ignore) }
     let (now, for_all) = (2i32, 8i32)
     if Kit.dlopen(c"/System/Library/Frameworks/AppKit.framework/AppKit", now | for_all) == 0 { return 1 }
     let pool = Kit.push()
-    let (only_read, shared) = (1i32, 1i32)
-    let sheet = Kit.mmap(0, room, only_read, shared, sheet, 0)
+    let (only_read, shared, sheet_fd) = (1i32, 1i32, 3i32)
+    let sheet = Kit.mmap(0, room, only_read, shared, sheet_fd, 0)
     if sheet == std.u64.MAX { return 1 }
     make_classes()
     let (app, head) = (app(), new(c"HemoHead"))
@@ -98,7 +96,8 @@ fn tell(n: News) needs { Kit } {
     let at: u64 = 0
     while at < out.len() {
         let n = Kit.write(0, std.buf.slice_u8(out, at, out.len())) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
-        if n <= 0 { leave() }
+        // Without a browser there is nothing left to do.
+        if n <= 0 { Kit._exit(0) }
         at += n.to_u64()
     }
 }
@@ -109,18 +108,10 @@ priv fn read_all(size: u64) -> Vec<u8> needs { Kit } {
     let at: u64 = 0
     while at < size {
         let n = Kit.read(0, mut out.slice_mut(at, size)) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
-        if n <= 0 { leave() }
+        if n <= 0 { Kit._exit(0) }
         at += n.to_u64()
     }
     out
-}
-
-/// The browser is gone, and so is all that there was to do. What it said about that goes to whoever started this.
-priv fn leave() needs { Kit } {
-    let words = Vec.zeroed_u8(4096)
-    let n = Kit.read(WORDS, mut words) catch { std.os.Errno { .. } => 0 }
-    if n > 0 { let _ = Kit.write(2, words[..n.to_u64()]) catch { std.os.Errno { .. } => 0 } }
-    Kit._exit(if n > 0 { 2 } else { 0 })
 }
 
 /// Whether the browser says something within so many milliseconds.

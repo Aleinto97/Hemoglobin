@@ -105,8 +105,9 @@ pub struct Word {
     priv gap: f32
     /// The glyph from which it vanishes at the end of a line, or `NOWHERE`: a space that isn't kept. Others only hang there.
     priv trim: u32
-    /// How much wider it is at the start of a line, or narrower if that is less than nothing.
+    /// How much wider it is at the start of a line, or narrower if that is less than nothing. The same at its end: `let_go`.
     priv lead: f32 = 0.0
+    priv free: f32 = 0.0
     /// A line may begin with it.
     priv before: bool
     /// The same, but only if the text around it, which has one reading or is one phrase, doesn't fit on a line.
@@ -309,10 +310,8 @@ fn Passage.add_part(mut p: Passage, text: str, from: u64, n: u64, node: dom.Node
                 to = i + if b == 0xC2 { 2 } else { 3 }
                 p.finish(run)
                 // Though nobody sees it, there is a line for it.
-                if whole {} else if b != 0xC2 {
-                    p.add(.Wrap, NO_BOX, true)
-                    p.space = false
-                } else if s.hyphens != .None {
+                if !whole { p.space = false }
+                if whole {} else if b != 0xC2 { p.add(.Wrap, NO_BOX, true) } else if s.hyphens != .None {
                     p.add(.Hyphen, NO_BOX, true)
                     p.items[p.items.len() - 1].style = style
                 }
@@ -514,7 +513,7 @@ pub fn push_cased(mut out: str, text: str, i: u64, to: u64, how: css.TextTransfo
 /// dot in `cancel·lar`.
 pub fn stays_in_word(in_word: bool, c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || c == '_' || in_word && (c == 0x27 || c == 0x2018 || c == 0x2019 || c == 0xB7 || c == 0x2027) }
 
-/// So many letters in each style tell which fonts it needs.
+/// So many letters beyond ASCII in each style tell which fonts it needs.
 priv const ENOUGH_LETTERS: u32 = 4000
 
 /// Asks for the fonts of the system that text in the styles from number `from` on needs, before anybody lays it out.
@@ -538,14 +537,23 @@ pub fn want_fonts(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, from: u32) {
 
 priv fn want_letters(c: css.Css, mut fonts: font.Fonts, style: u32, text: str, mut left: Vec<u32>, mut seen: Set<(u32, u32)>) {
     let s: view css.Style = c.styles[style]
-    let at = text.len() - text.trim_start().len()
     if s.display == .None { return }
-    while at < text.len() && left[style] > 0 {
+    let bytes: [u8] = text
+    let (at, has_ascii) = (0u64, false)
+    while at < bytes.len() && left[style] > 0 {
+        if bytes[at] < 0x80 {
+            // One of these is enough, and most text has nothing else.
+            if !has_ascii && bytes[at] > ' ' {
+                has_ascii = true
+                if seen.insert((style, 0)) { fonts.want_ahead(s.standing_font(), s.font_size, bytes[at].to_u32()) }
+            }
+            at += 1
+            continue
+        }
         let x = text.decode_char(at)
         at += x.len
         left[style] -= 1
-        // Where a font for East Asian letters or for pictures has one it has its neighbours.
-        if seen.insert((style, if x.c < 0x80 { 0 } else if x.c < 0x2E80 || x.c >= 0xA4D0 && x.c < 0xAC00 { x.c } else { x.c >> 12 })) { fonts.want_ahead(s.standing_font(), s.font_size, x.c) }
+        if seen.insert((style, font.neighbours(x.c))) { fonts.want_ahead(s.standing_font(), s.font_size, x.c) }
     }
 }
 
@@ -925,6 +933,19 @@ priv fn Work.alike(w: Work, p: Passage, i: u64, far: bool) -> u64 {
     last + 1
 }
 
+/// How much wider a glyph is at the end of a line. Elsewhere the letter after it may have come closer.
+fn Work.let_go(w: Work, p: Passage, item: Item, g: u32) -> f32 {
+    let x = w.t.glyphs[g]
+    let c = p.text.scalar_at(x.at.to_u64())
+    // Signs over a letter have no width of their own, and from here on letters keep away from each other or have their own rules.
+    if c >= 0x2018 || font.is_cursive(c) || item.stand != .Along || g > 0 && w.t.glyphs[g - 1].at == x.at { return 0.0 }
+    let more = w.fonts.lone_glyph(x.face, x.id, w.font_size(item.style), 0).advance + space_px(w.c.styles[item.style].letter_spacing) - x.advance
+    if more.abs() < 0.001 { 0.0 } else { more }
+}
+
+/// A distance between letters in whole 65536ths of a pixel, as in Chrome: many of them add up to something.
+fn space_px(x: f32) -> f32 { (bounded(x) * 65536.0).trunc() / 65536.0 }
+
 /// Appends the glyphs for `text[from..to]`, letter and word spacing included. `back`: it runs from right to left. Answers how they
 /// stand, now that it is known how wide they are.
 priv fn Work.shape_run(mut w: Work, text: str, style: u32, from: u32, to: u32, back: bool, stand: Stand) -> Stand {
@@ -932,7 +953,7 @@ priv fn Work.shape_run(mut w: Work, text: str, style: u32, from: u32, to: u32, b
     let glyphs = std.mem.take(mut w.t.glyphs)
     let first = glyphs.len()
     let size = w.font_size(style)
-    let (letters, spaces) = (bounded(w.c.styles[style].letter_spacing), bounded(w.c.styles[style].word_spacing))
+    let (letters, spaces) = (space_px(w.c.styles[style].letter_spacing), space_px(w.c.styles[style].word_spacing))
     w.fonts.shape(font.Query { down: stand == .Down, ..w.c.styles[style].font() }, size, text, from.to_u64(), to.to_u64(), back, mut glyphs)
     if letters != 0.0 || spaces != 0.0 { for (i, more) in room_between(glyphs.view_of()[first..], text, letters, spaces, back) { glyphs[first + i].advance += more } }
     w.t.glyphs = move glyphs
@@ -1060,7 +1081,7 @@ priv fn Work.fit_signs(w: Work, item: Item, first: u32, last: u32, mut word: Wor
     if from == to { return }
     let s: view css.Style = w.c.styles[item.style]
     let q = font.Query { down: item.stand == .Down, ..s.font() }
-    let (size, letters, trim) = (w.font_size(item.style), bounded(s.letter_spacing), s.text_spacing.trim)
+    let (size, letters, trim) = (w.font_size(item.style), space_px(s.letter_spacing), s.text_spacing.trim)
     let (a, b) = (w.t.glyphs[from], w.t.glyphs[to - 1])
     let (room, is_there) = w.fonts.empty_half(q, size, first, font.Glyph { advance: a.advance - letters, ..a }, true)
     let trims = trim == .TrimStart || trim == .SpaceFirst && !begins
@@ -1180,6 +1201,7 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
         // Before a space a bracket stays as it is.
         if font.is_half(gap.last) || font.is_half(c) { w.fit_signs(item, c, if at < to && is_spacing(char_at(p.text, at)) { 0 } else { gap.last }, mut word, begin, g, is_first) }
         if parted { word.lead = -room }
+        if wraps && at < to && g > begin { word.free = w.let_go(p, item, (g - 1).to_u32()) }
         if hangs && at < to && is_spacing(char_at(p.text, at)) {
             let is_wide = false
             while at < to && is_spacing(char_at(p.text, at)) {
