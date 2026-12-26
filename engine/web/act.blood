@@ -81,11 +81,13 @@ priv fn act_help(mut p: page.Page, f: ActHelper, a: js.Args) -> js.Value fails {
             let (x, y) = point_named(mut p, target)? ?? return js.UNDEFINED
             let there = hit_at(mut p, x, y).node
             p.web.input.note = "At ${x.to_i32()},${y.to_i32()} is ${describe(p, there)}."
+            tell_aim(mut p, dom.NONE, x, y)
             make_record(mut p, [("x", js.Value.num(x.to_f64())), ("y", js.Value.num(y.to_f64()))])
         }
         .Reachable => {
             p.web.input.aims.push(n)
             let (x, y) = reachable(mut p, n, p.vm.to_bool(p.vm.arg(a, 1)))?
+            tell_aim(mut p, n, x, y)
             make_record(mut p, [("x", js.Value.num(x.to_f64())), ("y", js.Value.num(y.to_f64()))])
         }
         .Twin => {
@@ -187,6 +189,16 @@ priv fn act_help(mut p: page.Page, f: ActHelper, a: js.Args) -> js.Value fails {
         }
         .Called => text_value(mut p, p.called(n))
     }
+}
+
+/// Where in the view an agent does something: the element, or if that is high, or none, the place. Nobody but the user of a window sees it.
+priv fn tell_aim(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
+    if p.screen.picture == .None { return }
+    let ((left, top), seen) = (scroll_of(p.dom, p.dom.html()), p.shows())
+    let r = if n.is_none() { paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } else { bounds(mut p, n) }
+    r = paint.Rect { x: r.x - left, y: r.y - top, ..r }.intersect(seen)
+    if r.w < 1.0 || r.h < 1.0 || r.h > 160.0 { r = paint.Rect { x: x - 16.0, y: y - 16.0, w: 32.0, h: 32.0 } }
+    p.out.push(.Aims(page.ItemArea { x: r.x, y: r.y, width: r.w, height: r.h }))
 }
 
 /// Does what an assistive program wants of an element: `assist` in `script/act.blood`.
@@ -486,6 +498,24 @@ priv fn has_words(text: str, part: str) -> bool {
 
 priv fn is_letter(b: u8) -> bool { std.text.is_ascii_alnum(b) || b >= 128 }
 
+/// Whether a text has a word or a number that another one lacks. Single letters and signs are pictures on buttons.
+pub fn says_more(text: str, than: str) -> bool {
+    let known = only_words(than)
+    for w in text.split_whitespace() {
+        let word = only_words(w)
+        if (word.char_count() > 1 || word != "" && std.text.is_ascii_digit(word.byte(0))) && !known.contains(word) { return true }
+    }
+    false
+}
+
+priv fn only_words(text: str) -> str {
+    let out = ""
+    for c in text.lower().chars() {
+        if if c < 128 { std.text.is_ascii_alnum(c.to_u8()) } else { c >= 0xC0 && c != 0xD7 && !(c >= 0x2000 && c < 0x2C00 || c >= 0xE000 && c < 0xF900 || c >= 0x1F000) } { out.push_scalar(c) }
+    }
+    out
+}
+
 /// The smallest visible element with this text, or a field with this name. The whole text counts more
 /// than a part of it, and something to use more than something to read. Most of all counts what fits: a field for whoever wants one, and
 /// otherwise what shows the text itself.
@@ -691,11 +721,14 @@ priv fn find_way(mut p: page.Page, target: dom.NodeId, n: dom.NodeId, anywhere: 
 }
 
 /// Whether `n` lies beyond the edge of the view in something fixed that shows, where nothing scrolls, so that nobody gets there. What waits
-/// outside as a whole, such as a drawer that is shut, does so on purpose.
+/// outside as a whole, such as a drawer that is shut, does so on purpose, and a whole page is only held still behind a dialog.
 pub fn is_beyond_edge(p: page.Page, n: dom.NodeId) -> bool {
     let all = chain(p.dom, n)
     let k = all.find_index({ x => p.css.style(x).position == .Fixed }) ?? return false
-    k > 0 && !is_on_screen(p, n) && is_on_screen(p, all[k]) && !all[..k].any({ x => is_scroller(p, x) })
+    if k == 0 || all[k] == p.dom.body() || !is_on_screen(p, all[k]) || all[..k].any({ x => is_scroller(p, x) }) { return false }
+    // Links that skip the menu wait above the view or to the left of it, and come with the focus.
+    let (seen, (left, top), rects) = (p.shows(), view_place(p), p.tree.rects(p.dom, p.css, n))
+    !rects.is_empty() && !rects.any({ r => r.x < left + seen.w && r.y < top + seen.h })
 }
 
 /// The row of a table that `n` is in.

@@ -180,7 +180,7 @@ priv fn own_part(text: str) -> str {
 }
 
 /// What stands in front of the thing with the number at `x`.
-priv fn Said.part(l: Said, x: u64) -> str { l.text.split(page.MARK)[x].clone() }
+fn Said.part(l: Said, x: u64) -> str { l.text.split(page.MARK)[x].clone() }
 
 /// Whether it leads to an address, which says for sure what it is.
 priv fn Said.is_link(l: Said) -> bool { l.text.contains("${page.MARK} -> ") }
@@ -208,6 +208,43 @@ priv fn in_full(lines: Vec<Said>, address: str) -> Vec<Said> {
     let bare = address.split("#")[0].clone()
     let query = bare[bare.find("?") ?? bare.len()..].clone()
     [Said { text: l.text.replace(page.SAME_QUERY, query), ..l.clone() } for l in lines]
+}
+
+/// `paired` for a page that has another query now. Links that only took over what is new in it, as those of cards do from a filter, are the same.
+priv fn paired_at(a: Vec<Said>, from: str, b: Vec<Said>, to: str) -> Vec<u64> {
+    let (x, y) = (in_full(a, from), in_full(b, to))
+    let (old, new) = (query_of(from), query_of(to))
+    if old != new {
+        let (texts, by_own): (Set<str>, Map<str, str>) = (Set.new(), Map.new())
+        for l in x {
+            let _ = texts.insert(l.text.clone())
+            let own = with_own_queries(l.text, old)
+            // Two that differ only in that can't be told apart.
+            by_own.insert(own.clone(), if (by_own.get_cloned(own) ?? l.text.clone()) == l.text { l.text.clone() } else { "" })
+        }
+        for l in mut y {
+            if texts.contains(l.text) || !l.text.contains("${page.MARK} -> ") { continue }
+            if by_own.get_cloned(with_own_queries(l.text, new)) is .Some(text) && text != "" { l.text = text.clone() }
+        }
+    }
+    paired(x, y)
+}
+
+priv fn query_of(address: str) -> Vec<str> { (address.split("#")[0].split("?").get_cloned(1) ?? "").split("&") }
+
+/// A line whose links have only what the query of their page doesn't have, in one order.
+priv fn with_own_queries(text: str, here: Vec<str>) -> str {
+    let words = [w.clone() for w in text.split(" ")]
+    for i in 1..words.len() {
+        if words[i - 1] != "->" { continue }
+        let at = words[i].find("?") ?? continue
+        let end = words[i].find_from("#", at) ?? words[i].len()
+        let own = words[i][at + 1..end].clone().split("&")
+        own.retain({ q => !here.contains(q) })
+        own.sort()
+        words[i] = "${words[i][..at]}?${std.text.join(own, "&")}${words[i][end..]}"
+    }
+    std.text.join(words, " ")
 }
 
 priv fn Said.is_head(l: Said) -> bool { l.text.ends_with(":") && (l.names.is_empty() || l.text.starts_with("draggable ")) }
@@ -511,7 +548,7 @@ priv fn note_heard(mut heard: Vec<str>, all: Set<str>, b: Vec<Said>) {
 /// So much of that is kept.
 const MAX_HEARD: u64 = 2000
 
-/// A line that is different now, with what was there instead. Of a row with many cells only the first, and those that changed.
+/// A line that is different now, with what was there instead. Of a row only the first cell, those that changed, and a few short ones.
 priv fn Said.changed(l: Said, old: Said, with_focus: bool) -> str {
     let (now, before) = (l.told(with_focus).split(" | "), old.told(false).split(" | "))
     if !l.is_row() || now.len() != before.len() {
@@ -521,13 +558,15 @@ priv fn Said.changed(l: Said, old: Said, with_focus: bool) -> str {
     let out: Vec<str> = []
     for i in 0..now.len() {
         let is_same = now[i].replace(" (focused)", "") == before[i]
-        if is_same && i > 0 && now.len() > 3 { if out[out.len() - 1] != "…" { out.push("…") }; continue }
+        if is_same && i > 0 && (now.len() > 3 || now[i].len() > SHORT_CELL) { if out[out.len() - 1] != "…" { out.push("…") }; continue }
         // What can be used shows its state, and other things say what they were.
         let gone = if is_same || has_clock(now[i]) { "" } else if has_name(now[i]) || has_name(before[i]) { states_gone(before[i], now[i]) } else { cut(before[i], MAX_BRIEF) }
         out.push("${now[i]}${if gone == "" { "" } else { " (was $gone)" }}")
     }
     std.text.join(out, " | ")
 }
+
+const SHORT_CELL: u64 = 20
 
 /// Whether one of our numbers is in it.
 priv fn has_name(text: str) -> bool { text.split(" ").any({ w => is_name(w) }) }
@@ -663,7 +702,7 @@ fn Browser.learn(mut b: Browser, number: u32, sight: page.Sight) -> (Vec<Said>, 
     // Another website gets no numbers that somebody knows from this one, or it could take the place of what they meant.
     let before: Vec<Said> = if known.page == number || known.origin == origin && origin != "null" { known.lines.clone() } else { [] }
     for k in 0..after.len() { for x in 0..marks[k].len() { after[k].names[x] = b.pages[i].names.of.get_cloned(marks[k][x]) ?? 0 } }
-    let pairs = paired(in_full(before, known.url), in_full(after, if t is .Some(k) { b.tabs[k].url } else { "" }))
+    let pairs = paired_at(before, known.url, after, if t is .Some(k) { b.tabs[k].url } else { "" })
     let (common, once, twice) = (in_common(after), counts(before), counts(after))
     let address = if t is .Some(k) { path_of(b.tabs[k].url) } else { "" }
     let stays = path_of(known.url) == address
@@ -941,6 +980,8 @@ test "what is new is told in few words" {
     assert new_in(row, "row: checkbox \"LM-1\" e1 (checked) | link \"LM-1\" e2 -> /1 | 14 May | Paid | 4") == "~ row: checkbox \"LM-1\" e1 (checked) | …"
     assert new_in(row, "row: checkbox \"LM-1\" e1 | link \"LM-1\" e2 -> /1 | 14 May | Shipped | 4") == "~ row: checkbox \"LM-1\" e1 | … | Shipped (was Paid) | …"
     assert new_in("x\nitem: Total | €15.90 | 1:02:03", "x\nitem: Total | €33.52 | 1:02:04") == "~ item: Total | €33.52 (was €15.90) | 1:02:04"
+    let card = "item: draggable \"Story\" e1 | link \"Long read\" e2 -> /?card=8 | button \"Menu of Long read\" e3"
+    assert new_in("$card (collapsed)", "$card (expanded)") == "~ item: draggable \"Story\" e1 | … | button \"Menu of Long read\" e3 (expanded)"
     // What was in something with a single line in it is no secret.
     assert new_in("status:\n  Saved\ny", "y") == "- status: Saved"
     // What is under a new heading may have been elsewhere before.
@@ -1051,5 +1092,8 @@ test "a dialog in front of everything is told alone" {
 test "the paths of pages are behind a # in some apps, and links with the query of their page stay the same" {
     for (address, path) in [("http://a/x?q=1#top", "http://a/x"), ("http://a/#/chat/1?x=2", "http://a/#/chat/1"), ("http://a/?b#!/chat", "http://a/#!/chat"), ("http://a/", "http://a/")] { assert path_of(address) == path }
     let (a, b) = (lines_for("link \"Tea\" e1 -> /?(same query)"), lines_for("link \"Tea\" e1 -> /?category=tea"))
-    assert paired(in_full(a, "http://a/?category=tea#x"), in_full(b, "http://a/?q=milk")) == [1] && paired(in_full(a, "http://a/?q=milk"), in_full(b, "http://a/")) == [0]
+    assert paired_at(a, "http://a/?category=tea#x", b, "http://a/?q=milk") == [1] && paired_at(a, "http://a/?q=milk", b, "http://a/") == [0]
+    // A filter gets into the links of all cards. But the next page is another one, and so is a link that leads elsewhere.
+    let (all, some) = (lines_for("link \"A\" e1 -> /?card=1\nlink \"Next\" e2 -> /?page=2"), lines_for("link \"A\" e1 -> /?by=ada&card=1&page=2\nlink \"Next\" e2 -> /?by=ada&page=3"))
+    assert paired_at(all, "http://a/", some, "http://a/?by=ada&page=2") == [1, 0] && paired_at(some, "http://a/?by=ada&page=2", all, "http://a/") == [1, 0] && paired_at(all, "http://a/", some, "http://a/") == [0, 0]
 }

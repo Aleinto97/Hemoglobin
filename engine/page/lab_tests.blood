@@ -253,7 +253,10 @@ fn Lab.hear(mut l: Lab) {
             .Reply { reply, .. } => match move reply {
                 .Text(text) => { l.reply = text }
                 .Waited { still, meanwhile } => { l.reply = still; l.passed = meanwhile }
-                .Shows(s) => { l.reply = numbered(s.lines) }
+                .Shows(s) => {
+                    l.reply = numbered(s.lines)
+                    if s.meant.any({ x => x != "" }) { l.said.push("meant ${numbered(std.text.join(s.meant, " | "))}") }
+                }
                 .Left { note, to } => { l.reply = "${numbered(note)}\nLeft for $to" }
                 .Did { note, sight, focus, lost, meanwhile, .. } => { l.passed = meanwhile; l.reply = numbered("$note\n${sight.lines}${if focus == "" { "" } else { "\nfocus: $focus" }}${if lost { "\nlost" } else { "" }}") }
                 .Data(bytes) => {
@@ -282,6 +285,7 @@ fn Lab.hear(mut l: Lab) {
             .Painted if by == 0 && l.p.realm == 0 => { l.p.screen.canvas.bitmap.pixels = Vec.filled<u32>(l.picture.pixels.len(), 0xFF12_3456) }
             .Frames(all) => l.said.push("frames ${std.text.join(["${f.0} ${f.1}" for f in all], ", ")}")
             .Dialog { message, .. } => l.said.push("dialog $message")
+            .Aims(a) => l.said.push("aims ${a.x.to_i32()} ${a.y.to_i32()} ${a.width.to_i32()} ${a.height.to_i32()}")
             .Menu(menu) => l.said.push("menu ${menu.link} ${menu.selected}")
             .Pick { accept, .. } => l.said.push("pick $accept")
             .Save { name, data, .. } => {
@@ -2113,6 +2117,28 @@ test "a script without an end can't lock the page" {
     assert l.p.out.any({ m => m is .Reply { id: 9, reply: .Failed(why) } && why.contains("running for 11 seconds") && why.contains("at https://a.example/") })
 }
 
+test "a window hears where an agent does something, and what the user means by this here" {
+    let l = lab("<style>* { margin: 0; font: 20px/30px sans-serif } button { position: absolute; left: 100px; top: 200px; width: 80px; height: 40px } input { position: absolute; top: 300px } div { position: absolute; top: 400px; width: 800px; height: 190px }</style><p id=p>Total 5 €</p><button><b>Pay</b></button><input aria-label=Name><div onclick=1 id=map></div>")
+    l.run(1000.0)
+    for (target, want) in [("button", "aims 100 200 80 40"), ("300,420", "aims 284 404 32 32"), ("#map", "aims 384 479 32 32")] {
+        l.said.clear()
+        let _ = l.click(target)
+        assert l.said.contains(want)
+    }
+    // Neither the mouse nor the focus of an agent is the user's.
+    let _ = l.ask(.Fill { target: "input", text: "x" })
+    l.said.clear()
+    let _ = l.ask(.Snapshot { target: "" })
+    assert !l.said.any({ x => x.starts_with("meant") })
+    let _ = l.eval("getSelection().selectAllChildren(p); document.querySelector('button').focus()")
+    let _ = l.ask(.Snapshot { target: "", mouse: .Some((110.0, 210.0)) })
+    let _ = l.ask(.Snapshot { target: "", mouse: .Some((20.0, 15.0)) })
+    // Where there is nothing it is on nothing.
+    let _ = l.ask(.Snapshot { target: "", mouse: .Some((600.0, 250.0)) })
+    let (all, said) = ("meant \"Total 5 €\" in e <p id=\"p\">", [without_numbers(x) for x in l.said if x.starts_with("meant")])
+    assert said == ["$all | button \"Pay\" e | button \"Pay\" e", "$all | \"Total 5 €\" in e <p id=\"p\"> | button \"Pay\" e", "$all |  | button \"Pay\" e"]
+}
+
 test "dialogs hold the page" {
     let l = lab("<script>const got = prompt('Name?', 'x'); console.log(got); console.log(confirm('Sure?'))</script>")
     l.run(100.0)
@@ -3060,6 +3086,13 @@ test "a snapshot has the words that styles write, and both ends of a long text" 
     // Nothing at all is a choice, too, where several can be chosen.
     let _ = l.ask(.Select { target: "#many", values: [""] })
     assert l.eval("many.selectedOptions.length") == "0"
+    // A link around a card says all of it.
+    let card = played("<a href=/c><h3>Strikes</h3><p>${"and on ".repeat(25)}</p><i>1 hr ago</i></a><button>${"and on ".repeat(25)}</button>")
+    let said = card.ask(.Snapshot { target: "" })
+    assert said.contains("on 1 hr ago\" e") && said.contains("...\" e")
+    // And what people see besides the name that its author gave it, but no signs.
+    let named = played("<a href=/n aria-label='New vaccine'><i>23 May</i> New vaccine.</a><button aria-label=Cart>🛒 2</button><button aria-label=Close>×</button><button aria-label='Next page'>next →</button>")
+    assert std.text.join([without_numbers(x) for x in named.ask(.Snapshot { target: "" }).split("\n")], "\n") == "link \"New vaccine\" e -> /n (shows \"23 May New vaccine.\")\nbutton \"Cart\" e (shows \"🛒 2\")\nbutton \"Close\" e\nbutton \"Next page\" e"
 }
 
 test "code has its own lines, and what lies over something doesn't keep it from being scrolled to" {
@@ -3197,7 +3230,10 @@ test "a drop that nothing takes is told, and a double click takes its time" {
     assert l.ask(.Drag { from: "#card", to: "#no" }).contains("<p id=\"no\"> takes no drop, nor does anything around it.") && !l.reply.starts_with("failed")
     assert !l.ask(.Drag { from: "#card", to: "#yes" }).contains("failed") && l.eval("yes.firstElementChild.id") == "\"card\""
     let _ = l.ask(.Click { target: "#b", button: 0, clicks: 2, mods: 0 })
-    assert l.eval("times.length + ' ' + (times[1] - times[0] >= 80)") == "\"2 true\""
+    assert l.eval("times.length + ' ' + (times[1] - times[0] >= 80)") == "\"2 true\"" && !l.reply.contains("under the mouse")
+    // The button may be elsewhere by then.
+    let _ = l.eval("b.onclick = () => b.style.marginLeft = '200px'")
+    assert l.ask(.Click { target: "#b", button: 0, clicks: 2, mods: 0 }).contains("The page changed under the mouse: the next click was on ")
     assert l.ask(.Fill { target: "text=Nothing", text: "x" }).starts_with("failed")
 }
 

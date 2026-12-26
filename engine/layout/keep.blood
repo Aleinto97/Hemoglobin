@@ -63,10 +63,11 @@ pub fn Tree.update(
     let touched = std.mem.take(mut d.touched)
     t.still = view.still || view.touch
     let changed: Vec<dom.NodeId> = []
-    let stale = m.stale(t, d, c, fonts.version, images, view, touched, mut changed)
+    let stale = m.stale(t, d, c, fonts, images, view, touched, mut changed)
     let found = Changes {}
     if stale is .Some(nodes) && t.mend(mut m, d, c, mut fonts, images, view, nodes, changed, sees, mut found) {
         m.note_styles(c)
+        m.fonts = fonts.version
         return .Some(move found)
     }
     let news: Option<Changes> = .None
@@ -179,10 +180,25 @@ priv fn Work.pack_sizes(mut w: Work) {
 /// By node, whether its boxes have to be made again: because something about it changed, or in it. `None` when all
 /// have to. `changed` gets those that it began with, and `NONE` if something moves that isn't in the text.
 priv fn Memory.stale(
-    m: Memory, t: Tree, d: dom.Dom, c: css.Css, fonts: u64, images: Images, view: css.Viewport, touched: Vec<dom.NodeId>, mut changed: Vec<dom.NodeId>,
+    m: Memory, t: Tree, d: dom.Dom, c: css.Css, fonts: font.Fonts, images: Images, view: css.Viewport, touched: Vec<dom.NodeId>, mut changed: Vec<dom.NodeId>,
 ) -> Option<Vec<bool>> {
-    if m.info.is_empty() || m.restarts != c.restarts || m.fonts != fonts || m.quirks != d.quirks || m.width != view.width || m.height != view.height || m.pane != view.pane
+    if m.info.is_empty() || m.restarts != c.restarts || m.quirks != d.quirks || m.width != view.width || m.height != view.height || m.pane != view.pane
         || m.scale != view.scale || touched.contains(dom.DOCUMENT) { return .None }
+    // The styles whose text looks different because a font came.
+    let other = Vec.filled<bool>(c.styles.len(), false)
+    if m.fonts != fonts.version {
+        let (queries, found) = (fonts.queries_since(m.fonts), Set<font.Query>.new())
+        // Number 0 is that of whatever has no style.
+        for i in 1..c.styles.len() {
+            let q = c.styles[i].font()
+            if queries.contains(q) {
+                other[i] = true
+                let _ = found.insert(q)
+            }
+        }
+        // Something else goes by that font, such as text in a drawing.
+        if found.len() < queries.len() { return .None }
+    }
     let out = Vec.filled<bool>(t.of_node.len(), false)
     for n in touched {
         changed.push(n)
@@ -190,15 +206,15 @@ priv fn Memory.stale(
     }
     let plain = c.rewritten.len() == 0
     for i in 0..std.num.min(m.of_node.len(), c.of_node.len()) {
-        if m.of_node[i] == c.of_node[i] && (plain || !c.rewritten.contains(c.of_node[i])) { continue }
+        if m.of_node[i] == c.of_node[i] && (plain || !c.rewritten.contains(c.of_node[i])) && !other[c.of_node[i]] { continue }
         // What spans all columns looks for those from any depth.
         if has_columns(c.styles[m.of_node[i]]) != has_columns(c.styles[c.of_node[i]]) { return .None }
         changed.push(dom.NodeId { i: i.to_u32() })
         mark(mut out, d, dom.NodeId { i: i.to_u32() })
     }
     let (keys, styles) = (c.of_pseudo.keys_view(), c.of_pseudo.values_view())
-    if keys != m.of_pseudo.keys_view() || styles != m.of_pseudo.values_view() || c.rewritten.len() > 0 {
-        let also: Vec<(u32, u32)> = [keys[i] for i in 0..keys.len() if !is_same_style(c, m.of_pseudo.get_cloned(keys[i]) ?? 0, styles[i])]
+    if keys != m.of_pseudo.keys_view() || styles != m.of_pseudo.values_view() || c.rewritten.len() > 0 || m.fonts != fonts.version {
+        let also: Vec<(u32, u32)> = [keys[i] for i in 0..keys.len() if other[styles[i]] || !is_same_style(c, m.of_pseudo.get_cloned(keys[i]) ?? 0, styles[i])]
         for k in m.of_pseudo.keys_view() { if !c.of_pseudo.contains(k) { also.push(k) } }
         for k in also {
             // Some stand elsewhere.
