@@ -6,20 +6,23 @@ priv struct Call {
     /// What the client calls it, as JSON.
     id: str
     script: Script
+    /// It is about the user's own window.
+    joins: bool = false
     /// The content of the answer so far, as JSON.
     parts: Vec<str> = []
 }
 
 const TOOLS: str = r##"
-[{"name":"open","description":"Loads an address and answers with what is on the page, or with what is different there if you saw it before. References in it such as e12 are targets for the other tools, and never mean another thing later.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"new_tab":{"type":"boolean"}},"required":["url"]}},
-{"name":"do","description":"Runs commands in order until one fails, waits after each until the page is at rest, 5 s at most, and answers with what is new on it: + came, - went, ~ is different now, ! went wrong, meanwhile: what showed only until the page had an answer. A command is a list of words, such as [\"fill\",\"e5\",\"Ada\"] or [\"resize\",\"390x844@3\",\"--touch\"]. A TARGET is a reference such as e12, a name or a text as answers have it, such as Sign in or button \"Send\", a CSS selector, or a point of a screenshot such as 120,300. [\"help\",\"wait\"] explains a command. Commands: COMMANDS","inputSchema":{"type":"object","properties":{"steps":{"type":"array","items":{"type":"array","items":{"type":"string"}}}},"required":["steps"]}},
-{"name":"look","description":"Shows the page or a part of it. audit: faults that the text doesn't show, such as what is covered, out of reach, cut off, hard to read or without a name, at this size of the view. network: the requests of scripts, and all that failed.","inputSchema":{"type":"object","properties":{"what":{"type":"string","enum":["snapshot","audit","text","html","screenshot","console","network"]},"target":{"type":"string"},"full":{"type":"boolean","description":"screenshot of the whole page, not only the view"}},"required":["what"]}},
-{"name":"eval","description":"Runs JavaScript in the page and answers with the result. await works.","inputSchema":{"type":"object","properties":{"script":{"type":"string"},"frame":{"type":"string","description":"runs it in this frame, such as f5"}},"required":["script"]}}]
+[{"name":"open","description":"Loads an address and answers with what is on the page, or with what is different there if you saw it before. References in it such as e12 are targets for the other tools, and never mean another thing later.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"new_tab":{"type":"boolean"},"window":{"type":"boolean"}},"required":["url"]}},
+{"name":"do","description":"Runs commands in order until one fails, waits after each until the page is at rest, 5 s at most, and answers with what is new on it: + came, - went, ~ is different now, ! went wrong, meanwhile: what showed only until the page had an answer. A command is a list of words, such as [\"fill\",\"e5\",\"Ada\"] or [\"resize\",\"390x844@3\",\"--touch\"]. A TARGET is a reference such as e12, a name or a text as answers have it, such as Sign in or button \"Send\", a CSS selector, or a point of a screenshot such as 120,300. [\"help\",\"wait\"] explains a command. Commands: COMMANDS","inputSchema":{"type":"object","properties":{"steps":{"type":"array","items":{"type":"array","items":{"type":"string"}}},"window":{"type":"boolean"}},"required":["steps"]}},
+{"name":"look","description":"Shows the page or a part of it. audit: faults that the text doesn't show, such as what is covered, out of reach, cut off, hard to read or without a name, at this size of the view. network: the requests of scripts, and all that failed.","inputSchema":{"type":"object","properties":{"what":{"type":"string","enum":["snapshot","audit","text","html","screenshot","console","network"]},"target":{"type":"string"},"full":{"type":"boolean","description":"screenshot of the whole page, not only the view"},"window":{"type":"boolean","description":"In all tools: not in your browser but in the user's own, in the tab in front of them, as when they say \"this page here\". They are asked first."}},"required":["what"]}},
+{"name":"eval","description":"Runs JavaScript in the page and answers with the result. await works.","inputSchema":{"type":"object","properties":{"script":{"type":"string"},"frame":{"type":"string","description":"runs it in this frame, such as f5"},"window":{"type":"boolean"}},"required":["script"]}}]
 "##
 
 /// Serves one client until it closes our standard input. The answer is the exit status.
-fn serve_mcp(way: Way) -> u8 needs { Machine, std.sys.Stdio, std.tasks.Tasks } {
+fn serve_mcp(way: Way) -> u8 needs { Machine, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } {
     let options = way.options()
+    let own_window = Way { window: true, ..way.clone() }
     let r = try with_browser(move options, { mut b =>
         let inbox = std.bytes.Bytes.new()
         let calls: std.VecDeque<Call> = std.VecDeque.new()
@@ -37,7 +40,7 @@ fn serve_mcp(way: Way) -> u8 needs { Machine, std.sys.Stdio, std.tasks.Tasks } {
                         while take_line(mut inbox) is .Some(line) {
                             let call = hear_client(line) ?? continue
                             calls.push_back(move call)
-                            if calls.len() == 1 { begin_call(mut b, mut calls) }
+                            if calls.len() == 1 { begin_call(mut b, own_window, mut calls) }
                         }
                     }
                     .Answer(a) => {
@@ -46,17 +49,13 @@ fn serve_mcp(way: Way) -> u8 needs { Machine, std.sys.Stdio, std.tasks.Tasks } {
                             calls.push_front(move call)
                             continue
                         }
-                        // Nobody could do much with a PDF in the answer. A picture is saved as well, if it has a name.
-                        let (is_pdf, name) = (a.data.view_of().starts_with(b"%PDF"), std.path.file_name(call.script.steps[call.script.at].file) ?? "")
-                        let saved = if is_pdf || name != "" && !a.data.is_empty() { b.keep_file(b.active, if name == "" { "page.pdf" } else { name }, a.data) } else { "" }
-                        call.add(if saved == "" { a.clone() } else { Answer { text: if a.text == "" { saved } else { "$saved\n${a.text}" }, data: if is_pdf { [] } else { a.data.clone() }, ..a } })
-                        call.script.at += 1
+                        call.take(mut b, a)
                         if !a.failed && call.script.begin(mut b) {
                             calls.push_front(move call)
                             continue
                         }
                         answer(call.id, "{\"content\":[${std.text.join(call.parts, ",")}],\"isError\":${a.failed}}")
-                        begin_call(mut b, mut calls)
+                        begin_call(mut b, own_window, mut calls)
                     }
                     _ => {}
                 }
@@ -66,12 +65,32 @@ fn serve_mcp(way: Way) -> u8 needs { Machine, std.sys.Stdio, std.tasks.Tasks } {
     if r.is_ok() { 0 } else { 1 }
 }
 
-/// Starts the first call in the line that has something to do.
-priv fn begin_call(mut b: Browser, mut calls: std.VecDeque<Call>) needs { Machine, std.sys.Stdio } {
+/// Starts the first call in the line that has something to do in our own browser. Those before it are for the window of the user.
+// shortcut: meanwhile nothing goes on in ours, watch the socket of the window in `wait` once somebody needs both at a time
+priv fn begin_call(mut b: Browser, own_window: Way, mut calls: std.VecDeque<Call>) needs { Machine, std.sys.Unix, std.sys.Stdio } {
     while calls.pop_front() is .Some(call) {
+        if call.joins {
+            let (all, failed): (Vec<Answer>, bool) = ([], false)
+            let r = try run_in_session(own_window, call.script.steps.clone(), false, { _, t => all.push(Answer { id: 0, text: t.text.clone(), data: t.data.clone(), failed: t.failed }) })
+            for a in all {
+                call.take(mut b, a)
+                failed = a.failed
+            }
+            if r is .Err(e) { call.parts.push("{\"type\":\"text\",\"text\":${quoted(e.why)}}") }
+            answer(call.id, "{\"content\":[${std.text.join(call.parts, ",")}],\"isError\":${failed || r.is_err()}}")
+            continue
+        }
         if call.script.begin(mut b) { return calls.push_front(move call) }
         answer(call.id, "{\"content\":[]}")
     }
+}
+
+/// Takes what the step at hand gave. Nobody could do much with a PDF in the answer, so it is saved, and so is a picture that has a name.
+priv fn Call.take(mut c: Call, mut b: Browser, a: Answer) needs { Machine } {
+    let (is_pdf, name) = (a.data.view_of().starts_with(b"%PDF"), std.path.file_name(c.script.steps[c.script.at].file) ?? "")
+    let saved = if is_pdf || name != "" && !a.data.is_empty() { b.keep_file(b.active, if name == "" { "page.pdf" } else { name }, a.data) } else { "" }
+    c.add(if saved == "" { a.clone() } else { Answer { text: if a.text == "" { saved } else { "$saved\n${a.text}" }, data: if is_pdf { [] } else { a.data.clone() }, ..a } })
+    c.script.at += 1
 }
 
 /// Adds what a step gave to the answer.
@@ -114,7 +133,7 @@ priv fn hear_client(line: str) -> Option<Call> needs { std.sys.Stdio } {
         "tools/call" => {
             let input = Params { all: given.all.get("arguments") ?? std.json.Value.Null }
             match try steps_of(given.text("name") ?? "", input) {
-                .Ok(steps) => return .Some(Call { id, script: Script { steps } })
+                .Ok(steps) => return .Some(Call { id, script: Script { steps }, joins: input.flag("window") })
                 .Err(e) => answer(id, "{\"content\":[{\"type\":\"text\",\"text\":${quoted(e.why)}}],\"isError\":true}")
             }
         }
@@ -169,6 +188,7 @@ priv fn refuse(id: str, code: i32, why: str) needs { std.sys.Stdio } {
 test "tools in commands" {
     let tools = std.json.Value.parse(TOOLS)?
     assert tools.len() == 4
+    for i in 0..4u64 { assert tools.at(i)?.get("inputSchema")?.get("properties")?.get_view("window").is_some() }
     let steps = steps_of("do", Params { all: std.json.Value.parse("{\"steps\":[[\"fill\",\"e5\",\"Ada \\\"A\\\"\"],[\"press\",\"Enter\"]]}")? })?
     assert steps.map({ s => "${s.name} ${s.params}" }) == ["fill {\"target\":\"e5\",\"text\":\"Ada \\\"A\\\"\"}", "press {\"key\":[\"Enter\"]}"]
     assert (try steps_of("do", Params { all: std.json.Value.parse("{\"steps\":[\"click e5\"]}")? })).is_err()

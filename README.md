@@ -2,7 +2,7 @@
 
 **A browser that you can share with your agent**, written from scratch in [Blood](https://blood-lang.org). The command is `hemo`.
 
-<img src="docs/assets/readers.png" alt="A to-do list in the Hemoglobin window, next to the same page as the text that hemo snapshot prints and the changes that a click answers with.">
+<img src="docs/assets/joined.png" alt="A shopping cart in the Hemoglobin window whose total says NaN. The toolbar says that an agent clicks Pay now, and a red ring shows where. Beside it is what the agent reads: the page as text, that the user has selected NaN, the error in the console, and the answer of the server to the click.">
 
 You are on a page, and something about it is wrong. Tell Claude Code or Codex to look at it. Usually the agent then starts a browser of its own, which isn't signed in and isn't where you are. Here it comes into the tab that you have open, once you said yes. It sees what you see and clicks along, while you watch and go on using the page.
 
@@ -16,7 +16,7 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
     curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 
-This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux on x86-64 with glibc 2.34, from 2021, or later, and a processor with AVX2. The AppImage there runs as it is. A version for macOS is in the works.
+This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is. A version for macOS is in the works.
 
 ## Next to Chrome
 
@@ -48,6 +48,26 @@ Screen readers such as Orca read the pages and the window itself, over AT-SPI. N
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data.
 
 On a touch screen a finger scrolls and taps, one that stays opens the menu, and two zoom. Pages find out that there is one, and hear of all fingers.
+
+## An agent on the page that you are on
+
+Something is wrong on the page in front of you, and you tell your agent: "I'm on this page and the total is wrong, could you look?" It doesn't start a browser of its own for that, but asks to come into yours. Your window says so, and once you allow it both of you are on the same page, signed in as you are:
+
+    The user has selected "NaN" in e6 <span id="total">
+    The user has the mouse on button "Pay now" e5
+    ! error: cart: the total is no number ['49.00', '129.00', '1,20'] (http://shop.localhost/cart:10:99)
+
+With Claude Code and Codex it is set up once:
+
+    claude mcp add hemo -- hemo mcp
+    codex mcp add hemo -- hemo mcp
+
+At a terminal, `hemo --window snapshot` does the same, and so do most of the commands below.
+
+- What you allow is this one tab, at this one website. If it goes elsewhere, whoever led it there, the agent only hears where that is, and you are asked again. Your other tabs, your other cookies and the settings of your browser are out of its reach.
+- The toolbar says what it does right now, a ring shows where it clicks and types, and `End` sends it away. So does closing the tab. Nothing of that is written down.
+- It can do on that website what you can do there. It waits while you type or click in the page, and never takes the keyboard from the address bar.
+- `Let an agent into this tab` in the menu does it without the question.
 
 ## Test with it
 

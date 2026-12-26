@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Builds the browser and packs it for others: as an archive for ~/.local or /usr/local, and as an AppImage, one file that runs as it is.
-Both run on any Linux for x86-64 with glibc 2.34, from 2021, or later.
+Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64.
 
     tools/pack.py [FOLDER]
 
@@ -12,6 +12,7 @@ import base64
 import hashlib
 import os
 import pathlib
+import platform
 import re
 import struct
 import subprocess
@@ -19,8 +20,11 @@ import sys
 import tempfile
 import urllib.request
 
-RUNTIME = 'https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64'
-SHA256 = '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d'
+CPU = platform.machine()
+RUNTIME = f'https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-{CPU}'
+SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d', 'aarch64': '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444'}[CPU]
+# The first version of glibc for it, and what the loader looks for in its place.
+OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}[CPU]
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
 
@@ -54,7 +58,7 @@ def loosened(elf):
     versions_needed = 0x6FFFFFFE
     _, _, _, _, at, _, link, files, _, _ = next(s for s in sections if s[1] == versions_needed)
     names, size = sections[link][4:6]
-    old = elf.index(b'GLIBC_2.2.5\0', names, names + size) - names
+    old = elf.index(OLDEST[0], names, names + size) - names
     for _ in range(files):
         _, count, library, first, following = struct.unpack_from('<HHIII', elf, at)
         entry = at + first
@@ -62,7 +66,7 @@ def loosened(elf):
             _, flags, number, name, more = struct.unpack_from('<IHHII', elf, entry)
             if elf.startswith(b'libm.so.6\0', names + library) and elf.startswith(b'GLIBC_2.38\0', names + name):
                 # The hash that the loader looks for goes with the name.
-                struct.pack_into('<IHHII', elf, entry, 0x09691A75, flags, number, old, more)
+                struct.pack_into('<IHHII', elf, entry, OLDEST[1], flags, number, old, more)
             entry += more
         at += following
     return elf
@@ -111,7 +115,7 @@ def main():
     options.add_argument('folder', nargs='?', default='.')
     out = pathlib.Path(options.parse_args().folder).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    archive, image = out / 'hemoglobin-linux-x86_64.tar.gz', out / 'Hemoglobin-x86_64.AppImage'
+    archive, image = out / f'hemoglobin-linux-{CPU}.tar.gz', out / f'Hemoglobin-{CPU}.AppImage'
     head = runtime()
     with tempfile.TemporaryDirectory() as folder:
         folder = pathlib.Path(folder)
