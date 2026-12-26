@@ -1,5 +1,5 @@
 // The hands of somebody at a Mac, for mac-window.sh: osascript -l JavaScript .github/mac-hands.js STEP...
-//   move X Y   click X Y [TIMES]   press X Y [cmd] [shift] [alt] [ctrl]   down X Y   drag X Y   up X Y   right X Y   wheel DX DY
+//   move X Y   by DX DY   click X Y [TIMES]   press X Y [cmd] [shift] [alt] [ctrl]   down X Y   drag X Y   up X Y   right X Y   wheel DX DY
 //   fingers DX DY TIMES   off   pinch BY TIMES   key CODE [cmd] [shift] [alt] [ctrl]   hold CODE MS   type TEXT   writes SOURCE   wait MS
 // Places count from the top left of the screen, in points. CODE is the number of a key on Apple's keyboards. `fingers` scroll on a touchpad until
 // they are `off`. SOURCE is the beginning of what the system calls an input method.
@@ -62,6 +62,11 @@ function run(words) {
   while (words.length) {
     const step = words.shift()
     if (step === 'move') place(), mouse(MOVE, x, y)
+    else if (step === 'by') {
+      const e = $.CGEventCreateMouseEvent($(), MOVE, { x, y }, 0)
+      for (const field of [4, 5]) $.CGEventSetIntegerValueField(e, field, number())
+      post(e)
+    }
     else if (step === 'click') {
       place()
       mouse(MOVE, x, y)

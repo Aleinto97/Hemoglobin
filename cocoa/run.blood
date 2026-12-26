@@ -6,6 +6,8 @@ namespace cocoa
 struct Head {
     /// Where the memory for pictures is.
     sheet: u64
+    /// `Order.Hold`
+    holds: bool
     /// What was on the clipboard when the user wanted to paste: `take_clip`. And how often that had changed until then, and 1 more.
     plain: u64
     html: u64
@@ -35,7 +37,7 @@ pub fn run(room: u64) -> u8 needs { Kit, std.Unsafe } {
     let regular: u64 = 0
     let _ = Kit.flag_number(app, Kit.sel(c"setActivationPolicy:"), regular)
     set(app, c"setDelegate:", .Some(head))
-    keep_head(Head { sheet, plain: 0, html: 0, image: 0, clip: 0 })
+    keep_head(Head { sheet, holds: false, plain: 0, html: 0, image: 0, clip: 0 })
     make_menus(head)
     tell(.Ready(about(.None, .None)))
     // What the browser says counts also while a menu is open or somebody pulls a window larger: AppKit has a loop of its own then, and that serves
@@ -128,7 +130,7 @@ priv fn read_order(bytes: [u8]) -> Order fails { std.Malformed } {
 }
 
 /// Carries out one order.
-priv fn obey() needs { Kit, std.Unsafe } {
+priv fn obey() needs { Kit, Pointer, std.Unsafe } {
     let size = std.bytes.load_u32_le(read_all(4), 0).to_u64()
     let order = read_order(read_all(size)) catch { std.Malformed { .. } => return }
     let id = match order {
@@ -136,7 +138,7 @@ priv fn obey() needs { Kit, std.Unsafe } {
         .Copy { text, html, image, secret } => return copy(text, html, image, secret)
         .Paste(id) => return paste(id)
         .Close(id) | .Show(id) | .Beat(id) | .Leave(id) | .Zoom(id) | .Press(id) | .PutAway(id) | .Raise(id) | .Drag(id) => id
-        .Title { id, .. } | .Least { id, .. } | .Begin { id, .. } | .Put { id, .. } | .Slide { id, .. } | .Cursor { id, .. } | .Caret { id, .. } | .Fill { id, .. } | .Move { id, .. } => id
+        .Title { id, .. } | .Least { id, .. } | .Begin { id, .. } | .Put { id, .. } | .Slide { id, .. } | .Cursor { id, .. } | .Caret { id, .. } | .Fill { id, .. } | .Move { id, .. } | .Hold { id, .. } => id
     }
     let (w, view) = find(id) ?? return
     match order {
@@ -176,6 +178,11 @@ priv fn obey() needs { Kit, std.Unsafe } {
             let place = Rect { x: left.to_f64(), y: high - (top + height).to_f64(), width: width.to_f64(), height: height.to_f64() }
             Kit.send_rect_flag(w, Kit.sel(c"setFrame:display:"), place, true)
         }
+        .Hold { on, .. } => {
+            keep_head(Head { holds: on, ..head() })
+            let everywhere: u64 = 0xFFFF_FFFF_FFFF_FFFE
+            let _ = Pointer.let_go(Pointer.dlsym(everywhere, c"CGAssociateMouseAndMouseCursorPosition"), if on { 0 } else { 1 })
+        }
         .Drag(_) => if object(pane(view).press) is .Some(event) { set(w, c"performWindowDragWithEvent:", .Some(event)) }
         _ => {}
     }
@@ -200,12 +207,12 @@ priv fn cursor(name: str, edge: u64) -> Option<Obj> needs { Kit } {
 @target(os: "macos")
 @c_fn("hemo_cocoa_hear")
 priv fn on_orders(_with: Option<std.ffi.Ptr<u8>>) {
-    provide { Kit, std.Unsafe } {
+    provide { std.Unsafe } { provide { Kit, Pointer } {
         let pool = Kit.push()
         obey()
         while hears(0) { obey() }
         Kit.pop(pool)
-    }
+    } }
 }
 
 @target(os: "macos")
@@ -221,7 +228,7 @@ priv fn on_equivalent(me: Obj, _name: Sel, event: Obj) -> bool { provide { Kit, 
 @target(os: "macos")
 @c_fn("hemo_cocoa_note")
 priv fn on_note(me: Obj, name: Sel, _note: Option<Obj>) {
-    provide { Kit, std.Unsafe } {
+    provide { std.Unsafe } { provide { Kit, Pointer } {
         let w = get(me, c"window") ?? return
         // On a whole screen the toolbar would lie over our tabs.
         if get(w, c"toolbar") is .Some(bar) && (name == Kit.sel(WILL_FILL) || name == Kit.sel(DID_LEAVE)) { set_flag(bar, c"setVisible:", name == Kit.sel(DID_LEAVE)) }
@@ -238,7 +245,7 @@ priv fn on_note(me: Obj, name: Sel, _note: Option<Obj>) {
             }
             let _ = hears(10)
         }
-    }
+    } }
 }
 
 @target(os: "macos")
@@ -275,10 +282,10 @@ priv fn on_close(me: Obj, _name: Sel, _window: Option<Obj>) -> bool {
 @c_fn("hemo_cocoa_quit")
 priv fn on_quit(_me: Obj, _name: Sel, _app: Option<Obj>) -> u64 {
     // Mostly it ends right away, and this process with it. Whoever shuts the computer down hears a no only if somebody still has to be asked.
-    provide { Kit, std.Unsafe } {
+    provide { std.Unsafe } { provide { Kit, Pointer } {
         tell(.Quit)
         for _ in 0..100 { if hears(10) { obey() } }
-    }
+    } }
     let not_now: u64 = 0
     not_now
 }

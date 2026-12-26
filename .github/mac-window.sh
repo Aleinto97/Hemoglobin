@@ -5,7 +5,7 @@ mkdir -p out site
 sw_vers
 cat > site/index.html <<'PAGE'
 <!doctype html><html lang=en><title>Tasks</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 6px 0 } .long { height: 3000px; background: linear-gradient(#fff, #9cf) }</style>
-<h1>Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
+<h1 onclick="this.requestPointerLock()">Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
 <textarea id=t cols=40 rows=3></textarea> <button onclick="document.documentElement.requestFullscreen()">Fill the screen</button> <a href="/second.html">A link</a>
 <p style="font-size: 32px">😀 Grüße, 日本語</p><div class=long></div>
 <script>
@@ -16,6 +16,8 @@ const mods = e => ['ctrl', 'alt', 'shift', 'meta'].filter(m => e[m + 'Key']).joi
 for (const type of ['keydown', 'keyup', 'mousedown', 'mouseup', 'contextmenu', 'compositionstart', 'compositionend', 'paste', 'copy']) addEventListener(type, e => say(`${type} ${e.key ?? e.button ?? e.data ?? ''} ${mods(e)}`.trim()), true)
 for (const type of ['scroll', 'resize', 'fullscreenchange', 'focus', 'blur']) addEventListener(type, () => say(type))
 document.addEventListener('visibilitychange', () => say(document.visibilityState))
+document.addEventListener('pointerlockchange', () => say(document.pointerLockElement ? 'held' : 'free'))
+addEventListener('mousemove', e => { if (document.pointerLockElement) say(`${e.movementX},${e.movementY}`) })
 </script>
 PAGE
 echo '<!doctype html><title>Second</title><h1>Second</h1>' > site/second.html
@@ -56,6 +58,7 @@ hands fingers 0 -25 10 off wait 600; title 'two fingers on the touchpad'; hands 
 hands pinch 0.05 10 wait 600; title 'pinched larger'; hands pinch -0.05 12 wait 600; title 'and smaller'; hands key 29 cmd wait 300
 hands move $(at 100 230) wait 200; shot 'pointer-text'; hands move $(at 495 230) wait 200; shot 'pointer-link'
 hands right $(at 500 560) wait 400; shot menu; hands key 53 wait 200 press $(at 500 560) ctrl wait 400; shot 'menu-by-control'; hands key 53 wait 200
+hands click $(at 60 122) wait 500 by 30 -20 by 10 5 wait 300; title 'the page has the mouse'; hands key 53 wait 500; title 'and gives it back'
 echo '--- Shortcuts, tabs and the menu bar'
 hands key 17 cmd wait 800 type 'example.com' wait 600; shot address; hands key 53 key 13 cmd wait 500; title 'after a tab came and went'
 hands key 3 cmd wait 300 type 'link' wait 500; shot find; hands key 53
