@@ -22,6 +22,9 @@ shareable extern service Sockets {
     fn socketpair(domain: i32, kind: i32, protocol: i32, mut ends: std.sys.PipePair) -> i32 fails { std.os.Errno } = "socketpair"
 }
 
+/// How much a socket to a process holds on macOS, in bytes. There it is 8 KB otherwise, and a large message would take hundreds of turns.
+const SOCKET_ROOM: i32 = 1 << 20
+
 /// Starts this program again, as `how` says: `--page` for a page. `sheet` is the descriptor of its `Sheet`, or -1.
 fn Process.start(program: str, how: str, env: [str], sheet: i32 = -1) -> Process
     needs { std.os.Libc, std.sys.ProcSys, Sockets }
@@ -33,22 +36,36 @@ fn Process.start(program: str, how: str, env: [str], sheet: i32 = -1) -> Process
     let pipe = std.sys.PipePair { read: -1, write: -1 }
     let pid = std.sys.SpawnPid { value: 0 }
     let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
     let code = try {
-        let _ = std.sys.ProcSys.pipe2(mut pipe, O_CLOEXEC | O_NONBLOCK)?
-        std.sys.close_on_exec(fd)?
-        std.sys.close_on_exec(child_fd)?
-        set_nonblocking(fd)?
+        let _ = std.sys.ProcSys.pipe(mut pipe)?
+        for end in [fd, child_fd, pipe.read, pipe.write] { std.sys.close_on_exec(end)? }
+        // The process must not wait either until somebody reads its last words.
+        for end in [fd, pipe.read, pipe.write] { set_nonblocking(end)? }
         let _ = std.sys.ProcSys.actions_init(mut actions)
+        let _ = std.sys.ProcSys.attrs_init(mut attrs)
         // Standard input and output are the socket. Everything else closes when the program starts.
         let _ = std.sys.ProcSys.actions_dup(mut actions, child_fd, 0)
         let _ = std.sys.ProcSys.actions_dup(mut actions, child_fd, 1)
         let _ = std.sys.ProcSys.actions_dup(mut actions, pipe.write, 2)
         if sheet >= 0 { let _ = std.sys.ProcSys.actions_dup(mut actions, sheet, SHEET) }
-        std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .None, ["hemo", how.clone()], env.to_vec())?
+        if std.os.macos() {
+            // Also what the libraries of the system opened, whether they thought of that or not.
+            let close_by_default: i16 = 0x4000
+            let _ = std.sys.ProcSys.attrs_flags(mut attrs, close_by_default)
+            // And a process that is gone must not end us with a signal.
+            for end in [fd, child_fd] {
+                for (what, value) in [(std.os.SO_SNDBUF, SOCKET_ROOM), (std.os.SO_RCVBUF, SOCKET_ROOM), (std.os.SO_NOSIGPIPE, 1)] {
+                    let _ = std.os.Libc.setsockopt(end, std.os.SOL_SOCKET, what, std.os.SockOpt { value }, 4)?
+                }
+            }
+        }
+        std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attrs), ["hemo", how.clone()], env.to_vec())?
     } catch {
         std.os.Errno { code } => code
     }
     let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
     std.sys.close_raw(child_fd)
     if pipe.write >= 0 { std.sys.close_raw(pipe.write) }
     if code != 0 {
@@ -78,7 +95,6 @@ fn start_alone(program: str, argv: Vec<str>, token: str = "") -> Option<i32> nee
     let actions = std.sys.SpawnActions { words: [0; 12] }
     let attrs = std.sys.SpawnAttrs { words: [0; 48] }
     let pid = std.sys.SpawnPid { value: 0 }
-    let new_session: i16 = 128
     // Ours counted once.
     let envp = [("${x.0}=${x.1}") for x in std.sys.Env.vars() if !TOKENS[..].any({ name => name == x.0 })]
     if token != "" { for name in TOKENS { envp.push("$name=$token") } }
@@ -88,7 +104,7 @@ fn start_alone(program: str, argv: Vec<str>, token: str = "") -> Option<i32> nee
         let _ = std.sys.ProcSys.actions_init(mut actions)
         let _ = std.sys.ProcSys.attrs_init(mut attrs)
         let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask)
-        let _ = std.sys.ProcSys.attrs_flags(mut attrs, new_session | std.sys.SPAWN_SETSIGMASK)
+        let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGMASK)
         for fd in [0i32, 1, 2] { let _ = std.sys.ProcSys.actions_open(mut actions, fd, "/dev/null", 2, 0) }
         std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attrs), argv, envp)?
     }
@@ -107,15 +123,7 @@ fn run_script(script: str, move words: Vec<str>, token: str = "") needs { std.sy
     let _ = std.sys.ProcSys.wait(pid, mut status, 0) catch { std.os.Errno { .. } => 0 }
 }
 
-const O_NONBLOCK: i32 = 2048
-const O_CLOEXEC: i32 = 524288
-
-fn set_nonblocking(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
-    let f_getfl: i32 = 3
-    let f_setfl: i32 = 4
-    let flags = std.os.Libc.fcntl(fd, f_getfl, 0)?
-    let _ = std.os.Libc.fcntl(fd, f_setfl, flags | O_NONBLOCK)?
-}
+fn set_nonblocking(fd: i32) needs { std.os.Libc } fails { std.os.Errno } { std.os.fcntl_nonblocking(fd, true)? }
 
 /// Queues a message. `flush` sends it.
 fn Process.send<T: bind.Pack>(mut c: Process, message: T) {

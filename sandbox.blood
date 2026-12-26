@@ -3,9 +3,24 @@ namespace hemo
 /// What processes ask the system and the C library for, for themselves.
 extern service Jail {
     fn calloc(count: u64, size: u64) -> std.ffi.MutPtr<u64> = "calloc"
+    @target(os: "linux")
     fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
     fn setrlimit(resource: i32, limit: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
+    @target(os: "linux")
     fn mallopt(what: i32, value: i32) -> i32 = "mallopt"
+    @target(os: "macos")
+    fn sandbox_init(rules: std.ffi.CStr, flags: u64, mut why: u64) -> i32 fails { std.os.Errno } = "sandbox_init"
+    @target(os: "macos")
+    fn getppid() -> i32 = "getppid"
+    @target(os: "macos")
+    fn kqueue() -> i32 fails { std.os.Errno } = "kqueue"
+    @target(os: "macos")
+    fn kevent64(queue: i32, change: std.os.Kevent64, changes: i32, mut heard: std.os.Kevent64, most: i32, flags: u32, timeout: u64) -> i32 fails { std.os.Errno } = "kevent64"
+    @target(os: "macos")
+    fn pthread_create(mut thread: u64, about: u64, run: std.ffi.CFn<u64>, with: u64) -> i32 = "pthread_create"
+    fn _exit(status: i32) = "_exit"
+    @c_symbol("hemo_follow")
+    fn follower() -> std.ffi.CFn<u64>
     fn madvise(from: u64, bytes: u64, advice: i32) -> i32 = "madvise"
     /// Moves nothing: it only says where something is.
     fn place(@ptr of: [u64], from: u64, bytes: u64) -> std.ffi.MutPtr<u8> = "memmove"
@@ -130,29 +145,61 @@ priv fn filter() -> Vec<u64> {
 
 /// If this process crashes, the system doesn't keep its memory on the disk, where it would have what the user saw.
 fn leave_no_dump() needs { Jail } fails { std.os.Errno } {
-    let dumpable: i32 = 4
-    let _ = Jail.prctl(dumpable, 0, 0, 0, 0)?
+    let (dumpable, core_size) = (4i32, 4i32)
+    let _ = if std.os.target() is .MacOs { Jail.setrlimit(core_size, Limit { soft: 0, hard: 0 })? } else { Jail.prctl(dumpable, 0, 0, 0, 0)? }
 }
+
+/// The smallest piece of memory that the system gives and takes, in bytes.
+const PAGE_SIZE: u64 = if std.os.macos() { 16384 } else { 4096 }
 
 /// Gives the system back the memory of instructions that are packed. Only whole pages can go.
 fn give_back(x: js.Exec) needs { Jail } {
-    let dont_need: i32 = 4
+    // `MADV_FREE_REUSABLE` is what counts as given back on macOS.
+    let dont_need: i32 = if std.os.macos() { 7 } else { 4 }
     for i in 0..x.naps.len() {
         let (from, to) = (x.naps[i].from, x.naps[i].to)
         let at = Jail.place(x.code[from..to], 0, 0).raw()
-        let (first, end) = ((at + 4095) / 4096 * 4096, (at + (to - from) * 8) / 4096 * 4096)
+        let (first, end) = ((at + PAGE_SIZE - 1) / PAGE_SIZE * PAGE_SIZE, (at + (to - from) * 8) / PAGE_SIZE * PAGE_SIZE)
         if end > first { let _ = Jail.madvise(first, end - first, dont_need) }
     }
 }
 
 /// Gives this process as much stack as it takes to read the scripts that other browsers read. Answers whether the system agrees.
 fn grow_stack() -> bool needs { Jail } {
-    let (stack, size): (i32, u64) = (3, 64 * 1024 * 1024)
+    // 16 KB less is the most that macOS gives.
+    let (stack, size): (i32, u64) = (3, 64 * 1024 * 1024 - if std.os.macos() { 16384 } else { 0 })
     (try Jail.setrlimit(stack, Limit { soft: size, hard: size })).is_ok()
+}
+
+/// What is left for a page process on macOS: nothing that the system asks these rules about. So it goes on with what it was born with,
+/// but opens or names nothing: no files, no connections, no other processes, no services of the system. `man sandbox-exec`.
+const RULES: std.ffi.CStr = c"(version 1)(deny default)"
+
+/// The same as `lock_in` for macOS.
+priv fn lock_in_by_rules() needs { Jail } fails { std.os.Errno } {
+    let (thread, why): (u64, u64) = (0, 0)
+    let (process, ends) = (-5i16, 0x8000_0000u32)
+    let (queue, nothing) = (Jail.kqueue()?, std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 })
+    let _ = Jail.kevent64(queue, std.os.Kevent64 { ident: Jail.getppid().to_u64(), filter: process, flags: std.os.EV_ADD, fflags: ends, udata: 0 }, 1, mut nothing, 0, 0, 0)?
+    let failed = Jail.pthread_create(mut thread, 0, Jail.follower(), queue.to_u64())
+    if failed != 0 { fail std.os.Errno { code: failed } }
+    leave_no_dump()?
+    let _ = Jail.sandbox_init(RULES, 0, mut why)?
+}
+
+/// Runs in a thread of its own until the browser is gone, and ends this process then, whatever a script is at. Linux does that by itself.
+@c_fn("hemo_follow")
+priv fn follow(queue: u64) -> u64 needs { Jail } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let (none, heard) = (std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }, std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 })
+    while (try Jail.kevent64(queue.to_i32(), none, 0, mut heard, 1, 0, 0)) is .Err(e) && e.code == std.os.EINTR {}
+    Jail._exit(0)
+    0
 }
 
 /// Locks this process in, for good. Call it before reading anything a page can influence.
 fn lock_in() needs { Jail, std.Unsafe } fails { std.os.Errno } {
+    if std.os.target() is .MacOs { return lock_in_by_rules()? }
     let rules = filter()
     let die_with_parent: i32 = 1
     let no_new_privileges: i32 = 38
