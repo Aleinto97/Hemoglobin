@@ -155,6 +155,7 @@ static void deeds(DWORD parent, HANDLE sheet, HANDLE secret) {
     for (ULONG_PTR i = 0; i < hs.n; i++) { static BYTE info[4096]; ULONG got; NTSTATUS q = qo(hs.all[i].h, 2, info, sizeof info, &got); printf(" %d:%ls:%lx", (int)(size_t)hs.all[i].h, q ? L"?" : ((UNICODE_STRING *)info)->Buffer, hs.all[i].access); if (hs.all[i].h == secret && !q && !wcscmp(((UNICODE_STRING *)info)->Buffer, L"Event")) SetEvent(secret); } printf("\n");
 
     printf("  what it must not\n");
+    say("act as the browser, by its pipe", ImpersonateNamedPipeClient(GetStdHandle(STD_INPUT_HANDLE)), GetLastError()); { HANDLE it; if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &it)) { DWORD lv = 9, ln; GetTokenInformation(it, TokenImpersonationLevel, &lv, 4, &ln); printf("      level %lu\n", lv); try_open("      and then read the user's folder", L"C:\\Users", FILE_LIST_DIRECTORY, OPEN_EXISTING); RevertToSelf(); } }
     try_open("read C:\\Windows\\win.ini", L"C:\\Windows\\win.ini", GENERIC_READ, OPEN_EXISTING);
     try_open("read hosts", L"C:\\Windows\\System32\\drivers\\etc\\hosts", GENERIC_READ, OPEN_EXISTING);
     try_open("read kernel32.dll", L"C:\\Windows\\System32\\kernel32.dll", GENERIC_READ, OPEN_EXISTING);
@@ -266,11 +267,11 @@ int wmain(int argc, WCHAR **argv) {
     go("all of these", all, 0, 0, L"nothing", 0, 1); go("  and the less token", all | TOKEN, 0, 0, L"nothing", 0, 1); go("  and the strict token", all | STRICTTOKEN, 0, 0, L"nothing", 0, 1);
     struct { const char *name; int bit, second; } m[] = { { "DEP", 0, 0 }, { "SEHOP", 2, 0 }, { "force relocate", 8, 0 }, { "heap terminate", 12, 0 }, { "bottom-up ASLR", 16, 0 }, { "high entropy ASLR", 20, 0 }, { "strict handles", 24, 0 }, { "no win32k", 28, 0 }, { "no extension points", 32, 0 }, { "no dynamic code", 36, 0 }, { "CFG", 40, 0 }, { "only Microsoft's DLLs", 44, 0 }, { "no fonts", 48, 0 }, { "no remote images", 52, 0 }, { "no low images", 56, 0 }, { "System32 first", 60, 0 },
         { "loader integrity", 4, 1 }, { "strict CFG", 8, 1 }, { "module tampering", 12, 1 }, { "indirect branches", 16, 1 }, { "speculative store bypass", 24, 1 }, { "shadow stacks", 28, 1 }, { "context IP", 32, 1 }, { "no CET APIs in process", 48, 1 }, { "redirection trust", 52, 1 }, { "no FSCTL", 56, 1 } };
-    DWORD64 a1 = 0, a2 = 0; for (int i = 0; i < 26; i++) { DWORD c = go(m[i].name, all, m[i].second ? 0 : one << m[i].bit, m[i].second ? one << m[i].bit : 0, L"nothing", 0, 1); if (c == 7) { if (m[i].second) a2 |= one << m[i].bit; else a1 |= one << m[i].bit; } }
+    DWORD64 a1 = 0, a2 = 0; for (int i = 0; i < 26; i++) { DWORD c = go(m[i].name, all, m[i].second ? 0 : one << m[i].bit, m[i].second ? one << m[i].bit : 0, L"nothing", 0, 1); if (c == 7 && strcmp(m[i].name, "strict CFG")) { if (m[i].second) a2 |= one << m[i].bit; else a1 |= one << m[i].bit; } }
     printf("  those that work: %016llx %016llx\n", a1, a2); go("all that work", all, a1, a2, L"nothing", 0, 1); go("  and the less token", all | TOKEN, a1, a2, L"nothing", 0, 1);
-    go("LPAC, job, no children, handles", all, 0, 0, L"deeds", 0, 0);
+    if (argc > 1) go("LPAC, job, no children, handles", all, 0, 0, L"deeds", 0, 0);
+    go("only the first word", all | TOKEN3, a1, 0, L"deeds", 0, 0);
     go("and all policies", all, a1, a2, L"deeds", 0, 0);
-    go("and the less token", all | TOKEN, a1, a2, L"deeds", 0, 0);
     go("and only as everyone ..", all | TOKEN4, a1, a2, L"deeds", 0, 0);
     go("and without user and groups", all | TOKEN3, a1, a2, L"deeds", 0, 0);
     go("AppContainer, all policies", AC | JOB | CHILDREN | HANDLES | PROFILE | ENV_LOCAL, a1, a2, L"deeds", 0, 0);
