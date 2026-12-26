@@ -6,11 +6,11 @@ namespace hemo
 fn new_pipe(gives: bool) -> (u64, u64) needs { Win32, std.sys.Random } fails { std.sys.IoError } {
     let name = std.sys.utf8_to_utf16_nul("\\\\.\\pipe\\hemo-${hex(random(16)?)}")
     let (comes, goes, first, not_remote) = (1u32, 2u32, 0x8_0000u32, 8u32)
-    let ours = Win32.CreateNamedPipeW(at_text(name), first | if gives { goes } else { comes }, not_remote, 1, 65536, 65536, 0, .None)
+    let ours = Win32.CreateNamedPipeW(at_text(mut name), first | if gives { goes } else { comes }, not_remote, 1, 65536, 65536, 0, .None)
     if ours == std.u64.MAX { fail last_failure("a pipe") }
     // It is handed down to the process, and says nothing of who we are.
     let (inherited, read, write, there, anonymous): (Vec<u64>, u32, u32, u32, u32) = ([24, 0, 1], 0x8000_0000, 0x4000_0000, 3, 0x10_0000)
-    let theirs = Win32.CreateFileW(at_text(name), if gives { read } else { write }, 0, spot(at_words(inherited)), there, anonymous, 0)
+    let theirs = Win32.CreateFileW(name, if gives { read } else { write }, 0, .Some(inherited), there, anonymous, 0)
     if theirs == std.u64.MAX {
         let why = last_failure("a pipe")
         let _ = Win32.CloseHandle(ours)
@@ -78,10 +78,10 @@ priv fn peer_port(fd: i32) -> u16 needs { Win32 } {
 
 /// Reads from a pipe or writes to it once, and waits for that alone: somebody else can be at the same pipe meanwhile. `about` is an `OVERLAPPED` with
 /// its event. Answers how many bytes went, or 0 when the pipe has an end.
-priv fn carry(pipe: u64, writes: bool, at: u64, bytes: u64, about: [u64]) -> u64 needs { Win32 } {
-    let (n, pending) = (0u32, 997u32)
-    let ok = if writes { Win32.WriteFile(spot(pipe), spot(at), bytes.to_u32(), .None, spot(at_words(about))) } else { Win32.ReadFile(spot(pipe), spot(at), bytes.to_u32(), .None, spot(at_words(about))) }
-    if ok == 0 && Win32.GetLastError() != pending || Win32.GetOverlappedResult(pipe, spot(at_words(about)), mut n, 1) == 0 { 0 } else { n.to_u64() }
+priv fn carry(pipe: u64, writes: bool, mut what: [u8], bytes: u64, mut about: [u64]) -> u64 needs { Win32 } {
+    let (at, n, pending) = (spot(Win32.bytes(mut what, 0, 0).raw()), 0u32, 997u32)
+    let ok = if writes { Win32.WriteFile(spot(pipe), at, bytes.to_u32(), .None, spot(at_words(about))) } else { Win32.ReadFile(spot(pipe), at, bytes.to_u32(), .None, spot(at_words(about))) }
+    if ok == 0 && Win32.GetLastError() != pending || Win32.GetOverlappedResult(pipe, mut about, mut n, 1) == 0 { 0 } else { n.to_u64() }
 }
 
 /// Runs in a thread of its own: what goes into the socket goes into the pipe. Cleans up behind both threads.
@@ -96,7 +96,7 @@ priv fn carry_in(with: u64) -> u32 {
         let (room, about, end): (Vec<u8>, Vec<u64>, std.os.Fd) = (Vec.zeroed_u8(CARRIES), [0, 0, 0, Win32.CreateEventW(.None, 1, 0, .None)], std.os.from_raw(fd))
         loop {
             let n = std.os.recv(end, mut room) ?? 0
-            if n == 0 || (if to == 0 { (try std.os.write_raw_all(1, room[..n])).is_err() } else { carry(to, true, Win32.bytes(room, 0, 0).raw(), n, about) != n }) { break }
+            if n == 0 || (if to == 0 { (try std.os.write_raw_all(1, room[..n])).is_err() } else { carry(to, true, mut room, n, mut about) != n }) { break }
         }
         // Whoever is at the other end may still read what came before this one.
         if to != 0 {
@@ -123,7 +123,7 @@ priv fn carry_out(with: u64) -> u32 {
         let (end, from) = (std.os.from_raw(what[0].to_i32()), what[1])
         let (room, about): (Vec<u8>, Vec<u64>) = (Vec.zeroed_u8(CARRIES), [0, 0, 0, Win32.CreateEventW(.None, 1, 0, .None)])
         loop {
-            let n = if from == 0 { std.sys.read_raw(0, mut room) ?? 0 } else { carry(from, false, Win32.bytes(room, 0, 0).raw(), CARRIES, about) }
+            let n = if from == 0 { std.sys.read_raw(0, mut room) ?? 0 } else { carry(from, false, mut room, CARRIES, mut about) }
             if n == 0 || (try std.os.send_all(end, room[..n])).is_err() { break }
         }
         std.os.shutdown_write(end) ?? ()
@@ -156,7 +156,7 @@ priv fn user_id(about: Vec<u64>) -> str needs { Win32 } {
 priv fn this_user() -> Vec<u64> needs { Win32 } fails { std.sys.IoError } {
     let (token, needed, to_ask, who, out) = (0u64, 0u32, 8u32, 1i32, Vec.filled<u64>(32, 0))
     if Win32.OpenProcessToken(Win32.GetCurrentProcess(), to_ask, mut token) == 0 { fail last_failure("who the user is") }
-    let ok = Win32.GetTokenInformation(token, who, spot(at_words(out)), 256, mut needed) != 0
+    let ok = Win32.GetTokenInformation(token, who, mut out, 256, mut needed) != 0
     let _ = Win32.CloseHandle(token)
     if !ok { fail last_failure("who the user is") }
     out
@@ -170,10 +170,10 @@ priv fn new_door(name: Option<Spot>, first: bool) -> u64 needs { Win32 } fails {
     let who = user_id(this_user()?)
     // It belongs to the user, and all rights are theirs alone.
     let (rules, descriptor, version) = (std.sys.utf8_to_utf16_nul("O:${who}D:P(A;;GA;;;$who)"), 0u64, 1u32)
-    if Win32.ConvertStringSecurityDescriptorToSecurityDescriptorW(at_text(rules), version, mut descriptor, .None) == 0 { fail last_failure("the pipe of a session") }
+    if Win32.ConvertStringSecurityDescriptorToSecurityDescriptorW(rules, version, mut descriptor, .None) == 0 { fail last_failure("the pipe of a session") }
     let security: Vec<u64> = [24, descriptor, 0]
     let (both_ways, overlapped, nobody_has_it, not_remote, any_number) = (3u32, 0x4000_0000u32, if first { 0x8_0000u32 } else { 0 }, 8u32, 255u32)
-    let pipe = Win32.CreateNamedPipeW(name, both_ways | overlapped | nobody_has_it, not_remote, any_number, 65536, 65536, 0, spot(at_words(security)))
+    let pipe = Win32.CreateNamedPipeW(name, both_ways | overlapped | nobody_has_it, not_remote, any_number, 65536, 65536, 0, .Some(security))
     let why = last_failure("the pipe of a session")
     let _ = Win32.LocalFree(spot(descriptor))
     if pipe == std.u64.MAX { fail why }
@@ -183,7 +183,7 @@ priv fn new_door(name: Option<Spot>, first: bool) -> u64 needs { Win32 } fails {
 /// Makes the pipe of a session, and a socket for `Poll` that says when somebody came in by it: `next_guest`. Nothing when another browser has it.
 fn claim_pipe(path: str) -> Option<i32> needs { Win32, std.os.Libc } {
     let name = std.sys.utf8_to_utf16_nul(path)
-    let first = new_door(at_text(name), true) ?? return .None
+    let first = new_door(at_text(mut name), true) ?? return .None
     let (ours, theirs) = socket_pair() ?? return .None
     // What the thread has to know: where to say it, the pipe, and its name.
     let what: Vec<u64> = [theirs.to_u64(), first]
@@ -211,9 +211,9 @@ priv fn keep_door(with: u64) -> u32 {
         let (news, door, name) = (std.os.from_raw(what[0].to_i32()), what[1], spot(with + 16))
         loop {
             let (about, n, is_there, pending): (Vec<u64>, u32, u32, u32) = ([0, 0, 0, Win32.CreateEventW(.None, 1, 0, .None)], 0, 535, 997)
-            let ok = Win32.ConnectNamedPipe(door, spot(at_words(about))) != 0
+            let ok = Win32.ConnectNamedPipe(door, mut about) != 0
             let why = Win32.GetLastError()
-            let came = ok || why == is_there || why == pending && Win32.GetOverlappedResult(door, spot(at_words(about)), mut n, 1) != 0
+            let came = ok || why == is_there || why == pending && Win32.GetOverlappedResult(door, mut about, mut n, 1) != 0
             let _ = Win32.CloseHandle(about[3])
             // The next one finds a door even before this one has their socket.
             let next = new_door(name, false) ?? break
@@ -241,13 +241,14 @@ fn enter_pipe(path: str) -> std.os.Fd from {} needs { Win32, std.os.Libc } fails
     let (read_and_write, there, overlapped, anonymous, is_busy) = (0xC000_0000u32, 3u32, 0x4000_0000u32, 0x10_0000u32, 231u32)
     let pipe = std.u64.MAX
     for _ in 0..5u64 {
-        pipe = Win32.CreateFileW(at_text(name), read_and_write, 0, .None, there, overlapped | anonymous, 0)
+        pipe = Win32.CreateFileW(name, read_and_write, 0, .None, there, overlapped | anonymous, 0)
         if pipe != std.u64.MAX || Win32.GetLastError() != is_busy { break }
-        let _ = Win32.WaitNamedPipeW(at_text(name), 1000)
+        let _ = Win32.WaitNamedPipeW(name, 1000)
     }
     if pipe == std.u64.MAX { fail last_failure(path) }
     let (me, owner, descriptor, a_kernel_object, its_owner) = (this_user()?, 0u64, 0u64, 6i32, 1u32)
     let is_mine = Win32.GetSecurityInfo(pipe, a_kernel_object, its_owner, mut owner, .None, .None, .None, mut descriptor) == 0 && Win32.EqualSid(spot(owner), spot(me[0])) != 0
+    let _ = me.len()
     let _ = Win32.LocalFree(spot(descriptor))
     if !is_mine {
         let _ = Win32.CloseHandle(pipe)
