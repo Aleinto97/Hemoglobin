@@ -168,7 +168,7 @@ pub fn Work.break_lines(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: In
         f.y += raised
     }
     // Lines that begin in these places or after them are filled up to that width only.
-    let plan = w.plan_lines(p, f, left, right, indents)
+    let plan = w.plan_lines(b, p, f, left, right, indents)
     let (planned, end) = (0u64, FAR_AWAY)
     // How much of the line before is only there for a reading after its letters, which may stand in what is empty of the next one.
     let spare = 0.0f32
@@ -445,16 +445,19 @@ priv fn Words.width(s: Words, i: u64, j: u64) -> f32 { s.list[j].end - if i == 0
 /// allow. `balance` takes all lines up to the first line break. `pretty` only does something where the last word before a
 /// break or the end would stand alone and is shorter than a third of the line, and it doesn't mind how long the last line
 /// gets.
-priv fn Work.plan_lines(mut w: Work, p: Passage, f: Flow, left: f32, right: f32, indents: Indents) -> Vec<(Spot, f32)> {
+priv fn Work.plan_lines(mut w: Work, b: BoxId, p: Passage, f: Flow, left: f32, right: f32, indents: Indents) -> Vec<(Spot, f32)> {
     let how = w.c.styles[p.style].text_wrap
     let out: Vec<(Spot, f32)> = []
-    if !(how is .Balance | .Pretty) { return out }
+    // Nobody knows before how lines share out in columns.
+    if !(how is .Balance | .Pretty) || how == .Balance && w.is_in_columns(b) { return out }
     // Lines that `line-clamp` cuts off are full.
     let most = if f.lines_left > 0 { f.lines_left.to_u64() } else { MOST_BALANCED }
     let least = w.strut(p.style).height()
     // What floats leave of each line, as if all lines were as high as the first font asks.
     let around = Flow.new()
     if p.has_floats || f.floats.end(.Both) > f.y {
+        // Boxes may make lines higher, and then what is beside them isn't known.
+        if p.items.any({ x => x.kind == .Atom }) { return out }
         around.floats = f.floats.clone()
         around.y = f.y
         if p.has_floats {
@@ -501,6 +504,9 @@ priv fn Work.plan_lines(mut w: Work, p: Passage, f: Flow, left: f32, right: f32,
 /// Whether an element ends at item `i` that has nothing in it and began where the line can end. It stays on the line then.
 priv fn Passage.is_empty_pair(p: Passage, i: u32, mark: Spot) -> bool { i > 0 && p.items[i - 1].kind == .Open && mark == Spot { item: i - 1, ..START } }
 
+/// Whether an element that has nothing in it ends right before item `i`.
+priv fn Passage.is_behind_nothing(p: Passage, i: u32) -> bool { i > 1 && p.items[i - 1].kind == .Close && p.items[i - 2].kind == .Open }
+
 /// Whether a space vanished right before item `i`.
 priv fn Passage.is_behind_space(p: Passage, i: u32) -> bool { i > 0 && p.items[i - 1].before && p.items[i - 1].kind is .Open | .Close | .Absolute }
 
@@ -533,10 +539,7 @@ priv fn Work.words_from(mut w: Work, p: Passage, from: Spot) -> Option<Words> {
             }
             .Close => {
                 x += w.edge(item.box, false)
-                if begun && p.is_empty_pair(i - 1, mark) {
-                    mark = Spot { item: i, ..START }
-                    mark_x = x
-                }
+                begun = begun && !p.is_empty_pair(i - 1, mark)
             }
             .Break => {
                 while i < p.items.len() && p.items[i].kind == .Close {
@@ -552,7 +555,7 @@ priv fn Work.words_from(mut w: Work, p: Passage, from: Spot) -> Option<Words> {
             }
             .Absolute => {
                 out.followed = true
-                begun = begun && !p.is_behind_space(i - 1)
+                begun = (begun || p.is_behind_nothing(i - 1)) && !p.is_behind_space(i - 1)
             }
             .Tab => return .None
             .Text | .Atom => {
@@ -750,12 +753,13 @@ fn Work.fill_line(
                     if moves && (l > left || r < right) { return Stop { to: from, width: 0.0, trim, hyphen: false, forced: false, narrow: true, late } }
                 }
                 if begun && p.is_empty_pair(i, mark) {
+                    begun = false
                     mark = Spot { item: i + 1, ..START }
                     mark_x = x
                     if hang == 0.0 { solid = x }
                 }
             }
-            .Absolute => { begun = begun && !p.is_behind_space(i) }
+            .Absolute => { begun = (begun || p.is_behind_nothing(i)) && !p.is_behind_space(i) }
             .Base if p.opens(item) => {
                 let c = p.rubies[item.from]
                 if goal == .Room && i >= firm && x + c.wide - (if near <= c.size { c.before.min(c.hang) } else { 0.0 }) > room + LINE_SLACK && c.least < FAR_AWAY {
@@ -804,8 +808,8 @@ fn Work.fill_line(
                 begun = false
             }
             .Break => {
-                // An element that begins with it behind a box begins the next line if the box or its edge are too wide.
-                if any && begun && goal == .Room && x > room + LINE_SLACK && p.follows_box(mark) && wraps_lines(w.white_space(p, p.style)) {
+                // An element that begins with it or ends before it with nothing in it, behind a box, ends the line if the box or its edge are too wide.
+                if any && (begun || p.is_behind_nothing(i)) && goal == .Room && x > room + LINE_SLACK && p.follows_box(mark) && wraps_lines(w.white_space(p, p.style)) {
                     return Stop { to: mark, width: ended(mark_x, hang, trim, room) + mark_tail, trim, hyphen: false, forced: false, narrow: false, late }
                 }
                 // Elements that end right after it end on this line.
@@ -972,10 +976,10 @@ fn Work.fill_line(
     Stop { to: Spot { item: p.items.len().to_u32(), ..START }, width: full_width(x, hang, trim, room) + tail, trim, hyphen: false, forced: true, narrow, late }
 }
 
-/// Whether a box that stands in the line is right before `at`, or in elements that end there.
+/// Whether a box that stands in the line is right before `at`, or in elements that end there. Those with nothing in them don't count.
 fn Passage.follows_box(p: Passage, at: Spot) -> bool {
-    let i = at.item.to_u64()
-    while i > 0 && p.items[i - 1].kind == .Close { i -= 1 }
+    let i = at.item
+    while i > 0 && p.items[i - 1].kind == .Close { i -= if p.is_behind_nothing(i) { 2 } else { 1 } }
     at.word == 0 && at.glyph == 0 && i > 0 && p.items[i - 1].kind == .Atom
 }
 
@@ -1165,6 +1169,9 @@ pub fn Work.passage_widths(mut w: Work, b: BoxId, n: u32) -> Widths {
         w.mend_rubies(mut p)
         w.fit_readings(mut p, FAR_AWAY)
     }
+    // The first line may have a look of its own.
+    let (lead, head) = (if p.rubies.is_empty() { w.info[b.i].lead } else { Option<u32>.None }, Passage.new(0, []))
+    if lead is .Some(m) { head = std.mem.replace(mut w.passages[m], Passage.new(0, [])) }
     let f = Flow.new()
     let floated: u32 = 0
     // Without a line break, floats have to fit beside the text they are in.
@@ -1178,12 +1185,14 @@ pub fn Work.passage_widths(mut w: Work, b: BoxId, n: u32) -> Widths {
         let at = START
         let open: Vec<BoxId> = []
         while at.item < p.solid {
-            let stop = w.fill_line(p, at, goal, mut f, mut floated, 0.0, room, if goal == .Least { out.min } else { FAR_AWAY }, 0.0, 0.0, open)
+            let (most, begins) = (if goal == .Least { out.min } else { FAR_AWAY }, lead.is_some() && at.item == 0 && at.word == 0 && at.glyph == 0)
+            let stop = w.fill_line(if begins { head } else { p }, at, goal, mut f, mut floated, 0.0, room, most, 0.0, 0.0, open)
+            if begins { stop.to = w.same_place(head, p, stop.to) }
             for i in at.item..stop.to.item {
                 if p.items[i].kind == .Open && w.clones(p.items[i].box) { open.push(p.items[i].box) }
                 if p.items[i].kind == .Close && !open.is_empty() && open[open.len() - 1] == p.items[i].box { open.truncate(open.len() - 1) }
             }
-            if goal == .Least { out.min = out.min.max(stop.width + indent) } else {
+            if goal == .Least { out.min = out.min.max(stop.width + indent).max(w.behind_text(p, at)) } else {
                 let floats = w.float_widths(p, from, stop.to.item, mut out, mut beside)
                 out.max = out.max.max(stop.width + indent + floats)
                 from = stop.to.item
@@ -1195,12 +1204,29 @@ pub fn Work.passage_widths(mut w: Work, b: BoxId, n: u32) -> Widths {
     }
     let rest = w.float_widths(p, from, p.items.len().to_u32(), mut out, mut beside)
     out.max = out.max.max(rest).max(out.min)
+    if lead is .Some(m) { w.passages[m] = move head }
     w.least = least
     let plan: Vec<(Spot, f32)> = []
     if move laid is .Some(x) { w.join_again(mut p, mut plan, move x) }
     w.swap_letters(mut p)
     w.passages[n] = move p
     out
+}
+
+/// How narrow a box can get for the edges of elements that come right after a text whose last word is at `at`, and before anything but text. As in Chrome, they
+/// count there as if the widest word of the text were beside them.
+priv fn Work.behind_text(mut w: Work, p: Passage, at: Spot) -> f32 {
+    let x = p.items[at.item]
+    if x.kind != .Text || x.words.len < 2 || at.word + 1 != x.words.len || w.breaks_anywhere(x.style, w.white_space(p, x.style), .Least) { return 0.0 }
+    let (i, edges) = (at.item.to_u64() + 1, 0.0f32)
+    while i < p.items.len() && p.items[i].kind is .Open | .Close {
+        edges += w.edge(p.items[i].box, p.items[i].kind == .Open)
+        i += 1
+    }
+    if edges <= 0.0 || i < p.items.len() && p.items[i].kind == .Text { return 0.0 }
+    let widest = 0.0f32
+    for k in x.words.from..x.words.from + x.words.len { widest = widest.max(p.words[k].width) }
+    up_to_64ths(widest) + edges
 }
 
 /// How wide the floats among some items are beside each other. None may be cut off, so `min` grows too.

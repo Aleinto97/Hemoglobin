@@ -372,6 +372,7 @@ test "letters move together across the edges of elements, unless something is th
     for (markup, want) in [
         ("~~", "a 0 16"), ("~<a style='color: red'>~</a>", "a 0 16"), ("<a>~</a><span><a>~</a></span>", "a 0 16"), ("~<span style='padding-left: 1px'>~</span>", "a 0 21"),
         ("<span style='vertical-align: top'>~</span>~", "a 0 20"), ("~<span style='font-size: 30px'>~</span>", "a 0 25"), ("~<wbr>~", "a 0 20"),
+        ("~<bdi>~</bdi>", "a 0 20"), ("~<span style='unicode-bidi: embed'>~</span>", "a 0 20"), ("~<span lang=sv>~</span>", "a 0 20"), ("<i lang=sv>~<i lang=sv>~</i></i>", "a 0 16"),
     ] { assert across("<span id=a>$markup</span>") == want }
 }
 
@@ -490,6 +491,10 @@ test "scripts hear where the text would be that an ellipsis takes the place of" 
     let (d, c, t) = styled_page("<p id=a style='$look'>abcdefghij</p>", PAGE_VIEW)
     let part = t.text_rects(d, c, d.nodes[d.by_id("a", dom.DOCUMENT).i].first, 7, 9)
     assert (part[0].x, part[0].w) == (70.0, 20.0)
+    // They don't hear of the ellipsis.
+    let (d, c, t) = styled_page("<p id=a style='display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; width: 60px; overflow: hidden'>aa bbbb</p>", PAGE_VIEW)
+    let all = t.text_rects(d, c, d.nodes[d.by_id("a", dom.DOCUMENT).i].first, 0, 2)
+    assert t.runs.any({ r => r.dots }) && [(r.x, r.w) for r in all] == [(0.0f32, 20.0f32)]
 }
 
 test "a body of a table that has a height leaves what is left over to the others" {
@@ -550,6 +555,10 @@ test "an element begins the next line as a whole where its edge has no room, eve
     // Behind a box it does so even if that was too wide already, or with a break in place of the space.
     let wide = "<p style='width: 50px'><i style='display: inline-block; width: 60px; height: 18px'></i>"
     for inside in [" x", "<br>x", " <i style='display: inline-block'></i>"] { assert down("$wide<b id=a style='border-left: 3px solid'>$inside</b>").starts_with("a 23 ") }
+    // An element with nothing in it stays behind the box, and what comes then doesn't.
+    for inside in ["<br id=a>", "<b><br id=a></b>", "<b id=a> x</b>"] { assert down("$wide<u></u>$inside").starts_with("a 23 ") }
+    // It hides no edge behind it.
+    assert down("<p style='width: 50px'>x <b id=a style='padding-right: 30px'>xx<u></u></b>") == "a 23 23"
     // The space is gone then, but one behind a soft hyphen isn't.
     assert across("<p><b id=a>&shy; x</b>") == "a 0 20"
     assert across("<p style='width: 50px'>xxxxx<b id=a style='border-left: 3px solid'> x</b>") == "a 0 13"
@@ -587,8 +596,10 @@ test "only what is certain in the width of a field makes room for it" {
         assert "$field ${across("<div id=a style='width: min-content'><input $field style='border: 0; padding: 0; width: calc(10% + 30px)'></div>")}" == "$field a 0 $least"
     }
     for bar in ["progress", "meter"] { assert across("<div id=a style='float: left'><$bar style='width: 50%'></$bar></div>") == "a 0 0" }
-    // Those for a date keep the room that they need.
+    // Those for a date keep the room that they need, in a row of boxes, too.
     assert across("<div id=a style='width: min-content'><input type=date style='width: 100%'></div>") == across("<div id=a style='width: min-content'><input type=date></div>")
+    let row = "<div style='display: flex; width: 150px'><p style='width: 100px; flex: none'></p><input id=a type=date"
+    assert across("$row style='width: 100%'></div>") == across("$row></div>")
 }
 
 test "a field has the line height that its style says as soon as that is a whole pixel more than its letters are large" {
@@ -1087,6 +1098,13 @@ test "a reading that may reach over spaces alone reaches over nothing else" {
     assert behind_reading("ruby-overhang: spaces", "<span style='white-space: pre; tab-size: 20px'>\t</span>", "<span style='white-space: pre; tab-size: 20px'>\t</span>n") == "a 60 5"
 }
 
+test "what is generated as a table stands in a cell, even if it is nothing" {
+    for (spacing, high) in [("0", 23u32), ("4px", 31)] {
+        let (d, c, t) = sheet_page("#a::after { content: ''; display: table }", "<div id=a style='border-spacing: $spacing'>x</div>", PAGE_VIEW)
+        assert named_boxes(d, c, t)[0].1.h == high.to_f32()
+    }
+}
+
 test "what is out of the flow stays on a line only right behind text or a space" {
     let out = "<i id=a style='position: absolute; width: 1px; height: 1px'></i>"
     for (inside, line) in [
@@ -1262,6 +1280,13 @@ test "text-indent can be for all other lines, and for those after a break" {
     for (indent, shows) in [
         ("5px", "a 5 20, b 0 20, c 0 20"), ("5px each-line", "a 5 20, b 0 20, c 5 20"), ("5px hanging", "a 0 20, b 5 20, c 5 20"), ("hanging 5px each-line", "a 0 20, b 5 20, c 0 20"),
     ] { assert across("<div style='width: 30px; text-indent: $indent'>$words</div>") == shows }
+}
+
+test "the edge behind a text counts beside its widest word in how narrow a box can get, unless more text follows" {
+    let edge = "<b style='padding: 0 9px'>"
+    for (inside, least) in [("${edge}a bbb c</b>", 39u32), ("${edge}bbb</b>", 48), ("${edge}a bbb c</b>d", 30), ("a bbb c${edge}<br></b>", 39), ("a bbb c$edge d</b>", 30), ("${edge}a <i>bbb</i> c</b>", 30)] {
+        assert "$inside ${across("<div id=a style='width: min-content'>$inside</div>")}" == "$inside a 0 $least"
+    }
 }
 
 test "columns with a width of their own get as narrow as one of them, or as what is in it" {
