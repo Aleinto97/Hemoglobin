@@ -562,6 +562,7 @@ class Animation extends EventTarget {
       return t < to || rate < 0 || fill === 'forwards' || fill === 'both'
     }
     lose = a => {
+      if (a.#phase() === 'idle') return
       a.#stop()
       a.#born = a.#usual = null
     }
@@ -765,9 +766,9 @@ class Animation extends EventTarget {
     // Not -0.
     return now === null ? null : (now - this.#from()) * this.#rate + 0
   }
-  #shown(t) { return t !== null && this.#isLine() ? percent(t) : t }
   // The same as scripts see it. What waits to begin where its range does has the one from before until then.
   #seen() { return this.#task === 'play' && this.#start !== this.#start ? this.#before : this.#at() }
+  #shown(t) { return t !== null && this.#isLine() ? percent(t) : t }
   #number(value) {
     const isTyped = value instanceof CSSNumericValue, isLine = this.#isLine()
     if (isLine ? !isTyped || value.unit !== 'percent' : isTyped && !['s', 'ms', 'number'].includes(value.unit))
@@ -795,7 +796,6 @@ class Animation extends EventTarget {
     if (now === null) this.#start = null
     this.#before = null
   }
-  // Has `ready` wait until this begins or stands still, which takes a timeline that goes somewhere.
   // Has it begin where its range does, on a timeline that goes by scrolling. Until then its time is `t`.
   #align(t) {
     this.#start = NaN
@@ -803,6 +803,7 @@ class Animation extends EventTarget {
     this.#before = t
     this.#await('play')
   }
+  // Has `ready` wait until this begins or stands still, which takes a timeline that goes somewhere.
   #await(kind) {
     if (!this.#task) {
       this.#ready = $.promise()
@@ -902,7 +903,11 @@ class Animation extends EventTarget {
     const over = this.#phase() === 'finished' && !isLine && !this.#born, at = lasting.indexOf(this)
     if (this.#start === null && this.#hold === null || over && fill !== (this.#rate < 0 ? 'backwards' : 'forwards') && fill !== 'both' || this.#state === 'removed') {
       if (at >= 0) lasting.splice(at, 1)
-      if (this.#id) $.halt(this.#id)
+      if (this.#id) {
+        $.halt(this.#id)
+        // The engine has to hear of it again, even if it plays with the same times.
+        this.#sent = []
+      }
       // That of a style can start again.
       if (!this.#born) this.#id = 0
     } else {
@@ -973,6 +978,8 @@ class Animation extends EventTarget {
         this.#align(t)
         return this.#update()
       }
+      // A new rate alone keeps the current time, wherever the range begins.
+      this.#start = this.#from()
     } else if (rewinds && rate > 0 && (t === null || t < 0 || t >= end) || !rate && t === null) to = 0
     else if (rewinds && rate < 0 && (t === null || t <= 0 || t > end)) {
       if (end === Infinity) $.fail('InvalidStateError', 'Failed to execute \'play\' on \'Animation\': Cannot play reversed Animation with infinite target effect end.')
@@ -980,8 +987,6 @@ class Animation extends EventTarget {
     }
     if (to !== null) this.#hold = to
     if (this.#hold !== null) this.#start = null
-      // A new rate alone keeps the current time, wherever the range begins.
-      this.#start = this.#from()
     else if (!wasPausing && this.#next === null && !this.#isLine()) return
     this.#await('play')
     this.#update()
@@ -1120,8 +1125,11 @@ const styled = new Map
 $.setHook($.hook('stopped'), (id, isOver) => {
   const a = styled.get(id)
   if (!a) return
-  if (isOver) renew(a, true)
-  else lose(a)
+  if (isOver) return renew(a, true)
+  // A script may have had it play again since.
+  const { target = null, pseudoElement } = a.effect ?? {}
+  for (const [now] of $.moves(pseudoElement ? null : target)) if (now === id) return
+  lose(a)
 })
 const styledMoves = (el = null) => {
   // Asked about one element after the other, those that are over go once there are many.
