@@ -7,11 +7,11 @@ namespace web
 /// - `isSource(value)`: whether it is a MediaSource, which can have an address like a Blob.
 /// - `lookAt(el)`: whether there is something new, as when subtitles came that it waited for.
 pub const SOURCE_MEDIA: str = r##"
-const { List, Map, Math, WeakMap, Symbol, TypeError, constants, described, ownKeys, KEY, illegal, need, resolved, rejected, word, double, NaN, Infinity } = $.use('base')
+const { List, Map, Math, WeakMap, Symbol, RegExp, TypeError, constants, define, described, ownKeys, KEY, illegal, need, resolved, rejected, word, double, NaN, Infinity } = $.use('base')
 const { EventTarget, handlers, fire } = $.use('events')
-const { getAttribute, hasAttribute } = Element.prototype
-const attribute = (el, name) => $.call(getAttribute, el, name)
-const has = (el, name) => $.call(hasAttribute, el, name)
+const { getAttributeNS, hasAttributeNS } = Element.prototype
+const attribute = (el, name) => $.call(getAttributeNS, el, null, name)
+const has = (el, name) => $.call(hasAttributeNS, el, null, name)
 
 // The numbers of `networkState` and `readyState`.
 const EMPTY = 0, IDLE = 1, LOADING = 2, NO_SOURCE = 3
@@ -63,7 +63,7 @@ const stateOf = el => {
     // Another object for each film. What was due for the last one doesn't happen any more.
     run: {}, network: EMPTY, ready: 0, duration: NaN, width: 0, height: 0, error: null,
     // `starts`: how many jumps listeners don't know about yet, and `held`: the last one is over already.
-    paused: true, ended: false, seeking: false, starts: 0, held: false, auto: true, covered: true, from: 0,
+    paused: true, ended: false, seeking: false, starts: 0, held: false, auto: true, covered: true, from: 0, until: Infinity,
     // The `<source>` elements that are still to be tried, or null. The promises of `play()`. What was played.
     left: null, tried: null, waits: [], played: [],
     // The film whose first picture was there, and the last `<source>` that was seen. When `timeupdate` was last.
@@ -119,6 +119,7 @@ const load = (el, asked = false) => {
     state.duration = NaN
     state.width = state.height = 0
     state.from = 0
+    state.until = Infinity
     state.played = []
     tracks()?.reset(el)
   }
@@ -181,18 +182,33 @@ const sourcesOf = el => {
 // The next `<source>` that may work.
 const tryNext = (el, state) => {
   while (state.left.length) {
-    const source = state.left.shift(), src = attribute(source, 'src'), type = attribute(source, 'type')
-    state.tried = source
-    if (src && (!type || $.plays(type))) return open(el, state, src)
-    tell(source, 'error')
+    const source = state.tried = state.seen = state.left.shift(), [src, type, media] = [attribute(source, 'src'), attribute(source, 'type'), attribute(source, 'media')]
+    if (src && (!type || $.plays(type)) && (!media || $.mediaMatches(media))) return open(el, state, src)
+    skip(el, state, source)
   }
   state.tried = null
   // Another one may come.
   state.network = NO_SOURCE
 }
 
+// A `<source>` hears that it wasn't any good, unless it is gone by then.
+const skip = (el, state, source) => {
+  const { run } = state
+  $.later(() => { if (state.run === run && source.parentNode === el) fire(source, 'error') })
+}
+
+// `film.mp4#t=10,20` begins and stops there. Hours and minutes may be in front of the seconds.
+const TIME = '(?:(?:(\\d+):)?([0-5]?\\d):)?(\\d+(?:\\.\\d*)?)s?', SPAN = new RegExp(`^(?:npt:)?(?:${TIME})?(?:,${TIME})?$`)
+const spanIn = url => {
+  const at = url.indexOf('#'), t = at < 0 ? null : new ($.use('url').URLSearchParams)(url.slice(at + 1)).getAll('t').pop(), parts = t && SPAN.exec(t)
+  const time = i => parts && parts[i + 2] ? (parts[i] ?? 0) * 3600 + (parts[i + 1] ?? 0) * 60 + +parts[i + 2] : 0
+  return [time(1), time(4) || Infinity]
+}
+
 const open = (el, state, address) => {
-  const url = state.url = $.fullUrl(address)
+  const url = $.fullUrl(address)
+  if (!$.parseUrl(url)) return fail(el, state, 'This is not an address.')
+  state.url = url
   const source = url.startsWith('blob:') ? $.blobAt(url) : null
   if (insides.has(source)) return attach(el, state, inside(source))
   const how = eager(el, state)
@@ -201,9 +217,9 @@ const open = (el, state, address) => {
     state.network = IDLE
     tell(el, 'suspend')
   }
-  // `film.mp4#t=10` begins there.
-  const at = /[#&]t=(?:npt:)?(?:(?:(\d+):)?(\d+):)?(\d+(?:\.\d+)?)/.exec(url)
-  if (at && !state.from) state.from = (at[1] ?? 0) * 3600 + (at[2] ?? 0) * 60 + +at[3]
+  const [from, until] = spanIn(url)
+  state.from ||= from
+  state.until = until > from ? until : Infinity
   ready(el, state)
 }
 const attach = (el, state, source) => {
@@ -234,7 +250,7 @@ const fail = (el, state, message, code = 4) => {
   const ends = code === 4 || !state.source
   if (code === 4 && state.left && state.tried) {
     close(el, state)
-    tell(state.tried, 'error')
+    skip(el, state, state.tried)
     return tryNext(el, state)
   }
   state.error = new MediaError(KEY, code, message)
@@ -380,7 +396,14 @@ const look = (el, slept) => {
   }
   if (state.run !== run) return
   if (had >= FUTURE && ready < FUTURE && !state.paused && !isOver) said('waiting')
-  if (moves) note(state.played, $.filmTime(el))
+  if (moves || isOver && !state.paused) note(state.played, $.filmTime(el))
+  if (moves && state.until < Infinity) {
+    if ($.filmTime(el) < state.until) $.wakeFilm(el, state.until)
+    else {
+      state.until = Infinity
+      return pause(el)
+    }
+  }
   if (moves || isOver) tracks()?.march(el, true)
   if (state.run !== run) return
   // Subtitles make it look more often.
@@ -425,15 +448,13 @@ const changed = el => {
   }
   if (state.network === EMPTY && src === null && sourcesOf(el).length) choose(el, state)
   else if (state.network === NO_SOURCE && state.left && !state.error && !state.tried) {
-    // It waits for another source.
-    const all = sourcesOf(el), last = all[all.length - 1]
-    if (last && last !== state.seen) {
-      state.left = new List
-      state.left.push(last)
+    // It waits for another source, behind the last one that it tried.
+    const all = sourcesOf(el), at = all.indexOf(state.seen)
+    state.left = all.slice(at < 0 ? -1 : at + 1)
+    if (state.left.length) {
       state.network = LOADING
       tryNext(el, state)
     }
-    state.seen = last
   } else if (state.network) $.hurryFilm(el, eager(el, state))
   if (!state.paused && !$.isConnected(el)) $.later(() => $.isConnected(el) || pause(el))
 }
@@ -443,8 +464,8 @@ const changed = el => {
 // What is behind a MediaSource and a SourceBuffer, which pages don't get to see.
 const insides = new WeakMap
 const inside = it => insides.get(it) ?? illegal()
-// What all buffers of a film may hold, and how much of what was played stays when there is no room.
-const MOST = 150 * 1024 * 1024, BEHIND = 10
+// How much a buffer may hold, with and without pictures, as in Chrome, and how much of what was played stays when there is no room.
+const MOST = 150 * 1024 * 1024, MOST_SOUND = 12 * 1024 * 1024, BEHIND = 10
 
 class SourceBufferList extends EventTarget {
   constructor(key) {
@@ -455,12 +476,13 @@ class SourceBufferList extends EventTarget {
   [Symbol.iterator]() { return $.call(each, this) }
 }
 handlers(SourceBufferList, 'addsourcebuffer removesourcebuffer')
+// Pages can't change what is in a list.
 const setList = (list, all) => {
   for (let i = 0; i < all.length || i < list.length; i++) {
-    if (i < all.length) list[i] = all[i]
+    if (i < all.length) define(list, i, { value: all[i], enumerable: true, configurable: true })
     else delete list[i]
   }
-  list.length = all.length
+  define(list, 'length', { value: all.length, configurable: true })
 }
 
 class MediaSource extends EventTarget {
@@ -468,7 +490,8 @@ class MediaSource extends EventTarget {
     super()
     const source = this, buffers = new SourceBufferList(KEY), active = new SourceBufferList(KEY)
     insides.set(this, {
-      state: 'closed', el: null, duration: NaN, all: [], buffers, active,
+      // `isWhole`: nothing more comes.
+      state: 'closed', el: null, duration: NaN, all: [], buffers, active, isWhole: false,
       isOpen() { return this.state === 'open' },
       attach(el) {
         if (this.el || this.state !== 'closed') return false
@@ -526,15 +549,17 @@ class MediaSource extends EventTarget {
         if ($.filmTime(el) > time) seek(el, time)
       },
       // Tells the player what there is.
-      show() { if (this.el) $.setReels(this.el, this.duration || 0, this.state === 'ended', this.all.map(b => b.reel)) },
+      show() { if (this.el) $.setReels(this.el, this.duration || 0, this.isWhole, this.all.map(b => b.reel)) },
       reopen() {
         if (this.state !== 'ended') return
         this.state = 'open'
+        this.isWhole = false
         this.show()
         $.later(() => fire(source, 'sourceopen'))
       },
       finish(why) {
         this.state = 'ended'
+        this.isWhole = !why
         $.later(() => fire(source, 'sourceended'))
         if (!why) this.lengthen(this.end())
         this.show()
@@ -695,7 +720,7 @@ class SourceBuffer extends EventTarget {
     time = double(time)
     own.checkParts()
     own.offset = time
-    $.restartReel(own.reel, true)
+    if (own.mode === 'sequence') $.placeReel(own.reel, time)
   }
   get appendWindowStart() { return inside(this).from }
   set appendWindowStart(time) {
@@ -718,22 +743,19 @@ class SourceBuffer extends EventTarget {
     const own = inside(this), { source, reel } = own, bytes = $.copyBytes(data)
     own.check()
     source.reopen()
-    let size = bytes.byteLength
-    for (const b of source.all) size += $.reelState(b.reel)[3]
-    if (size > MOST) {
+    const most = $.reelState(reel)[0] ? MOST : MOST_SOUND, isFull = () => $.reelState(reel)[3] + bytes.byteLength > most && $.reelState(reel)[3]
+    if (isFull()) {
       // What was played goes first.
       const now = source.el ? $.filmTime(source.el) - BEHIND : 0
-      if (now > 0) for (const b of source.all) $.cutReel(b.reel, 0, now)
-      size = bytes.byteLength
-      for (const b of source.all) size += $.reelState(b.reel)[3]
-      if (size > MOST) $.fail('QuotaExceededError', 'Failed to execute \'appendBuffer\' on \'SourceBuffer\': The SourceBuffer is full, and cannot free space to append additional buffers.')
+      if (now > 0) $.cutReel(reel, 0, now)
+      if (isFull()) $.fail('QuotaExceededError', 'Failed to execute \'appendBuffer\' on \'SourceBuffer\': The SourceBuffer is full, and cannot free space to append additional buffers.')
     }
     own.run(() => {
       own.offset = $.appendReel(reel, bytes, own.offset, own.from, own.until, own.mode === 'sequence')
       const [hasPictures, hasSound, length, , , end, , isStrange] = $.reelState(reel)
       if (source.duration !== source.duration && source.all.some(b => $.reelState(b.reel)[0] || $.reelState(b.reel)[1])) source.duration = length || Infinity
       if (end > source.duration) source.duration = end
-      if (!hasPictures && !hasSound && (isStrange || size > 8 && isPart(bytes))) throw new TypeError('A part of a film without its beginning, or one of a kind that nobody can read')
+      if (!hasPictures && !hasSound && (isStrange || bytes.byteLength > 8 && isPart(bytes))) throw new TypeError('A part of a film without its beginning, or one of a kind that nobody can read')
     })
   }
   remove(start, end) {
@@ -763,7 +785,7 @@ class SourceBuffer extends EventTarget {
     own.check()
     if (!isKnown(`${type}`)) $.fail('NotSupportedError', `Failed to execute 'changeType' on 'SourceBuffer': The type provided ('${type}') is not supported.`)
     own.source.reopen()
-    $.restartReel(own.reel)
+    $.restartReel(own.reel, true)
     own.take(`${type}`)
   }
 }

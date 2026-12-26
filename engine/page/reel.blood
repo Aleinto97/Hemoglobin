@@ -18,12 +18,14 @@ pub struct Reel {
     pub offset: f64
     pub from: f64
     pub until: f64
-    /// Each batch follows the last one, whatever its times say.
-    pub in_sequence: bool
-    /// The end of what was appended last, moved and as the bytes had it, and whether the next sample begins something new.
+    /// Each batch follows the last one, whatever its times say. The next one begins at `begins`, if somebody said so.
+    in_sequence: bool
+    pub begins: Option<f64>
+    /// The end of what was appended last, moved and as the bytes had it.
     end: f64
     next: f64
-    is_fresh: bool
+    /// How many of the tracks belong to files before this one, which was of another kind.
+    base: u32 = 0
     /// A script brings the bytes, and hears if something is wrong with them.
     by_script: bool = false
 }
@@ -44,7 +46,7 @@ priv const GAP: f64 = 0.15
 pub fn Reel.new() -> Reel {
     Reel {
         file: .None, head: [], at: 0, tracks: [], chosen: [], pictures: Strip { samples: [], size: 0 }, sound: Strip { samples: [], size: 0 }, offset: 0.0, from: 0.0,
-        until: std.f64.INFINITY, in_sequence: false, end: 0.0, next: 0.0, is_fresh: true,
+        until: std.f64.INFINITY, in_sequence: false, begins: .Some(0.0), end: 0.0, next: 0.0,
     }
 }
 
@@ -83,8 +85,10 @@ pub fn Reel.track(r: Reel, is_video: bool) -> Option<view media.Track> from { r 
 }
 
 /// Takes the bytes that a script appends.
-pub fn Reel.append(mut r: Reel, bytes: [u8]) fails { media.Broken } {
+pub fn Reel.append(mut r: Reel, bytes: [u8], in_sequence: bool) fails { media.Broken } {
     let at = r.at
+    if in_sequence && !r.in_sequence && r.begins.is_none() { r.begins = .Some(r.end) }
+    r.in_sequence = in_sequence
     r.by_script = true
     r.feed(at, bytes, 0)?
     r.at = at + bytes.len()
@@ -109,6 +113,7 @@ priv fn Reel.read(mut r: Reel, at: u64, bytes: [u8]) fails { media.Broken } {
     r.choose(f.tracks())
     r.file = .Some(move f)
     let all = result?
+    for s in mut all { s.track += r.base }
     let (pictures, sound): (Vec<media.Sample>, Vec<media.Sample>) = ([], [])
     all.retain { s => s.track < r.chosen.len() && r.chosen[s.track] }
     if r.by_script && all.any({ s => !r.tracks[s.track].fits(s.data) }) { fail media.Broken { why: "a sample that isn't what its track says" } }
@@ -116,9 +121,12 @@ priv fn Reel.read(mut r: Reel, at: u64, bytes: [u8]) fails { media.Broken } {
         let first = std.f64.INFINITY
         for s in all { first = first.min(s.time) }
         // What doesn't follow the last batch is put behind it.
-        if r.is_fresh || first < r.next - 0.1 || first > r.next + 0.1 { r.offset = r.end - first }
+        if r.begins is .Some(_) || first < r.next - 0.1 || first > r.next + 0.1 {
+            r.end = r.begins ?? r.end
+            r.offset = r.end - first
+        }
     }
-    if !all.is_empty() { r.is_fresh = false }
+    if !all.is_empty() { r.begins = .None }
     for s in move all {
         r.next = s.time + s.lasts
         s.time += r.offset
@@ -142,7 +150,7 @@ priv fn first_of(all: Vec<media.Sample>) -> Option<(f64, f64)> { if all.is_empty
 /// Takes in tracks that are new. All that come at once are one setup.
 priv fn Reel.choose(mut r: Reel, tracks: Vec<media.Track>) {
     let (seen, heard) = (false, false)
-    for i in r.chosen.len()..tracks.len() {
+    for i in r.chosen.len() - r.base.to_u64()..tracks.len() {
         let t: view media.Track = tracks[i]
         let good = if t.is_video { !seen && t.codec is .H264 | .Vp9 } else { !heard && t.codec is .Aac | .Mp3 | .Pcm | .Opus | .Vorbis }
         if good && t.is_video {
@@ -165,7 +173,15 @@ pub fn Reel.restart(mut r: Reel) {
         x.restart(r.at)
         r.file = .Some(move x)
     }
-    r.is_fresh = true
+    r.begins = .Some(r.end)
+}
+
+/// The bytes that come next are another kind of file: `SourceBuffer.changeType()`.
+pub fn Reel.renew(mut r: Reel) {
+    r.restart()
+    r.file = .None
+    r.at = 0
+    r.base = r.tracks.len().to_u32()
 }
 
 /// Takes out what lies between two times.
