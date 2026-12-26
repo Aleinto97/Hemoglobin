@@ -12,7 +12,7 @@ const window = globalThis
 
 // Checks what a message hands over, and packs it. `$.unpack` makes the copy.
 const pack = (value, transfer) => {
-  const list = new List, along = new List, canvases = new List
+  const list = new List, along = new List, leaving = new List
   if (transfer !== undefined) {
     if (!isObject(transfer)) throw new TypeError('The transfer list is not a sequence')
     for (const x of transfer) list.push(x)
@@ -25,15 +25,19 @@ const pack = (value, transfer) => {
       along.push(x)
       continue
     }
-    // An OffscreenCanvas goes as its size, and with the port to the <canvas> that shows it.
-    const its = $.loadedBy(x, 'canvas') ?? $.loaded('canvas'), port = its ? its.portOf(x) : undefined
-    if (port === undefined) $.fail('DataCloneError', `Value at index ${i} does not have a transferable type.`)
-    canvases.push([its, x])
-    if (port) along.push(port)
+    // An OffscreenCanvas goes as its size, and with the port to the <canvas> that shows it. A stream goes as the ports that its chunks take.
+    let its, ports
+    for (const name of ['canvas', 'streams']) if (!ports) {
+      its = $.loadedBy(x, name) ?? $.loaded(name)
+      ports = its?.portsOf(x)
+    }
+    if (!ports) $.fail('DataCloneError', `Value at index ${i} does not have a transferable type.`)
+    leaving.push([its, x])
+    for (const port of ports) along.push(port)
   }
-  for (const [its, x] of canvases) its.leave(x)
+  for (const [its, x] of leaving) its.leave(x)
   let packed
-  try { packed = $.pack(value, along, true) } finally { for (const [its, x] of canvases) its.leave(x, !!packed) }
+  try { packed = $.pack(value, along, true) } finally { for (const [its, x] of leaving) its.leave(x, !!packed) }
   const [bytes, objects] = packed
   for (let i = 0; i < list.length; i++) if (endOf(list[i])?.gone) $.fail('DataCloneError', `Value at index ${i} is already detached.`)
   // Ports arrive as new objects, and the old ones do nothing any more.
@@ -49,7 +53,7 @@ const lines = new Map
 // - `other`: the other end; null once either was closed, or if that is in another process: then `wire` leads there.
 // - `waiting`: messages, until someone listens.
 // - `tell(packed)`: gives the port a message.
-// - `isHidden`: it came along with something else, and scripts don't see it.
+// - `isHidden`: it goes along with something else, and scripts don't see it.
 const newEnd = () => ({ __proto__: null, other: null, wire: null, waiting: new List, running: false, gone: false, tell: null, isHidden: false })
 
 const entangle = (a, b) => {
@@ -126,6 +130,7 @@ const movePort = old => {
   end.wire = from.wire
   if (end.wire) lines.set(end.wire.line, end)
   end.waiting = from.waiting
+  end.isHidden = from.isHidden
   from.other = from.wire = null
   from.waiting = new List
   from.gone = true
@@ -192,9 +197,13 @@ const receive = (target, { bytes, ports }, more = {}, home = undefined) => {
     fire(target, 'messageerror', more)
     return
   }
+  fire(target, 'message', { data, ports: Object.freeze(shownPorts(ports)), ...more })
+}
+// Those that scripts see.
+const shownPorts = ports => {
   const shown = []
   for (const port of ports) if (!endOf(port).isHidden) $.put(shown, shown.length, port)
-  fire(target, 'message', { data, ports: Object.freeze(shown), ...more })
+  return shown
 }
 
 // The transfer list in the last argument of `postMessage`: a list, or an object that has one.
@@ -286,5 +295,5 @@ class BroadcastChannel extends EventTarget {
 handlers(BroadcastChannel, 'message messageerror')
 $.setHook($.hook('broadcast'), tell)
 
-$.part({ ...functions, MessageChannel, MessagePort, BroadcastChannel, pack, receive, transferIn, targetIn, sendAway, portsFrom, endOf })
+$.part({ ...functions, MessageChannel, MessagePort, BroadcastChannel, pack, receive, transferIn, targetIn, sendAway, portsFrom, shownPorts, endOf })
 "##

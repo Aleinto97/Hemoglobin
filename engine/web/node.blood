@@ -30,6 +30,8 @@ pub enum Property {
     // Of objects that aren't nodes.
     List(ListProp), Radios(RadiosProp), Options(OptionsProp), Attrs(ListProp), Tokens(TokensProp), Style(StyleProp),
     Validity(ValidityProp), Rect(RectProp), Rects(ListProp), Range(RangeProp), Selection(SelectionProp), Walk(WalkProp),
+    /// Of a DOMException: the place in `items`, or 0 for its number.
+    Exception(js.Small),
 }
 
 @derive(Copy)
@@ -44,8 +46,8 @@ pub enum Method {
     FromRect(Interface),
     /// `HTMLScriptElement.supports(type)`
     ScriptSupports,
-    /// `Document.parseHTMLUnsafe`
-    ParseUnsafe,
+    /// `Document.parseHTML` and `parseHTMLUnsafe`
+    ParseHtml { is_safe: bool },
 }
 
 @derive(Copy, js.Builtins)
@@ -127,13 +129,21 @@ pub enum ShadowProp {
 pub enum ShadowDo {
     @js.Builtins(name: "getHTML") GetHtml, @js.Builtins(length: 1, name: "setHTMLUnsafe") SetHtmlUnsafe,
     @js.Builtins(length: 1, name: "appendHTMLUnsafe") AppendHtmlUnsafe, @js.Builtins(length: 1, name: "prependHTMLUnsafe") PrependHtmlUnsafe,
+    @js.Builtins(length: 1, name: "setHTML") SetHtml, @js.Builtins(length: 1, name: "appendHTML") AppendHtml, @js.Builtins(length: 1, name: "prependHTML") PrependHtml,
+    @js.Builtins(name: "streamHTML") StreamHtml, @js.Builtins(name: "streamAppendHTML") StreamAppendHtml, @js.Builtins(name: "streamPrependHTML") StreamPrependHtml,
+    @js.Builtins(name: "streamHTMLUnsafe") StreamHtmlUnsafe, @js.Builtins(name: "streamAppendHTMLUnsafe") StreamAppendHtmlUnsafe,
+    @js.Builtins(name: "streamPrependHTMLUnsafe") StreamPrependHtmlUnsafe,
 }
 
 /// Of elements, texts and comments.
 @derive(Copy, js.Builtins)
 pub enum BesideDo {
     @js.Builtins(length: 1, name: "beforeHTMLUnsafe") BeforeHtmlUnsafe, @js.Builtins(length: 1, name: "afterHTMLUnsafe") AfterHtmlUnsafe,
-    @js.Builtins(length: 1, name: "replaceWithHTMLUnsafe") ReplaceWithHtmlUnsafe,
+    @js.Builtins(length: 1, name: "replaceWithHTMLUnsafe") ReplaceWithHtmlUnsafe, @js.Builtins(length: 1, name: "beforeHTML") BeforeHtml,
+    @js.Builtins(length: 1, name: "afterHTML") AfterHtml, @js.Builtins(length: 1, name: "replaceWithHTML") ReplaceWithHtml,
+    @js.Builtins(name: "streamBeforeHTML") StreamBeforeHtml, @js.Builtins(name: "streamAfterHTML") StreamAfterHtml,
+    @js.Builtins(name: "streamReplaceWithHTML") StreamReplaceWithHtml, @js.Builtins(name: "streamBeforeHTMLUnsafe") StreamBeforeHtmlUnsafe,
+    @js.Builtins(name: "streamAfterHTMLUnsafe") StreamAfterHtmlUnsafe, @js.Builtins(name: "streamReplaceWithHTMLUnsafe") StreamReplaceWithHtmlUnsafe,
 }
 
 @derive(Copy, js.Builtins)
@@ -188,6 +198,7 @@ priv fn get_property(mut p: page.Page, group: Property, this: js.Value) -> js.Va
         .Style(x) => style_get(mut p, x, this)?
         .Validity(x) => validity_get(mut p, x, this)?
         .Rect(x) => rect_get(mut p, x, this)?
+        .Exception(x) => exception_get(mut p, x.n().to_u64(), this)?
         .Rects(_) => {
             let _ = this_owner(mut p, this, ITEMS)?
             js.Value.int(p.vm.objs[this.index()].items.len())
@@ -206,7 +217,7 @@ priv fn set_property(mut p: page.Page, group: Property, this: js.Value, v: js.Va
         .Node(x) if kind != .Free => node_set(mut p, x, n, v)?
         .Data(_) if p.dom.is_text(n) => set_data(mut p, n, v)?
         .Attr(_) if kind == .Attr => set_data(mut p, n, v)?
-        .Shadow(_) if p.dom.is_shadow(n) => set_inner_html(mut p, n, v, false, "ShadowRoot innerHTML")?
+        .Shadow(_) if p.dom.is_shadow(n) => set_inner_html(mut p, n, v, "ShadowRoot innerHTML")?
         .Document(x) if kind == .Document => document_set(mut p, x, n, v)?
         .Sheets(_) if kind == .Document || p.dom.is_shadow(n) => {
             let _ = ask_sheets(mut p, "adopt", [this, v])?
@@ -241,14 +252,13 @@ priv fn do_method(mut p: page.Page, group: Method, this: js.Value, a: js.Args) -
         .Instruction(x) if kind == .Instruction => instruction_do(mut p, x, n, a)?
         .Shadow(x) if holds_nodes(kind) => shadow_do(mut p, x, n, a)?
         .Beside(x) if kind == .Element || p.dom.is_text(n) => {
-            need(mut p, a, 1)?
-            match x {
-                .BeforeHtmlUnsafe => { let _ = add_html(mut p, n, .Before, a, "Node beforeHTMLUnsafe")? }
-                .AfterHtmlUnsafe => { let _ = add_html(mut p, n, .After, a, "Node afterHTMLUnsafe")? }
-                .ReplaceWithHtmlUnsafe => { if add_html(mut p, n, .Before, a, "Node replaceWithHTMLUnsafe")? { p.dom.remove(n) } }
+            need(mut p, a, BesideDo.length(BesideDo.index(x)))?
+            let spot: HtmlSpot = match x {
+                .BeforeHtml | .BeforeHtmlUnsafe | .StreamBeforeHtml | .StreamBeforeHtmlUnsafe => .Before
+                .AfterHtml | .AfterHtmlUnsafe | .StreamAfterHtml | .StreamAfterHtmlUnsafe => .After
+                .ReplaceWithHtml | .ReplaceWithHtmlUnsafe | .StreamReplaceWithHtml | .StreamReplaceWithHtmlUnsafe => .Replace
             }
-            changed(mut p)?
-            js.UNDEFINED
+            html_do(mut p, n, spot, BesideDo.name(BesideDo.index(x)), a)?
         }
         .Fragment(_) if kind == .Fragment => {
             let id = text_arg(mut p, a, 0)?
@@ -296,11 +306,12 @@ priv fn do_method(mut p: page.Page, group: Method, this: js.Value, a: js.Args) -
             }
             new_rect(mut p, p.web.proto(x), v[0], v[1], v[2], v[3])
         }
-        .ParseUnsafe => {
+        .ParseHtml { is_safe } => {
             need(mut p, a, 1)?
+            let (text, how) = html_arg(mut p, p.vm.arg(a, 0), p.vm.arg(a, 1), is_safe, "Document parseHTMLUnsafe")?
             let doc = p.dom.new_document("")
             p.dom.nodes[doc.i].flags |= dom.BLANK
-            write_to(mut p, doc, sink_text(mut p, p.vm.arg(a, 0), .Html, "Document parseHTMLUnsafe")?, true)
+            write_to(mut p, doc, text, true, how)
             wrap(mut p, doc)
         }
         .ScriptSupports => {
@@ -917,21 +928,24 @@ priv fn shadow_get(mut p: page.Page, x: ShadowProp, n: dom.NodeId) -> js.Value {
     }
 }
 
-/// `getHTML`, `setHTMLUnsafe` and its kin, of shadow roots and elements.
+/// `setHTML`, `streamHTMLUnsafe` or another one of that kind.
+priv fn html_do(mut p: page.Page, n: dom.NodeId, spot: HtmlSpot, name: str, a: js.Args) -> js.Value fails { js.Throw } {
+    let is_safe = !name.ends_with("Unsafe")
+    if name.starts_with("stream") { return stream_html(mut p, n, spot, is_safe, name, a)? }
+    put_html(mut p, n, spot, is_safe, name, a)?
+    js.UNDEFINED
+}
+
+/// `getHTML`, `setHTML` and its kin, of shadow roots and elements.
 priv fn shadow_do(mut p: page.Page, x: ShadowDo, n: dom.NodeId, a: js.Args) -> js.Value fails { js.Throw } {
     need(mut p, a, ShadowDo.length(ShadowDo.index(x)))?
-    if x is .AppendHtmlUnsafe | .PrependHtmlUnsafe {
-        let into = if p.dom.nodes[n.i].content.is_some() { p.dom.nodes[n.i].content } else { n }
-        let name = "${if p.dom.is_shadow(n) { "ShadowRoot" } else { "Element" }} ${if x is .AppendHtmlUnsafe { "append" } else { "prepend" }}HTMLUnsafe"
-        let _ = add_html(mut p, into, if x is .AppendHtmlUnsafe { .End } else { .Start }, a, name)?
-        return js.UNDEFINED
+    let spot: Option<HtmlSpot> = match x {
+        .SetHtml | .SetHtmlUnsafe | .StreamHtml | .StreamHtmlUnsafe => .Some(.Set)
+        .AppendHtml | .AppendHtmlUnsafe | .StreamAppendHtml | .StreamAppendHtmlUnsafe => .Some(.Append)
+        .PrependHtml | .PrependHtmlUnsafe | .StreamPrependHtml | .StreamPrependHtmlUnsafe => .Some(.Prepend)
+        .GetHtml => .None
     }
-    if x is .SetHtmlUnsafe {
-        // Here `null` is a word like any other.
-        let v = if p.vm.arg(a, 0) == js.NULL { text_value(mut p, "null") } else { p.vm.arg(a, 0) }
-        set_inner_html(mut p, n, v, true, if p.dom.is_shadow(n) { "ShadowRoot setHTMLUnsafe" } else { "Element setHTMLUnsafe" })?
-        return js.UNDEFINED
-    }
+    if spot is .Some(s) { return html_do(mut p, n, s, ShadowDo.name(ShadowDo.index(x)), a)? }
     let how = p.vm.arg(a, 0)
     let shown: Vec<dom.NodeId> = []
     let roots = option(mut p, how, "shadowRoots")?

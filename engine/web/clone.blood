@@ -54,15 +54,19 @@ const C_RESIZABLE: u8 = 27
 const C_WIDE_RESIZABLE: u8 = 28
 /// A SharedArrayBuffer: `Vm.share_mark`, its place in `Vm.shares`, whether it can grow, and how long it is. It means nothing in another process.
 const C_SHARED: u8 = 29
+/// A DOMException: how many values it has in `items` after the first, and those.
+const C_EXCEPTION: u8 = 30
 
 /// Classes of built-in scripts whose objects can be copied: the part, the class, and the functions of the part
 /// that take one to pieces and make one of them.
-priv const OURS: [(str, str, str, str); 13] = [
+priv const OURS: [(str, str, str, str); 16] = [
     ("canvas", "ImageData", "wholeImage", "imageOf"), ("blob", "FileList", "filesOf", "makeFileList"), ("crypto", "CryptoKey", "keyParts", "keyOf"),
     ("geometry", "DOMPoint", "partsOf", "pointFrom"), ("geometry", "DOMPointReadOnly", "partsOf", "fixedPointFrom"), ("geometry", "DOMMatrix", "partsOf", "matrixFrom"),
     ("geometry", "DOMMatrixReadOnly", "partsOf", "fixedMatrixFrom"), ("geometry", "DOMQuad", "partsOf", "quadFrom"),
     ("files", "FileSystemFileHandle", "handleParts", "handleFrom"), ("files", "FileSystemDirectoryHandle", "handleParts", "handleFrom"),
     ("wasm", "Module", "moduleParts", "moduleFrom"), ("canvas", "OffscreenCanvas", "canvasParts", "canvasFrom"), ("wasm", "Memory", "memoryParts", "memoryFrom"),
+    ("streams", "ReadableStream", "streamParts", "readableFrom"), ("streams", "WritableStream", "streamParts", "writableFrom"),
+    ("streams", "TransformStream", "streamParts", "transformFrom"),
 ]
 
 /// What tells that a message comes from this process.
@@ -141,7 +145,10 @@ pub fn pack(mut p: page.Page, v: js.Value, transfer: [js.Value], kept: bool) -> 
             }
         }
     }
-    for x in transfer { if p.vm.objs[x.obj_or_none().id].kind is .Buffer(id) && p.vm.buffers.cells[id].detached { fail dom_error(mut p, "DataCloneError", "An ArrayBuffer is detached and could not be cloned.") } }
+    for x in transfer {
+        if p.vm.objs[x.obj_or_none().id].kind is .Buffer(id) && p.vm.buffers.cells[id].detached { fail dom_error(mut p, "DataCloneError", "An ArrayBuffer is detached and could not be cloned.") }
+        if p.vm.objs[x.obj_or_none().id].kind is .Host { class: BITMAP, id } && p.web.api.drawing.bitmaps.cells[id].width == 0 { fail dom_error(mut p, "DataCloneError", "An ImageBitmap is detached and could not be cloned.") }
+    }
     for x in transfer {
         detach(mut p, x)
         close_bitmap(mut p, x.obj_or_none())
@@ -311,13 +318,23 @@ priv fn pack_object(
             work.push(.Value(w.buffer.value()))
         }
         .Error => {
+            if is_exception(p, whole) {
+                let all: Vec<js.Value> = [x for x in p.vm.objs[o.id].items]
+                let _ = all.try_remove(0)
+                out.bytes.push(C_EXCEPTION)
+                out.bytes.push(all.len().to_u8())
+                work.push(.Values { all: move all, at: 0 })
+                return
+            }
+            let name = js.get_name(mut p, o, .Name)?
+            let class = if name.is_str() { ERROR_CLASSES.find_index({ x => js.error_name(x) == p.vm.text(name.as_str()) }) ?? 0 } else { 0 }
             out.bytes.push(C_ERROR)
-            out.bytes.push(error_class(mut p, o))
-            // Only what is data: the rest could run a script while the error is half copied.
+            out.bytes.push(class.to_u8())
+            // Of these only what is data.
             let all: Vec<js.Value> = []
             for k in [js.Name.Message.key(), js.Name.Stack.key(), js.Name.Cause.key()] {
                 let own = p.vm.own_slot(o, k)
-                all.push(if own is .Some(d) && d.flags & js.ACCESSOR == 0 { d.value } else { js.UNDEFINED })
+                all.push(if own is .Some(d) && d.flags & js.ACCESSOR == 0 { if k == js.Name.Message.key() { js.to_str(mut p, d.value)?.value() } else { d.value } } else { js.UNDEFINED })
             }
             if all[1].is_undefined() { all[1] = text_value(mut p, error_stack(mut p, o)) }
             work.push(.Values { all: move all, at: 0 })
@@ -412,17 +429,6 @@ const ERROR_CLASSES: [js.Proto; 7] = [
     .Error, .EvalError, .RangeError, .ReferenceError, .SyntaxError, .TypeError, .UriError,
 ]
 
-/// The class whose name an error has, by its place in `ERROR_CLASSES`.
-priv fn error_class(mut p: page.Page, o: js.Object) -> u8 {
-    let at = o
-    while at.is_some() {
-        // It can be from another window.
-        for i in 1..ERROR_CLASSES.len() { if at == p.vm.proto_near(at, ERROR_CLASSES[i]) { return i.to_u8() } }
-        at = p.vm.proto_of(at)
-    }
-    0
-}
-
 const VIEW_KINDS: [js.ViewKind; 13] = [
     .Data, .I8, .U8, .U8Clamped, .I16, .U16, .I32, .U32, .F16, .F32, .F64, .I64, .U64,
 ]
@@ -444,7 +450,7 @@ priv struct Open {
 }
 
 @derive(Copy, Eq)
-priv enum Opening { Props, Items, Map, Set, View, Error, Boxed, Blob, Ours }
+priv enum Opening { Props, Items, Map, Set, View, Error, Exception, Boxed, Blob, Ours }
 
 /// The value that `pack` made these bytes from. Bytes that it didn't make give `None`: some come from
 /// other processes.
@@ -595,6 +601,11 @@ priv fn unpack_object(mut p: page.Page, mut r: std.bytes.Reader, tag: u8) -> Opt
             if class >= ERROR_CLASSES.len() { return .None }
             (js.new_error(mut p, ERROR_CLASSES[class], "").value.as_obj(), .Error, 3)
         }
+        C_EXCEPTION => {
+            let n = r.u8()?
+            if n != 3 && n != 5 { return .None }
+            (p.vm.add_obj(p.web.proto(if n == 5 { .QuotaExceededError } else { .DOMException }), .Error, js.EXTENSIBLE), .Exception, n.to_u32())
+        }
         // What it is follows from the value.
         C_BOXED => (p.vm.new_object(), .Boxed, 1)
         C_BLOB => {
@@ -660,8 +671,20 @@ priv fn deliver(mut p: page.Page, mut r: std.bytes.Reader, mut x: Open, v: js.Va
         .Set => table_put(mut p, o, v, v)
         .View => { if !fit_view(mut p, o, v) { return .None } }
         .Error => {
-            let k = if x.left == 2 { js.Name.Message.key() } else if x.left == 1 { js.Name.Stack.key() } else { js.Name.Cause.key() }
+            if x.left == 1 {
+                // As `js.error_stack` keeps it.
+                if v.is_str() { p.vm.objs[o.id].items = [v, v] }
+                return .Some(true)
+            }
+            let k = if x.left == 2 { js.Name.Message.key() } else { js.Name.Cause.key() }
             if !v.is_undefined() { p.vm.define(o, k, v, js.HIDDEN) } else if x.left == 2 { let _ = try js.delete(mut p, o, k) }
+        }
+        .Exception => {
+            let n = p.vm.objs[o.id].items.len()
+            if n < 4 && !v.is_str() || n >= 4 && !v.is_num() && v != js.NULL { return .None }
+            // The first is there twice: see `new_exception`.
+            if n == 0 { p.vm.objs[o.id].items.push(v) }
+            p.vm.objs[o.id].items.push(v)
         }
         .Boxed => {
             let made = try js.to_object(mut p, v)

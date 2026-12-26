@@ -48,10 +48,13 @@ pub fn Parser.be_modern(mut p: Parser) { p.tree.modern = true }
 /// Lets templates become shadow roots in a document that isn't the page's: `parseHTMLUnsafe`.
 pub fn Parser.allow_shadows(mut p: Parser) { p.tree.shadows = true }
 
-/// A parser for what goes inside `context`. `root` is a fragment for it.
-pub fn Parser.inside(mut d: dom.Dom, context: dom.NodeId, scripts: bool) -> Parser {
+/// Exchanges the rules for what the parser leaves out: `cleaner.blood`.
+pub fn Parser.clean(mut p: Parser, mut rules: Set<str>) { std.mem.swap(mut p.tree.rules, mut rules) }
+
+/// A parser for what goes inside `context`. `root` is a fragment for it, unless there is one already.
+pub fn Parser.inside(mut d: dom.Dom, context: dom.NodeId, scripts: bool, root: dom.NodeId = dom.NONE) -> Parser {
     let p = Parser.new()
-    p.root = d.add(.Fragment)
+    p.root = if root.is_some() { root } else { d.add(.Fragment) }
     p.tree = Tree.new(p.root)
     p.tree.begin_inside(mut d, context)
     if d.nodes[context.i].space == .Html {
@@ -156,6 +159,26 @@ pub fn Parser.resume(mut p: Parser) {
     p.paused = false
 }
 
+/// Lets everything go before a child of the root. `runs`: scripts are answered as in a document.
+pub fn Parser.go_before(mut p: Parser, next: dom.NodeId, runs: bool) {
+    p.tree.next = next
+    p.tree.runs = runs
+}
+
+/// Whether what everything goes before is elsewhere now, and whether something should have gone there.
+pub fn Parser.has_moved(p: Parser, d: dom.Dom) -> bool { p.tree.next.is_some() && d.nodes[p.tree.next.i].parent != p.root }
+pub fn Parser.is_lost(p: Parser) -> bool { p.tree.is_lost }
+
+/// Nothing more comes, and what is there stays as it is.
+pub fn Parser.abort(mut p: Parser, mut d: dom.Dom) {
+    for n in p.tree.open {
+        if d.is_script(n) { d.nodes[n.i].flags |= dom.STARTED }
+        d.note_inside(n)
+    }
+    p.tree.open.clear()
+    p.done = true
+}
+
 /// Whether more of the text in a `<style>` can come. When all of it is there, the element is news again.
 pub fn Parser.fills(p: Parser, n: dom.NodeId) -> bool { !p.done && p.tree.mode == .Text && p.tree.current() == n }
 
@@ -168,8 +191,7 @@ pub fn Parser.holds(p: Parser) -> Vec<dom.NodeId> {
     if p.done { return [] }
     let out = p.tree.open.clone()
     for f in p.tree.formats { out.push(f.node) }
-    out.push(p.tree.head)
-    out.push(p.tree.form)
+    for n in [p.tree.head, p.tree.form, p.root, p.tree.next] { out.push(n) }
     for x in p.tree.patches { for n in [x.parent, x.start, x.end] { out.push(n) } }
     out.retain { n => n.is_some() }
     out
@@ -181,20 +203,15 @@ priv fn Parser.go(mut p: Parser, mut d: dom.Dom, scripts: bool, rest: u64, whole
     if p.paused { return .Hungry }
     p.tree.begin(p.root, scripts)
     loop {
+        if p.tree.is_lost { return .Hungry }
         p.tokens.last = whole && p.ended && p.later.is_empty()
         match p.tokens.next(p.tree.is_foreign(d)) {
             .Text { from, to } => p.tree.add_text(mut d, p.tokens.input.text[from..to])
             .Spelled => p.tree.add_text(mut d, p.tokens.data)
             .Start => p.tree.start_tag(mut d, mut p.tokens)
             .End => p.tree.end_tag(mut d, mut p.tokens)
-            .Comment => {
-                let n = d.new_comment(std.mem.take(mut p.tokens.data))
-                p.tree.add_comment(mut d, n)
-            }
-            .Instruction => {
-                let n = d.new_instruction(p.tokens.name, std.mem.take(mut p.tokens.data))
-                p.tree.add_comment(mut d, n)
-            }
+            .Comment => p.tree.add_comment(mut d, .None, std.mem.take(mut p.tokens.data))
+            .Instruction => p.tree.add_comment(mut d, .Some(p.tokens.name.clone()), std.mem.take(mut p.tokens.data))
             .Doctype => p.tree.add_doctype(mut d, p.tokens.doctype)
             .Last => {
                 p.tree.finish(mut d)
@@ -219,23 +236,32 @@ priv fn Parser.go(mut p: Parser, mut d: dom.Dom, scripts: bool, rest: u64, whole
                 p.writers.push(.None)
                 return .Script(n)
             }
+            // Once a script puts it into the document, nothing waits for it.
+            if p.tree.runs { d.nodes[n.i].flags |= dom.FORCE_ASYNC }
         }
     }
 }
 
 /// Parses a piece of HTML as it would be parsed inside `context`: `innerHTML`. Returns a fragment
 /// that holds the nodes. Its scripts don't run.
-pub fn parse_fragment(mut d: dom.Dom, context: dom.NodeId, text: str) -> dom.NodeId { parse_inside(mut d, context, text, false) }
+pub fn parse_fragment(mut d: dom.Dom, context: dom.NodeId, text: str) -> dom.NodeId {
+    let rules: Set<str> = Set.new()
+    parse_inside(mut d, context, text, false, true, mut rules)
+}
 
-/// The same, where templates can also become shadow roots: `setHTMLUnsafe`. `scripts`: as in `run`.
-pub fn parse_inside(mut d: dom.Dom, context: dom.NodeId, text: str, shadows: bool, scripts: bool = true) -> dom.NodeId {
+/// The same, where templates can also become shadow roots, without what the rules of `cleaner.blood` take out: `setHTML`. `scripts`: as in `run`.
+/// `runs`: once its scripts are in a document, they do.
+pub fn parse_inside(mut d: dom.Dom, context: dom.NodeId, text: str, shadows: bool, scripts: bool, mut rules: Set<str>, runs: bool = false) -> dom.NodeId {
     // Nobody can have an eye on the nodes yet.
     let watching = std.mem.replace(mut d.watching, false)
     let p = Parser.inside(mut d, context, scripts)
     p.tree.shadows = shadows
+    p.tree.runs = runs
+    p.clean(mut rules)
     p.feed(text)
     p.end()
     let _ = p.run(mut d, scripts)
+    p.clean(mut rules)
     d.watching = watching
     p.root
 }

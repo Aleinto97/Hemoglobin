@@ -2,7 +2,7 @@ namespace web
 
 /// `trustedTypes`: how a page vouches for what becomes a document or code. The places that ask for it are in `trust.blood`.
 pub const SOURCE_TRUST: str = r##"
-const { Set, TypeError, KEY, illegal, need, options } = $.use('base')
+const { Set, TypeError, KEY, illegal, need, options, isObject } = $.use('base')
 
 const trustedClass = (kind, Class) => {
   $.methods(Class.prototype, { toString() { return textOf(this) }, toJSON() { return textOf(this) } })
@@ -22,9 +22,30 @@ class TrustedScript { constructor(key = undefined) { illegal(key) } }
 class TrustedScriptURL { constructor(key = undefined) { illegal(key) } }
 // In the order of `Trust`.
 const make = [trustedClass(0, TrustedHTML), trustedClass(1, TrustedScript), trustedClass(2, TrustedScriptURL)]
-const NAMES = ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL'], METHODS = ['createHTML', 'createScript', 'createScriptURL']
+const NAMES = ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL', 'TrustedHTMLParserOptions'], METHODS = ['createHTML', 'createScript', 'createScriptURL', 'createParserOptions']
 
-let run
+let readingIn
+class TrustedHTMLParserOptions {
+  #reading
+  constructor(key = undefined, reading = undefined) {
+    illegal(key)
+    this.#reading = reading
+  }
+  static { readingIn = x => isObject(x) && #reading in x ? x.#reading : undefined }
+}
+// What a policy says of how to read HTML.
+const optionsFrom = made => {
+  const [rules, runs] = $.use('sanitizer').reading(made, false)
+  return new TrustedHTMLParserOptions(KEY, [rules, runs, true])
+}
+// What the function of a policy hears of the options that somebody wants.
+const askedFor = init => {
+  const { runScripts, sanitizer } = options(init), { Sanitizer, copyOf } = $.use('sanitizer'), out = { runScripts: !!runScripts }
+  if (sanitizer !== undefined) out.sanitizer = isObject(sanitizer) ? copyOf(sanitizer) : new Sanitizer(sanitizer ?? undefined)
+  return out
+}
+
+let run, hasRule
 class TrustedTypePolicy {
   #name
   #rules
@@ -34,6 +55,7 @@ class TrustedTypePolicy {
     this.#rules = rules
   }
   static {
+    hasRule = (policy, kind) => !!policy.#rules[kind]
     // What a policy makes of a text. Without a rule for that it fails if it is asked for by its method.
     run = (policy, kind, input, more, isAsked) => {
       const rule = policy.#rules[kind]
@@ -41,15 +63,20 @@ class TrustedTypePolicy {
         if (isAsked) throw new TypeError(`Failed to execute '${METHODS[kind]}' on 'TrustedTypePolicy': Policy ${policy.#name}'s TrustedTypePolicyOptions did not specify a '${METHODS[kind]}' member.`)
         return null
       }
-      const made = $.call(rule, undefined, input, ...more)
+      const made = $.call(rule, undefined, kind === 3 ? askedFor(input) : input, ...more)
       if (made === null || made === undefined) return null
-      return kind === 2 ? $.usv(made) : `${made}`
+      return kind === 3 ? made : kind === 2 ? $.usv(made) : `${made}`
     }
   }
   get name() { return this.#name }
   createHTML(input, ...more) { return create(this, 0, arguments, more) }
   createScript(input, ...more) { return create(this, 1, arguments, more) }
   createScriptURL(input, ...more) { return create(this, 2, arguments, more) }
+  createParserOptions(init = {}, ...more) {
+    const made = run(this, 3, init, more, true)
+    if (made === null) throw new TypeError('Failed to execute \'createParserOptions\' on \'TrustedTypePolicy\': The policy gave no options.')
+    return optionsFrom(made)
+  }
 }
 const create = (policy, kind, args, more) => {
   need(args, 1, `execute '${METHODS[kind]}' on 'TrustedTypePolicy'`)
@@ -114,5 +141,17 @@ $.part({
   TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory, trustedTypes: new TrustedTypePolicyFactory(KEY),
   // What the policy `default` makes of a text, or null.
   byDefault: (kind, text, sink) => standard && run(standard, kind, text, [NAMES[kind], sink], false),
+  TrustedHTMLParserOptions, readingIn,
+  // The options for a method that reads HTML in a document that wants trusted types: what the policy `default` makes of them. `isNeeded`: nobody
+  // can look at the HTML itself. `isOwn`: they aren't from the page.
+  parserOptions(init, sink, isNeeded, isOwn) {
+    if (readingIn(init)) return init
+    const { runScripts, sanitizer } = isOwn ? {} : options(init)
+    const made = standard && run(standard, 3, init, [NAMES[3], sink], false)
+    if (made) return optionsFrom(made)
+    const asks = runScripts && sink !== 'Document parseHTMLUnsafe' || sanitizer !== undefined && !(isObject(sanitizer) && $.use('sanitizer').isEmpty(sanitizer))
+    if ((isNeeded || asks || standard && hasRule(standard, 3)) && !$.allowsText(sink, '')) throw new TypeError(`This document requires 'TrustedHTMLParserOptions' for ${sink}. The action has been blocked.`)
+    return init
+  },
 })
 "##
