@@ -168,7 +168,7 @@ pub fn Work.break_lines(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: In
         f.y += raised
     }
     // Lines that begin in these places or after them are filled up to that width only.
-    let plan = w.plan_lines(p, f, left, right, indents)
+    let plan = w.plan_lines(b, p, f, left, right, indents)
     let (planned, end) = (0u64, FAR_AWAY)
     // How much of the line before is only there for a reading after its letters, which may stand in what is empty of the next one.
     let spare = 0.0f32
@@ -445,16 +445,19 @@ priv fn Words.width(s: Words, i: u64, j: u64) -> f32 { s.list[j].end - if i == 0
 /// allow. `balance` takes all lines up to the first line break. `pretty` only does something where the last word before a
 /// break or the end would stand alone and is shorter than a third of the line, and it doesn't mind how long the last line
 /// gets.
-priv fn Work.plan_lines(mut w: Work, p: Passage, f: Flow, left: f32, right: f32, indents: Indents) -> Vec<(Spot, f32)> {
+priv fn Work.plan_lines(mut w: Work, b: BoxId, p: Passage, f: Flow, left: f32, right: f32, indents: Indents) -> Vec<(Spot, f32)> {
     let how = w.c.styles[p.style].text_wrap
     let out: Vec<(Spot, f32)> = []
-    if !(how is .Balance | .Pretty) { return out }
+    // Nobody knows before how lines share out in columns.
+    if !(how is .Balance | .Pretty) || how == .Balance && w.is_in_columns(b) { return out }
     // Lines that `line-clamp` cuts off are full.
     let most = if f.lines_left > 0 { f.lines_left.to_u64() } else { MOST_BALANCED }
     let least = w.strut(p.style).height()
     // What floats leave of each line, as if all lines were as high as the first font asks.
     let around = Flow.new()
     if p.has_floats || f.floats.end(.Both) > f.y {
+        // Boxes may make lines higher, and then what is beside them isn't known.
+        if p.items.any({ x => x.kind == .Atom }) { return out }
         around.floats = f.floats.clone()
         around.y = f.y
         if p.has_floats {
@@ -501,6 +504,9 @@ priv fn Work.plan_lines(mut w: Work, p: Passage, f: Flow, left: f32, right: f32,
 /// Whether an element ends at item `i` that has nothing in it and began where the line can end. It stays on the line then.
 priv fn Passage.is_empty_pair(p: Passage, i: u32, mark: Spot) -> bool { i > 0 && p.items[i - 1].kind == .Open && mark == Spot { item: i - 1, ..START } }
 
+/// Whether an element that has nothing in it ends right before item `i`.
+priv fn Passage.is_behind_nothing(p: Passage, i: u32) -> bool { i > 1 && p.items[i - 1].kind == .Close && p.items[i - 2].kind == .Open }
+
 /// Whether a space vanished right before item `i`.
 priv fn Passage.is_behind_space(p: Passage, i: u32) -> bool { i > 0 && p.items[i - 1].before && p.items[i - 1].kind is .Open | .Close | .Absolute }
 
@@ -533,10 +539,7 @@ priv fn Work.words_from(mut w: Work, p: Passage, from: Spot) -> Option<Words> {
             }
             .Close => {
                 x += w.edge(item.box, false)
-                if begun && p.is_empty_pair(i - 1, mark) {
-                    mark = Spot { item: i, ..START }
-                    mark_x = x
-                }
+                begun = begun && !p.is_empty_pair(i - 1, mark)
             }
             .Break => {
                 while i < p.items.len() && p.items[i].kind == .Close {
@@ -552,7 +555,7 @@ priv fn Work.words_from(mut w: Work, p: Passage, from: Spot) -> Option<Words> {
             }
             .Absolute => {
                 out.followed = true
-                begun = begun && !p.is_behind_space(i - 1)
+                begun = (begun || p.is_behind_nothing(i - 1)) && !p.is_behind_space(i - 1)
             }
             .Tab => return .None
             .Text | .Atom => {
@@ -661,6 +664,9 @@ priv fn Work.alignment(w: Work, style: u32, last: bool) -> css.TextAlign {
     }
 }
 
+/// Whether the end of each line of a paragraph has to be where its last letter ends, since it isn't aligned by its start.
+fn Work.ends_exactly(w: Work, style: u32) -> bool { !(w.c.styles[style].text_align is .Start | .Left | .WebkitLeft) }
+
 /// Where a line of this width starts between `l` and `r`, in a paragraph that begins at the right in `rtl`. What is too wide
 /// starts at the start and sticks out at the end.
 fn Work.aligned(w: Work, style: u32, rtl: bool, l: f32, r: f32, indent: f32, width: f32, last: bool) -> f32 {
@@ -694,6 +700,8 @@ fn Work.fill_line(
     // Where the piece of text begins that this is in.
     let piece_x = x
     let room = r.min(most) - l - indent - tail
+    // Letters come closer to a space, too. Nobody sees that at the end of a line, unless it ends at another place for it.
+    let exact = w.ends_exactly(p.style)
     // Where nothing wraps, lines don't go below a float either. Nor do they in a box without any width, as in Chrome.
     let moves = goal == .Room && right > left && wraps_lines(w.white_space(p, p.style))
     // The spaces at its end, and whether those stay when the line ends here.
@@ -745,12 +753,13 @@ fn Work.fill_line(
                     if moves && (l > left || r < right) { return Stop { to: from, width: 0.0, trim, hyphen: false, forced: false, narrow: true, late } }
                 }
                 if begun && p.is_empty_pair(i, mark) {
+                    begun = false
                     mark = Spot { item: i + 1, ..START }
                     mark_x = x
                     if hang == 0.0 { solid = x }
                 }
             }
-            .Absolute => { begun = begun && !p.is_behind_space(i) }
+            .Absolute => { begun = (begun || p.is_behind_nothing(i)) && !p.is_behind_space(i) }
             .Base if p.opens(item) => {
                 let c = p.rubies[item.from]
                 if goal == .Room && i >= firm && x + c.wide - (if near <= c.size { c.before.min(c.hang) } else { 0.0 }) > room + LINE_SLACK && c.least < FAR_AWAY {
@@ -799,6 +808,10 @@ fn Work.fill_line(
                 begun = false
             }
             .Break => {
+                // An element that begins with it or ends before it with nothing in it, behind a box, ends the line if the box or its edge are too wide.
+                if any && (begun || p.is_behind_nothing(i)) && goal == .Room && x > room + LINE_SLACK && p.follows_box(mark) && wraps_lines(w.white_space(p, p.style)) {
+                    return Stop { to: mark, width: ended(mark_x, hang, trim, room) + mark_tail, trim, hyphen: false, forced: false, narrow: false, late }
+                }
                 // Elements that end right after it end on this line.
                 let end = i + 1
                 while end < p.items.len() && p.items[end].kind == .Close {
@@ -810,10 +823,13 @@ fn Work.fill_line(
                 return Stop { to: Spot { item: end, ..START }, width: full_width(x, hang, trim, room) + tail, trim, hyphen: false, forced: true, narrow, late }
             }
             .Hyphen => {
-                // It stands on this line, and the element that it is in, too.
+                // It stands on this line, and the element that it is in, too. So do the spaces before it.
                 hyphen = true
                 sign = item.style
                 begun = false
+                hang = 0.0
+                trim = NOWHERE
+                solid = x
             }
             .Float if goal == .Room && i >= floated => {
                 let width = w.outer_width(item.box)
@@ -874,6 +890,13 @@ fn Work.fill_line(
                             split = .Some(Stop { to: mark, width: ended(mark_x + mark_free, hang, trim, room) + mark_tail + extra, trim, hyphen, forced: false, narrow: false, late: NOWHERE })
                         }
                     }
+                    // A line begins with one where the edge of an element had no room, as here: that begins the next line, even if a space comes first in it.
+                    if text && !any && word.is_bare(begin) && i > from.item && p.items[i - 1].kind == .Open { continue }
+                    // Behind a box, that may have been too wide before.
+                    if any && begun && width == 0.0 && word.gap > 0.0 && x > room + LINE_SLACK && wraps_lines(space) && if p.follows_box(mark) { count > 1 || i.to_u64() + 1 < p.items.len() && p.items[i + 1].kind != .Close } else { count > 1 && mark_x <= room + LINE_SLACK } {
+                        if best is .Some(stop) && !p.follows_box(mark) { return Stop { late, ..stop } }
+                        return Stop { to: mark, width: ended(mark_x + mark_free, hang, trim, room) + mark_tail, trim, hyphen: false, forced: false, narrow: false, late }
+                    }
                     // Spaces alone hang, however many there are. Only wide ones begin a line that they fit better.
                     let is_full = if width > 0.0 || word.gap == 0.0 { x + width > room + LINE_SLACK } else { any && word.before && word.trim == HANGING && x + w.wide_gap(p, word) > room + LINE_SLACK }
                     // To learn the least width, words that are narrower than others stay as they are.
@@ -894,7 +917,7 @@ fn Work.fill_line(
                             // As many letters as fit, but at least one.
                             let one = !any && !(moves && (l > left || r < right))
                             let (g, part) = w.cut(begin, word.space, room - x, one)
-                            let free = if g > begin && g < word.space { w.let_go(p, item, g - 1) } else { 0.0 }
+                            let free = if goal == .Room && g > begin && g < word.space { w.let_go(p, item, g - 1) } else { 0.0 }
                             if free > 0.0 && x + part + free > room + LINE_SLACK {
                                 let less = w.cut(begin, word.space, room - x - free, one)
                                 g = less.0
@@ -922,12 +945,14 @@ fn Work.fill_line(
                     x += width + word.gap
                     solid = x - hang
                     any = true
-                    hyphen = false
+                    // It shows even with a space behind it in the same text, as in Chrome.
+                    hyphen = hyphen && text && word.is_bare(begin) && p.is_same_piece(i)
                     begun = false
                     mark = if k + 1 < count { Spot { item: i, word: k + 1, glyph: 0 } } else { Spot { item: i + 1, ..START } }
                     mark_x = x
                     mark_tail = tail
-                    mark_free = if word.gap == 0.0 { word.free } else { 0.0 }
+                    // As in Chrome, how narrow a text can get doesn't go by that.
+                    mark_free = if goal == .Room && (word.gap == 0.0 || exact) { word.free } else { 0.0 }
                 }
                 if text && count > first && p.ends_piece(i, p.items.len()) {
                     let end = piece_x + up_to_64ths(x - piece_x)
@@ -949,6 +974,13 @@ fn Work.fill_line(
     }
     let narrow = moves && !any && x > room + LINE_SLACK && (l > left || r < right)
     Stop { to: Spot { item: p.items.len().to_u32(), ..START }, width: full_width(x, hang, trim, room) + tail, trim, hyphen: false, forced: true, narrow, late }
+}
+
+/// Whether a box that stands in the line is right before `at`, or in elements that end there. Those with nothing in them don't count.
+fn Passage.follows_box(p: Passage, at: Spot) -> bool {
+    let i = at.item
+    while i > 0 && p.items[i - 1].kind == .Close { i -= if p.is_behind_nothing(i) { 2 } else { 1 } }
+    at.word == 0 && at.glyph == 0 && i > 0 && p.items[i - 1].kind == .Atom
 }
 
 /// Whether item `i` goes on with the text before it as one piece, which takes whole 64ths of a pixel: only what doesn't show is between them, such as
@@ -975,11 +1007,14 @@ fn Passage.ends_piece(p: Passage, i: u32, end: u64) -> bool {
 /// The width of a line that ends where the text wants it to. Spaces that are kept count then, as far as
 /// there is room.
 priv fn full_width(x: f32, hang: f32, trim: u32, room: f32) -> f32 {
-    if trim < LOOSE { up_to_64ths(x - hang) } else { up_to_64ths(x).min(room.max(x - hang)) }
+    if trim < LOOSE { without(x, hang) } else { up_to_64ths(x).min(room.max(x - hang)) }
 }
 
+/// What is left of a width without the spaces at its end. What only comes from adding them and taking them off again doesn't make another 64th.
+priv fn without(x: f32, hang: f32) -> f32 { if hang == 0.0 { up_to_64ths(x) } else { ((x - hang) * 64.0 - x.abs() * 0.00003).ceil() / 64.0 } }
+
 /// The same for one that ends because it is full.
-priv fn ended(x: f32, hang: f32, trim: u32, room: f32) -> f32 { if trim == LOOSE { full_width(x, hang, trim, room) } else { up_to_64ths(x - hang) } }
+priv fn ended(x: f32, hang: f32, trim: u32, room: f32) -> f32 { if trim == LOOSE { full_width(x, hang, trim, room) } else { without(x, hang) } }
 
 /// An atom or a tab, as if it were a word.
 priv fn Work.lone_word(mut w: Work, item: Item, goal: Goal, space: css.WhiteSpace) -> Word {
@@ -1109,7 +1144,7 @@ priv fn Work.starts_text(w: Work, b: BoxId) -> bool {
     if w.t.boxes[b.i].style != 0 || around.is_none() || w.info[around.i].role is .Flex | .InlineFlex | .Grid | .InlineGrid { return true }
     let at = w.t.boxes[around.i].first
     while at.is_some() && at != b {
-        if w.t.boxes[at.i].kind != .Marker && !w.is_out(at) && w.style_float(at) == .None { return false }
+        if w.t.boxes[at.i].kind != .Marker && !w.is_out(at) && w.style_float(at) == .None && at != w.info[around.i].legend { return false }
         at = w.t.boxes[at.i].next
     }
     true
@@ -1134,6 +1169,9 @@ pub fn Work.passage_widths(mut w: Work, b: BoxId, n: u32) -> Widths {
         w.mend_rubies(mut p)
         w.fit_readings(mut p, FAR_AWAY)
     }
+    // The first line may have a look of its own.
+    let (lead, head) = (if p.rubies.is_empty() { w.info[b.i].lead } else { Option<u32>.None }, Passage.new(0, []))
+    if lead is .Some(m) { head = std.mem.replace(mut w.passages[m], Passage.new(0, [])) }
     let f = Flow.new()
     let floated: u32 = 0
     // Without a line break, floats have to fit beside the text they are in.
@@ -1147,12 +1185,14 @@ pub fn Work.passage_widths(mut w: Work, b: BoxId, n: u32) -> Widths {
         let at = START
         let open: Vec<BoxId> = []
         while at.item < p.solid {
-            let stop = w.fill_line(p, at, goal, mut f, mut floated, 0.0, room, if goal == .Least { out.min } else { FAR_AWAY }, 0.0, 0.0, open)
+            let (most, begins) = (if goal == .Least { out.min } else { FAR_AWAY }, lead.is_some() && at.item == 0 && at.word == 0 && at.glyph == 0)
+            let stop = w.fill_line(if begins { head } else { p }, at, goal, mut f, mut floated, 0.0, room, most, 0.0, 0.0, open)
+            if begins { stop.to = w.same_place(head, p, stop.to) }
             for i in at.item..stop.to.item {
                 if p.items[i].kind == .Open && w.clones(p.items[i].box) { open.push(p.items[i].box) }
                 if p.items[i].kind == .Close && !open.is_empty() && open[open.len() - 1] == p.items[i].box { open.truncate(open.len() - 1) }
             }
-            if goal == .Least { out.min = out.min.max(stop.width + indent) } else {
+            if goal == .Least { out.min = out.min.max(stop.width + indent).max(w.behind_text(p, at)) } else {
                 let floats = w.float_widths(p, from, stop.to.item, mut out, mut beside)
                 out.max = out.max.max(stop.width + indent + floats)
                 from = stop.to.item
@@ -1164,12 +1204,39 @@ pub fn Work.passage_widths(mut w: Work, b: BoxId, n: u32) -> Widths {
     }
     let rest = w.float_widths(p, from, p.items.len().to_u32(), mut out, mut beside)
     out.max = out.max.max(rest).max(out.min)
+    if lead is .Some(m) { w.passages[m] = move head }
     w.least = least
     let plan: Vec<(Spot, f32)> = []
     if move laid is .Some(x) { w.join_again(mut p, mut plan, move x) }
     w.swap_letters(mut p)
     w.passages[n] = move p
     out
+}
+
+/// How narrow a box can get for the edges of elements that come right after a text whose last word is at `at`, and before anything but text. As in Chrome, they
+/// count there as if the widest word of the text were beside them, or the widest letter where words may break.
+priv fn Work.behind_text(mut w: Work, p: Passage, at: Spot) -> f32 {
+    let x = p.items[at.item]
+    if x.kind != .Text || at.word + 1 != x.words.len || at.glyph > 0 { return 0.0 }
+    let (i, edges, broken) = (at.item.to_u64() + 1, 0.0f32, false)
+    // Those that end right after a line break are on this line, too.
+    while i < p.items.len() && (p.items[i].kind == .Close || !broken && p.items[i].kind is .Open | .Break) {
+        if p.items[i].kind == .Break { broken = true } else { edges += w.edge(p.items[i].box, p.items[i].kind == .Open) }
+        i += 1
+    }
+    if edges <= 0.0 || !broken && i < p.items.len() && p.items[i].kind == .Text { return 0.0 }
+    let (widest, anywhere) = (0.0f32, w.breaks_anywhere(x.style, w.white_space(p, x.style), .Least))
+    for k in 0..x.words.len {
+        let word = p.words[x.words.from + k]
+        let g = if anywhere { p.glyph_at(Spot { word: k, ..at }) } else { word.space }
+        if !anywhere { widest = widest.max(word.width) }
+        while g < word.space {
+            let (next, wide) = w.cut(g, word.space, 0.0, true)
+            widest = widest.max(wide)
+            g = next
+        }
+    }
+    up_to_64ths(widest) + edges
 }
 
 /// How wide the floats among some items are beside each other. None may be cut off, so `min` grows too.
@@ -1242,7 +1309,7 @@ priv fn Work.plain_strut(mut w: Work, style: u32) -> Strut {
     let m = w.fonts.metrics(w.c.styles[style].font(), size)
     let (ascent, descent) = (m.ascent.round(), m.descent.round())
     let line = said_line(w.c.styles[style].line_height, size) ?? ascent + descent + m.line_gap.round()
-    let above = ascent + ((line - ascent - descent) / 2.0).floor()
+    let above = ascent + half_leading(line - ascent - descent)
     let s = Strut { ascent, descent, drop: 0.0, above, below: line - above, middle: (m.x_height * 32.0).round() / 64.0, size, letters: letters_of(m.em, ascent, descent), face: m.face }
     w.struts[style] = .Some(s)
     s
@@ -1252,7 +1319,7 @@ priv fn Work.plain_strut(mut w: Work, style: u32) -> Strut {
 fn said_line(h: css.LineHeight, size: f32) -> Option<f32> {
     match h {
         .Normal => .None
-        .Number(times) => .Some(in_64ths(bounded(times * (size * 64.0).round() / 64.0)))
+        .Number(times) => .Some(by_ratio(times * (size * 64.0).round() / 64.0))
         .Px(px) => .Some(bounded((px * 64.0).round() / 64.0))
     }
 }
@@ -1294,11 +1361,12 @@ pub fn Work.align(mut w: Work, p: Passage, from: Spot, to: Spot, open: Vec<BoxId
     w.levels.push(Level { strut: root, shift: 0.0, group: 0, up: 0 })
     if !quirks || w.c.styles[p.style].display == .ListItem { w.grow(0, root.above, root.below) }
     let current: u32 = 0
-    for b in open { current = w.add_level(b, current, quirks, middle, p.leads) }
+    for b in open { current = w.add_level(b, current, quirks, middle, p.leads, false) }
+    let idle = p.idle_from(to)
     for i in from.item.to_u64()..to.end() {
         let item = p.items[i]
         match item.kind {
-            .Open => { current = w.add_level(item.box, current, quirks, middle, p.leads) }
+            .Open => { current = w.add_level(item.box, current, quirks, middle, p.leads, i >= idle) }
             .Close => { current = w.join_group(current) }
             .Atom => {
                 let (above, below) = w.atom_height(item.box)
@@ -1382,15 +1450,31 @@ priv fn Work.grow_for_fonts(mut w: Work, p: Passage, i: u32, from: Spot, to: Spo
     }
 }
 
-priv fn Work.add_level(mut w: Work, b: BoxId, up: u32, quirks: bool, middle: bool, leads: bool) -> u32 {
+/// The first of the elements that have nothing on a line up to `to` but the space that vanishes at its end, or how many items there are.
+priv fn Passage.idle_from(p: Passage, to: Spot) -> u64 {
+    let i = to.end()
+    if i == 0 || to.word > 1 || to.glyph > 0 { return p.items.len() }
+    i -= 1
+    let x = p.items[i]
+    if x.kind != .Text || x.words.len == 0 || to.word == 0 && x.words.len > 1 || p.words[x.words.from].trim != x.glyphs { return p.items.len() }
+    while i > 0 && p.items[i - 1].kind == .Open { i -= 1 }
+    i
+}
+
+/// `idle`: nothing of it is on this line, so as in Chrome it has no other place there than what is around it, unless it shows something.
+priv fn Work.add_level(mut w: Work, b: BoxId, up: u32, quirks: bool, middle: bool, leads: bool, idle: bool) -> u32 {
     let style = if leads { w.line_style(b) } else { w.info[b.i].text_style }
-    let level = w.raise(style, w.strut(style, middle), up, true)
+    let x = w.t.boxes[b.i]
+    let level = if idle && shows_nothing(w.c, w.style(b)) { Level { strut: w.strut(style, middle), up, ..w.levels[up] } } else { w.raise(style, w.strut(style, middle), up, true) }
     w.levels.push(level)
     let i = (w.levels.len() - 1).to_u32()
-    let x = w.t.boxes[b.i]
     if !quirks || x.border.left + x.border.right + x.padding.left + x.padding.right > 0.0 { w.grow(i, level.strut.above, level.strut.below) }
     i
 }
+
+/// How much of the room that a line has besides its letters is above them, or how far they stick out there: whole pixels of half of it, which loses less than a 64th
+/// first.
+fn half_leading(rest: f32) -> f32 { in_64ths(rest / 2.0).floor() }
 
 /// Where `vertical-align` puts something in the element around it. `opens`: more comes in it, which has a say in that as in Chrome.
 priv fn Work.raise(mut w: Work, style: u32, s: Strut, up: u32, opens: bool) -> Level {
@@ -1399,8 +1483,9 @@ priv fn Work.raise(mut w: Work, style: u32, s: Strut, up: u32, opens: bool) -> L
     let joins = opens && how is .Middle | .WebkitBaselineMiddle | .TextTop | .TextBottom
     match how {
         .Baseline => {}
-        .Sub => { level.shift += in_64ths(around.strut.size / 5.0) + 1.0 }
-        .Super => { level.shift -= in_64ths(around.strut.size / 3.0) + 1.0 }
+        // Of the size in 64ths, as Chrome counts it.
+        .Sub => { level.shift += ((around.strut.size * 64.0).round() / 5.0).trunc() / 64.0 + 1.0 }
+        .Super => { level.shift -= ((around.strut.size * 64.0).round() / 3.0).trunc() / 64.0 + 1.0 }
         .Length(l) => {
             let height = w.strut(style).height()
             level.shift -= w.px(l, height)
@@ -1454,7 +1539,7 @@ priv fn Work.atom_height(mut w: Work, b: BoxId) -> (f32, f32) {
     let height = top + x.height + captions.1 + x.margin.bottom
     let role = w.info[b.i].role
     let source = if w.c.styles[x.style].extra.own == 0 { "auto" } else { w.c.word_of(w.c.styles[x.style], .BaselineSource) }
-    // What scrolls has no baseline to offer by itself, except for buttons.
+    // What scrolls has no baseline to offer by itself, except for buttons. Text areas do.
     let scrolls = source == "auto" && role == .InlineBlock && w.c.styles[x.style].overflow_y is .Hidden | .Scroll | .Auto && !w.is_button(b)
     // And then it stands on the line, or has its middle in that of the letters.
     let own = if w.turns && w.filling_goes_by_middle(b) { (height / 2.0, height / 2.0) } else { (height, 0.0f32) }
@@ -1464,15 +1549,13 @@ priv fn Work.atom_height(mut w: Work, b: BoxId) -> (f32, f32) {
         let drop = w.strut(w.info[b.i].text_style, true).drop
         return (height - drop, drop)
     }
-    if scrolls || w.turns && w.info[w.info[b.i].within.i].mode != w.info[b.i].mode && w.t.boxes[b.i].kind != .Replaced { return own }
+    if scrolls || x.kind == .Replaced && kind_of(w.d, x.node) == .Area || w.turns && w.info[w.info[b.i].within.i].mode != w.info[b.i].mode && w.t.boxes[b.i].kind != .Replaced { return own }
     let baseline = w.baseline(b, if source == "auto" { role == .InlineBlock } else { source == "last" })
     // Some controls stand on the baseline themselves, other pictures with their margin.
     let n = w.t.boxes[b.i].node
     if x.kind == .Replaced && n.is_some() && w.d.is_tag(n, .Input) && own.1 == 0.0 {
         match w.d.input_type(n) {
             .Checkbox | .Radio | .Range => baseline = .Some(x.height)
-            // The colour in it has a border even where there is no room.
-            .Color => baseline = .Some((x.height - x.border.bottom - x.padding.bottom - 4.0 * w.style(b).zoom).max(x.border.top + x.padding.top + 2.0 * w.style(b).zoom))
             _ => {}
         }
     }
