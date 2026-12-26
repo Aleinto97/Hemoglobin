@@ -1,5 +1,5 @@
 /// Lets pages be heard: mixes what all of them say, and gives it to the sound server of the desktop. That is
-/// PulseAudio, or PipeWire, which speaks the same.
+/// PulseAudio, or PipeWire, which speaks the same, and on macOS CoreAudio: `queue.blood`.
 ///
 /// The server says how much it wants, and we mix so much at a time. Pages say when a piece should be heard. So we have
 /// to know when that will be for what we mix now: the server tells now and then how far it is.
@@ -51,6 +51,8 @@ pub struct Speaker {
     start: f64 = 0.0
     /// How long it takes at the most from here to the ears, with all that waits before.
     far: f64 = 0.0
+    /// How much of that is the way behind the queue: `queue.blood`.
+    late: f64 = 0.0
     /// When we last asked how far the server is.
     asked: f64 = 0.0
     /// When somebody last said something, or when the connection failed.
@@ -81,7 +83,7 @@ priv struct Piece {
 pub fn Speaker.new() -> Speaker { Speaker { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() } }
 
 /// A piece of a sound: `Out.Sound`. The first of its frames is to be heard at `start`.
-pub fn Speaker.play(mut s: Speaker, page: u32, id: u32, rate: u32, start: f64, haste: page.Haste, move samples: Vec<u8>, now: f64) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+pub fn Speaker.play(mut s: Speaker, page: u32, id: u32, rate: u32, start: f64, haste: page.Haste, move samples: Vec<u8>, now: f64) needs { std.sys.Env, std.sys.Fs, std.os.Libc, CoreAudio } {
     if rate < 3000 || rate > 768_000 || samples.is_empty() || samples.len() % FRAME != 0 { return }
     let length = (samples.len() / FRAME).to_f64() * 1000.0 / rate.to_f64()
     if !(start > now - 60_000.0 && start + length < now + 2.0 * MAX_AHEAD) { return }
@@ -108,7 +110,7 @@ pub fn Speaker.is_heard(s: Speaker, page: u32) -> bool { s.voices.any({ v => v.p
 // --- Mixing -------------------------------------------------------------------------------------
 
 /// The next frames, as the server wants them.
-priv fn Speaker.mix(mut s: Speaker, count: u64, now: f64) -> std.bytes.Bytes {
+fn Speaker.mix(mut s: Speaker, count: u64, now: f64) -> std.bytes.Bytes {
     let sums: Vec<f32> = Vec.filled(count * 2, 0.0f32)
     let from = s.start + s.written.to_f64() * 1000.0 / RATE
     s.far = s.far.max(from + count.to_f64() * 1000.0 / RATE - now)
@@ -185,8 +187,13 @@ priv const VERSION: u32 = 13
 priv const NONE: u32 = 0xFFFF_FFFF
 
 /// Connects to the server of the user. What it answers comes to `work`.
-priv fn Speaker.connect(mut s: Speaker, now: f64) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+priv fn Speaker.connect(mut s: Speaker, now: f64) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc, CoreAudio } {
     if s.failed != 0.0 && now - s.failed < PATIENCE { return false }
+    if std.os.target() is .MacOs {
+        let fd = new_queue() catch { std.os.Errno { .. } => -1 }
+        s = Speaker { fd, voices: std.mem.take(mut s.voices), written: SILENCE, last: now, failed: if fd < 0 { now } else { 0.0 }, ..Speaker.new() }
+        return fd >= 0
+    }
     let named = std.sys.Env.var("PULSE_SERVER") ?? ""
     let path = if named == "" { "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/pulse/native" } else { named[named.find("/") ?? named.len()..].clone() }
     let fd = try { std.os.into_raw(std.os.unix_connect_nonblocking(path)?) } catch { std.os.Errno { .. } => -1 }
@@ -236,15 +243,7 @@ priv fn stream_wanted() -> Tags {
 /// `fd`, and calls `close`.
 pub fn Speaker.work(mut s: Speaker, now: f64) -> bool needs { std.os.Libc } {
     if !s.receive() { return false }
-    loop {
-        if s.inbox.len() < 20 { break }
-        let size = std.bytes.load_u32_be(s.inbox.view_of(), 0).to_u64()
-        if size > MAX_MESSAGE { return false }
-        if s.inbox.len() < 20 + size { break }
-        let said = numbers_in(s.inbox.view_range(20, 20 + size))
-        s.inbox.consume(20 + size)
-        if !s.obey(said, now) { return false }
-    }
+    if std.os.target() is .MacOs { s.fill(now) } else if !s.listen(now) { return false }
     if s.voices.any({ v => !v.pieces.is_empty() }) { s.last = now }
     if now - s.last > PATIENCE { return false }
     if s.stream is .Some(stream) {
@@ -269,7 +268,20 @@ pub fn Speaker.work(mut s: Speaker, now: f64) -> bool needs { std.os.Libc } {
     true
 }
 
-/// Takes in what the server says. Answers false when it leaves.
+/// Takes in all that the server has said. Answers false when that makes no sense, or when it leaves.
+priv fn Speaker.listen(mut s: Speaker, now: f64) -> bool {
+    loop {
+        if s.inbox.len() < 20 { return true }
+        let size = std.bytes.load_u32_be(s.inbox.view_of(), 0).to_u64()
+        if size > MAX_MESSAGE { return false }
+        if s.inbox.len() < 20 + size { return true }
+        let said = numbers_in(s.inbox.view_range(20, 20 + size))
+        s.inbox.consume(20 + size)
+        if !s.obey(said, now) { return false }
+    }
+}
+
+/// Takes in one message of the server. Answers false when it leaves.
 priv fn Speaker.obey(mut s: Speaker, said: Vec<u64>, now: f64) -> bool {
     match (said.get_cloned(0) ?? REPLY, said.get_cloned(1) ?? 0) {
         (ERROR, _) | (KILLED, _) => return false
@@ -281,14 +293,21 @@ priv fn Speaker.obey(mut s: Speaker, said: Vec<u64>, now: f64) -> bool {
             s.asked = now - 700.0
         }
         (REPLY, 3) if said.len() >= 7 => {
-            let heard = now + said[2].to_f64() / 1000.0 - said[6].to_f64() * 1000.0 / (RATE * FRAME.to_f64())
-            // Whoever plays now shouldn't jump for less.
-            if (heard - s.start).abs() > 5.0 { s.start = heard }
+            s.began(now + said[2].to_f64() / 1000.0 - said[6].to_f64() * 1000.0 / (RATE * FRAME.to_f64()))
         }
         (REQUEST, _) if said.len() >= 4 => { s.wanted = std.num.min(s.wanted + said[3] / FRAME, MAX_MESSAGE) }
         _ => {}
     }
     true
+}
+
+/// Takes note of when the first frame was heard.
+fn Speaker.began(mut s: Speaker, at: f64) {
+    // Whoever plays now shouldn't jump for less.
+    if (at - s.start).abs() <= 5.0 { return }
+    s.start = at
+    // The way may be another one now.
+    s.far = 0.0
 }
 
 /// The connection is over.
@@ -447,7 +466,7 @@ test "sounds that are far off start anew, and loud ones stay in range" {
 
 /// A page sends two sounds of 20 ms, the second 80 ms after the first, each part `before` milliseconds before its time, and a tenth of a second
 /// waits already before what we mix. Answers when they are heard, in milliseconds, and with which sample each begins.
-priv fn heard_of(haste: page.Haste, before: f64) -> Vec<(u64, i16)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+priv fn heard_of(haste: page.Haste, before: f64) -> Vec<(u64, i16)> needs { std.sys.Env, std.sys.Fs, std.os.Libc, CoreAudio } {
     let s = Speaker { fd: 0, start: 1000.0, written: 4800, ..Speaker.new() }
     let heard: Vec<i16> = []
     for step in 0..40u64 {
@@ -461,7 +480,7 @@ priv fn heard_of(haste: page.Haste, before: f64) -> Vec<(u64, i16)> needs { std.
 }
 
 test "what comes too late is left out, or heard later, whole and in its rhythm" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc, CoreAudio } {
         assert heard_of(.InTime, 50.0).is_empty()
         assert heard_of(.Whole, 0.0) == [(0, 1), (80, 961)]
         // A little later than at once, so that no part comes too late.
@@ -472,7 +491,7 @@ test "what comes too late is left out, or heard later, whole and in its rhythm" 
 
 test "a page can't fill our memory with sound" {
     let s = Speaker { fd: 0, ..Speaker.new() }
-    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc, CoreAudio } {
         for _ in 0..100 { s.play(1, 1, 768_000, 1000.0, .Whole, Vec.zeroed_u8(1 << 20), 1000.0) }
     }
     assert s.voices[0].pieces.len() == 16
