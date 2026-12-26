@@ -83,7 +83,7 @@ fn played(source: str) -> Lab {
 fn Lab.answer(mut l: Lab, r: Request) {
     let i = l.files.find_index { f => f.0 == r.url }
     let .Some(i) = i else {
-        l.p.hear(.Failed { id: r.id, message: "not found" }, l.now)
+        l.p.hear(.Failed { id: r.id, message: if r.url.starts_with("https://ads.example/") { LEFT_OUT } else { "not found" } }, l.now)
         return
     }
     let name = r.url.split("#")[0].split("?")[0]
@@ -4025,6 +4025,26 @@ test "a frameset gives its frames their places" {
 priv fn pass(mut from: Lab, mut to: Lab, as_sender: u32) {
     for (_, data) in std.mem.take(mut from.posts) { to.p.hear(.Posted { from: as_sender, data: data.clone(), origin: "https://a.example", ports: [] }, to.now) }
     to.run(200.0)
+}
+
+test "ads that were left out take no room, and the page goes on without them" {
+    let l = lab_with([
+        ("https://a.example/", r##"<script>addEventListener('load', () => console.log('all')); const says = what => () => console.log(what)</script><script src="https://ads.example/show.js" onload="says('script')()" onerror="says('no script')()"></script>
+            <p id=one>News</p><iframe id=f src="https://ads.example/slot" width=300 height=250 onload="says('frame')()"></iframe><img id=i src="https://ads.example/1.gif" width=300 height=250 alt="Buy" onerror="says('no picture')()"><p id=two>More</p>
+            <img id=own src="none.gif" width=30 height=40><div style="display: flex"><iframe id=g src="https://ads.example/slot"></iframe><b id=b style="flex: 1">Text</b></div>"##), ("https://a.example/own.svg", "<svg xmlns='http://www.w3.org/2000/svg' width='70' height='20'/>"),
+    ])
+    l.run(100.0)
+    // What the browser says of the frames.
+    for id in [c.id for c in l.p.children.all] { l.p.hear(.ChildEnded { id, why: LEFT_OUT }, l.now) }
+    l.run(100.0)
+    let high = "[f, i, g, own].map(e => e.getBoundingClientRect().height + e.getClientRects().length).join()"
+    assert l.eval(high) == "\"0,0,0,41\"" && l.eval("two.offsetTop - one.offsetTop - one.offsetHeight < 30 && b.offsetLeft === b.parentElement.offsetLeft") == "true"
+    let log = l.log()
+    assert ["no script", "no picture", "frame", "all"].all({ x => log.contains(x) })
+    // Something else in their place shows. The same once more doesn't.
+    let _ = l.eval("i.src = 'own.svg'; f.src = 'other.html'; const again = new Image; again.id = 'k'; again.src = 'https://ads.example/1.gif'; again.width = 9; again.height = 9; document.body.append(again)")
+    l.run(100.0)
+    assert l.eval(high) == "\"255,251,0,41\"" && l.eval("k.getClientRects().length") == "0"
 }
 
 test "a Worker is a page without a document" {

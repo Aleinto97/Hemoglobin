@@ -2,7 +2,7 @@
 namespace page
 
 @derive(Copy, Eq)
-enum PictureState { Loading, There, Broken }
+enum PictureState { Loading, There, Broken, LeftOut }
 
 // --- Stylesheets --------------------------------------------------------------------------------
 
@@ -258,6 +258,7 @@ priv fn Page.show_nothing(mut p: Page, n: dom.NodeId) {
     p.loader.shown.insert(n.i, "")
     p.drop_picture(n)
     p.await_picture(n, false)
+    p.leave_out(n, false)
 }
 
 /// The scripts that changed `<img>`s are through.
@@ -276,7 +277,7 @@ fn Page.turn_picture(mut p: Page, n: dom.NodeId) {
         match p.want_picture(url, p.manner_of(n), false) {
             .There => p.show_picture(n, url, density)
             .Loading => { if !p.loader.turning.contains(n) { p.loader.turning.push(n) } }
-            .Broken => {}
+            .Broken | .LeftOut => {}
         }
     } else if p.images.drawn.contains(n.i) && p.images.dots.get_cloned(n.i) != .Some(density) {
         p.images.dots.insert(n.i, density)
@@ -321,6 +322,14 @@ priv fn Page.await_picture(mut p: Page, n: dom.NodeId, waits: bool) {
     p.show_again()
 }
 
+/// Notes whether what an element was to show was left out.
+fn Page.leave_out(mut p: Page, n: dom.NodeId, on: bool) {
+    if on == p.images.left_out.contains(n.i) { return }
+    if on { let _ = p.images.left_out.insert(n.i) } else { let _ = p.images.left_out.remove(n.i) }
+    p.dom.touch_boxes(n)
+    p.show_again()
+}
+
 priv fn Page.show_picture(mut p: Page, n: dom.NodeId, url: str, density: f32, holds: bool = false) {
     let state = p.want_picture(url, p.manner_of(n), holds && p.loader.stage != .Loaded)
     p.loader.shown.insert(n.i, url.clone())
@@ -329,10 +338,11 @@ priv fn Page.show_picture(mut p: Page, n: dom.NodeId, url: str, density: f32, ho
     let has_other = state == .Loading && p.images.drawn.contains(n.i)
     if !has_other { p.drop_picture(n) }
     p.await_picture(n, state == .Loading && !has_other)
+    p.leave_out(n, state == .LeftOut)
     match state {
         .Loading => {}
         .There => p.picture_ready(n, url, density)
-        .Broken => p.tell_picture(n, "error")
+        .Broken | .LeftOut => p.tell_picture(n, "error")
     }
 }
 
@@ -411,13 +421,15 @@ fn Page.picture_came(mut p: Page, address: str, l: Load) {
     // The collector lets go of elements that nobody has, and `forget_pictures` then of what only they showed.
     if p.images.grown > MOST_PICTURES && p.vm.live_limit != 0 { p.vm.live_limit = 1 }
     let is_there = ok || !p.images.at(address).is_missing()
-    p.loader.pictures.insert(address.clone(), if is_there { .There } else { .Broken })
+    let is_left_out = l.problem == .Some(LEFT_OUT)
+    p.loader.pictures.insert(address.clone(), if is_there { .There } else if is_left_out { .LeftOut } else { .Broken })
     let waiting: Vec<dom.NodeId> = []
     p.loader.shown.for_each { n, shown => if shown == address { waiting.push(dom.NodeId { i: n }) } }
     for n in waiting {
         // It had it already, and only somebody else wanted to read it.
         if p.images.drawn.get_view(n.i) is .Some(shown) && shown == address { continue }
         p.await_picture(n, false)
+        p.leave_out(n, is_left_out)
         // An `<object>` shows what is in it instead of what a server sends along with a 404.
         let is_gone = p.is_embedded(n) && l.head is .Some(h) && h.status >= 400
         if !ok || is_gone {
