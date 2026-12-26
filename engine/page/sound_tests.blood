@@ -38,6 +38,65 @@ test "a page is heard once the user did something, and in time" {
     assert !l.said.any({ x => x.starts_with("sound") }) && l.eval("[c.state, c.currentTime === t].join()") == "\"suspended,true\""
 }
 
+test "sound goes through a stream: into another context, a file and an element" {
+    let l = lab(r##"<body><button id=b>x</button><audio id=a></audio><script>
+        const tick = ms => new Promise(r => setTimeout(r, ms)), out = [], fails = f => { try { return f() } catch (e) { return e.name } }
+        b.onclick = async () => {
+          const c = new AudioContext, d = c.createMediaStreamDestination(), s = d.stream, [k] = s.getTracks()
+          out.push([d.numberOfInputs, d.numberOfOutputs, d.channelCount, d.channelCountMode, s.active, s.id.length, s.getAudioTracks().length, s.getVideoTracks().length, s.getTrackById(k.id) === k, k.kind, k.label, k.enabled, k.readyState].join())
+          out.push([new MediaStream().active, new MediaStream(s).getTracks()[0] === k, new MediaStream([k]).id !== s.id, s.clone().getTracks()[0] === k, fails(() => new MediaStream(5)), fails(() => s.addTrack(1)), fails(() => new MediaStreamTrack), fails(() => c.createMediaStreamSource(new MediaStream)), fails(() => c.createMediaStreamSource({}))].join())
+          const tone = c.createOscillator(), quiet = new GainNode(c, { gain: 0.5 }), other = new AudioContext({ sampleRate: 24000 }), look = other.createAnalyser()
+          tone.connect(quiet).connect(d)
+          tone.start()
+          other.createMediaStreamSource(s).connect(look)
+          const loud = () => { const x = new Float32Array(2048); look.getFloatTimeDomainData(x); return Math.max(...x).toFixed(1) }
+          await tick(500)
+          out.push(loud())
+          k.enabled = false
+          await tick(400)
+          out.push(loud())
+          k.enabled = true
+          const r = new MediaRecorder(s), parts = [], said = []
+          for (const e of ['start', 'dataavailable', 'pause', 'resume', 'stop']) r.addEventListener(e, x => { said.push(e); if (x.data) parts.push(x.data) })
+          out.push([r.state, fails(() => r.pause()), MediaRecorder.isTypeSupported('audio/wav'), MediaRecorder.isTypeSupported('video/webm'), fails(() => new MediaRecorder(s, { mimeType: 'video/webm' }))].join())
+          r.start()
+          out.push(fails(() => r.start()))
+          await tick(600)
+          r.requestData()
+          r.pause()
+          await tick(500)
+          r.resume()
+          await tick(400)
+          r.stop()
+          out.push(r.state + ' ' + r.mimeType)
+          await tick(50)
+          const clip = await c.decodeAudioData(await new Blob(parts).arrayBuffer())
+          out.push(said.join(' '), Math.abs(clip.duration - 1) < 0.06, clip.numberOfChannels, Math.max(...clip.getChannelData(1).slice(20000, 30000)).toFixed(1))
+          a.srcObject = s
+          a.onplaying = () => out.push('playing')
+          await a.play()
+          await tick(500)
+          out.push([a.readyState, a.duration, a.currentTime > 0.4 && a.currentTime < 0.6, a.paused].join())
+          a.pause()
+          const next = new MediaRecorder(s)
+          next.onstop = () => out.push('over')
+          next.start()
+          k.stop()
+          await tick(50)
+          out.push([k.readyState, s.active, next.state].join())
+          document.title = 'done'
+        }
+    </script>"##)
+    l.run(100.0)
+    let _ = l.click("#b")
+    l.run(8000.0)
+    let want = [
+        "1,0,2,explicit,true,36,1,0,true,audio,MediaStreamAudioDestinationNode,true,live", "false,true,true,false,TypeError,TypeError,TypeError,InvalidStateError,TypeError", "0.5", "0.0", "inactive,InvalidStateError,true,false,NotSupportedError",
+        "InvalidStateError", "inactive audio/wav", "start dataavailable pause resume dataavailable stop", "true", "2", "0.5", "playing", "4,Infinity,true,false", "over", "ended,false,inactive",
+    ]
+    assert l.eval("out.join('|')") == "\"${std.text.join(want.to_vec(), "|")}\""
+}
+
 test "scripts of worklets make sound in a scope of their own" {
     let l = lab_with([("https://a.example/", """
         <script>

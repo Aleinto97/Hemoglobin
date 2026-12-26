@@ -42,6 +42,8 @@ priv struct Shell {
     /// What of the window has to be drawn again, after the page in it slid.
     soiled: Vec<Part> = []
     slid: Option<hemo.Slid> = .None
+    /// What was drawn over the page since its last picture showed. The page may have been at the next one already, in the same memory.
+    unsure: Vec<Part> = []
     /// Pages whose last frame isn't on the screen yet.
     ahead: Vec<u32> = []
     /// When it asked the display for the next beat, or 0 once that came.
@@ -178,6 +180,7 @@ const FREE: u64 = 1_250_000_000
 pub fn open(move options: hemo.Options, addresses: [str])
     needs { Desk, std.tasks.Tasks }
     fails { hemo.window.NoDisplay, std.sys.IoError } {
+    if std.os.target() is .MacOs { fail hemo.window.NoDisplay { why: "There is no window on macOS yet, only the commands: \"hemo help\" lists them." } }
     let d = hemo.window.Display.open()?
     // With room for the frame and the bars of the desktop on a small screen.
     let (most_width, most_height) = d.screen_size()
@@ -1373,11 +1376,14 @@ priv fn Shell.fit(mut s: Shell, mut b: hemo.Browser) {
     s.soil_all()
 }
 
-priv fn Shell.soil(mut s: Shell, p: Part) {
-    let p = p.inside(s.width, s.height) ?? return
-    s.soiled = p.taken_from(s.soiled)
-    s.soiled.push(p)
-    if s.soiled.len() > MANY_PARTS { s.soiled = [Part.of(0, 0, s.width, s.height)] }
+priv fn Shell.soil(mut s: Shell, p: Part) { add_part(mut s.soiled, p, s.width, s.height) }
+
+/// Adds a part of a window of this size to others.
+priv fn add_part(mut parts: Vec<Part>, p: Part, width: u32, height: u32) {
+    let p = p.inside(width, height) ?? return
+    parts = p.taken_from(parts)
+    parts.push(p)
+    if parts.len() > MANY_PARTS { parts = [Part.of(0, 0, width, height)] }
 }
 
 priv fn Shell.soil_all(mut s: Shell) { s.soil(Part.of(0, 0, s.width, s.height)) }
@@ -1396,10 +1402,16 @@ priv fn Shell.slide(mut s: Shell, move by: hemo.Slid) {
         let row = Part { x0, y0: y, x1, y1: y + 1 }
         over = .Some(if over is .Some(p) { p.with(row) } else { row })
     }
-    let p = over ?? return
-    s.soil(p)
-    let (x0, y0, x1, y1) = (p.x0.to_i32() + right, p.y0.to_i32() + down, p.x1.to_i32() + right, p.y1.to_i32() + down)
-    if x1 > 0 && y1 > top.to_i32() { s.soil(Part { x0: std.num.max(x0, 0).to_u32(), y0: std.num.max(y0, top.to_i32()).to_u32(), x1: x1.to_u32(), y1: y1.to_u32() }) }
+    let stays = std.mem.take(mut s.unsure)
+    if over is .Some(p) { stays.push(p) }
+    if s.has_edge() { stays.append_move(edges(right, down, top, s.width, s.height)) }
+    for p in left_behind(stays, right, down, top) { s.soil(p) }
+}
+
+/// Whether the window draws a line around itself, as nobody else does.
+priv fn Shell.has_edge(s: Shell) -> bool {
+    let (is_bare, is_large) = s.d.frame()
+    is_bare && !is_large && !s.full_screen && !s.page_full
 }
 
 priv fn Shell.point(mut s: Shell) needs { Desk } { s.d.set_cursor(s.w, if s.locked != 0 { .None } else if s.over_face { s.face_cursor } else { s.page_cursor }) }
@@ -1415,6 +1427,10 @@ priv fn Shell.draw(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
     if s.d.busy() { return }
     let (top, ground) = (s.top_row(), if s.look.dark { GROUND[1] } else { GROUND[0] })
     let parts = std.mem.take(mut s.soiled)
+    let has_edge = s.has_edge()
+    // Only as long as the page waits for this drawing it is still.
+    let is_sure = s.ahead.contains(s.shown)
+    if is_sure { s.unsure = [] }
     if std.mem.replace(mut s.slid, .None) is .Some(by) {
         let rest: Vec<Part> = [Part { x0: 0, y0: std.num.min(top, s.height), x1: s.width, y1: s.height }]
         for p in parts { rest = p.taken_from(rest) }
@@ -1423,12 +1439,12 @@ priv fn Shell.draw(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
     }
     for p in parts {
         let row = Vec.filled<u32>((p.x1 - p.x0).to_u64(), 0)
-        let (is_bare, is_large) = s.d.frame()
+        if !is_sure && p.y1 > top { add_part(mut s.unsure, p, s.width, s.height) }
         s.d.begin(s.w, p.x0, p.y0, p.x1 - p.x0, p.y1 - p.y0)
         for y in p.y0..p.y1 {
             let known = if y >= top && !s.is_empty { b.row(s.shown, p.x0, y - top, mut row) } else { 0 }
             compose(mut row, p.x0, y, known, b.picture(s.face), s.filled, ground)
-            if is_bare && !is_large && !s.full_screen && !s.page_full { draw_edge(mut row, p.x0, y, s.width, s.height) }
+            if has_edge { draw_edge(mut row, p.x0, y, s.width, s.height) }
             s.d.put(row)
         }
     }

@@ -249,20 +249,27 @@ pub fn Part.cells(x: Part, d: dom.Dom, s: css.Css, mut fonts: font.Fonts) -> Vec
 
 // --- Finding things -----------------------------------------------------------------------------
 
-/// The innermost element of the picture `root` that has something at a point of its box, or `NONE`.
-pub fn svg_hit(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, root: dom.NodeId, w: f32, h: f32, x: f32, y: f32) -> dom.NodeId {
+/// The innermost element of the picture `root` that has something at a point of its box, or with `all` everyone that does, the topmost first.
+pub fn svg_hits(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, root: dom.NodeId, w: f32, h: f32, x: f32, y: f32, all: bool) -> Vec<dom.NodeId> {
     let none: Map<u32, Bitmap> = Map.new()
-    let walk = Walk { left: MAX_WORK, open: [], pictures: none }
-    hit_view(d, s, mut fonts, mut walk, root, look_at(d, s, root, plain_look(w, h, 0)), Rect { x: 0.0, y: 0.0, w, h }, false, x, y)
+    let walk = Walk { left: MAX_WORK, open: [], pictures: none, all }
+    let _ = hit_view(d, s, mut fonts, mut walk, root, look_at(d, s, root, plain_look(w, h, 0)), Rect { x: 0.0, y: 0.0, w, h }, false, x, y)
+    std.mem.take(mut walk.hits)
+}
+
+/// Notes that `n` is at the point. This and what follows answer whether that is all that was asked for.
+priv fn note_hit(mut walk: Walk, n: dom.NodeId) -> bool {
+    walk.hits.push(n)
+    !walk.all
 }
 
 /// What is inside of an `<svg>` or `<symbol>`, whose `viewBox` goes into `box`.
 priv fn hit_view(
     d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look, box: Rect, clip: bool, x: f32, y: f32,
-) -> dom.NodeId {
-    if clip && !box.has(x, y) { return dom.NONE }
-    let Some((place, inside)) = view_of(d, n, l, box) else { return dom.NONE }
-    let Some(back) = place.inverse() else { return dom.NONE }
+) -> bool {
+    if clip && !box.has(x, y) { return false }
+    let Some((place, inside)) = view_of(d, n, l, box) else { return false }
+    let Some(back) = place.inverse() else { return false }
     let (px, py) = back.apply(x, y)
     hit_children(d, s, mut fonts, mut walk, n, inside, px, py)
 }
@@ -270,65 +277,72 @@ priv fn hit_view(
 priv fn Rect.has(r: Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
 
 /// The last one drawn is on top.
-priv fn hit_children(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look, x: f32, y: f32) -> dom.NodeId {
+priv fn hit_children(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look, x: f32, y: f32) -> bool {
     let at = d.nodes[n.i].last
     while at.is_some() {
-        if d.is_element(at) {
-            let found = hit_element(d, s, mut fonts, mut walk, at, l, x, y)
-            if found.is_some() { return found }
-        }
+        if d.is_element(at) && hit_element(d, s, mut fonts, mut walk, at, l, x, y) { return true }
         at = d.nodes[at.i].prev
     }
-    dom.NONE
+    false
 }
 
-priv fn hit_element(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, around: Look, x: f32, y: f32) -> dom.NodeId {
+priv fn hit_element(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, around: Look, x: f32, y: f32) -> bool {
     let own = s.style(n)
     let name = d.tag_name(n)
     walk.left -= 1
-    if own.display == .None || walk.left < 0 || around.depth >= MAX_DEPTH || is_unseen(name) || is_for_others(d, n) { return dom.NONE }
+    if own.display == .None || walk.left < 0 || around.depth >= MAX_DEPTH || is_unseen(name) || is_for_others(d, n) { return false }
     let l = look_at(d, s, n, around)
-    let Some(back) = own_matrix(d, s, n, l, mut walk.left).inverse() else { return dom.NONE }
+    let Some(back) = own_matrix(d, s, n, l, mut walk.left).inverse() else { return false }
     let (px, py) = back.apply(x, y)
-    if clip_of(d, s, n, l, mut walk.left) is .Some(clip) && !clip.0.holds(px, py, clip.1) { return dom.NONE }
+    if clip_of(d, s, n, l, mut walk.left) is .Some(clip) && !clip.0.holds(px, py, clip.1) { return false }
     let (fill, stroke) = l.takes(own.pointer_events)
     if shape_of(d, s, n, name, l, own.font_size, mut walk.left) is .Some(path) {
+        if own.pointer_events == .BoundingBox { return path.extent().has(px, py) && note_hit(mut walk, n) }
         // Most shapes are somewhere else.
         let reach = if stroke { l.stroke_width * 0.5 * l.miter_limit.max(1.5) } else { 0.0 }
-        if !(fill || stroke) || !path.bounds().grow(reach.max(0.01)).has(px, py) { return dom.NONE }
+        if !(fill || stroke) || !path.bounds().grow(reach.max(0.01)).has(px, py) { return false }
         let is_in = fill && path.holds(px, py, if l.even_odd { .EvenOdd } else { .NonZero })
-        return if is_in || stroke && stroke_holds(path, stroke_of(d, s, n, path, l), px, py) { n } else { dom.NONE }
+        return (is_in || stroke && stroke_holds(path, stroke_of(d, s, n, path, l), px, py)) && note_hit(mut walk, n)
     }
-    match name {
+    let done = match name {
         "g" | "a" => hit_children(d, s, mut fonts, mut walk, n, l, px, py)
         "switch" => {
             let at = switched(d, n, true)
-            if at.is_some() { hit_element(d, s, mut fonts, mut walk, at, l, px, py) } else { dom.NONE }
+            at.is_some() && hit_element(d, s, mut fonts, mut walk, at, l, px, py)
         }
         "svg" => hit_view(d, s, mut fonts, mut walk, n, l, box_of(d, s, n, l, own.font_size), !(own.overflow_x is .Visible), px, py)
         "use" => {
-            let Some(u) = used_by(d, s, walk, n, l, own.font_size) else { return dom.NONE }
+            let Some(u) = used_by(d, s, walk, n, l, own.font_size) else { return false }
             walk.open.push(u.node)
             defer walk.open.truncate(walk.open.len() - 1)
-            let found = if u.is_view {
+            let before = walk.hits.len()
+            let _ = if u.is_view {
                 hit_view(d, s, mut fonts, mut walk, u.node, look_at(d, s, u.node, u.look), u.box, true, px, py)
             } else {
                 hit_element(d, s, mut fonts, mut walk, u.node, u.look, px - u.box.x, py - u.box.y)
             }
             // Scripts only know the `use`.
-            if found.is_some() { n } else { dom.NONE }
+            let is_hit = walk.hits.len() > before
+            walk.hits.truncate(before)
+            is_hit && note_hit(mut walk, n)
         }
         "text" => {
             let t = lines_of(d, s, mut fonts, n, l)
-            for r in t.runs {
+            for i in 0..t.runs.len() {
+                let r = t.runs[t.runs.len() - 1 - i]
                 let (fill, stroke) = r.look.takes(s.style(r.node).pointer_events)
-                if (fill || stroke) && t.area(r, s, mut fonts, 1.0).has(px, py) { return r.node }
+                if (fill || stroke) && t.area(r, s, mut fonts, 1.0).has(px, py) && note_hit(mut walk, r.node) { return true }
             }
-            dom.NONE
+            false
         }
-        "image" | "foreignObject" => if (l.visible || own.pointer_events == .All) && own.pointer_events != .None && box_of(d, s, n, l, own.font_size).has(px, py) { n } else { dom.NONE }
-        _ => dom.NONE
+        "image" | "foreignObject" => (l.visible || own.pointer_events == .All) && own.pointer_events != .None && box_of(d, s, n, l, own.font_size).has(px, py) && note_hit(mut walk, n)
+        _ => false
     }
+    if done || own.pointer_events != .BoundingBox || !(name is "g" | "a" | "svg" | "switch") { return done }
+    // What holds others can be there itself, behind them.
+    let (place, inside) = if name == "svg" { placed_view(d, n, l, box_of(d, s, n, l, own.font_size)) } else { (IDENTITY, l) }
+    let Some(r) = extent_of(d, s, mut fonts, mut walk, n, inside, 1.0) else { return false }
+    place.bounds(r).has(px, py) && note_hit(mut walk, n)
 }
 
 /// Whether the mouse can touch the inside and the line of a shape.

@@ -229,6 +229,8 @@ pub struct Info {
     /// were worked out.
     priv held: Option<f32>
     priv held_for: Option<f32> = .None
+    /// The width of the containing block of a grid, while that has a say in how often `repeat(auto-fill, ...)` repeats: `hold_room`.
+    priv room: Option<f32> = .None
     /// Its first line begins (1) and its last line ends (2) with the letters, because `text-box-trim` of a box around
     /// says so.
     priv trims: u8
@@ -298,11 +300,14 @@ pub struct Inner {
     pub height: Option<f32>
     /// The height that percentages in `min-height` and `max-height` of the box itself are of.
     pub around: Option<f32> = .None
-    /// The height that it gets in the end, where `height` is `None` because of `Space.loose`.
+    /// The height that it gets in the end, where `height` isn't that because of `Space.loose`, or because it outgrows its ratio.
     pub held: Option<f32> = .None
     /// As in `Space`.
     pub later: bool = false
 }
+
+/// How high it is for what fills it. Percentages are of `height`.
+fn Inner.full(i: Inner) -> Option<f32> { if i.height.is_some() && i.held.is_some() { i.held } else { i.height } }
 
 /// How narrow something can get without overflowing, and how wide it is with no line broken:
 /// min-content and max-content.
@@ -473,6 +478,7 @@ pub fn Work.sized(w: Work, s: css.Style, size: css.Size, basis: Option<f32>, aro
 pub fn Work.width_from(mut w: Work, b: BoxId, s: css.Style, size: css.Size, basis: f32, around: f32) -> Option<f32> {
     let box = w.t.boxes[b.i]
     let room = basis - box.margin.left - box.margin.right
+    if is_by_content(size) { w.hold_room(b, .Some(basis)) }
     match size {
         .Auto | .Calc(_) => .None
         .Length(_) => w.sized(s, size, .Some(basis), around)
@@ -603,8 +609,10 @@ priv fn Work.open_box(mut w: Work, b: BoxId, space: Space) -> (Inner, Option<f32
     if is_table(w.info[b.i].role) { width = width.max(w.content_widths(b, s).min + across) }
     w.reframe(b, space.width)
     w.t.boxes[b.i].width = width
-    // Tables and cells get higher when their content is. A table's least height is for its rows to fill.
-    if is_table(w.info[b.i].role) && height is .None { height = w.sized(s, s.min_height, space.height, down) }
+    // Tables and cells get higher when their content is. A table's least height is for its rows to fill, and so is that by its ratio.
+    if is_table(w.info[b.i].role) && height is .None {
+        height = if ratio_inside(w, b, s, Inner { width: (width - across).max(0.0), height: .None }) is .Some(h) { .Some(w.limit_height(s, h + down, space.height, down)) } else { w.sized(s, s.min_height, space.height, down) }
+    }
     let is_block = w.info[b.i].role is .Block | .InlineBlock | .FlowRoot | .ListItem
     let inside: Option<f32> = if height is .Some(h) { .Some((h - down).max(0.0)) } else if is_block { ratio_inside(w, b, s, Inner { width: (width - across).max(0.0), height: .None }) } else { .None }
     // The tracks of a grid share the height that stands for its content.
@@ -614,7 +622,7 @@ priv fn Work.open_box(mut w: Work, b: BoxId, space: Space) -> (Inner, Option<f32
     if inside is .None && is_block && w.d.quirks && !(s.position is .Absolute | .Fixed) { inside = w.quirk_height(b, space.height) }
     if cell || is_table(w.info[b.i].role) && space.fixed_height is .None { height = .None }
     let is_loose = space.loose && (is_block || w.info[b.i].role is .Flex | .InlineFlex)
-    (Inner { width: (width - across).max(0.0), height: if is_loose { .None } else { inside }, around: space.height, held: if is_loose { inside } else { .None }, later: cell && space.later }, height)
+    (Inner { width: (width - across).max(0.0), height: if is_loose { ratio_inside(w, b, s, Inner { width: (width - across).max(0.0), height: .None }) } else { inside }, around: space.height, held: if is_loose { inside } else { .None }, later: cell && space.later }, height)
 }
 
 /// Puts the legend of a fieldset into its upper border, which grows to hold it.
@@ -661,6 +669,7 @@ fn Work.bound_by(w: Work, b: BoxId, height: f32, natural: f32, basis: Option<f32
     let down = w.around(b).1 - w.legend_room(b)
     let out = if is_by_content(most) { height.min(w.calced(b, .MaxHeight, natural, basis, down)) } else { height }
     if is_by_content(least) { out = out.max(w.calced(b, .MinHeight, natural, basis, down)) } else if least is .Auto { out = out.max(w.calced(b, .MinHeight, down, basis, down)) }
+        else if is_by_content(most) { out = w.limit_height(css.Style { max_height: .Auto, ..w.block_style(b) }, out, basis, down) }
     out.max(w.least_height(b))
 }
 
@@ -844,6 +853,7 @@ pub fn Work.widths(mut w: Work, b: BoxId) -> Widths {
         }
         return known
     }
+    w.hold_room(b, .None)
     w.frame(b, s, 0.0)
     w.unsettle(b)
     let (across, down) = w.around(b)
@@ -933,6 +943,15 @@ fn Work.content_widths(mut w: Work, b: BoxId, s: css.Style) -> Widths {
     if least { out.max = NOT_ASKED_FOR }
     w.info[b.i].inside = .Some(out)
     out
+}
+
+/// Notes how wide the containing block of a grid is, if parts of that bound it.
+fn Work.hold_room(mut w: Work, b: BoxId, room: Option<f32>) {
+    if !(w.info[b.i].role is .Grid | .InlineGrid) || w.info[b.i].room == room { return }
+    let s: view css.Style = w.c.styles[w.t.boxes[b.i].style]
+    if !(has_percent(s.min_width) || has_percent(s.max_width) || s.max_width is .Stretch) || w.c.tracks[s.grid_columns].auto_repeat is .None { return }
+    w.info[b.i].room = room
+    w.info[b.i].inside = .None
 }
 
 /// The widths of the inside of `b`, which has room for its legend too.
