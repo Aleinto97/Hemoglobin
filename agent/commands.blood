@@ -88,6 +88,8 @@ struct Run {
     text: str = ""
     /// The answer starts with the title and the address of the page.
     is_arrival: bool = false
+    /// The address that it was told to open.
+    asked_for: str = ""
     /// It tells only what is new since the last answer: of the same page, or of the next one without what both have.
     is_brief: bool = true
     /// It waits for something, and then looks what came.
@@ -386,6 +388,7 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
                 if is_new && b.tabs.len() > 1 { b.runs[r].text = "Tab $tab:" }
                 // Whoever was told of the page hears what is different.
                 b.runs[r].is_brief = true
+                b.runs[r].asked_for = p.need("url")?.clone()
             }
             return
         }
@@ -567,6 +570,13 @@ fn Browser.title_line(b: Browser, tab: u32) -> str {
     "$title  ${start_of(b.tabs[t].url)}$status"
 }
 
+/// Where a run came to. Whoever gave the very address knows it, but a title with one in it could pass for that of another website.
+fn Browser.arrived_at(b: Browser, r: u64) -> str {
+    let (all, end) = (b.title_line(b.runs[r].tab), "  ${b.runs[r].asked_for}")
+    let title = if all.ends_with(end) { all[..all.len() - end.len()].clone() } else { "" }
+    if b.runs[r].asked_for == "" || title == "" || title.contains("://") { all } else { title }
+}
+
 /// What other tools call what ours does.
 priv const OTHER_NAMES: [(str, str); 27] = [
     ("goto", "open URL"), ("navigate", "open URL"), ("visit", "open URL"), ("tap", "click TARGET"), ("dblclick", "click TARGET left 2"), ("doubleclick", "click TARGET left 2"),
@@ -709,11 +719,14 @@ priv fn network_text(all: Vec<net.Entry>, find: str, full: bool = false) -> str 
     if older > MOST_OLDER { lines.push("(${older - MOST_OLDER} more before these: \"network all\" lists them)") }
     for e in found[older.saturating_sub(MOST_OLDER)..older] { lines.push(request_line(e)) }
     if older > 0 { lines.push("(only the last $MOST_IN_FULL with what was in them)") }
+    let last: Map<str, str> = Map.new()
     for e in found[older..] {
         lines.push(request_line(e))
         for (what, text) in [("sent", e.sent.clone()), ("got", e.got.clone())] {
             if text == "" { continue }
-            lines.push(if full || text.len() <= MOST_OF_BODY { "  $what: ${one_line(text)}" } else { "  $what: ${one_line(cut(text, MOST_OF_BODY))}… (${text.len()} characters: \"network ${one_line(find)} full\" has more)" })
+            let is_same = text.len() > MAX_BRIEF && last.get_cloned("$what ${e.url}") is .Some(x) && x == text
+            last.insert("$what ${e.url}", text.clone())
+            lines.push(if is_same { "  $what: the same as the time before" } else if full || text.len() <= MOST_OF_BODY { "  $what: ${one_line(text)}" } else { "  $what: ${one_line(cut(text, MOST_OF_BODY))}… (${text.len()} characters: \"network ${one_line(find)} full\" has more)" })
         }
         for m in e.messages { lines.push("  ${one_line(m)}") }
     }
@@ -810,7 +823,7 @@ priv fn Browser.start_run(mut b: Browser, id: u32, move command: page.Command) n
     b.runs[r].is_wait = command is .Wait { .. }
     if command is .Screenshot { target, full, .. } && target == "" && !full && b.page(number) is .Some(i) && b.pages[i].view.scale != 1.0 {
         let scale = b.pages[i].view.scale
-        b.runs[r].text = "It has ${css.number_text(scale)} pixels for each one of the page: what is at ${(400.0 * scale).to_u32()},${(600.0 * scale).to_u32()} in it is at 400,600 for commands."
+        if b.tab(b.runs[r].tab) is .Some(t) && b.tabs[t].told.insert("scale $scale") { b.runs[r].text = "It has ${css.number_text(scale)} pixels for each one of the page: what is at ${(400.0 * scale).to_u32()},${(600.0 * scale).to_u32()} in it is at 400,600 for commands." }
     }
     if command is .Screenshot { .. } && !b.options.window {
         b.runs[r].unpainted = b.frames_in(number)
@@ -943,7 +956,7 @@ priv fn Browser.end_look(mut b: Browser, id: u32) needs { Machine } {
     for (n, sight) in b.in_order(number, move seen) { parts.push((n, if is_news { b.tell_news(n, sight, if keys && n != told { focused_in(sight.lines) } else { "" }) } else { b.tell_all(n, sight, is_brief && n == number) })) }
     if is_news {
         let (text, title) = (b.runs[r].text.clone(), b.title_line(tab))
-        if comes { text = lines_of(text, title) }
+        if comes { text = lines_of(text, b.arrived_at(r)) }
         let is_same = comes && parts.all({ x => x.1 == "" || x.1 == title })
         for (n, new) in parts {
             // That comes first here.
@@ -961,7 +974,7 @@ priv fn Browser.end_look(mut b: Browser, id: u32) needs { Machine } {
     if !b.runs[r].is_arrival { return b.finish(id, tab, "${if is_other { "${b.title_line(tab)}\n\n" } else { "" }}$shown$meant", [], false) }
     let t = b.tab(tab) ?? return
     let failed = b.tabs[t].status == 0 && b.tabs[t].origin_failed
-    b.finish(id, tab, "${lines_of(b.runs[r].text, b.title_line(tab))}\n\n$shown", [], failed)
+    b.finish(id, tab, "${lines_of(b.runs[r].text, b.arrived_at(r))}\n\n$shown", [], failed)
 }
 
 /// What was seen, the way somebody reads it: each frame where the page around it has it, however fast the frames answered. Those that
@@ -1102,7 +1115,10 @@ fn Browser.hear_reply(mut b: Browser, number: u32, id: u32, move reply: page.Rep
                 if text == "" { return b.finish(id, tab, "It is empty", [], false) }
                 b.finish(id, tab, b.with_frames(number, mut [(number, readable(text.split("\n")))]), [], false)
             }
-            .Text(text) => b.finish(id, tab, text, [], false)
+            .Text(text) => {
+                let end = if text.ends_with(page.LOOKS_FOR) && !b.tabs[t].told.insert("audit") { text.len() - page.LOOKS_FOR.len() } else { text.len() }
+                b.finish(id, tab, text[..end].clone(), [], false)
+            }
             .Waited { still, meanwhile } => {
                 if b.tabs[t].going.is_some() || b.is_setting_out(t) {
                     b.runs[r].command = .None
@@ -1404,6 +1420,9 @@ test "requests are told by what matters of them" {
     assert network_text(all, "api") == "POST http://a/api/people  500 application/json 20 B 3 ms\n  sent: {\"name\":\"Ada\"}\n  got: {\"error\":   \"no\"}"
     let long: Vec<net.Entry> = [net.Entry { got: "x".repeat(3000), ..own.clone() }]
     assert network_text(long, "api").ends_with("x… (3000 characters: \"network api full\" has more)") && network_text(long, "api", true).ends_with("xxx")
+    // What came twice is told once.
+    let twice = network_text([long[0].clone(), long[0].clone(), own.clone()], "api").lines()
+    assert twice.len() == 9 && twice[5] == "  got: the same as the time before" && twice[8] == "  got: {\"error\":   \"no\"}"
     assert left_open(all, [net.Hurdle { part: "/api", late: .None }]) == ". Still open: ws://a/live" && left_open(all, [net.Hurdle { part: "", late: .None }]) == "" && left_open(all, [net.Hurdle { part: "/api", late: .Some(9) }]) == ""
     assert network_text(all, "live") == "ws://a/live  open, 1 messages\n  < hi ! no" && network_text(all, "1") == "ws://a/live  open, 1 messages" && network_text(all, "nope").starts_with("No request has")
     assert trouble_of(own) == "500: {\"error\": \"no\"}" && trouble_of(net.Entry { kind: "text/html", got: "<h1>x</h1><title>No such thing</title>", status: 404, ..file.clone() }) == "404: No such thing"

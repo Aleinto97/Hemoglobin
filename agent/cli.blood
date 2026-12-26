@@ -127,9 +127,16 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, Jail, std.sys.Unix, std.sys.
     // A session that runs already has a size of its own.
     let resizes = !way.once && way.view != DEFAULT_VIEW
     if resizes { steps.insert(0, way.resize()) ?? () }
+    let said: Vec<(str, str)> = []
     let r = try {
-        if way.once && !way.window { run_once(way, steps, { i, t => ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many) && ok })? }
-        else { let _ = run_in_session(way, steps, false, { i, t => if t.failed || !resizes || i > 0 { ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many) && ok } })? }
+        if way.once && !way.window { run_once(way, steps, { i, t => ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many, mut said) && ok })? }
+        else {
+            let _ = run_in_session(way, steps, false, { i, t =>
+                // Whoever gave the size knows it, but not what happened since the last answer.
+                let news = if resizes && i == 0 && !t.failed { t.text[t.text.find("\n") ?? t.text.len()..].trim().clone() } else { t.text.clone() }
+                if news != "" || !resizes || i > 0 { ok = show_told(steps[i], Told { text: news, data: t.data.clone(), failed: t.failed }, way.json, steps.len() - i - 1, many, mut said) && ok }
+            })?
+        }
     }
     if r is .Err(e) { return complain(e.why) }
     if ok && quits && !way.once { return quit(way, true) }
@@ -140,7 +147,7 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, Jail, std.sys.Unix, std.sys.
 priv fn quit(way: Way, many: bool) -> u8 needs { ui.Desk, Jail, std.sys.Unix, std.sys.Stdio, std.sys.FsSys, std.tasks.Tasks } {
     if way.window { return complain("Only the user closes their window") }
     let was_there = run_in_session(way, [], true, { _, _ => () }) catch { Wrong { why } => return complain(why) }
-    let _ = show_told(Step { name: "quit", params: "" }, Told { text: if was_there { "The browser has ended." } else { "No browser was running." }, data: [], failed: false }, way.json, 0, many)
+    let _ = show_told(Step { name: "quit", params: "" }, Told { text: if was_there { "The browser has ended." } else { "No browser was running." }, data: [], failed: false }, way.json, 0, many, mut [])
     0
 }
 
@@ -222,9 +229,11 @@ priv fn Step.find_files(mut s: Step, here: str) {
     s.params = "{\"target\":${quoted(p.text("target") ?? "")},\"files\":[${std.text.join(files, ",")}]}"
 }
 
-/// Prints what a step gave. Answers whether it went well.
-priv fn show_told(s: Step, t: Told, json: bool, left: u64, many: bool) -> bool needs { std.sys.Stdio, std.sys.Fs } {
-    let text = s.answer(t.text, t.failed, left)
+/// Prints what a step gave. Answers whether it went well. `said`: for `Step.answer`.
+priv fn show_told(s: Step, t: Told, json: bool, left: u64, many: bool, mut said: Vec<(str, str)>) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    // What programs read is there in full.
+    if json { said = [] }
+    let text = s.answer(t.text, t.failed, left, mut said)
     if !t.data.is_empty() {
         let saved = try std.sys.Fs.write(s.file, t.data)
         let note = if saved is .Err(e) { "Could not write ${s.file}: ${e.kind.message()}" } else { "Saved ${s.file}" }
