@@ -29,17 +29,19 @@ priv fn is_for(d: dom.Dom, n: dom.NodeId, what: str) -> bool { has_word(d.attr_o
 
 priv fn takes_text(p: page.Page, n: dom.NodeId) -> bool { !p.dom.is_read_only(n) && is_visible(p, n) }
 
-/// The `<input>`s that share a form with this one, or those in no form if it is in none.
+/// The fields that share a form with this one, or those in no form if it is in none.
 priv fn fields_beside(d: dom.Dom, n: dom.NodeId) -> Vec<dom.NodeId> {
     let (form, top, out) = (d.form_of(n), d.root(n), Vec<dom.NodeId>.new())
-    if form.is_some() { return [x for x in submittable(d, form) if d.is_tag(x, .Input)] }
+    if form.is_some() { return submittable(d, form) }
     let at = top
     while at.is_some() {
-        if d.is_tag(at, .Input) && d.form_of(at).is_none() { out.push(at) }
+        if d.is_element(at) && d.nodes[at.i].tag is .Input | .Select | .Textarea && d.form_of(at).is_none() { out.push(at) }
         at = d.following(at, top)
     }
     out
 }
+
+priv fn inputs_beside(d: dom.Dom, n: dom.NodeId) -> Vec<dom.NodeId> { [x for x in fields_beside(d, n) if d.is_tag(x, .Input)] }
 
 /// The field with the name that goes with a password: the last one before it, if none says that it is for that.
 priv fn name_for(d: dom.Dom, all: [dom.NodeId], password: dom.NodeId) -> dom.NodeId {
@@ -69,7 +71,7 @@ priv fn login_at(p: page.Page, n: dom.NodeId) -> Option<Place> {
     if !p.dom.is_tag(n, .Input) || !takes_text(p, n) || is_for(p.dom, n, "one-time-code") { return .None }
     let kind = p.dom.input_type(n)
     if !(kind is .Text | .Email | .Tel | .Password) { return .None }
-    let all = fields_beside(p.dom, n)
+    let all = inputs_beside(p.dom, n)
     let passwords = [x for x in all if p.dom.input_type(x) == .Password && takes_text(p, x)]
     let new = new_passwords(p.dom, passwords)
     if kind == .Password {
@@ -84,20 +86,22 @@ priv fn login_at(p: page.Page, n: dom.NodeId) -> Option<Place> {
     if is_for(p.dom, n, "username") { .Some(Place { name: n, passwords: [] }) } else { .None }
 }
 
-/// The user clicked at a point of the view, or pressed the arrow down in a field. Tells the browser if that is where somebody signs in.
-priv fn offer_login(mut p: page.Page, at: Option<(f32, f32)>) {
+/// The user clicked at a point of the view, or pressed the arrow down in a field. Tells the browser if that is one that it may know something for.
+priv fn offer_fields(mut p: page.Page, at: Option<(f32, f32)>) {
     let n = p.dom.focus
-    if n.is_none() || !p.dom.is_tag(n, .Input) { return }
+    if n.is_none() || !p.dom.is_tag(n, .Input) && !p.dom.is_tag(n, .Textarea) { return }
     p.update_layout()
     let (r, (left, top)) = (bounds(mut p, n), scroll_of(p.dom, p.dom.html()))
     let place = paint.Rect { x: r.x - left, y: r.y - top, ..r }
     if at is .Some((x, y)) && (x < place.x || y < place.y || x > place.x + r.w || y > place.y + r.h) { return }
-    let fields = login_at(p, n) ?? return
-    let name = if fields.room != 0 && fields.name.is_some() { p.dom.value(fields.name) } else { "" }
-    p.web.logins.name = fields.name
-    p.web.logins.passwords = fields.passwords.clone()
-    keep_logins(mut p)
-    p.out.push(.Login { x: place.x, y: place.y, width: place.w, height: place.h, room: fields.room, name })
+    if login_at(p, n) is .Some(fields) {
+        let name = if fields.room != 0 && fields.name.is_some() { p.dom.value(fields.name) } else { "" }
+        p.web.logins.name = fields.name
+        p.web.logins.passwords = fields.passwords.clone()
+        keep_logins(mut p)
+        p.out.push(.Login { x: place.x, y: place.y, width: place.w, height: place.h, room: fields.room, name })
+    }
+    offer_card(mut p, n, place, at.is_some())
 }
 
 /// Nothing takes the place of these in the document as long as we know of them.
@@ -109,25 +113,33 @@ priv fn keep_logins(mut p: page.Page) {
 }
 
 /// The user clicked or pressed Enter: what they typed may go out now. It is read before scripts hear of it, as those empty such fields.
-priv fn note_login(mut p: page.Page) {
-    let n = p.web.logins.typed
-    let was = std.mem.replace(mut p.web.logins.ready, .None)
-    if n.is_none() || !p.dom.is_connected(n) { return }
-    let all = fields_beside(p.dom, n)
+priv fn note_fields(mut p: page.Page) {
+    let typed = p.web.cards.typed
+    let (login, card) = (login_in(p, p.web.logins.typed), if typed.is_some() && p.dom.is_connected(typed) { card_at(p.dom, typed) } else { [] })
+    if login != p.web.logins.ready || card != p.web.cards.ready { p.web.logins.sent_at = LONG_AGO }
+    p.web.logins.ready = login
+    p.web.cards.ready = card
+}
+
+/// The name and the password in the form of this field, and whether that is a new one.
+priv fn login_in(p: page.Page, n: dom.NodeId) -> Option<(str, str, bool)> {
+    if n.is_none() || !p.dom.is_connected(n) { return .None }
+    let all = inputs_beside(p.dom, n)
     // Some pages show what is typed there: then it is no field for a password as long as they do.
     let filled = [x for x in all if (p.dom.input_type(x) == .Password || x == n) && p.dom.value(x) != ""]
-    if filled.is_empty() { return }
+    if filled.is_empty() { return .None }
     // Whoever changes a password types the old one first, and then the new one, mostly twice.
     let name = name_for(p.dom, all, filled[0])
     let last = filled[filled.len() - 1]
-    p.web.logins.ready = .Some((if name.is_some() { p.dom.value(name) } else { "" }, p.dom.value(last), filled.len() > 1 || is_for(p.dom, last, "new-password")))
-    if p.web.logins.ready != was { p.web.logins.sent_at = LONG_AGO }
+    .Some((if name.is_some() { p.dom.value(name) } else { "" }, p.dom.value(last), filled.len() > 1 || is_for(p.dom, last, "new-password")))
 }
 
-/// Tells the browser of a sign-in once it went out and the page is through with it: it `leaves` for another one, or the field is gone.
-pub fn tell_login(mut p: page.Page, leaves: bool, is_sent: bool = false) {
-    if p.web.logins.ready.is_none() || !is_sent && p.vm.now > p.web.logins.sent_at + ANSWERED || !leaves && is_visible(p, p.web.logins.typed) { return }
-    if std.mem.replace(mut p.web.logins.ready, .None) is .Some((name, password, is_new)) { p.out.push(.SignedIn { name, password, is_new }) }
+/// Tells the browser what went out once the page is through with it: it `leaves` for another one, or the field is gone.
+pub fn tell_fields(mut p: page.Page, leaves: bool, is_sent: bool = false) {
+    let (has_login, has_card) = (p.web.logins.ready.is_some(), !p.web.cards.ready.is_empty())
+    if !has_login && !has_card || !is_sent && p.vm.now > p.web.logins.sent_at + ANSWERED { return }
+    if has_login && (leaves || !is_visible(p, p.web.logins.typed)) && std.mem.replace(mut p.web.logins.ready, .None) is .Some((name, password, is_new)) { p.out.push(.SignedIn { name, password, is_new }) }
+    if has_card && (leaves || !is_visible(p, p.web.cards.typed)) { p.out.push(.SentCard(std.mem.take(mut p.web.cards.ready))) }
 }
 
 /// Whether the page still asks for a password.
