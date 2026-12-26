@@ -1,5 +1,6 @@
 /// Commands from outside: command lines connect to a Unix socket that only the user can open. A browser in
-/// the background lives for them. One with a window takes addresses that way, and with `--session` commands.
+/// the background lives for them. One with a window takes addresses that way, with `--session` commands, and with `--window` those that its
+/// user agrees to: `joins.blood`.
 namespace hemo
 
 const IDLE: u64 = 30 * 60 * SECOND
@@ -14,6 +15,8 @@ priv struct Order {
     profile: str
     /// What a Wayland desktop gave the command line, so that the window may come to the front.
     token: str = ""
+    /// The steps are for the tab in front of the user of a window.
+    joins: bool = false
 }
 
 struct Host {
@@ -24,6 +27,7 @@ struct Host {
     last: u64 = 0
     /// One said that it's over.
     is_over: bool = false
+    joined: Joined = Joined {}
 }
 
 /// A command line that waits for its answers.
@@ -70,6 +74,7 @@ fn run_in_session(way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told) -> (
     let path = socket_path(way.session_name()) ?? fail Wrong { why: "The folder of sessions is not private to this user" }
     let fd = std.sys.Unix.connect(path) catch {
         std.sys.IoError { .. } => {
+            if way.window { fail Wrong { why: "No window of Hemoglobin is open${if way.profile == "" { ". \"hemo\" opens one." } else { " with the profile \"${way.profile}\". \"hemo --profile ${way.profile}\" opens one." }}" } }
             if ends { return false }
             start_session(way)?
             wait_for_session(path)?
@@ -77,13 +82,14 @@ fn run_in_session(way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told) -> (
     }
     let raw = std.os.into_raw(move fd)
     defer std.sys.close_raw(raw)
-    write_block(raw, pack(Order { steps: steps.clone(), ends, profile: way.profile.clone() })) catch { std.os.Errno { .. } => fail Wrong { why: "The browser in the background went away" } }
+    let gone = if way.window { "The window was closed" } else { "The browser in the background went away" }
+    write_block(raw, pack(Order { steps: steps.clone(), ends, profile: way.profile.clone(), joins: way.window })) catch { std.os.Errno { .. } => fail Wrong { why: gone.clone() } }
     let inbox = std.bytes.Bytes.new()
     // It hangs up when it is gone.
     if ends { let _ = read_block(raw, mut inbox) }
     let i: u64 = 0
     while i < steps.len() {
-        let block = read_block(raw, mut inbox) ?? fail Wrong { why: "The browser in the background went away" }
+        let block = read_block(raw, mut inbox) ?? fail Wrong { why: gone.clone() }
         let t: Told = unpack(block) ?? fail Wrong { why: "The browser in the background is another version. \"hemo quit\" ends it." }
         tell(i, t)
         if t.failed { break }
@@ -169,17 +175,17 @@ fn Browser.hear_guest(mut b: Browser, fd: i32) needs { Machine } {
     if b.host.guests[i].script.is_some() { return }
     let block = take_block(mut b.host.guests[i].inbox) ?? return
     let order: Order = unpack(block) ?? return b.lose_guest(i)
-    if b.options.only_opens && (order.ends || order.steps.any({ s => s.name != "new" })) {
-        return b.refuse_guest(i, "This window only takes addresses. A window started with \"--session NAME\" takes commands.")
+    if b.options.only_opens && (order.ends || !order.joins && order.steps.any({ s => s.name != "new" })) {
+        return b.refuse_guest(i, "This window is the user's: \"--window\" asks them whether you may use the tab in front of them. One started with \"--session NAME\" takes all commands.")
     }
     if order.ends {
         b.host.is_over = true
         return b.news.push(.Quit)
     }
-    if order.profile != "" && order.profile != b.options.profile {
+    if !order.joins && order.profile != "" && order.profile != b.options.profile {
         return b.refuse_guest(i, "This session runs ${if b.options.profile == "" { "without a profile" } else { "with the profile \"${b.options.profile}\"" }}. End it with \"hemo quit\", or use another one with --session.")
     }
-    if b.options.only_opens {
+    if b.options.only_opens && !order.joins {
         // Whoever sent these doesn't wait.
         for s in order.steps {
             let p = Params { all: std.json.Value.parse(s.params) ?? std.json.Value.Null }
@@ -212,7 +218,14 @@ fn Browser.lose_guest(mut b: Browser, i: u64) needs { Machine } {
     std.sys.close_raw(fd)
     let gone = b.host.guests.try_remove(i)
     // What it asked for goes on in the page, but nobody waits for that.
-    if gone is .Some(g) && g.script is .Some(s) && !g.waits { b.runs.retain({ r => r.id != s.run }) }
+    if gone is .Some(g) && g.script is .Some(s) && !g.waits {
+        b.runs.retain({ r => r.id != s.run })
+        if s.run == b.host.joined.run {
+            // Nobody waits for the user's word any more either.
+            if b.host.joined.until != 0 { b.host.joined.asks = .None }
+            b.end_step()
+        }
+    }
     b.begin_waiting()
 }
 
