@@ -1,6 +1,6 @@
 // The hands of somebody at a Mac, for mac-window.sh: osascript -l JavaScript .github/mac-hands.js STEP...
 //   move X Y   by DX DY   click X Y [TIMES]   press X Y [cmd] [shift] [alt] [ctrl]   down X Y   drag X Y   up X Y   right X Y   wheel DX DY
-//   who X Y   fingers DX DY TIMES   off   pinch BY TIMES   key CODE [cmd] [shift] [alt] [ctrl]   hold CODE MS   type TEXT   writes SOURCE   wait MS
+//   fingers DX DY TIMES   off   pinch BY TIMES   key CODE [cmd] [shift] [alt] [ctrl]   hold CODE MS   type TEXT   writes SOURCE   wait MS
 // Places count from the top left of the screen, in points. CODE is the number of a key on Apple's keyboards. `fingers` scroll on a touchpad until
 // they are `off`. SOURCE is the beginning of what the system calls an input method.
 ObjC.import('Cocoa')
@@ -12,7 +12,7 @@ ObjC.bindFunction('TISSelectInputSource', ['int', ['id']])
 const FLAGS = { shift: 1 << 17, ctrl: 1 << 18, alt: 1 << 19, cmd: 1 << 20 }
 const [DOWN, UP, RIGHT_DOWN, RIGHT_UP, MOVE, DRAG] = [1, 2, 3, 4, 5, 6]
 // The keys of an American keyboard, and which of them need shift for that.
-const CODES = { ' ': [49], '.': [47], '<': [43, 1], '>': [47, 1], '(': [25, 1], ')': [29, 1], _: [27, 1] }
+const CODES = { ' ': [49], '.': [47], '/': [44], '<': [43, 1], '>': [47, 1], '(': [25, 1], ')': [29, 1], _: [27, 1] }
 ;[...'asdfhgzxcv bqweryt'].forEach((c, i) => { if (c !== ' ') CODES[c] = [i] })
 Object.assign(CODES, { o: [31], u: [32], i: [34], p: [35], l: [37], j: [38], k: [40], n: [45], m: [46] })
 const post = e => { $.CGEventPost(0, e); delay(0.02) }
@@ -45,12 +45,6 @@ const pinch = (by, phase) => {
   $.CGEventSetDoubleValueField(e, 113, by)
   $.CGEventSetIntegerValueField(e, 132, phase)
   post(e)
-}
-// Whose windows are at a place, from the front to the back.
-const who = (x, y) => {
-  const all = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0))), there = []
-  for (const { kCGWindowOwnerName: owner, kCGWindowLayer: layer, kCGWindowAlpha: alpha, kCGWindowBounds: b } of all) if (x >= b.X && x < b.X + b.Width && y >= b.Y && y < b.Y + b.Height) there.push(`${owner} ${layer} ${alpha} ${b.Width}x${b.Height}`)
-  console.log(`at ${x} ${y}: ${there.join(', ')}`)
 }
 const writes = source => {
   const all = $.TISCreateInputSourceList($(), true), name = s => ObjC.unwrap($.TISGetInputSourceProperty(s, $('TISPropertyInputSourceID'))) ?? ''
@@ -85,7 +79,6 @@ function run(words) {
       for (let i = 1; i <= 20; i++) mouse(DRAG, from_x + (x - from_x) * i / 20, from_y + (y - from_y) * i / 20)
     } else if (step === 'up') place(), mouse(UP, x, y)
     else if (step === 'right') place(), mouse(MOVE, x, y), mouse(RIGHT_DOWN, x, y), mouse(RIGHT_UP, x, y)
-    else if (step === 'who') who(number(), number())
     else if (step === 'wheel') scroll(number(), number())
     else if (step === 'fingers') { const dx = number(), dy = number(); scroll(0, 0, 1); for (let i = number(); i > 0; i--) scroll(dx, dy, 2) }
     else if (step === 'off') scroll(0, 0, 4)

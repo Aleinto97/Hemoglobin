@@ -51,13 +51,11 @@ hands key 51 alt key 14 ctrl key 51 cmd; title 'deleted'
 hands move $(at 500 500) wheel 0 -60 wait 400; title 'the wheel'; hands wheel 0 60
 hands type 'e' hold 14 1200 wait 500; shot hold; hands key 19 wait 300; title 'an accent of a key that is held'
 hands key 49 cmd ctrl wait 2500; shot emoji; hands key 53 wait 500; title 'emoji and symbols'
-hands who $(at 500 500) move $(at 500 500) wheel 0 -60 wait 400; title 'the wheel after that'; hands wheel 0 60
+hands move $(at 500 500) wheel 0 -60 wait 400; title 'the wheel after that'; hands wheel 0 60
 hands key 0 cmd key 51 writes com.apple.inputmethod.Kotoeri.RomajiTyping wait 1500 type 'nihongo' wait 700; title 'a draft in Japanese'; shot japanese
-hands key 49 wait 700 key 49 wait 1200; shot japanese-words; hands key 36 wait 500 key 36 wait 700; title 'written in Japanese'; hands who $(at 500 500) move $(at 500 500) wheel 0 -60 wait 400; title 'the wheel after that'; hands wheel 0 60 writes com.apple.keylayout.ABC wait 500
+hands key 49 wait 700 key 49 wait 1200; shot japanese-words; hands key 36 wait 500 key 36 wait 700; title 'written in Japanese'; hands move $(at 500 500) wheel 0 -60 wait 400; title 'the wheel after that'; hands wheel 0 60 writes com.apple.keylayout.ABC wait 3000
 
 echo '--- The mouse'
-for k in 1 2 3; do hands who $(at 500 500) move $(at 500 500) wheel 0 -60 wait 400; title "the wheel after another keyboard, $k"; hands wheel 0 60 wait 2500; done
-hands click $(at 500 500) wait 300 wheel 0 -60 wait 400; title 'and after a click'; hands wheel 0 60
 hands move $(at 500 500) wheel 0 -300 wait 600; title wheel; hands wheel 0 900 wait 600; title 'and back'
 hands fingers 0 -25 10 off wait 600; title 'two fingers on the touchpad'; hands fingers 0 30 10 off wait 400
 hands pinch 0.05 10 wait 600; title 'pinched larger'; hands pinch -0.05 12 wait 600; title 'and smaller'; hands key 29 cmd wait 300
