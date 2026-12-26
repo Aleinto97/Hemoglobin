@@ -431,6 +431,8 @@ priv fn hit_element(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Wal
             is_hit && note_hit(mut walk, n)
         }
         "text" => {
+            // Maps have thousands of them, and most are far away.
+            if rough_area(d, s, n, l) is .Some(r) && !r.has(px, py) { return false }
             let t = lines_of(d, s, mut fonts, n, l)
             for i in 0..t.runs.len() {
                 let r = t.runs[t.runs.len() - 1 - i]
@@ -447,6 +449,42 @@ priv fn hit_element(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Wal
     let (place, inside) = if name == "svg" { placed_view(d, n, l, box_of(d, s, n, l, own.font_size)) } else { (IDENTITY, l) }
     let Some(r) = extent_of(d, s, mut fonts, mut walk, n, inside, 1.0) else { return false }
     place.bounds(r).reaches(px, py) && note_hit(mut walk, n)
+}
+
+/// A rectangle that a `<text>` doesn't get out of, as far as its places and the number of its letters say. `None` along a path.
+priv fn rough_area(d: dom.Dom, s: css.Css, n: dom.NodeId, l: Look) -> Option<Rect> {
+    let (left, top, right, bottom) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    let (long, high, by) = (0.0f32, 0.0f32, 0.0f32)
+    let at = n
+    while at.is_some() {
+        if d.is_text(at) {
+            let own = s.style(d.nodes[at.i].parent)
+            // Hardly any letter is wider than twice its size.
+            long += d.nodes[at.i].text.len().to_f32() * (own.font_size * 2.0 + own.letter_spacing.abs() + own.word_spacing.abs())
+            high = high.max(own.font_size * 3.0)
+        } else if d.is_element(at) {
+            if d.tag_name(at) == "textPath" { return .None }
+            let em = s.style(at).font_size
+            let (across, down) = (if d.shown(at, "x").is_some() { lengths(d, at, "x", l.w, em) } else { [] }, if d.shown(at, "y").is_some() { lengths(d, at, "y", l.h, em) } else { [] })
+            if at == n && across.is_empty() { across.push(0.0) }
+            if at == n && down.is_empty() { down.push(0.0) }
+            stretch_over(across, mut left, mut right)
+            stretch_over(down, mut top, mut bottom)
+            for name in ["dx", "dy", "textLength"] { if d.shown(at, name).is_some() { for v in lengths(d, at, name, l.w.max(l.h), em) { by += v.abs() } } }
+        }
+        at = d.following(at, n)
+    }
+    if s.style(n).writing_mode.is_vertical() { std.mem.swap(mut long, mut high) }
+    // One that is turned reaches as far down as across.
+    if d.shown(n, "rotate").is_some() { high = high.max(s.style(n).font_size * 6.0) }
+    .Some(Rect { x: left - long - by, y: top - high - by, w: right - left + (long + by) * 2.0, h: bottom - top + (high + by) * 2.0 })
+}
+
+priv fn stretch_over(all: Vec<f32>, mut low: f32, mut high: f32) {
+    for v in all {
+        low = low.min(v)
+        high = high.max(v)
+    }
 }
 
 /// Whether the mouse can touch the inside and the line of a shape.
