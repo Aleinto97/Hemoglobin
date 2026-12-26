@@ -70,6 +70,8 @@ reg delete 'HKLM\SOFTWARE\Policies\Microsoft\SystemCertificates\AuthRoot' //v Di
 powershell -NoProfile -Command "Get-ChildItem Cert:\\LocalMachine\\Root, Cert:\\LocalMachine\\AuthRoot | Where-Object Subject -match 'SSL Corp' | ForEach-Object { \$_.PSPath; Remove-Item \$_.PSPath }"
 time hemo --once open https://www.ssl.com/ | head -c 400 | tee out/root.txt
 grep -q '^SSL Certificate' out/root.txt
+# Its chain has two ends, and only the nearer one counts for websites.
+hemo --once open https://example.com/ | grep '^Example Domain'
 # Films are unpacked by several threads, inside of the locked process.
 curl -fsSo site/film.mp4 https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4
 cat > site/film.html <<'PAGE'
