@@ -1,5 +1,5 @@
 /// The fonts that are installed, for pages that ask for one. There can be hundreds, so another thread
-/// finds out what they are, and keeps that in ~/.cache/hemo/fonts.
+/// finds out what they are, and keeps that in `cache_folder`.
 namespace hemo
 
 struct SystemFonts {
@@ -32,8 +32,27 @@ struct InstalledFace {
 }
 
 /// Fonts with the same widths, for names that pages use without having them, and what the generic names
-/// mean: as Chrome does it on Linux. The first one that is installed counts.
-const STAND_INS: [(str, str); 14] = [
+/// mean, which are the first five: as Chrome does it on each system. The first one that is installed counts.
+const STAND_INS: [(str, str); 14] = if std.os.macos() { ON_MACOS } else { ON_LINUX }
+
+const ON_MACOS: [(str, str); 14] = [
+    ("serif", "times,times new roman"),
+    ("sans-serif", "helvetica,arial"),
+    ("monospace", "menlo,monaco,courier new"),
+    ("system-ui", "system font,helvetica neue,helvetica"),
+    ("-apple-system", "system font,helvetica neue,helvetica"),
+    ("blinkmacsystemfont", "system font"),
+    ("cursive", "apple chancery"),
+    ("fantasy", "papyrus"),
+    ("emoji", "apple color emoji"),
+    ("liberation sans", "arial"),
+    ("liberation serif", "times new roman"),
+    ("liberation mono", "courier new"),
+    ("courier", "courier new"),
+    ("cambria", "stix two text"),
+]
+
+const ON_LINUX: [(str, str); 14] = [
     ("serif", "times new roman,liberation serif,tinos,nimbus roman,noto serif,dejavu serif,freeserif"),
     ("sans-serif", "arial,liberation sans,arimo,nimbus sans,noto sans,dejavu sans,freesans"),
     ("monospace", "dejavu sans mono,liberation mono,noto sans mono,noto mono,cousine,nimbus mono ps,freemono"),
@@ -54,10 +73,12 @@ const STAND_INS: [(str, str); 14] = [
 const MATH_FONTS: [str; 5] = ["latin modern math", "stix two math", "cambria math", "libertinus math", "tex gyre termes math"]
 
 /// Who shows characters that the page's own fonts lack, first in line first.
-const HELPERS: [str; 14] = [
-    "noto sans", "dejavu sans", "liberation sans", "noto sans cjk sc", "noto sans cjk jp", "source han sans", "wenquanyi zen hei", "wenquanyi micro hei",
-    "droid sans fallback", "ipagothic", "freesans", "noto color emoji", "noto sans symbols", "noto sans symbols2",
-]
+const HELPERS: str = if std.os.macos() {
+    // Where there are several for a script, the one that needs only the tables that other systems know, too.
+    "helvetica,system font,arial,.sf arabic,arial hebrew,.thonburiui,hiragino sans gb,hiragino sans,apple sd gothic neo,heiti sc,heiti tc,kohinoor devanagari,kohinoor bangla,kohinoor gujarati,kohinoor telugu,muktamahee,noto sans kannada,tamil sangam mn,noto sans oriya,sinhala sangam mn,khmer sangam mn,lao sangam mn,noto sans myanmar,noto sans armenian,.sf georgian,apple color emoji,apple symbols,stix two math,stixgeneral,arial unicode ms"
+} else {
+    "noto sans,dejavu sans,liberation sans,noto sans cjk sc,noto sans cjk jp,source han sans,wenquanyi zen hei,wenquanyi micro hei,droid sans fallback,ipagothic,freesans,noto color emoji,noto sans symbols,noto sans symbols2"
+}
 
 /// What one page may get in total. Fonts for Chinese take 20 MB.
 const MAX_FONTS: u64 = 256 * 1024 * 1024
@@ -75,7 +96,7 @@ fn Browser.give_font(mut b: Browser, number: u32, id: u32, name: page.FontName) 
     let place = b.fonts.place(name)
     // The file for Chinese has the fonts for Japanese and Korean, too.
     let given: Option<u32> = if place is .Some(k) && b.pages[i].font_files.find_index({ x => x.0 == k }) is .Some(j) { .Some(b.pages[i].font_files[j].1) } else { .None }
-    let data = if place is .Some(k) && given.is_none() && b.pages[i].fonts < MAX_FONTS { std.sys.Fs.read(b.fonts.files[k].path) ?? [] } else { [] }
+    let data = if place is .Some(k) && given.is_none() && b.pages[i].fonts < MAX_FONTS { b.fonts.files[k].read() } else { [] }
     if place is .Some(k) && !data.is_empty() { b.pages[i].font_files.push((k, id)) }
     b.pages[i].fonts += data.len()
     b.pages[i].send(.Font { id, data, like: given })
@@ -155,12 +176,14 @@ priv fn SystemFonts.best(f: SystemFonts, rate: InstalledFace -> Option<u32>) -> 
 priv fn SystemFonts.character(f: SystemFonts, c: u32, weight: u16, italic: bool, language: u32) -> Option<u64> needs { std.os.Libc } {
     let block = c >> 8
     let picture = font.is_picture(c)
+    let helpers = HELPERS.split(",")
     let candidates: Vec<(u32, u64, u32)> = []
     for i in 0..f.files.len() {
         for k in 0..f.files[i].faces.len() {
             let x = f.files[i].faces[k]
-            if !x.blocks.contains(block) { continue }
-            let rank = (font.speaks(x.family, language) ?? 10 + (HELPERS.find_index({ h => h == x.family }) ?? HELPERS.len())).to_u32()
+            // That one of macOS says of every character that there is none.
+            if !x.blocks.contains(block) || x.family == ".lastresort" { continue }
+            let rank = (font.speaks(x.family, language) ?? 10 + (helpers.find_index({ h => h == x.family }) ?? helpers.len())).to_u32()
             if x.monospace { rank += 10 }
             if picture && x.family.contains("emoji") { rank = 0 } else if picture { rank += 1 }
             candidates.push((rank * 20_000 + font.distance((x.weight, x.weight), x.italic, weight, italic), i, k.to_u32()))
@@ -169,6 +192,15 @@ priv fn SystemFonts.character(f: SystemFonts, c: u32, weight: u16, italic: bool,
     js.sort(mut candidates)
     for (_, i, k) in candidates { if f.files[i].covers(k, c) { return .Some(i) } }
     .None
+}
+
+/// What a page gets of it.
+priv fn FontFile.read(x: FontFile) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } {
+    if x.size < 100 * 1024 * 1024 { return std.sys.Fs.read(x.path) ?? [] }
+    let map = std.os.mmap_ro(x.path) catch { std.os.Errno { .. } => return [] }
+    let data = font.in_one_size(map.view_of(), 96)
+    map.close() ?? ()
+    data ?? []
 }
 
 priv fn FontFile.covers(x: FontFile, index: u32, c: u32) -> bool needs { std.os.Libc } {
@@ -181,6 +213,7 @@ priv fn FontFile.covers(x: FontFile, index: u32, c: u32) -> bool needs { std.os.
 /// Where fonts are.
 fn font_folders() -> Vec<str> needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "/"
+    if std.os.macos() { return ["/System/Library/Fonts", "/Library/Fonts", "$home/Library/Fonts"] }
     ["/usr/share/fonts", "/usr/local/share/fonts", "${std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"}/fonts", "$home/.fonts"]
 }
 

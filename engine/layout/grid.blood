@@ -66,7 +66,8 @@ pub fn Work.place_grid(mut w: Work, b: BoxId, room: Inner) -> f32 {
         let wish = item_wish(mut w, i.b, own, .Some(width), .Some(high))
         let (wide, tall) = grid_item_size(mut w, i.b, own, s, wish, width, .Some(high))
         let relative = has_percent(own.min_height) || has_percent(own.max_height)
-        w.place(i.b, Space { width, height: if relative { .Some(high) } else { .None }, fixed_width: .Some(wide), fixed_height: tall, tracks: tracks_key(w, i.b) })
+        let loose = wish.ratio > 0.0 && wish.height is .None && grid_tall(w, i.b, own, s, wish, .Some(high), false) is .None
+        w.place(i.b, Space { width, height: if relative { .Some(high) } else { .None }, fixed_width: .Some(wide), fixed_height: tall, loose, tracks: tracks_key(w, i.b) })
         let (m, back) = (wish.margin, w.starts_back(i.b, w.info[i.b.i].now))
         let free = (width - wide - m.left - m.right, high - w.t.boxes[i.b.i].height - m.top - m.bottom)
         let across = grid_align(self_align(own.justify_self, s.justify_items), free.0, own.margin.left is .Auto, own.margin.right is .Auto, rtl, back.0)
@@ -247,12 +248,13 @@ priv fn grid_widths_at(mut w: Work, b: BoxId, settled: Option<f32>) -> Widths {
     let (across, down) = w.around(b)
     let height = settled
     if height is .None { height = w.own_height(b) }
-    // For `repeat(auto-fill, ...)`. Where the lines around it cross those of the grid, they say how wide it can get.
-    let of: Option<f32> = if w.is_crossed(b) { w.info[b.i].held } else { .None }
-    let most = w.sized(s, s.width, of, across)
-    if most is .None { most = if s.max_width is .Stretch && of is .Some(room) { .Some(room - w.t.boxes[b.i].margin.left - w.t.boxes[b.i].margin.right) } else { w.sized(s, s.max_width, of, across) } }
-    let width = if most is .Some(_) { most } else { w.sized(s, s.min_width, of, across) }
-    let basis = GridBasis { room: if width is .Some(x) { .Some(x - across) } else { .None }, at_least: most is .None, size: .None }
+    // For `repeat(auto-fill, ...)`, in which its own width has no say. Where the lines around it cross those of the grid, they say how
+    // wide it can get.
+    let of: Option<f32> = if w.is_crossed(b) { w.info[b.i].held } else { w.info[b.i].room }
+    let bound: Option<f32> = if s.max_width is .Stretch && of is .Some(room) { .Some(room - w.t.boxes[b.i].margin.left - w.t.boxes[b.i].margin.right) } else { w.sized(s, s.max_width, of, across) }
+    let most = w.hold_by_ratio(b, s, bound ?? NO_LIMIT, w.info[b.i].held)
+    let least = w.hold_by_ratio(b, s, w.sized(s, s.min_width, of, across) ?? 0.0, w.info[b.i].held)
+    let basis = GridBasis { room: if most < NO_LIMIT { .Some(most - across) } else if least > across { .Some(least - across) } else { .None }, at_least: most >= NO_LIMIT, size: .None }
     let g = grid_start(mut w, b, s, basis, GridBasis { room: height, at_least: false, size: height }, hides_width(s))
     let open = Bounds { least: 0.0, most: NO_LIMIT }
     let along = GridRoom { aim: .Place, size: height, bounds: open, stretch: s.align_content is .Normal | .Stretch }
@@ -328,14 +330,14 @@ priv fn grid_item_size(mut w: Work, b: BoxId, own: css.Style, s: css.Style, wish
     } else if shape_width(mut w, b, x, room) is .Some(all) {
         all
     } else {
-        let content = content_widths(mut w, b, own, x)
-        content.max.min(room.max(content.min))
+        let content = asked_widths(mut w, b, own, x)
+        (if is_table(w.info[b.i].role) { content.max.max(w.info[b.i].wide + x.across) } else { content.max }).min(room.max(content.min))
     }
     if x.width is .None { wide = w.calced(b, .Width, wide, .Some(width), x.across) }
     wide = hold(x.wide, wide)
     bound_by_content(mut w, mut x, b, own, wide, width)
     if tall is .Some(h) { tall = .Some(hold(x.high, h)) }
-    if x.ratio > 0.0 && own.height is .Auto && (tall is .None || self_align(own.align_self, s.align_items) != .Stretch) {
+    if x.ratio > 0.0 && (own.height is .Auto || is_by_content(own.height)) && (tall is .None || self_align(own.align_self, s.align_items) != .Stretch) {
         let least: f32 = if clips(own) || replaced || !(own.min_height is .Auto) { 0.0 } else { auto_height(mut w, b, own, wide, width) }
         tall = .Some(hold(x.high, if tall is .Some(h) { h.max(least) } else { w.calced(b, .Height, ratio_height(x, wide).max(least), height, x.down) }))
     } else if x.ratio > 0.0 && tall is .None {
@@ -455,7 +457,7 @@ priv fn grid_needs(mut w: Work, mut g: Grid, s: css.Style, column: bool, sized: 
             need.max = both.max
             if gives_way(w, i.b, own) { need.min = x.wide.least }
             let most = (all ?? NO_LIMIT) - margins - i.before - i.after
-            need.least = if x.width is .Some(_) || own.min_width is .FitContent { need.min } else if !(own.min_width is .Auto) { x.wide.least } else if counts { need.min.min(most.max(x.across)) } else { x.across }
+            need.least = if x.width is .Some(_) || own.width is .MinContent | .MaxContent || own.min_width is .FitContent { need.min } else if !(own.min_width is .Auto) { x.wide.least } else if counts { need.min.min(most.max(x.across)) } else { x.across }
             if on_baseline {
                 let width = if fixed { all } else { Option<f32>.None }
                 size = if width is .Some(room) { grid_item_size(mut w, i.b, own, s, x, room - i.before - i.after, high).0 } else { need.max }
@@ -484,7 +486,8 @@ priv fn grid_needs(mut w: Work, mut g: Grid, s: css.Style, column: bool, sized: 
                 tall = .Some(height)
             }
             let most = (all ?? NO_LIMIT) - margins - i.before - i.after
-            need.least = if x.height is .Some(_) { height } else if !(own.min_height is .Auto) { x.high.least } else if counts { need.min.min(most.max(x.down)) } else { x.down }
+            // Heights by content count for nothing here, as in Chrome.
+            need.least = if x.height is .Some(_) || own.height is .MinContent | .MaxContent { height } else if is_by_content(own.min_height) { x.down } else if !(own.min_height is .Auto) { x.high.least } else if counts { need.min.min(most.max(x.down)) } else { x.down }
             if on_baseline {
                 w.place(i.b, Space { width, fixed_width: .Some(wide), fixed_height: tall, tracks: tracks_key(w, i.b) })
                 size = height

@@ -33,6 +33,57 @@ test "what runs from right to left scrolls to the left" {
     assert l.eval("const k = document.querySelectorAll('b'); k[2].scrollIntoView({ inline: 'nearest' }); const a = s.scrollLeft; k[0].scrollIntoView({ inline: 'start' }); a + ' ' + s.scrollLeft") == "\"-96 -24\""
 }
 
+test "only the line of a field scrolls, up to its padding" {
+    let l = played("""
+        <!doctype html><style>input, textarea { box-sizing: border-box; width: 120px; height: 40px; padding: 5px 30px 7px 20px; border: 2px solid; font: 16px/20px monospace; white-space: pre; margin: 0 }</style>
+        <input value='abcdefghijklmnop'><input value='ab'><input placeholder='abcdefghijklmnop'><input dir=rtl value='abcdefghijklmnop'><input style='writing-mode: vertical-rl; height: 120px' value='abcdefghijklmnop'><textarea>abcdefghijklmnop</textarea>
+        <script>const c = document.createElement('canvas').getContext('2d'); c.font = '16px monospace'; const text = Math.round(c.measureText('abcdefghijklmnop').width)
+        const size = n => n === text ? 'text' : n === text + 20 ? 'text+20' : n
+        const at = e => {
+          const out = [e.clientLeft, e.clientTop, e.clientWidth, e.clientHeight, size(e.scrollWidth), size(e.scrollHeight)], most = [e.scrollWidth - e.clientWidth, e.scrollHeight - e.clientHeight]
+          e.scrollTo(1e4, 1e4)
+          out.push(...[e.scrollLeft, e.scrollTop].map((n, i) => n && Math.abs(n - most[i]) < 1 ? 'end' : n))
+          e.scrollTo(-1e4, 0)
+          return [...out, e.scrollLeft && Math.abs(-e.scrollLeft - most[0]) < 1 ? 'end' : e.scrollLeft].join(' ')
+        }</script>
+        """)
+    // What is around the line counts as its border. As in Chrome, a hint doesn't scroll, and a textarea has no padding after its lines.
+    for (i, want) in [(0u32, "22 2 66 36 text 36 end 0 0"), (1, "22 2 66 36 66 36 0 0 0"), (2, "22 2 66 36 66 36 0 0 0"), (3, "22 2 66 36 text 36 0 0 end"), (4, "2 7 116 104 116 text 0 end 0"), (5, "2 2 116 36 text+20 36 end 0 0")] {
+        let found = l.eval("at(document.querySelectorAll('input, textarea')[$i])")
+        assert "$i: $found" == "$i: \"$want\""
+    }
+}
+
+test "overflow: clip along one axis alone doesn't scroll there, and no picture ends at its box if it shows all" {
+    let l = played("""
+        <!doctype html><style>body { margin: 0 } #s { width: 100px; height: 100px; overflow: hidden } #s p { width: 300px; height: 300px; margin: 0 } img { position: absolute; left: 200px; top: 0; width: 10px; height: 10px; object-fit: none; object-position: 0 0; border-radius: 5px }</style><div id=s><p></p></div>
+        <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='40'%3E%3Cpath fill='blue' d='M0 0h40v40H0z'/%3E%3C/svg%3E">
+        <script>const at = (x, y) => { s.style.overflow = 'hidden'; s.scrollTo(40, 50); s.style.overflow = x + ' ' + y; const a = s.scrollLeft + ' ' + s.scrollTop; s.scrollTo(20, 30); return a + ' ' + s.scrollLeft + ' ' + s.scrollTop }</script>
+        """)
+    assert l.eval("[at('hidden', 'clip'), at('clip', 'auto'), at('clip', 'clip'), at('scroll', 'hidden')].join()") == "\"40 0 20 0,0 50 0 30,0 0 0 0,40 50 20 30\""
+    for (how, want) in [("clip", "blue - - - -"), ("visible", "blue blue blue blue blue"), ("clip visible", "blue blue - blue -"), ("visible clip", "blue blue blue - -")] {
+        let _ = l.eval("document.images[0].style.overflow = '$how'")
+        l.run(100.0)
+        let seen = std.text.join([if l.picture.pixels[y * 800 + x] & 0xFF_FFFF == 0xFF { "blue" } else { "-" } for (x, y) in [(205u64, 5u64), (201, 1), (230, 5), (205, 30), (230, 30)]], " ")
+        assert "$how: $seen" == "$how: $want"
+    }
+}
+
+test "text that is cut off shows all of it where somebody writes" {
+    let l = played("""
+        <!doctype html><style>p { width: 60px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: 16px/20px monospace }</style>
+        <div id=e contenteditable><p id=a>This is a long text</p><p id=b>That is a long text</p></div><p id=c contenteditable>Alone and just as long</p>
+        <script>const put = p => { const r = document.createRange(); r.setStart(p.firstChild, 3); r.collapse(true); getSelection().removeAllRanges(); getSelection().addRange(r) }</script>
+        """)
+    for (what, want) in [("e.focus(); put(a)", "b c"), ("put(b)", "a c"), ("c.focus(); put(c)", "a b"), ("document.activeElement.blur()", "a b c")] {
+        let _ = l.eval(what)
+        l.p.update_layout()
+        let cut: Vec<str> = []
+        for x in l.p.tree.runs { if x.from == x.to && x.text != "" { cut.push(l.p.dom.attr_or_empty(l.p.dom.nodes[x.node.i].parent, "id")) } }
+        assert "$what: ${std.text.join(cut, " ")}" == "$what: $want"
+    }
+}
+
 test "a body that scrolls for the page has nothing to scroll itself" {
     let l = played("""
         <!doctype html><style>html, body { height: 100%; margin: 0 } body { overflow: auto } p { height: 2000px; margin: 0 }</style><p></p><b id=b>b</b><p></p>

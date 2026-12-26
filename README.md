@@ -16,7 +16,9 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
     curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 
-This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is. A version for macOS is in the works.
+This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is.
+
+On a Mac with a chip of Apple and macOS 15 or later the same line installs a first version. It has no window yet, but all that works without one: the commands, MCP, and suites for Playwright, Puppeteer and WebDriver.
 
 ## Share a tab with your agent
 
@@ -147,7 +149,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version.
+Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once.
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo
