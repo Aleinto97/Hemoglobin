@@ -146,6 +146,57 @@ priv fn changed(group: str, name: str, value: u32) -> std.bytes.Bytes {
     bus_message(SIGNAL, 0, "SettingChanged", out)
 }
 
+/// The signal that ends a question to the portal: how, and the files.
+priv fn chosen(path: str, how: u32, addresses: [str]) -> std.bytes.Bytes {
+    let v = Values.new()
+    v.word(how)
+    let all = v.begin(8)
+    v.group()
+    v.text("choices")
+    v.of("a(ss)")
+    v.end(v.begin(8), 8)
+    v.group()
+    v.text("uris")
+    v.of("as")
+    let list = v.begin(4)
+    for x in addresses { v.text(x) }
+    v.end(list, 4)
+    v.end(all, 8)
+    let b = Bus { is_open: true, ..Bus.new(7) }
+    b.signal(path, REQUEST, "Response", "ua{sv}", v.bytes)
+    b.outbox.clone()
+}
+
+/// What the user chose, once the portal has said this.
+priv fn hear_choice(mut w: Wishes, m: std.bytes.Bytes) -> Vec<(u32, bool, Option<Vec<str>>)> {
+    w.bus.inbox.push_bytes(m)
+    w.hear(w.bus.digest() ?? [])
+    w.take_chosen()
+}
+
+test "the desktop's own list of files says what was chosen, to whom, and only once" {
+    let w = Wishes { bus: Bus { is_open: true, ..Bus.new(7) }, asked: 1 }
+    let path = std.bytes.Bytes.new()
+    put_text(mut path, "/org/portal/1")
+    assert w.choose_files(3, "wayland:abc", true, ".jpg, image/png") && std.text.from_utf8_lossy(w.bus.outbox).contains("*.JPG") && std.text.from_utf8_lossy(w.bus.outbox).contains("image/png")
+    let call = w.bus.serial
+    assert hear_choice(mut w, bus_message(ANSWERED, call, "", path)).is_empty()
+    // That of somebody else.
+    assert hear_choice(mut w, chosen("/org/portal/9", 0, ["file:///x"])).is_empty()
+    assert hear_choice(mut w, chosen("/org/portal/1", 0, ["file:///a%20b.jpg", "https://a.example/", "file:///c.png"])) == [(3, true, .Some(["/a b.jpg", "/c.png"]))]
+    assert hear_choice(mut w, chosen("/org/portal/1", 0, ["file:///d.png"])).is_empty()
+    // Somebody who changes their mind, a window that is gone, and a desktop that has no such list.
+    assert w.choose_files(3, "", false, "")
+    let _ = hear_choice(mut w, bus_message(ANSWERED, w.bus.serial, "", path))
+    assert hear_choice(mut w, chosen("/org/portal/1", 1, [])) == [(3, false, .Some([]))]
+    assert w.choose_files(3, "", false, "")
+    let _ = hear_choice(mut w, bus_message(ANSWERED, w.bus.serial, "", path))
+    w.leave_files(3)
+    assert std.text.from_utf8_lossy(w.bus.outbox).contains("Close") && hear_choice(mut w, chosen("/org/portal/1", 0, ["file:///a"])).is_empty()
+    assert w.choose_files(4, "", true, "")
+    assert hear_choice(mut w, bus_message(FAILED, w.bus.serial, "", [])) == [(4, true, .None)]
+}
+
 test "the desktop says how programs shall look, and again when that changes" (seed: u64) {
     let w = Wishes { bus: Bus.new(7) }
     let tell = [bus_message(ANSWERED, 3, "", wrapped('u', 1)), bus_message(FAILED, 4, "", []), bus_message(ANSWERED, 5, "", wrapped('b', 0)), bus_message(ANSWERED, 6, "", wrapped('b', 0))]

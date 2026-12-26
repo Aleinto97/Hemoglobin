@@ -1,0 +1,101 @@
+/// The list of files that the desktop has for all programs, with pictures of the photos, what was used last, and a search:
+/// https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html
+namespace hemo.window
+
+/// One that is open, or will be.
+struct Choice {
+    /// Who asked for it, by a number of theirs, and whether they take several files.
+    of: u32
+    many: bool
+    /// The call that opens it, and once that was answered the object that stands for it.
+    call: u32
+    path: str = ""
+}
+
+priv const REQUEST: str = "org.freedesktop.portal.Request"
+
+/// Lets the user pick files for the window that the desktop knows by the name `parent`. `accept`: the kinds, as a file field has them. Answers
+/// whether there is somebody to ask; then `take_chosen` says what came of it. One that is still open for `of` closes.
+pub fn Wishes.choose_files(mut w: Wishes, of: u32, parent: str, many: bool, accept: str) -> bool {
+    if w.bus.fd < 0 || !w.bus.is_open { return false }
+    w.leave_files(of)
+    let v = Values.new()
+    v.text(parent)
+    v.text(if many { "Choose files" } else { "Choose a file" })
+    let all = v.begin(8)
+    for (name, on) in [("modal", true), ("multiple", many)] {
+        v.group()
+        v.text(name)
+        v.of("b")
+        v.yes(on)
+    }
+    let kinds = [x.trim() for x in accept.split(",") if x.trim() != ""]
+    if !kinds.is_empty() {
+        v.group()
+        v.text("filters")
+        v.of("a(sa(us))")
+        let filters = v.begin(8)
+        let name = if kinds.all({ x => x.starts_with("image/") }) { "Pictures" } else if kinds.all({ x => x.starts_with("video/") }) { "Films" } else if kinds.all({ x => x.starts_with("audio/") }) { "Sound" } else { "Files that fit" }
+        put_filter(mut v, name, kinds)
+        put_filter(mut v, "All files", ["*/*"])
+        v.end(filters, 8)
+    }
+    v.end(all, 8)
+    w.choices.push(Choice { of, many, call: w.bus.call(PORTAL, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser", "OpenFile", "ssa{sv}", v.bytes) })
+    true
+}
+
+/// `(sa(us))`: its name, and what fits: 0 and a pattern for the name of a file, or 1 and a media type.
+priv fn put_filter(mut v: Values, name: str, kinds: [str]) {
+    v.group()
+    v.text(name)
+    let list = v.begin(8)
+    for x in kinds {
+        let is_name = x.starts_with(".") || x == "*/*"
+        let patterns: Vec<str> = [if x == "*/*" { "*" } else if is_name { "*${x.lower()}" } else { x.lower() }]
+        // The desktop minds the case, and cameras write `.JPG`.
+        if x.starts_with(".") { patterns.push("*${x.upper()}") }
+        for pattern in patterns {
+            v.group()
+            v.word(if is_name { 0 } else { 1 })
+            v.text(pattern)
+        }
+    }
+    v.end(list, 8)
+}
+
+/// Whoever asked is gone, or wants something else.
+pub fn Wishes.leave_files(mut w: Wishes, of: u32) {
+    for c in w.choices { if c.of == of && c.path != "" { let _ = w.bus.call(PORTAL, c.path, REQUEST, "Close", "", []) } }
+    w.choices.retain({ c => c.of != of })
+}
+
+/// What the user chose since the last time: for whom, and the paths, which are none if they changed their mind. Nothing instead of those means that
+/// this desktop has no such list.
+pub fn Wishes.take_chosen(mut w: Wishes) -> Vec<(u32, bool, Option<Vec<str>>)> { std.mem.take(mut w.chosen) }
+
+fn Wishes.hear_choice(mut w: Wishes, x: Letter) {
+    let is_end = x.kind == SIGNAL && x.name == "Response" && x.interface == REQUEST
+    let i = w.choices.find_index({ c => if is_end { c.path == x.path } else { x.kind is ANSWERED | FAILED && c.call == x.answers } }) ?? return
+    if x.kind == ANSWERED {
+        w.choices[i].path = text_at(x.body, 0)
+        return
+    }
+    let c = w.choices.try_remove(i) ?? return
+    w.chosen.push((c.of, c.many, if x.kind == FAILED { .None } else { .Some(if word_at(x.body, 0) == 0 { chosen_paths(x.body) } else { [] }) }))
+}
+
+/// The files in the answer: a dictionary, in which `uris` leads to a list of texts.
+priv fn chosen_paths(body: [u8]) -> Vec<str> {
+    // No text can have a zero in it, so this is the name and the type of what follows.
+    let mark = b"uris\0\x02as\0"
+    let at: u64 = 0
+    while at + mark.len <= body.len && body[at..at + mark.len] != mark { at += 1 }
+    let g = Given { body: body.to_vec(), at: at + mark.len }
+    let (end, list) = (g.list(4), std.bytes.Bytes.new())
+    while g.at < end {
+        list.push_str(g.text())
+        list.push_byte('\n')
+    }
+    paths_in(list)
+}

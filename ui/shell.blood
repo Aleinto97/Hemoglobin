@@ -329,6 +329,7 @@ priv fn Shell.close(move s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
         s.method.close()
     }
     b.close_front(s.id)
+    d.wishes.leave_files(s.id)
     d.display.close_window(s.w)
 }
 
@@ -370,6 +371,10 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
                 if !d.wishes.read() {
                     b.unwatch(fd)
                     d.wishes.close()
+                }
+                for (id, many, paths) in d.wishes.take_chosen() {
+                    let i = shells.find_index({ s => s.id == id }) ?? continue
+                    if paths is .Some(all) { shells[i].give_files(mut b, all) } else { shells[i].list_files(mut b, many) }
                 }
                 for s in mut shells { s.look_again(d, mut b) }
                 return
@@ -792,8 +797,14 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             return "{\"result\":{\"go\":$go,\"found\":[${std.text.join(found, ",")}],\"last\":[${std.text.join(last, ",")}]}}"
         }
         "ui.history" => {
-            let found = [describe_place(x) for x in b.visits(word(p, "text"), number(p.get_view("from")).to_u64(), MOST_VISITS)]
+            let (text, from) = (word(p, "text"), number(p.get_view("from")).to_u64())
+            let found = [describe_place(x) for x in if is_on(p, "starred") { b.stars(text, from, MOST_VISITS) } else { b.visits(text, from, MOST_VISITS) }]
             return "{\"result\":[${std.text.join(found, ",")}]}"
+        }
+        "ui.others" => return "{\"result\":[${std.text.join([quote(x) for x in hemo.other_browsers()], ",")}]}"
+        "ui.import_stars" => {
+            let from = word(p, "from")
+            if from == "" { s.show_files(mut d, mut b, STARS, false, ".html,.htm,.json,.jsonlz4") } else { s.import_stars(mut b, from, "") }
         }
         "ui.forget" => {
             let address = word(p, "url")
@@ -1011,12 +1022,19 @@ priv fn is_wanted(name: str, accept: str) -> bool {
 
 /// The number of no page: the file has passwords.
 priv const IMPORT: u32 = std.u32.MAX
+/// The same for one with bookmarks.
+priv const STARS: u32 = std.u32.MAX - 1
 
 /// Lets the user pick files for a page, or with 0 one to look at.
 priv fn Shell.show_files(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, asker: u32, many: bool, accept: str) needs { Desk } {
     s.picking = asker
-    if d.display.choose_files(s.w, many) { return }
     s.accept = accept.clone()
+    if d.display.choose_files(s.w, many) || d.wishes.choose_files(s.id, d.display.handle_of(s.w), many, accept) { return }
+    s.list_files(mut b, many)
+}
+
+/// Our own list, for desktops that have none.
+priv fn Shell.list_files(mut s: Shell, mut b: hemo.Browser, many: bool) needs { Desk } {
     let files = look_into(s.folder, s.accept) ?? look_into("/", s.accept) ?? "\"folder\":\"/\",\"entries\":[]"
     s.tell(mut b, "pick", "{\"many\":$many,$files}")
 }
@@ -1031,12 +1049,24 @@ priv fn Shell.give_files(mut s: Shell, mut b: hemo.Browser, paths: [str]) needs 
         return
     }
     let asker = std.mem.replace(mut s.picking, 0)
-    if asker != IMPORT { return b.send(asker, .Picked(s.read_files(mut b, paths))) }
+    if asker != IMPORT && asker != STARS { return b.send(asker, .Picked(s.read_files(mut b, paths))) }
     if paths.is_empty() { return }
     s.folder = std.path.parent(paths[0]) ?? "~"
+    if asker == STARS { return s.import_stars(mut b, "", paths[0]) }
     let count = b.import_logins(std.sys.Fs.read_text(paths[0]) ?? "")
     s.tell(mut b, "notice", quote(if count is .Some(n) { "New passwords: $n. The file has them, too: delete it when you don't need it any more." } else { "This file has no columns for the url, the username and the password." }))
     s.tell(mut b, "vault", "null")
+}
+
+/// Takes in the bookmarks of another browser, or those in a file, and shows them all.
+priv fn Shell.import_stars(mut s: Shell, mut b: hemo.Browser, from: str, path: str) needs { Desk } {
+    let said = match b.import_stars(from, path) {
+        .None => "There are no bookmarks in there."
+        .Some(0) => "You have all of them already."
+        .Some(n) => "New bookmarks: $n"
+    }
+    s.tell(mut b, "bookmarks", "null")
+    s.tell(mut b, "notice", quote(said))
 }
 
 /// Reads files for a page: all of them, or none when that fails, which the user hears.
@@ -1074,7 +1104,7 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
         "private window" => b.open_private()
         "reopen" => b.reopen()
         "bookmark" => b.star(tab)
-        "downloads" | "history" | "clear" | "engine" | "about" => {
+        "downloads" | "history" | "bookmarks" | "clear" | "engine" | "about" => {
             s.focus(mut d, mut b, true)
             s.tell(mut b, what, "null")
         }

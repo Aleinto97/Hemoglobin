@@ -10,15 +10,16 @@ namespace hemo.window
 @derive(Copy, Eq)
 priv enum Kind {
     Nothing, Display, Registry, Synced, Drawn, Buffer, Surface, Base, Shell, Top, Frame, Scale, Output, Place, Seat, Pointer, Pinch, Keyboard, Touch, Moves, Writing, Data,
-    Primary, Offer, Source, PrimarySource, Token, Right,
+    Primary, Offer, Source, PrimarySource, Token, Right, Handle,
 }
 
 /// What we use, and up to which version. Without the first three there is no window.
-const GLOBALS: [(str, u32); 19] = [
+const GLOBALS: [(str, u32); 20] = [
     ("wl_compositor", 6), ("wl_shm", 1), ("xdg_wm_base", 6), ("wl_seat", 9), ("wl_output", 4), ("wp_viewporter", 1), ("wp_fractional_scale_manager_v1", 1),
     ("zxdg_output_manager_v1", 3), ("wp_cursor_shape_manager_v1", 1), ("zxdg_decoration_manager_v1", 1), ("wl_data_device_manager", 3),
     ("zwp_primary_selection_device_manager_v1", 1), ("zwp_relative_pointer_manager_v1", 1), ("zwp_pointer_constraints_v1", 1), ("zwp_text_input_manager_v3", 1),
     ("xdg_activation_v1", 1), ("wl_subcompositor", 1), ("xdg_toplevel_icon_manager_v1", 1), ("zwp_pointer_gestures_v1", 1),
+    ("zxdg_exporter_v2", 1),
 ]
 
 /// What we know of the compositor, and what we have there. Whatever it doesn't have, or not yet, has the number 0.
@@ -52,6 +53,9 @@ struct Top {
     /// Who says how large its pixels are, and whether the desktop draws a frame around it.
     priv scaler: u32 = 0
     priv frame: u32 = 0
+    /// Who tells the name by which other programs can put a window of theirs in front of this one, and that name.
+    priv exported: u32 = 0
+    handle: str = ""
     /// The screens it is on.
     priv screens: Vec<u32> = []
     /// Its size in CSS pixels, and the one it has as long as the desktop leaves that to us.
@@ -123,7 +127,7 @@ fn Way.new() -> Way {
 }
 
 /// The window that this object belongs to.
-fn Way.find(w: Way, id: u32) -> Option<u64> { w.tops.find_index({ t => t.surface == id || t.shell == id || t.top == id || t.scaler == id || t.frame == id || t.next == id }) }
+fn Way.find(w: Way, id: u32) -> Option<u64> { w.tops.find_index({ t => t.surface == id || t.shell == id || t.top == id || t.scaler == id || t.frame == id || t.exported == id || t.next == id }) }
 
 /// Bits of `Top.state`, by the numbers of `xdg_toplevel.state`.
 const LARGE: u32 = 1 << 1
@@ -254,7 +258,7 @@ priv fn hear_object(mut d: Display, mut events: Vec<Event>, m: [u8]) {
             if d.way.tops[t].next == 0 { d.way.tops[t].is_hidden = false }
         }
         .Base => say(mut d, id, 3, [a]) // ping, which a pong answers
-        .Drawn | .Shell | .Top | .Frame | .Scale | .Surface => {
+        .Drawn | .Shell | .Top | .Frame | .Scale | .Surface | .Handle => {
             let t = d.way.find(id) ?? return
             hear_top(mut d, mut events, t, kind, what, m)
         }
@@ -290,6 +294,7 @@ priv fn hear_top(mut d: Display, mut events: Vec<Event>, t: u64, kind: Kind, wha
             d.way.tops[t].began = .Some(a)
         }
         .Shell => take_wish(mut d, mut events, t, d.way.tops[t].wish, a)
+        .Handle => d.way.tops[t].handle = words_at(m, 8)
         .Top => match what {
             0 => { // configure
                 let state: u32 = 0
@@ -387,6 +392,7 @@ priv fn open_top(mut d: Display, title: str, width: u32, height: u32, large: boo
     // Until it says something else.
     x.has_frame = x.frame != 0
     if x.frame != 0 { say(mut d, x.frame, 1, [2]) } // set_mode: the desktop shall draw it
+    x.exported = get_from(mut d, global(d, "zxdg_exporter_v2"), 1, .Handle, [surface])
     // Desktops look for the app of a window by the name of its file: `packaging/hemoglobin.desktop`.
     say_text(mut d, x.top, 3, [], "hemoglobin", [])
     d.way.tops.push(move x)
@@ -405,7 +411,7 @@ priv fn close_top(mut d: Display, t: u64) needs { hemo.Paper, std.os.Libc } {
     for (surface, place, view) in x.shade.pieces { for id in [view, place, surface] { end_object(mut d, id, DESTROY) } }
     if x.shade.buffer != 0 { end_object(mut d, x.shade.buffer, DESTROY) }
     // What is made of something goes before that.
-    for id in [x.frame, x.top, x.shell, x.scaler, x.viewport, x.surface] { if id != 0 { end_object(mut d, id, DESTROY) } }
+    for id in [x.exported, x.frame, x.top, x.shell, x.scaler, x.viewport, x.surface] { if id != 0 { end_object(mut d, id, DESTROY) } }
     for l in mut x.leaves {
         if l.buffer != 0 { end_object(mut d, l.buffer, DESTROY) }
         // The file may still have to go to the compositor. Whoever sends it closes it.
