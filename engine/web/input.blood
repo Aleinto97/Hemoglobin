@@ -242,6 +242,18 @@ pub enum InputHelper {
     PickMoment
     /// `(range, x)`: moves its handle under the mouse. Answers whether the value changed.
     SlideTo
+    /// Whether a marker or a button for scrolling has the focus, and whether one gets it next: `Leads.focus` and `wish`.
+    FocusesLead
+    WantsLead
+    /// `(isNext)`: the element of the marker for scrolling that has the focus, or gets it, or null.
+    MarkerOwner
+    /// Whether the button of the mouse goes up over the marker or the button for scrolling where it went down. Then nothing else acts on the
+    /// click.
+    ClicksLead
+    /// `(isKept)`: does what that is for, unless the page prevented the click. Answers whether the focus goes.
+    UseLead
+    /// `(key)`: `key_on_lead`
+    KeyOnLead
     /// `(x, y)`: takes hold of the corner there with which people make a box larger. Answers whether there is one.
     TakeCorner
     /// `(x, y)`: makes the box as large as its corner is moved.
@@ -279,17 +291,20 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
                 p.dom.touch(found.node, .Own)
                 if p.dom.hover.is_some() { p.dom.touch(p.dom.hover, .Own) }
             }
+            lead_under(mut p, found.node, found.part)
             wrap(mut p, found.node)
         }
         .Hovered => wrap(mut p, p.dom.hover)
         .SetHover => {
             let old = std.mem.replace(mut p.dom.hover, n)
             state_changed(mut p, old, n)
+            if n.is_none() { lead_under(mut p, n, 0) }
             js.UNDEFINED
         }
         .SetActive => {
             let old = std.mem.replace(mut p.dom.active, n)
             state_changed(mut p, old, n)
+            hold_lead(mut p, n.is_some())
             // Pressing a label presses what it is for.
             let label = n
             while label.is_some() && !p.dom.is_tag(label, .Label) { label = p.dom.parent_element(label) }
@@ -449,7 +464,8 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             p.update_layout()
             p.dom.start = n
             p.dom.start_gone = false
-            wrap(mut p, focus_target(p, n))
+            let box = lead_pressed(mut p)
+            wrap(mut p, if box.is_some() { box } else { focus_target(p, n) })
         }
         .FocusInside => {
             p.update_layout()
@@ -461,7 +477,9 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         }
         .NextFocus => {
             p.update_layout()
-            wrap(mut p, next_focus(p, p.vm.to_bool(p.vm.arg(a, 0))))
+            let to = next_focus(p, p.vm.to_bool(p.vm.arg(a, 0)))
+            p.web.leads.wish = to.lead
+            wrap(mut p, to.node)
         }
         .ForgetStart => {
             p.dom.start = dom.NONE
@@ -475,6 +493,11 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .Body => wrap(mut p, if p.dom.body().is_some() { p.dom.body() } else { p.dom.html() })
         .Reveal => {
             scroll_into_view(mut p, n, "nearest", "nearest")
+            js.UNDEFINED
+        }
+        .RevealFocus if p.web.leads.focus.part != .None => {
+            let b = p.tree.box_of_pseudo(p.web.leads.focus.node, p.web.leads.focus.part)
+            show_rect(mut p, css.flat_parent(p.dom, n), p.tree.rect_of(p.dom, p.css, b), "nearest", "nearest", .Styled)
             js.UNDEFINED
         }
         .RevealFocus => {
@@ -520,6 +543,22 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             js.Value.int(if text == "" { 0 } else { std.text.scalar_at(text, 0).to_u64() })
         }
         .IsArrow => js.Value.bool(text_arg(mut p, a, 0)?.starts_with("Arrow"))
+        .FocusesLead => js.Value.bool(p.web.leads.focus.part != .None)
+        .WantsLead => js.Value.bool(p.web.leads.wish.part != .None)
+        .MarkerOwner => {
+            let x = if p.vm.to_bool(p.vm.arg(a, 0)) && p.web.leads.wish.part != .None { p.web.leads.wish } else { p.web.leads.focus }
+            if x.part == .ScrollMarker { wrap(mut p, x.node) } else { js.NULL }
+        }
+        .ClicksLead => {
+            let x = p.web.leads.held
+            p.web.leads.clicks = x.part != .None && x == p.web.leads.under && is_usable(p, x) && scrolled_by(p, x).is_some()
+            js.Value.bool(p.web.leads.clicks)
+        }
+        .UseLead => {
+            let x = p.web.leads.under
+            js.Value.bool(std.mem.replace(mut p.web.leads.clicks, false) && p.vm.to_bool(p.vm.arg(a, 0)) && use_lead(mut p, x) && p.web.leads.focus.part != .None)
+        }
+        .KeyOnLead => js.Value.int(key_on_lead(mut p, text_arg(mut p, a, 0)?))
         .Lower => {
             let text = text_arg(mut p, a, 0)?
             text_value(mut p, text.ascii_lower_str())
@@ -890,22 +929,13 @@ priv fn shown_elements(d: dom.Dom, root: dom.NodeId) -> Vec<dom.NodeId> {
     let work: Vec<dom.NodeId> = [root]
     while work.try_pop() is .Some(n) {
         if d.is_element(n) { out.push(n) }
-        let inside = shown_children(d, n)
+        let inside = css.flat_children(d, n)
         for i in 0..inside.len() {
             let c = inside[inside.len() - 1 - i]
             if d.is_element(c) { work.push(c) }
         }
     }
     out
-}
-
-priv fn shown_children(d: dom.Dom, n: dom.NodeId) -> Vec<dom.NodeId> {
-    if d.nodes[n.i].shadow.is_some() { return d.children(d.nodes[n.i].shadow) }
-    if d.is_tag(n, .Slot) {
-        let given = d.assigned(n)
-        if !given.is_empty() { return given }
-    }
-    d.children(n)
 }
 
 /// Whether `n` is, or is inside of, a control that can't be used.
@@ -1097,6 +1127,11 @@ priv fn show_cursor(mut p: page.Page, look: css.Cursor) {
 priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool) {
     let old = std.mem.replace(mut p.dom.focus, n)
     p.dom.focus_visible = visible
+    let lead = lead_of(p, n)
+    // Whoever loses it goes first.
+    if n.is_some() { p.web.leads.wish = Lead {} }
+    p.web.leads.focus = if n.is_some() { lead } else { Lead {} }
+    let _ = put_part_states(mut p)
     p.web.input.goal = .None
     // Letters that look for an option bring the focus to it.
     if n.is_none() || !p.dom.is_tag(n, .Option) { p.web.input.typed = "" }
@@ -1157,6 +1192,8 @@ priv fn take_edited(mut p: page.Page, n: dom.NodeId) -> bool {
 
 /// Whether `n` can have the focus now. Layout must be up to date.
 pub fn can_focus(p: page.Page, n: dom.NodeId) -> bool {
+    let lead = lead_of(p, n)
+    if lead.part != .None { return is_usable(p, lead) }
     n.is_some() && p.dom.is_element(n) && (takes_focus(p, n) || is_scroller(p, n)) && !p.dom.is_disabled(n) && (is_visible(p, n) || is_on_canvas(p, n)) && !css.is_inert(p.css, p.dom, n)
 }
 
@@ -1244,33 +1281,33 @@ priv fn first_focus(p: page.Page, root: dom.NodeId) -> dom.NodeId {
 }
 
 /// Where Tab leads from the element with the focus, or from where the user clicked last.
-priv fn next_focus(p: page.Page, back: bool) -> dom.NodeId {
+priv fn next_focus(p: page.Page, back: bool) -> TabStop {
     let found: Vec<dom.NodeId> = []
     collect_stops(p, [p.dom.html()], dom.NONE, back, 0, mut found)
     // A box that only scrolls is a stop when nothing in it is.
-    let stops = found.filter { n => takes_focus(p, n) || !found.any({ x => x != n && chain(p.dom, x).contains(n) }) }
-    if stops.is_empty() { return dom.NONE }
-    let last = stops.len() - 1
-    let from = if p.dom.focus.is_some() { p.dom.focus } else { p.dom.start }
-    // At its end a frame gives the focus back to the page around it.
-    let (first, final) = if p.opening.kind is .Frame { (dom.NONE, dom.NONE) } else { (stops[0], stops[last]) }
-    if !p.dom.start_gone && stops.find_index({ n => n == from }) is .Some(i) { return if back { if i == 0 { final } else { stops[i - 1] } } else if i == last { first } else { stops[i + 1] } }
-    // From anywhere else it goes to what is nearest in the document.
-    let all = shown_elements(p.dom, p.dom.html())
-    let around = chain(p.dom, from)
-    let here: Option<u64> = if around.is_empty() { .None } else { all.find_index({ n => n == around[0] }) }
-    let at = here ?? return stops[if back { last } else { 0 }]
     let places: Map<u32, u64> = Map.new()
+    let all = shown_elements(p.dom, p.dom.html())
     for i in 0..all.len() { places.insert(all[i].i, i) }
-    let best: Option<(u64, dom.NodeId)> = .None
-    for n in stops {
-        let place = places.get_cloned(n.i) ?? continue
+    let stops = with_leads(p, places, [TabStop { node: n, at: (places.get_cloned(n.i) ?? 0) * 8 + 2 } for n in found if takes_focus(p, n) || !found.any({ x => x != n && chain(p.dom, x).contains(n) })])
+    let none = TabStop { node: dom.NONE }
+    if stops.is_empty() { return none }
+    let last = stops.len() - 1
+    let (from, lead) = if p.dom.focus.is_some() { (p.dom.focus, p.web.leads.focus) } else { (p.dom.start, Lead {}) }
+    // At its end a frame gives the focus back to the page around it.
+    let (first, final) = if p.opening.kind is .Frame { (none, none) } else { (stops[0], stops[last]) }
+    if !p.dom.start_gone && stops.find_index({ x => x.node == from && x.lead == lead }) is .Some(i) { return if back { if i == 0 { final } else { stops[i - 1] } } else if i == last { first } else { stops[i + 1] } }
+    // From anywhere else it goes to what is nearest in the document.
+    let around = chain(p.dom, from)
+    let at = (if around.is_empty() { Option<u64>.None } else { places.get_cloned(around[0].i) }) ?? return stops[if back { last } else { 0 }]
+    let best: Option<TabStop> = .None
+    for x in stops {
+        let place = x.at / 8
         // Where something is gone, the place is behind what came before it.
         if if back { place > at || place == at && !p.dom.start_gone } else { place <= at } { continue }
-        let is_nearer = if best is .Some(b) { if back { place > b.0 } else { place < b.0 } } else { true }
-        if is_nearer { best = .Some((place, n)) }
+        let is_nearer = if best is .Some(b) { if back { x.at > b.at } else { x.at < b.at } } else { true }
+        if is_nearer { best = .Some(x) }
     }
-    if best is .Some(b) { b.1 } else if back { final } else { first }
+    best ?? if back { final } else { first }
 }
 
 /// How deep shadow trees, slots and popovers may be in each other for Tab to find a way into them.
@@ -1361,7 +1398,7 @@ priv fn user_scrolls(p: page.Page, n: dom.NodeId, across: bool) -> bool {
         if how == .Visible && body.is_some() { how = if across { p.css.style(body).overflow_x } else { p.css.style(body).overflow_y } }
         return !p.view.still && !(how is .Hidden | .Clip)
     }
-    how is .Auto | .Scroll && !speaks_for_page(p, n) || p.dom.is_tag(n, .Textarea)
+    how is .Auto | .Scroll && !layout.speaks_for_page(p.dom, p.css, n) || p.dom.is_tag(n, .Textarea)
 }
 
 /// Whether the user can scroll the page sideways if there is something.
@@ -1450,7 +1487,7 @@ priv fn scroll_axis(mut p: page.Page, n: dom.NodeId, distance: f32, across: bool
 /// Whether nothing around `n` scrolls where `n` can't go on: `overscroll-behavior`.
 priv fn keeps_scrolling(p: page.Page, n: dom.NodeId, across: bool) -> bool {
     let is_page = is_page_scroller(p.dom, n)
-    if !is_page && speaks_for_page(p, n) { return false }
+    if !is_page && layout.speaks_for_page(p.dom, p.css, n) { return false }
     let s: view css.Style = p.css.style(if is_page { p.dom.html() } else { n })
     let how = p.css.scrollings[s.scrolling]
     !((if across { how.past_x } else { how.past_y }) is .Auto | .Chain) && (is_page || (if across { s.overflow_x } else { s.overflow_y }) is .Auto | .Scroll | .Hidden)
@@ -1471,7 +1508,7 @@ priv fn drag_scroller(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32) -> dom.
         if x == page { break }
         let how = if across { s.overflow_x } else { s.overflow_y }
         let is_fixed = s.position == .Fixed
-        is_near = is_near && (speaks_for_page(p, x) || !(how is .Scroll | .Auto))
+        is_near = is_near && (layout.speaks_for_page(p.dom, p.css, x) || !(how is .Scroll | .Auto))
         if !is_out && user_scrolls(p, x, across) && box_of(p, x).is_some() {
             let now = one_of(across, scroll_of(p.dom, x))
             if held_scroll(p, x, now + by, across) != now { return x }
