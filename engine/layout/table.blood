@@ -598,29 +598,29 @@ priv fn spread_columns(mut columns: Vec<Column>, from: u32, to: u32, room: f32, 
     }
     for i in from..to { columns[i].width = guess(columns[i], 0, room) }
     if room <= sums[0] { return }
-    // The widest of them that fit, and what the next ones add to that, or whatever there is.
+    // The widest of them that fit. Then those grow that the next one is about, or whoever may when all have what they want.
     let k: u32 = 0
     while k < 3 && room > sums[k + 1] { k += 1 }
-    let grows: u32 = if counts[0] > 0 { 0 } else if firm && counts[1] > 0 || counts[2] == 0 { 1 } else { 2 }
-    let parts: Vec<f32> = []
+    let grows: u32 = if k < 3 { 2 - k } else if counts[0] > 0 { 0 } else if firm && counts[1] > 0 || counts[2] == 0 { 1 } else { 2 }
+    let parts: Vec<Option<f32>> = []
     for i in from..to {
         let c = columns[i]
         columns[i].width = guess(c, k, room)
-        parts.push(if k < 3 { guess(c, k + 1, room) - guess(c, k, room) } else if c.kind() != grows { 0.0 } else if weights[grows] > 0.0 { c.weight() } else { 1.0 })
+        parts.push(if c.kind() != grows { .None } else if k < 3 { .Some(guess(c, k + 1, room) - guess(c, k, room)) } else if weights[grows] > 0.0 { .Some(c.weight()) } else { .Some(1.0) })
     }
     let more = in_parts(room - sums[k], parts)
     for i in from..to { columns[i].width += more[i - from] }
 }
 
-/// Shares out `whole` as these numbers say, as Chrome does in tables: each part loses what is less than a 64th, and the last one gets that.
-priv fn in_parts(whole: f32, parts: Vec<f32>) -> Vec<f32> {
-    let (all, left, last) = (parts.fold(0.0f32, { sum, x => sum + x }), whole, 0u64)
-    let out: Vec<f32> = Vec.with_capacity(parts.len())
-    for i in 0..parts.len() {
-        out.push(if parts[i] > 0.0 { cut_share(whole, parts[i], all) } else { 0.0 })
+/// Shares out `whole` among those with a number, as these say. As in Chrome each part loses what is less than a 64th, and the last one gets that.
+priv fn in_parts(whole: f32, parts: Vec<Option<f32>>) -> Vec<f32> {
+    let (all, left, last) = (parts.fold(0.0f32, { sum, x => sum + (x ?? 0.0) }), whole, 0u64)
+    let out = Vec.filled<f32>(parts.len(), 0.0)
+    for i in 0..parts.len() { if parts[i] is .Some(one) {
+        if one > 0.0 { out[i] = cut_share(whole, one, all) }
         left -= out[i]
-        if parts[i] > 0.0 { last = i }
-    }
+        last = i
+    } }
     if !out.is_empty() { out[last] += left }
     out
 }
@@ -628,7 +628,7 @@ priv fn in_parts(whole: f32, parts: Vec<f32>) -> Vec<f32> {
 /// The width of a column when everybody gets at least (0) the narrowest width, (1) their share of the
 /// table, (2) the width they set, (3) the widest useful width.
 priv fn guess(c: Column, step: u32, room: f32) -> f32 {
-    if c.percent is .Some(p) { return if step == 0 { c.min } else { c.min.max(cut_share(room, p, 100.0)) } }
+    if c.percent is .Some(p) { return if step == 0 { c.min } else { c.min.max(in_64ths(room * p / 100.0)) } }
     if step == 3 || step == 2 && c.fixed { c.max } else { c.min }
 }
 
@@ -679,7 +679,7 @@ priv fn Work.fix_columns(mut w: Work, mut t: Table, room: f32, gap: f32) {
     let (firm, shares, open) = (0.0f32, 0.0f32, 0u32)
     for x in set { if x is .Some((px, share)) { if share > 0.0 { shares += share } else { firm += px } } else { open += 1 } }
     // Nobody can share more than all of it.
-    let own: Vec<f32> = [if x is .Some((px, share)) { px + if share > 0.0 { cut_share(room, share, shares.max(100.0)) } else { 0.0 } } else { 0.0 } for x in set]
+    let own: Vec<f32> = [if x is .Some((px, share)) { px + if share > 0.0 { in_64ths(room * share / shares.max(100.0)) } else { 0.0 } } else { 0.0 } for x in set]
     let wanted = own.fold(0.0f32, { sum, x => sum + x }) - firm
     let rest = room - firm - wanted
     let count = t.columns.len()
@@ -811,7 +811,7 @@ priv fn Work.row_heights(mut w: Work, t: Table, inner: Inner, line_gap: f32) -> 
         let hollow: u32 = 0
         for r in from + 1..to { if begins[r] && !own[r] { hollow += 1 } }
         if hollow == 0 { stretch(mut heights, set, from, to, more, false) } else if more > 0.0 {
-            let parts = in_parts(more, [if r > from && begins[r] && !own[r] { 1.0f32 } else { 0.0 } for r in from..to])
+            let parts = in_parts(more, [if r > from && begins[r] && !own[r] { Option<f32>.Some(1.0) } else { .None } for r in from..to])
             for r in from + 1..to { heights[r] += parts[r - from] }
         }
     }
@@ -832,7 +832,7 @@ priv fn Work.row_heights(mut w: Work, t: Table, inner: Inner, line_gap: f32) -> 
     let .Some(room) = inner.height else { return heights }
     // Shares of it come first.
     for r in 0..count {
-        let more = (cut_share(room - line_gap * 2.0, shares[r], 100.0) - heights[r]).min(room - total)
+        let more = (in_64ths((room - line_gap * 2.0) * shares[r] / 100.0) - heights[r]).min(room - total)
         if more <= 0.0 { continue }
         heights[r] += more
         total += more
@@ -841,9 +841,9 @@ priv fn Work.row_heights(mut w: Work, t: Table, inner: Inner, line_gap: f32) -> 
     if lack <= 0.0 { return heights }
     let grows = if open.contains(true) { open } else if bodies.contains(true) { bodies } else { [g.len > 0 for g in t.groups] }
     // The higher ones more, or in equal parts if all are empty.
-    let high = [if grows[i] { sum(heights, t.groups[i].from, t.groups[i].from + t.groups[i].len, line_gap) } else { 0.0 } for i in 0..grows.len()]
-    if !high.any({ x => x > 0.0 }) { high = [if x { 1.0f32 } else { 0.0 } for x in grows] }
-    let parts = in_parts(lack, high)
+    let high = [sum(heights, g.from, g.from + g.len, line_gap) for g in t.groups]
+    let empty = ![grows[i] && high[i] > 0.0 for i in 0..high.len()].contains(true)
+    let parts = in_parts(lack, [if grows[i] { Option<f32>.Some(if empty { 1.0 } else { high[i] }) } else { .None } for i in 0..high.len()])
     for i in 0..parts.len() { stretch(mut heights, set, t.groups[i].from, t.groups[i].from + t.groups[i].len, parts[i], true) }
     heights
 }
@@ -865,21 +865,15 @@ priv fn sum(heights: Vec<f32>, from: u32, to: u32, gap: f32) -> f32 {
 /// more. If these are empty, they get it in equal parts for `fill`, and otherwise those with a height do.
 priv fn stretch(mut heights: Vec<f32>, set: Vec<bool>, from: u32, to: u32, by: f32, fill: bool) {
     if by <= 0.0 { return }
-    let (all, free, open) = (0.0f32, 0.0f32, 0u32)
+    let (free, open) = (0.0f32, 0u32)
     for r in from..to {
-        all += heights[r]
         if set[r] { continue }
         free += heights[r]
         open += 1
     }
-    let more = in_parts(by, [
-        if free > 0.0 { if set[r] { 0.0 } else { heights[r] } }
-            else if fill && open > 0 { if set[r] { 0.0 } else { 1.0 } }
-            else if all > 0.0 { heights[r] }
-            // Where there is nothing at all, the last row takes it.
-            else if r + 1 == to { 1.0 } else { 0.0 }
-        for r in from..to
-    ])
+    // Where there is nothing at all, the last row takes it.
+    let some = free > 0.0 || fill && open > 0
+    let more = in_parts(by, [if some && set[r] { Option<f32>.None } else if some && free <= 0.0 { .Some(1.0) } else { .Some(heights[r]) } for r in from..to])
     for r in from..to { heights[r] += more[r - from] }
 }
 
