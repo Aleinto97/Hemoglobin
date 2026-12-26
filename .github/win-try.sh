@@ -21,6 +21,11 @@ cat > site/fonts.html <<'PAGE'
 <script>heights = () => [...document.querySelectorAll('p')].map(p => `${p.textContent.slice(0, 9)}:${p.getBoundingClientRect().height}`).join(' | '); onload = () => document.body.dataset.heights = heights()</script>
 <p style="font-size: 26px">😀😃🙂 👍🏽 👩‍👩‍👧 🇸🇪 ❤️ ❤ 1️⃣ #️⃣ ☺ ☺️ ✔ ✔️ ☎ ⌚ ▶ ▶️ © ™ ♫ ⁂ ∑ ∫ √ ≠ → ⇒ ★ ☂ ⚙ 🄰 𝔸 𝒜</p>
 PAGE
+cat > site/signs.html <<'PAGE'
+<!doctype html><html lang=en><meta charset=utf-8><title>Signs</title><style>body { font: 26px sans-serif; margin: 16px } p { margin: 0; display: inline-block }</style>
+<script>for (const c of '★☺✓✔❤𝐀𝒜𝔸⌘⏎①㎏㈱〒、「の漢한𠮷⠿🂡␣⌨🖥✂☎𝄞⇒☂⚙🄰⁂♫♪▲●■→⇒∑√≠≤½₿€№™‰…•†‽ﬁʻẞ☃♠⚠✈❄➜⬅⭐') document.write(`<p><span>${c}</span></p> `)
+heights = () => [...document.querySelectorAll('span')].map(p => `${p.textContent}:${p.parentNode.getBoundingClientRect().height}:${p.getBoundingClientRect().width.toFixed(1)}`).join(' | '); onload = () => document.body.dataset.heights = heights()</script>
+PAGE
 echo '<title>Busy</title><script>setTimeout(() => { for (;;); }, 300)</script>' > site/busy.html
 python -c "print('<title>Deep</title>' + ''.join('<' + t + '>x' for t in ('div', 'b', 'table', 'li') for _ in range(3000)) + '<script>eval(\'[\'.repeat(4000) + \']\'.repeat(4000)); document.title = \'Deep and well\'</script>')" > site/deep.html
 mkdir -p 'site/Grüße å 日本'; echo '<meta charset=utf-8><title>Datei</title>Schöne Grüße' > 'site/Grüße å 日本/ü 1.html'
@@ -48,10 +53,12 @@ hemo --size 800x600@2 open http://127.0.0.1:8765/ then screenshot "$(cygpath -w 
 ls -la out/session.png out/page.pdf
 for i in 1 2 3; do time hemo reload > /dev/null; done
 processes; sleep 5; processes
-hemo --session fonts open http://127.0.0.1:8765/fonts.html then screenshot out/fonts.png then eval 'heights()' | tail -2; hemo --session fonts quit
+for x in fonts signs; do hemo --session fonts open "http://127.0.0.1:8765/$x.html" then screenshot "out/$x.png" then eval 'heights()' | tail -2; done; hemo --session fonts quit
 chrome() { "/c/Program Files/Google/Chrome/Application/chrome.exe" --headless --hide-scrollbars --window-size=1280,800 "$@"; }
-chrome --screenshot="$(cygpath -w "$PWD/out/fonts-chrome.png")" http://127.0.0.1:8765/fonts.html
-chrome --dump-dom http://127.0.0.1:8765/fonts.html | grep -o 'data-heights="[^"]*"'
+for x in fonts signs; do
+  chrome --screenshot="$(cygpath -w "$PWD/out/$x-chrome.png")" "http://127.0.0.1:8765/$x.html"
+  chrome --dump-dom "http://127.0.0.1:8765/$x.html" | grep -ao 'data-heights="[^"]*"'
+done
 # Each has its certificate from somebody else.
 for x in https://example.com/ https://en.wikipedia.org/wiki/Hemoglobin https://news.ycombinator.com/ https://www.sectigo.com/ https://www.digicert.com/ https://www.entrust.com/ https://www.ssl.com/; do
   n=$(echo "$x" | tr -c 'a-z\n' '-'); time hemo open "$x" then screenshot "out/$n.png" | cut -c1-200 | sed -n 2,3p
