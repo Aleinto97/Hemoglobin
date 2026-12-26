@@ -1095,7 +1095,7 @@ test "caches are those of their origin, and are there again the next time" {
 priv fn Browser.event_for(mut b: Browser, number: u32, kind: str) -> u32 {
     for m in b.sent(number) {
         let .Event { id, event } = m else { continue }
-        if (match event { .Install => "install", .Activate => "activate", .Fetch { request, .. } => request.url.clone(), .Message { .. } => "message" }) == kind { return id }
+        if (match event { .Install => "install", .Activate => "activate", .Fetch { request, .. } => request.url.clone(), .Message { .. } => "message", .Notice { action, closed, .. } => if closed { "closed" } else { "clicked $action" } }) == kind { return id }
     }
     0
 }
@@ -1287,6 +1287,62 @@ test "a service worker comes, answers for the network, and makes way for the nex
             b.services = []
             b.say(two, .Service { id: 12, ask: .All })
             assert b.sent(two)[0] is .Serviced { answer: .Registrations(all), .. } && all.is_empty()
+        }
+    } }
+}
+
+test "notifications of a service worker outlast its pages, and a click on one brings up a window" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (tab, one) = b.pretend_tab("https://a.example/")
+            b.say(one, .Service { id: 1, ask: .Register { url: "https://a.example/js/sw.js", scope: "https://a.example/", module: false, imports: "imports" } })
+            let runner = b.answer_script("one")
+            b.say(runner, .Service { id: 0, ask: .Ready { fetches: false } })
+            for kind in ["install", "activate"] { b.say(runner, .EventDone { id: b.event_for(runner, kind), ok: true }) }
+            let id = b.services[0].all[0].id
+            let show = page.ServiceAsk.ShowNotice { registration: id, title: "Ann", text: "Hi", tag: "t", actions: [("yes", "Yes\n")], data: [1] }
+            b.say(one, .Service { id: 2, ask: show.clone() })
+            assert b.sent(one).any({ m => m is .Serviced { id: 2, answer: .Failed { name: "TypeError", .. } } })
+            b.grants = [(0, "https://a.example", "notifications", "granted")]
+            b.news = []
+            // One with the same tag takes the place of the other.
+            for ask in [3u32, 4] {
+                b.say(one, .Service { id: ask, ask: show.clone() })
+                assert b.sent(one).any({ m => m is .Serviced { answer: .Done(true), .. } }) && b.services[0].all[0].notices.len() == 1
+            }
+            let mark = b.services[0].all[0].notices[0].id
+            assert b.news[1] is .Notify { page: 0, id: shown, key: "https://a.example t", buttons, .. } && shown == mark && buttons == ["Yes "]
+            b.close_tab(tab)
+            b.say(runner, .Service { id: 5, ask: .OpenWindow("https://a.example/room") })
+            assert b.sent(runner).any({ m => m is .Serviced { id: 5, answer: .Failed { name: "InvalidAccessError", .. } } })
+            b.notified(0, mark, "click 0")
+            assert b.event_for(runner, "clicked yes") != 0
+            // It hears of the window once that is there, and gets only one.
+            let count = b.tabs.len()
+            b.say(runner, .Service { id: 6, ask: .OpenWindow("https://a.example/room") })
+            assert b.tabs.len() == count + 1 && b.sent(runner).is_empty()
+            let new = b.pretend(.Tab(b.tabs[count].id), 0, "https://a.example/room")
+            b.tabs[count].live = new
+            b.tabs[count].url = "https://a.example/room"
+            b.say(new, .Reached(.Loaded))
+            assert b.sent(runner).any({ m => m is .Serviced { id: 6, answer: .Clients(all) } && all.len() == 1 && all[0].url == "https://a.example/room" })
+            b.say(runner, .Service { id: 7, ask: .FocusClient(b.client_id(new)) })
+            assert b.sent(runner).any({ m => m is .Serviced { id: 7, answer: .Failed { name: "InvalidAccessError", .. } } })
+            b.notified(0, mark, "click")
+            b.say(runner, .Service { id: 8, ask: .FocusClient(b.client_id(new)) })
+            assert b.sent(runner).any({ m => m is .Serviced { id: 8, answer: .Clients(all) } && all[0].focused })
+            // What a script takes back is no news to it, and what the user closes is.
+            b.news = []
+            b.say(new, .Service { id: 0, ask: .EndNotice(mark) })
+            assert b.news.any({ x => x is .NotifyEnds { page: 0, id: gone } && gone == mark })
+            b.notified(0, mark, "close")
+            assert b.event_for(runner, "closed") == 0
+            b.say(new, .Service { id: 9, ask: show })
+            b.notified(0, b.services[0].all[0].notices[0].id, "close")
+            assert b.event_for(runner, "closed") != 0 && b.services[0].all[0].notices.is_empty()
+            // They don't fill the memory.
+            for _ in 0..300u64 { b.say(new, .Service { id: 9, ask: .ShowNotice { registration: id, title: "", text: "", tag: "", actions: [], data: [0u8; 10_000].to_vec() } }) }
+            assert b.services[0].all[0].notices.len() == 100
         }
     } }
 }
@@ -1497,6 +1553,18 @@ test "a finger over a frame scrolls the page around it no further than it went" 
             // That was all of it.
             for dy in [40.0f32, -40.0, std.f32.NAN, std.f32.INFINITY] { b.say(inner, .Dragged { dx: 0.0, dy }) }
             assert b.sent(middle).is_empty()
+            // The same with fingers on the screen of a computer, both of which count. Its mouse doesn't.
+            if b.page(inner) is .Some(i) { b.pages[i].view.touch = false }
+            for finger in [0u8, 1, 2] {
+                let down = page.In.Mouse(page.Mouse { kind: .Down, x: 5.0, y: 100.0, button: 0, buttons: 1, clicks: 1, mods: 0, finger })
+                b.send(top, down)
+                for (n, child) in [(top, 5u32), (middle, 6)] { b.pass_input(n, child, down.clone()) }
+            }
+            let _ = b.sent(middle)
+            b.pass_input(middle, 6, .Mouse(page.Mouse { kind: .Move, x: 5.0, y: 500.0, button: 0, buttons: 1, clicks: 0, mods: 0 }))
+            for (finger, y) in [(1u8, 80.0f32), (2, 70.0)] { b.pass_input(middle, 6, .Mouse(page.Mouse { kind: .Move, x: 5.0, y, button: 0, buttons: 1, clicks: 0, mods: 0, finger })) }
+            for dy in [60.0f32, 50.0, 10.0] { b.say(inner, .Dragged { dx: 0.0, dy }) }
+            assert b.sent(middle).count({ m => m is .ChildWheel { dy, .. } && dy == 50.0 }) == 1 && b.sent(middle).is_empty()
         }
     } }
 }

@@ -20,8 +20,10 @@ fn grants_in(folder: str) -> Vec<(u32, str, str, str)> needs { std.sys.Fs } {
 }
 
 /// What the user said about it: `granted`, `denied`, or `prompt` if they didn't yet. Without a window nobody can be asked.
-fn Browser.grant(b: Browser, t: u64, origin: str, what: str) -> str {
-    if b.grants.find_index({ g => g.0 == b.tabs[t].user && g.1 == origin && g.2 == what }) is .Some(i) { return b.grants[i].3.clone() }
+fn Browser.grant(b: Browser, t: u64, origin: str, what: str) -> str { b.grant_of(b.tabs[t].user, origin, what) }
+
+fn Browser.grant_of(b: Browser, user: u32, origin: str, what: str) -> str {
+    if b.grants.find_index({ g => g.0 == user && g.1 == origin && g.2 == what }) is .Some(i) { return b.grants[i].3.clone() }
     if b.options.window && !b.is_driven && is_safe(origin) { "prompt" } else { "denied" }
 }
 
@@ -88,9 +90,64 @@ fn Browser.notify(mut b: Browser, id: u32, number: u32, mark: u32, title: str, t
     let may = b.grant(t, origin, "notifications") == "granted"
     // Without a window nobody sees it, but pages want to know that it is there.
     if !may || !b.options.window || b.is_driven { return b.pages[i].send(.Notified { id: mark, what: if may { "show" } else { "error" } }) }
-    let host = origin[(origin.find("//") ?? return) + 2..].clone()
+    b.news.push(notice(number, mark, origin, title, text, tag, []))
+}
+
+/// `labels`: what stands on its buttons.
+priv fn notice(number: u32, mark: u32, origin: str, title: str, text: str, tag: str, labels: [str]) -> News {
+    let host = origin[(origin.find("//") ?? 0) + 2..].clone()
     let text = "$host\n${cut(text, 1000)}".replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    b.news.push(.Notify { page: number, id: mark, key: if tag == "" { "" } else { "$origin ${cut(tag, 1000)}" }, title: one_line(cut(title, 200)), text: harmless(text) })
+    .Notify { page: number, id: mark, key: if tag == "" { "" } else { "$origin ${cut(tag, 1000)}" }, title: one_line(cut(title, 200)), text: harmless(text), buttons: [one_line(cut(x, 100)) for x in labels] }
+}
+
+/// One that a registration has, until the user or a script closes it.
+struct ServiceNotice {
+    id: u32
+    tag: str
+    /// The names of its actions.
+    actions: Vec<str>
+    data: Vec<u8>
+}
+
+/// Of one registration. The oldest ones are forgotten first.
+priv const MOST_NOTICES: u64 = 100
+priv const MOST_NOTICE_BYTES: u64 = 1024 * 1024
+
+/// A registration shows a notification. Answers why it can't, or nothing.
+fn Browser.show_notice(mut b: Browser, k: u64, registration: u32, title: str, text: str, tag: str, move actions: Vec<(str, str)>, move data: Vec<u8>) -> str {
+    let r = b.services[k].all.find_index({ r => r.id == registration && r.active().is_some() }) ?? return "No active registration available on the ServiceWorkerRegistration."
+    let (user, origin, around) = owner_parts(b.services[k].owner)
+    if around != "" || b.grant_of(user, origin, "notifications") != "granted" { return "No notification permission has been granted for this origin." }
+    if data.len() > MOST_NOTICE_BYTES { return "The notification is too large." }
+    // On the desktop it takes the place of that one, too.
+    if tag != "" { b.services[k].all[r].notices.retain({ n => n.tag != tag }) }
+    let size = data.len()
+    for n in b.services[k].all[r].notices { size += n.data.len() }
+    while size > MOST_NOTICE_BYTES || b.services[k].all[r].notices.len() >= MOST_NOTICES {
+        let old = b.services[k].all[r].notices.remove(0) ?? break
+        size -= old.data.len()
+    }
+    let id = b.take_number()
+    if b.options.window && !b.is_driven { b.news.push(notice(0, id, origin, title, text, tag, [x.1.clone() for x in actions])) }
+    b.services[k].all[r].notices.push(ServiceNotice { id, tag: tag.clone(), actions: [x.0.clone() for x in actions], data })
+    ""
+}
+
+/// What became of one that a registration has, for its service worker.
+priv fn Browser.service_notified(mut b: Browser, mark: u32, what: str) needs { Machine } {
+    for k in 0..b.services.len() {
+        for r in 0..b.services[k].all.len() {
+            let at = b.services[k].all[r].notices.find_index({ n => n.id == mark }) ?? continue
+            let (data, actions) = (b.services[k].all[r].notices[at].data.clone(), b.services[k].all[r].notices[at].actions.clone())
+            if what is "close" | "error" { let _ = b.services[k].all[r].notices.try_remove(at) }
+            let w = b.services[k].all[r].active() ?? return
+            if !what.starts_with("click") && what != "close" { return }
+            if what != "close" { b.services[k].all[r].workers[w].clicked = std.sys.Clock.now() }
+            let action = if what.starts_with("click ") { actions.get_cloned(std.num.parse_u64(what[6..]) ?? 0) ?? "" } else { "" }
+            let _ = b.call_service(b.services[k].all[r].workers[w].id, .Other, .Notice { notice: mark, data, action, closed: what == "close" })
+            return
+        }
+    }
 }
 
 fn Browser.notify_ends(mut b: Browser, number: u32, mark: u32) {
@@ -98,8 +155,9 @@ fn Browser.notify_ends(mut b: Browser, number: u32, mark: u32) {
     if b.page(number) is .Some(i) { b.pages[i].send(.Notified { id: mark, what: "close" }) }
 }
 
-/// What became of a notification: `show`, `click`, `close` or `error`. A click leads to the tab.
+/// What became of a notification: `show`, `click`, `click 0` for the first of its buttons, `close` or `error`. A click leads to the tab.
 pub fn Browser.notified(mut b: Browser, number: u32, mark: u32, what: str) needs { Machine } {
+    if number == 0 { return b.service_notified(mark, what) }
     let i = b.page(number) ?? return
     if what == "click" {
         b.pages[i].touched = std.sys.Clock.now()

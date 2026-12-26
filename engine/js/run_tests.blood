@@ -252,6 +252,33 @@ test "errors use the words of the script" {
     for (len, column) in [(1000u64, 1005u64), (1015, 1020), (1016, 1021), (5000, 5005)] { assert eval_text(mut p, "'${"é".repeat(len)}'; new Error().stack.split(':').pop()") == "$column" }
 }
 
+test "a trace says what functions were called on" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r##"
+        const line = e => e.stack.split('\n')[1].replace(/^ *at /, '').replace(/ ?\(?test\.js:\d+:\d+\)?/, '')
+        const who = f => { try { f() } catch (e) { return line(e) } }
+        class Foo {
+          bar() { throw new Error } static baz() { throw new Error } get g() { throw new Error } arrow = () => { throw new Error }
+          #p() { throw new Error } p() { this.#p() } ['com' + 'puted']() { throw new Error } [Symbol.iterator]() { throw new Error }
+        }
+        function named() { throw new Error }
+        function strict() { 'use strict'; throw new Error }
+        function Old() { this.own = function () { throw new Error } }
+        Old.prototype.m = function () { throw new Error }
+        const o = { a: () => { throw new Error }, n: named }, bare = { __proto__: null, m() { throw new Error } }, x = {}
+        x.y = function () { throw new Error }
+        x['z' + 1] = function () { throw new Error }"##)
+    for (code, name) in [
+        ("new Foo().bar()", "Foo.bar"), ("Foo.baz()", "Foo.baz"), ("new Foo().g", "get g"), ("new Foo().arrow()", "Foo.arrow"), ("new Foo().p()", "#p"), ("new Foo().computed()", "Foo.computed"),
+        ("[...new Foo()]", "[Symbol.iterator]"), ("o.a()", "Object.a"), ("o.n()", "Object.named [as n]"), ("named()", "named"), ("named.call([])", "Array.named"), ("strict.call('x')", "String.strict"),
+        ("strict.call(5)", "Number.strict"), ("strict()", "strict"), ("(() => { throw new Error }).call({})", "Object.<anonymous>"), ("(() => { throw new Error })()", ""), ("new Old().m()", "Old.m"),
+        ("new Old().own()", "Old.own"), ("bare.m()", "Object.m"), ("x.y()", "x.y"), ("x.z1()", "Object.z1"), ("new Proxy(new Foo(), {}).bar()", "Proxy.bar"),
+        ("new (class extends Foo {})().bar()", "Foo.bar"), ("Object.defineProperty(() => { throw new Error }, 'name', { value: 'given' })()", "given"),
+    ] { assert eval_text(mut p, "who(() => $code)") == name }
+    // What nobody called has nothing below it.
+    assert eval_text(mut p, "const e = {}; (function f() { Error.captureStackTrace(e, f) })(); e.stack.split('\\n').length > 1 && (Error.captureStackTrace(e, Old), e.stack)") == "Error"
+}
+
 test "running away ends in a RangeError" {
     let p = page.Page.new()
     assert eval_text(mut p, "function f() { f() } f()") == "Uncaught RangeError: Maximum call stack size exceeded"

@@ -1,0 +1,218 @@
+/// Fingers on the screen of a computer that has a mouse, too. What the tests expect is what Chrome does there.
+namespace page
+
+const BOTH: View = View { width: 800.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false, fingers: true }
+
+priv fn touched(source: str, view: View = BOTH) -> Lab {
+    let l = lab_of([("https://a.example/", "<!doctype html><style>body { margin: 0 }</style>$source<script>
+        const types = 'touchstart touchmove touchend touchcancel pointerdown pointermove pointerup pointercancel mouseover mousemove mousedown mouseup click dblclick contextmenu'
+        let last; for (const type of types.split(' ')) addEventListener(type, e => { const x = type + ' ' + (e.target.id ?? 'page') + (e.pointerType ? ' ' + e.pointerId : ''); if (x !== last) console.log(x); last = x }, true)
+    </script>")], Opening.blank(), view)
+    l.run(1000.0)
+    l.said.clear()
+    l
+}
+
+priv fn Lab.finger(mut l: Lab, finger: u8, kind: MouseKind, x: f32, y: f32, clicks: u8 = 1) {
+    l.p.hear(.Mouse(Mouse { kind, x, y, button: 0, buttons: if kind is .Down | .Move { 1 } else { 0 }, clicks, mods: 0, finger, time: (l.now % 1.0e9).to_u32() }), l.now)
+}
+
+/// Fingers go by so much in each of `times` steps of 8 ms, from where they are.
+priv fn Lab.pull(mut l: Lab, fingers: [(u8, f32, f32)], by: (f32, f32), times: u32) {
+    for i in 1..=times {
+        for (finger, x, y) in fingers { l.finger(finger, .Move, x + by.0 * i.to_f32(), y + by.1 * i.to_f32()) }
+        l.run(8.0)
+    }
+}
+
+/// One finger does that and lets go.
+priv fn Lab.flick(mut l: Lab, x: f32, y: f32, by: (f32, f32), times: u32) {
+    l.finger(1, .Down, x, y)
+    l.run(8.0)
+    l.pull([(1, x, y)], by, times)
+    l.finger(1, .Up, x + by.0 * times.to_f32(), y + by.1 * times.to_f32())
+}
+
+priv fn Lab.tap(mut l: Lab, x: f32, y: f32) {
+    for kind in [MouseKind.Down, .Up] { l.finger(1, kind, x, y) }
+    l.run(100.0)
+}
+
+priv fn Lab.number(mut l: Lab, script: str) -> f64 { std.num.parse_f64(l.eval(script)) ?? -1.0 }
+
+priv const FINDS: str = r##"[navigator.maxTouchPoints, 'ontouchstart' in window, 'ontouchend' in document.body, typeof orientation, ...['any-pointer: coarse', 'any-pointer: fine', 'pointer: fine', 'hover: hover', 'any-hover: hover', 'pointer: coarse', 'any-pointer: none', 'any-hover: none'].map(q => +matchMedia(`(${q})`).matches)].join(' ')"##
+
+test "a page finds out that the screen takes fingers, and that there is a mouse" {
+    let l = touched("")
+    assert l.eval(FINDS) == "\"10 true true undefined 1 1 1 1 1 0 0 0\"" && l.eval("document.createEvent('TouchEvent').constructor.name") == "\"TouchEvent\""
+    let l = touched("", LAB_VIEW)
+    assert l.eval(FINDS) == "\"0 false false undefined 0 1 1 1 1 0 0 0\""
+    // Somebody plugs one in.
+    let _ = l.eval("matchMedia('(any-pointer: coarse)').onchange = e => console.log(e.matches + ' ' + navigator.maxTouchPoints)")
+    l.p.hear(.Resize(BOTH), l.now)
+    l.run(100.0)
+    assert l.log() == "true 10"
+}
+
+test "a tap is a click, two are a double click, and one that stays is the right button" {
+    let l = touched("<p id=p style='height: 100px; margin: 0'>p</p><a id=a href=x style='display: block; height: 100px'>a</a>")
+    l.finger(1, .Down, 50.0, 50.0)
+    l.finger(1, .Up, 50.0, 50.0)
+    l.run(20.0)
+    let tap = "pointerdown p 2\ntouchstart p\npointerup p 2\ntouchend p\nmouseover p\nmousemove p\nmousedown p\nmouseup p\nclick p 2"
+    assert l.log() == tap
+    l.finger(1, .Down, 52.0, 50.0, 2)
+    l.finger(1, .Up, 52.0, 50.0, 2)
+    l.run(20.0)
+    assert l.log() == "${tap.replace("mouseover p\n", "")}\ndblclick p"
+    // Two at once are none, whichever goes first.
+    for (finger, kind) in [(1u8, MouseKind.Down), (2, .Down), (2, .Up), (1, .Up)] { l.finger(finger, kind, 50.0 * finger.to_f32(), 50.0) }
+    l.run(1000.0)
+    assert !l.log().contains("mousedown")
+    for prevents in [false, true] {
+        let _ = l.eval("oncontextmenu = e => { if ($prevents) e.preventDefault() }")
+        l.finger(1, .Down, 50.0, 150.0)
+        l.run(450.0)
+        assert l.log() == "pointerdown a 2\ntouchstart a"
+        l.run(100.0)
+        let menus = [x.clone() for x in l.said if x.starts_with("menu")]
+        let held = l.log()
+        l.finger(1, .Up, 50.0, 150.0)
+        l.run(20.0)
+        assert held.replace("mouseover a\n", "") == "mousemove a\ncontextmenu a 2${if prevents { "" } else { "\npointercancel a 2\ntouchcancel a" }}"
+        assert std.text.join(menus, ", ") == if prevents { "" } else { "menu https://a.example/x p" }
+        assert l.log() == if prevents { "pointerup a 2\ntouchend a" } else { "" }
+    }
+}
+
+test "what a finger scrolls stays under it, and goes on when it lets go: half as fast a quarter as far" {
+    let l = touched("<div id=t style='height: 9000px'></div><script>const way = []; let up; addEventListener('scroll', () => way.push([performance.now(), scrollY])); addEventListener('touchend', () => { up = performance.now() })</script>")
+    // How far that is in all but the first 15 pixels, where it is after half of the time, and that.
+    for (speed, far, half, ms) in [(1.0f32, 250.0f64, 202.0f64, 385.0f64), (2.0, 898.0, 706.0, 769.0), (4.0, 3349.0, 2580.0, 1538.0), (7.0, 3565.0, 2796.0, 1538.0)] {
+        let _ = (l.eval("scrollTo(0, 1000)"), l.run(50.0), l.eval("way.length = 0"), l.flick(400.0, 590.0, (0.0, -8.0 * speed), 9), l.run(2500.0))
+        let end = l.number("scrollY - 1000")
+        let (middle, time) = (l.number("way.find(x => x[0] >= up + ${ms / 2.0})[1] - 1000"), l.number("way.at(-1)[0] - up"))
+        assert (end - far).abs() < 5.0 && (middle - half).abs() < 20.0 + half * 0.05 && (time - ms).abs() < 60.0
+    }
+    let said = l.log()
+    assert said.contains("pointercancel t 2\n") && said.contains("touchend t") && !said.contains("mouse")
+    // One that rests before it goes throws nothing, and one that comes down holds what is moving: no click.
+    let _ = (l.eval("scrollTo(0, 1000)"), l.finger(1, .Down, 400.0, 500.0), l.pull([(1, 400.0, 500.0)], (0.0, -8.0), 20), l.run(100.0), l.finger(1, .Up, 400.0, 340.0), l.run(500.0))
+    assert l.eval("scrollY") == "1145"
+    let _ = (l.flick(400.0, 590.0, (0.0, -16.0), 9), l.run(100.0), l.finger(1, .Down, 400.0, 300.0), l.log())
+    let held = l.eval("scrollY")
+    l.run(600.0)
+    l.finger(1, .Up, 400.0, 300.0)
+    l.run(500.0)
+    let heard = l.log()
+    assert l.eval("scrollY") == held && !heard.contains("click") && !heard.contains("contextmenu")
+    // It runs into the end, and isn't slower before that.
+    let _ = (l.eval("scrollTo(0, 8000)"), l.flick(400.0, 590.0, (0.0, -16.0), 9), l.run(220.0))
+    assert l.eval("scrollY") == "8400" && l.p.web.glides.all.is_empty()
+}
+
+test "a flick goes on to where the box likes to stop, and somebody can stop it on the way" {
+    let l = touched("<style>#x { display: flex; overflow: auto; scroll-snap-type: x mandatory } #x > div { flex: 0 0 100%; height: 200px; scroll-snap-align: start }</style><div id=x><div id=t></div><div></div><div></div><div></div></div>")
+    let _ = (l.flick(700.0, 100.0, (-8.0, 0.0), 10), l.run(100.0))
+    let way = l.number("x.scrollLeft")
+    l.run(400.0)
+    assert way > 65.0 && way < 800.0 && l.eval("x.scrollLeft") == "800"
+    let _ = (l.flick(700.0, 100.0, (-8.0, 0.0), 10), l.run(60.0), l.finger(1, .Down, 400.0, 100.0), l.run(300.0))
+    let held = l.number("x.scrollLeft")
+    let _ = (l.finger(1, .Up, 400.0, 100.0), l.run(500.0))
+    assert held > 850.0 && held < 1550.0 && l.number("x.scrollLeft") % 800.0 == 0.0
+}
+
+test "a flick over a frame goes on in the page around it, once the frame is at its end" {
+    let l = lab_of([("https://a.example/", "<!doctype html><style>body { margin: 0 }</style><iframe id=f src=https://a.example/f style='border: 0; display: block; width: 500px; height: 400px'></iframe><div style='height: 5000px'></div>"), ("https://a.example/f", "<!doctype html><body style='margin: 0'><button id=b style='width: 400px; height: 300px'>b</button><script>onclick = e => { top.clicked = [e.clientX, e.clientY, e.pointerType].join() }</script>")], Opening.blank(), BOTH)
+    l.is_near = true
+    l.run(1000.0)
+    l.tap(50.0, 60.0)
+    assert l.eval("clicked") == "\"50,60,touch\""
+    let _ = (l.flick(250.0, 380.0, (0.0, -16.0), 12), l.run(2500.0))
+    // 192 less 15 under the finger, and then 769.
+    assert (l.number("scrollY") - 946.0).abs() < 25.0
+}
+
+test "two fingers scroll as far as their middle, and zoom where no script and no style wants them" {
+    let l = touched("<div id=t style='height: 300px'></div><div id=n style='height: 200px; touch-action: none'></div><div id=z style='height: 5000px; touch-action: pinch-zoom'></div>")
+    for (y, style, zooms, far) in [
+        (100.0f32, "", true, 40.0f64), (400.0, "", false, 0.0), (550.0, "", true, 40.0), (100.0, "document.body.style.touchAction = 'pan-y'", false, 80.0),
+        (100.0, "document.body.style.touchAction = ''; addEventListener('touchmove', e => e.preventDefault(), { passive: false })", false, 0.0),
+    ] {
+        let _ = l.eval("$style; scrollTo(0, 0)")
+        l.finger(1, .Down, 300.0, y)
+        l.finger(2, .Down, 400.0, y)
+        // One goes up, and the other to the right.
+        for i in 1..=10u32 {
+            l.finger(1, .Move, 300.0, y - 8.0 * i.to_f32())
+            l.finger(2, .Move, 400.0 + 8.0 * i.to_f32(), y)
+            l.run(16.0)
+        }
+        let (asks, at) = (l.said.count({ x => x == "zooms 0.0" }), l.number("scrollY"))
+        let said = l.log()
+        for finger in [1u8, 2] { l.finger(finger, .Up, 0.0, 0.0) }
+        l.run(100.0)
+        assert "$style $y ${asks > 5} $at ${said.contains("pointercancel")}" == "$style $y $zooms ${if (at - far).abs() < 10.0 { at } else { far }} ${far > 0.0}"
+    }
+}
+
+test "a finger scrolls and picks the choices of a select, and beside them it only puts them away" {
+    let l = touched("<select id=s style='position: absolute; top: 0; left: 0; width: 200px; height: 20px'>${"<option>one".repeat(90)}</select><div style='height: 3000px'></div>")
+    let _ = (l.tap(50.0, 10.0), l.tap(50.0, 100.0))
+    let first = l.number("s.selectedIndex")
+    let _ = (l.tap(50.0, 10.0), l.flick(50.0, 300.0, (0.0, -8.0), 25), l.run(2000.0), l.tap(50.0, 100.0))
+    assert first > 0.0 && first < 12.0 && l.number("s.selectedIndex") > first + 8.0
+    let _ = (l.tap(50.0, 10.0), l.said.clear(), l.flick(500.0, 300.0, (0.0, -8.0), 25), l.run(1000.0))
+    assert l.log() == "" && l.eval("scrollY") == "0"
+    let _ = (l.flick(500.0, 300.0, (0.0, -8.0), 25), l.run(100.0))
+    assert l.number("scrollY") > 100.0
+}
+
+test "a finger holds a scrollbar as the mouse does, whatever others do" {
+    let l = touched("<div style='height: 6000px'></div>")
+    l.finger(1, .Down, 795.0, 20.0)
+    l.finger(2, .Down, 100.0, 300.0)
+    for y in [120.0f32, 220.0] {
+        l.finger(1, .Move, 795.0, y)
+        l.finger(2, .Move, 100.0, 301.0)
+        l.run(20.0)
+    }
+    assert l.number("scrollY") > 1500.0 && !l.log().contains("touchmove")
+}
+
+test "the mouse that rests is where it was after a finger, but nowhere until it moves" {
+    let l = touched("<style>div { height: 100px }</style><div id=a></div><div id=b></div><div id=c></div>")
+    l.p.hear(.Mouse(Mouse { kind: .Move, x: 10.0, y: 50.0, button: 0, buttons: 0, clicks: 0, mods: 0 }), l.now)
+    l.tap(10.0, 150.0)
+    // What moves below neither of them is over.
+    let _ = l.eval("a.style.height = '10px'; 0")
+    l.run(100.0)
+    assert l.eval("[...document.querySelectorAll('div:hover')].map(x => x.id).join()") == "\"b\"" && !l.log().contains("mouseover c")
+}
+
+test "scripts that are busy hear of several fingers only where they are" {
+    let l = touched("<p id=p style='touch-action: none; height: 500px'></p><script>const all = []; onpointermove = e => all.push(e.pointerId + ':' + e.getCoalescedEvents().length)</script>")
+    for finger in [1u8, 2] { l.finger(finger, .Down, 100.0 * finger.to_f32(), 100.0) }
+    l.run(50.0)
+    for i in 0..50u32 { for finger in [1u8, 2, 3] { l.finger(finger, .Move, 100.0 * finger.to_f32() + i.to_f32(), 100.0) } }
+    l.run(100.0)
+    assert l.eval("all.join()") == "\"2:50,3:50\""
+}
+
+test "nothing that fingers do in any order ends a page" {
+    let l = touched("<input type=range><div id=s style='height: 100px; overflow: auto'><p style='height: 900px'></p></div><p style='height: 3000px'></p>")
+    let r = std.rand.seeded(7)
+    let places = [0.0f32, 50.0, 300.0, 599.0, -5.0, 1.0e9, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+    for i in 0..3000u32 {
+        let finger = if r.below(4) == 0 { r.below(256).to_u8() } else { r.below(3).to_u8() + 1 }
+        l.finger(finger, MouseKind.at(r.below(4)), places[r.below(9)], places[r.below(9)], r.below(4).to_u8())
+        if i % 100 == 50 { l.p.hear(.MouseLeft, l.now) }
+        if i % 7 == 0 { l.run(r.below(40).to_f64()) }
+    }
+    for finger in 1..=255u32 { l.finger(finger.to_u8(), .Gone, 0.0, 0.0) }
+    let _ = (l.run(3000.0), l.log(), l.eval("scrollTo(0, 10); s.scrollTop = 5"))
+    assert l.eval("[scrollY, s.scrollTop].join()") == "\"10,5\""
+    l.tap(50.0, 300.0)
+    assert l.log().contains("click")
+}
