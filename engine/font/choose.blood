@@ -116,6 +116,8 @@ pub struct Stack {
     priv spaces: Option<Spaces>
     /// Something that is shown goes by it, and not only the question which fonts to ask for.
     priv is_shown: bool = false
+    /// So many of `picks` somebody needed: the others don't matter to what is shown.
+    priv depth: u64 = 0
     /// The `Fonts.version` since when that looks as it does.
     priv since: u64 = 0
 }
@@ -319,12 +321,12 @@ pub fn Fonts.install(mut f: Fonts, move data: Vec<u8>) fails { BadFont } {
 fn Fonts.changed(mut f: Fonts) {
     let (next, is_all) = (f.version + 1, f.strays.len() == MOST_STRAYS)
     for i in 0..f.stacks.len() {
-        let (before, space) = (f.choices(i), f.stacks[i].space)
+        let (before, space, count) = (f.choices(i, f.stacks[i].depth), f.stacks[i].space, f.stacks[i].picks.len())
         f.resolve(i)
+        if f.stacks[i].picks.len() != count { f.stacks[i].depth = f.stacks[i].picks.len() }
         if !f.stacks[i].is_shown { continue }
-        // Those behind all others are only for letters that none of the others has.
-        // shortcut: `ch` and `ic` stay when such a font is the first one for their letter, look at that too once a page shows it
-        let now = f.choices(i)
+        // shortcut: `ch` and `ic` stay when a font behind these is the first one for their letter, look at that too once a page shows it
+        let now = f.choices(i, f.stacks[i].picks.len())
         now.truncate(before.len())
         if is_all || now != before || space is .Some(was) && f.space_glyph(i) != was { f.stacks[i].since = next }
     }
@@ -348,9 +350,12 @@ pub fn Fonts.queries_since(f: Fonts, version: u64) -> Set<Query> {
     out
 }
 
-/// The faces that a stack tries, in this order, and the fonts that nobody asked for yet.
-priv fn Fonts.choices(f: Fonts, stack: u64) -> Vec<(u32, u32)> {
-    [if p.face != NO_FACE { (0, p.face) } else { (p.source, NO_FACE) } for p in f.stacks[stack].picks if p.face != NO_FACE || f.sources[p.source].state == .New]
+@inline
+fn Stack.needs(mut s: Stack, pick: u64) { if pick >= s.depth { s.depth = pick + 1 } }
+
+/// The faces that a stack tries first, up to pick number `depth`, and the fonts of the page among them that nobody asked for yet.
+priv fn Fonts.choices(f: Fonts, stack: u64, depth: u64) -> Vec<(u32, u32)> {
+    [if p.face != NO_FACE { (0, p.face) } else { (p.source, NO_FACE) } for p in f.stacks[stack].picks.slice(0, depth) if p.face != NO_FACE || f.sources[p.source].declared && f.sources[p.source].state == .New]
 }
 
 /// Reads a file for a source and answers the number of its font.
@@ -579,7 +584,10 @@ pub fn Fonts.find(mut f: Fonts, stack: u64, c: u32) -> (u32, u32) {
         if (p.stand_in && !waiting) || !is_for { continue }
         if p.face != NO_FACE {
             let g = f.fonts[f.faces[p.face].look.font].glyph(c)
-            if g != 0 { return (p.face, g) }
+            if g != 0 {
+                f.stacks[stack].needs(i)
+                return (p.face, g)
+            }
             continue
         }
         if f.sources[p.source].is_late { continue }
