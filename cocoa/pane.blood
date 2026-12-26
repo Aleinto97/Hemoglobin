@@ -22,8 +22,9 @@ struct Pane {
     /// The mouse pointer, and the event with which the mouse button went down last.
     cursor: u64
     press: u64
-    /// Where the caret is, and how high.
+    /// Where the caret is, and how high, and whether anybody can type right now.
     caret: Rect
+    can_type: bool
     /// What the input method is writing: its text, how long that is and where the caret is in it, in units of UTF-16.
     draft: u64
     drafted: u64
@@ -54,6 +55,12 @@ fn Area.with(a: Area, b: Area) -> Area {
     Area { x, y, width: std.num.max(a.x + a.width, b.x + b.width) - x, height: std.num.max(a.y + a.height, b.y + b.height) - y }
 }
 
+/// As much of it as a picture of this size has.
+fn Area.within(a: Area, width: u32, height: u32) -> Area {
+    let (x, y) = (std.num.min(a.x, width), std.num.min(a.y, height))
+    Area { x, y, width: std.num.min(a.width, width - x), height: std.num.min(a.height, height - y) }
+}
+
 /// Whether it is inside of a picture of this size.
 fn Area.fits(a: Area, width: u32, height: u32) -> bool { a.x <= width && a.y <= height && a.width <= width - a.x && a.height <= height - a.y }
 
@@ -75,6 +82,7 @@ test "a part of a picture that slides is filled from where that was" {
     assert landing(all, 100, 100, -7, 0) == .Some((Area { width: 93, ..all }, 7, 10))
     assert landing(all, 100, 100, 0, -100).is_none() && landing(all, 100, 100, 200, 0).is_none()
     assert all.with(NOTHING) == Area { y: 0, height: 100, ..all } && NOTHING.with(all) == all
+    assert all.within(100, 50) == Area { height: 40, ..all } && all.within(60, 5) == Area { x: 0, y: 5, width: 60, height: 0 } && all.within(500, 500) == all
     assert all.fits(100, 100) && !all.fits(99, 100) && !all.fits(100, 99) && !Area { x: 4_000_000_000, y: 0, width: 4_000_000_000, height: 1 }.fits(100, 100)
 }
 
@@ -195,18 +203,21 @@ fn close_window(w: Obj, view: Obj) needs { Kit, std.Unsafe } {
 
 /// What there is to know of a window, or without one of the screen that it would come to.
 fn about(window: Option<Obj>, view: Option<Obj>) -> About needs { Kit } {
-    let screens = class(c"NSScreen")
-    let first = get(sure(get(screens, c"screens")), c"firstObject") ?? return About {}
-    // One that is nowhere has none.
-    let screen = (if window is .Some(w) { get(w, c"screen") } else { get(screens, c"mainScreen") }) ?? first
-    let (all, free) = (rect(screen, c"frame"), rect(screen, c"visibleFrame"))
     let still = flag(sure(get(class(c"NSWorkspace"), c"sharedWorkspace")), c"accessibilityDisplayShouldReduceMotion")
-    let out = About {
-        scale: real(screen, c"backingScaleFactor").to_f32(), rate: number(screen, c"maximumFramesPerSecond").to_f32(), screen_width: all.width.to_f32(), screen_height: all.height.to_f32(),
-        free_width: free.width.to_f32(), free_height: free.height.to_f32(), still, dark: is_dark(view ?? app()),
+    let (out, screens, top) = (About { still, dark: is_dark(view ?? app()) }, class(c"NSScreen"), 0.0f64)
+    // There is none while somebody closes a MacBook.
+    if get(sure(get(screens, c"screens")), c"firstObject") is .Some(first) {
+        // A window that is nowhere has none.
+        let screen = (if window is .Some(w) { get(w, c"screen") } else { get(screens, c"mainScreen") }) ?? first
+        let (all, free) = (rect(screen, c"frame"), rect(screen, c"visibleFrame"))
+        out = About {
+            scale: real(screen, c"backingScaleFactor").to_f32(), rate: number(screen, c"maximumFramesPerSecond").to_f32(), screen_width: all.width.to_f32(), screen_height: all.height.to_f32(),
+            free_width: free.width.to_f32(), free_height: free.height.to_f32(), ..out
+        }
+        top = rect(first, c"frame").height
     }
     let (Some(w), Some(view)) = (window, view) else { return out }
-    let (frame, size, top) = (rect(w, c"frame"), rect(view, c"bounds"), rect(first, c"frame").height)
+    let (frame, size) = (rect(w, c"frame"), rect(view, c"bounds"))
     out.left = frame.x.to_f32()
     out.top = (top - frame.y - frame.height).to_f32()
     out.width = size.width.to_f32()
@@ -264,7 +275,9 @@ fn begin(view: Obj, width: u32, height: u32, scale: f32) needs { Kit, std.Unsafe
         let only_read: u32 = 1
         let from = sure(object(last.surface))
         let _ = Kit.lock(from, Kit.sel(c"lockWithOptions:seed:"), only_read, 0)
-        if (last.width, last.height) == (width, height) { move_pixels(from, l.old, l.old.x, l.old.y, to) }
+        // Something changed in it when the window was larger, too.
+        let old = l.old.within(width, height)
+        if (last.width, last.height) == (width, height) { move_pixels(from, old, old.x, old.y, to) }
     }
     l.old = NOTHING
     p.leaves[next] = l

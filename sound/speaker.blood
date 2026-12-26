@@ -26,6 +26,11 @@ priv const SLACK: f64 = 40.0
 /// The way of a piece from its page to us may take so much longer than usual, in milliseconds.
 priv const ROOM: f64 = 30.0
 
+/// What a page says before the server has begun is heard so much later at the most, in milliseconds, and faster by so much until it is in step. A
+/// sound that is over by then is heard whole in any case, as the first one after a start can take seconds, and the next one is in step again.
+priv const WAITS: f64 = 500.0
+priv const HURRY: f64 = 0.01
+
 /// The connection ends when nobody said anything for so long. After it failed, we don't try again before that.
 priv const PATIENCE: f64 = 10_000.0
 
@@ -46,7 +51,7 @@ pub struct Speaker {
     /// The frames that the server wants, and those it got.
     wanted: u64 = 0
     written: u64 = 0
-    // The rest are times, in milliseconds since 1970.
+    // The rest are times: `Clock.now`, in milliseconds.
     /// When the first frame was heard, or will be.
     start: f64 = 0.0
     /// How long it takes at the most from here to the ears, with all that waits before.
@@ -67,6 +72,10 @@ priv struct Voice {
     haste: page.Haste
     /// So much later than it should be all of it is heard, in milliseconds.
     later: f64 = 0.0
+    /// Nothing of it was mixed yet.
+    is_new: bool = true
+    /// How quickly it plays.
+    pace: f64 = 1.0
     pieces: Vec<Piece>
     /// It is heard now, and this is the next frame of the first piece. Between two frames of ours there may be less
     /// than one of its own.
@@ -112,11 +121,17 @@ pub fn Speaker.is_heard(s: Speaker, page: u32) -> bool { s.voices.any({ v => v.p
 /// The next frames, as the server wants them.
 fn Speaker.mix(mut s: Speaker, count: u64, now: f64) -> std.bytes.Bytes {
     let sums: Vec<f32> = Vec.filled(count * 2, 0.0f32)
-    let from = s.start + s.written.to_f64() * 1000.0 / RATE
-    s.far = s.far.max(from + count.to_f64() * 1000.0 / RATE - now)
+    let (from, length) = (s.start + s.written.to_f64() * 1000.0 / RATE, count.to_f64() * 1000.0 / RATE)
+    s.far = s.far.max(from + length - now)
     for v in mut s.voices {
-        // Always as much, or a rhythm would stumble.
-        if v.haste is .Soon(before) && before >= 0.0 { v.later = (s.far + ROOM - before).max(0.0) }
+        if v.haste is .Soon(before) && before >= 0.0 {
+            // Always as much, or a rhythm would stumble. Only what waited for the server comes later, or nobody would hear how it begins.
+            let usual = (s.far + ROOM - before).max(0.0)
+            let begins = v.is_new || !v.playing && v.later > usual + WAITS
+            v.later = usual.max(if begins { (from - v.pieces[0].start).min(if v.end() < now { std.f64.INFINITY } else { usual + WAITS }) } else { v.later - length * HURRY })
+            v.pace = if v.later > usual { 1.0 + HURRY } else { 1.0 }
+        }
+        v.is_new = false
         v.add_to(mut sums, from)
     }
     s.voices.retain({ v => !v.pieces.is_empty() })
@@ -124,6 +139,16 @@ fn Speaker.mix(mut s: Speaker, count: u64, now: f64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(count * FRAME)
     for x in sums { out.push_u16_le(x.clamp(-32768.0, 32767.0).to_i16().to_u16()) }
     out
+}
+
+/// When the sound ends that is heard now or next, as far as we have it.
+priv fn Voice.end(v: Voice) -> f64 {
+    let end = v.pieces[0].end()
+    for x in v.pieces {
+        if x.start > end + SLACK { break }
+        end = x.end()
+    }
+    end
 }
 
 /// Adds what of a sound is to be heard during `sums`, which begin at `from`.
@@ -154,16 +179,18 @@ priv fn Voice.add_to(mut v: Voice, mut sums: [f32], from: f64) {
             let (next_left, next_right) = if k + 1 < length { v.pieces[0].frame(k + 1) } else if v.pieces.len() > 1 { v.pieces[1].frame(0) } else { (left, right) }
             sums[2 * i] += left + (next_left - left) * part
             sums[2 * i + 1] += right + (next_right - right) * part
-            v.at += rate / RATE
+            v.at += rate / RATE * v.pace
             i += 1
         }
         if v.at < length.to_f64() { return }
         v.at -= length.to_f64()
+        let end = v.pieces[0].end()
         let _ = v.pieces.try_remove(0)
-        let end = start + length.to_f64() * 1000.0 / rate
         v.playing = !v.pieces.is_empty() && (v.pieces[0].start - end).abs() <= SLACK
     }
 }
+
+priv fn Piece.end(p: Piece) -> f64 { p.start + (p.samples.len() / FRAME).to_f64() * 1000.0 / p.rate }
 
 /// The left and the right sample of a frame.
 priv fn Piece.frame(p: Piece, i: u64) -> (f32, f32) {
@@ -486,6 +513,37 @@ test "what comes too late is left out, or heard later, whole and in its rhythm" 
         // A little later than at once, so that no part comes too late.
         assert heard_of(.Soon(50.0), 50.0) == [(40, 1), (120, 961)]
         assert heard_of(.Soon(300.0), 300.0) == [(200, 1), (280, 961)]
+    }
+}
+
+test "what a page says before the server has begun is heard from its start, and is soon in step" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc, CoreAudio } {
+        let s = Speaker { fd: 0, start: 1200.0, written: 4800, ..Speaker.new() }
+        let (heard, latest): (Vec<i16>, f64) = ([], 0.0)
+        for step in 0..60u64 {
+            let now = 1000.0 + step.to_f64() * 10.0
+            s.play(1, 1, 48_000, now + 50.0, .Soon(50.0), ramp(step.to_i64() * 480 + 1, 1, 480), now)
+            // It begins 0.2 s after the page.
+            if step < 20 { continue }
+            let out = s.mix(480, now)
+            for i in 0..480u64 { heard.push(left_at(out, i)) }
+            latest = latest.max(s.voices[0].later)
+        }
+        // From its first frame on, and none is left out.
+        assert heard[0] == 1
+        for i in 1..heard.len() { assert heard[i] - heard[i - 1] == 1 || heard[i] - heard[i - 1] == 2 }
+        // A hundredth of the 0.39 s since then is made up for.
+        assert latest == 250.0 && (s.voices[0].later - 246.1).abs() < 0.01
+        // This time the server took 3 s, and the page made two sounds of 20 ms, the second just now. The first is heard whole all the same, and the second in time.
+        let s = Speaker { fd: 0, start: 4000.0, written: 4800, ..Speaker.new() }
+        for (k, at) in [(0i64, 1050.0f64), (1, 1060.0), (2, 4040.0), (3, 4050.0)] { s.play(1, 1, 48_000, at, .Soon(50.0), ramp(k * 480 + 1, 1, 480), at - 50.0) }
+        let heard: Vec<i16> = []
+        for step in 0..20u64 {
+            let out = s.mix(480, 4000.0 + step.to_f64() * 10.0)
+            for i in 0..480u64 { heard.push(left_at(out, i)) }
+        }
+        // We mix 100 ms ahead, and as usual the second is heard 90 ms later than the page wanted.
+        assert [(i / 48, heard[i]) for i in 0..heard.len() if heard[i] != 0 && (i == 0 || heard[i - 1] == 0)] == [(0, 1), (30, 961)]
     }
 }
 
