@@ -118,11 +118,11 @@ priv fn sent_value(sent: [(str, str)], name: str) -> str {
 
 /// Whether this will do without asking the server again, by what the request itself says in `Cache-Control`.
 fn Stored.will_do(s: Stored, says: str, now: i64) -> bool {
-    let left = s.stale - now
+    let left = s.stale.saturating_sub(now)
     if directive_in(says, "no-cache").is_some() { return false }
-    if directive_in(says, "max-age") is .Some(most) && now - s.came + seconds(header(s.answer.headers, "age") ?? "") >= seconds(most) { return false }
+    if directive_in(says, "max-age") is .Some(most) && now.saturating_sub(s.came).saturating_add(seconds(header(s.answer.headers, "age") ?? "")) >= seconds(most) { return false }
     if directive_in(says, "min-fresh") is .Some(least) && left < seconds(least) { return false }
-    if directive_in(says, "max-stale") is .Some(most) && !has_directive(s.answer, "must-revalidate") && !is_asked(s.answer) { left += if most == "" { YEAR } else { seconds(most) } }
+    if directive_in(says, "max-stale") is .Some(most) && !has_directive(s.answer, "must-revalidate") && !is_asked(s.answer) { left = left.saturating_add(if most == "" { YEAR } else { seconds(most) }) }
     left > 0
 }
 
@@ -137,7 +137,16 @@ priv fn hexed(bytes: [u8]) -> str {
     out.to_str() ?? ""
 }
 
-fn file_of(owner: str, address: str) -> str { hexed(std.crypto.sha256("$owner\n$address")[..16]) }
+fn file_of(owner: str, address: str) -> str { "${files_of(owner, origin_in(address))}${hexed(std.crypto.sha256("$owner\n$address")[..16])}" }
+
+/// What the names of the files with answers of an origin to the same pages begin with.
+fn files_of(owner: str, origin: str) -> str { hexed(std.crypto.sha256("$owner\n$origin")[..8]) }
+
+/// `https://a.example:8443` of an address there.
+priv fn origin_in(address: str) -> str {
+    let from = (address.find("://") ?? return "") + 3
+    address[..from + (address[from..].find("/") ?? address.len() - from)].clone()
+}
 
 /// Reads one answer. A file that somebody broke is none.
 fn read_stored(folder: str, owner: str, address: str, now: i64) -> Option<Stored> needs { std.sys.Fs } {
@@ -213,6 +222,11 @@ fn Cache.drop(mut c: Cache, owner: str, address: str) {
     let at = c.place(owner, address) ?? return
     c.size -= c.all[at].cost()
     let _ = c.all.swap_remove(at) ?? return
+}
+
+/// Forgets all answers of an origin to the same pages.
+fn Cache.drop_origin(mut c: Cache, owner: str, origin: str) {
+    for url in [s.url.clone() for s in c.all if s.owner == owner && origin_in(s.url) == origin] { c.drop(owner, url) }
 }
 
 /// Its bytes. Small ones count for more, so that there are never more than 4000 to look through.
