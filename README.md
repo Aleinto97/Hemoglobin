@@ -57,7 +57,9 @@ Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/b
 | How many of their words that has | 94% | 100% |
 | The description of the tools | 700 tokens | 4,700 tokens |
 
-[`bench/`](bench) has the scripts, the pages one by one, and how we chose them.
+Agents that looked for bugs hidden in three web apps found as many with `hemo mcp` as with Playwright MCP, 88 and 89 of 90, in two thirds of the time, but they read half as much again.
+
+[`bench/`](bench) has the scripts, the pages one by one, how we chose them, and the hunt for bugs.
 
 ## Browse
 

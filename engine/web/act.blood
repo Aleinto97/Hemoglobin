@@ -143,6 +143,8 @@ priv fn act_help(mut p: page.Page, f: ActHelper, a: js.Args) -> js.Value fails {
                 let on = wanted.contains(i)
                 if p.dom.is_selected(all[i]) == on { continue }
                 changed = true
+                // It only asks whether they are chosen.
+                if p.vm.to_bool(p.vm.arg(a, 2)) { continue }
                 if on || p.dom.has_attr(n, "multiple") { p.dom.set_selected(all[i], on) }
             }
             js.Value.bool(changed)
@@ -681,15 +683,41 @@ priv fn reachable(mut p: page.Page, n: dom.NodeId, anywhere: bool) -> (f32, f32)
     fail refuse(mut p, n, "is covered by ${tag_text(p, blocker)} (${reference(p, blocker)})")
 }
 
+/// Where everything is scrolled to, for whoever only tries what would be elsewhere.
+pub struct ScrollPlaces {
+    at: Vec<(f32, f32)>
+    scrolled: Vec<dom.NodeId>
+    rolled: Vec<dom.NodeId>
+    adrift: bool
+    /// Without these the next layout would go back to where the try led.
+    snapped: Vec<Snapped>
+    starts: Vec<(dom.NodeId, Option<(f32, f32)>)>
+}
+
+pub fn scroll_places(p: page.Page) -> ScrollPlaces {
+    ScrollPlaces { at: [(c.scroll_x, c.scroll_y) for c in p.dom.controls], scrolled: p.scrolled.clone(), rolled: p.rolled.clone(), adrift: p.adrift, snapped: p.web.snapped.clone(), starts: p.web.starts.clone() }
+}
+
+pub fn scroll_back(mut p: page.Page, move x: ScrollPlaces) {
+    // Boxes that were never scrolled before have no place to go back to but their start.
+    for i in 0..p.dom.controls.len() {
+        let (left, top) = if i < x.at.len() { x.at[i] } else { (0.0f32, 0.0f32) }
+        p.dom.controls[i].scroll_x = left
+        p.dom.controls[i].scroll_y = top
+    }
+    p.adrift = x.adrift
+    p.scrolled = std.mem.take(mut x.scrolled)
+    p.rolled = std.mem.take(mut x.rolled)
+    p.web.snapped = std.mem.take(mut x.snapped)
+    p.web.starts = std.mem.take(mut x.starts)
+}
+
 /// Nothing if the mouse gets to `n` somewhere. Otherwise what lies on top of it wherever the user scrolls, or `NONE` if it is always out
 /// of the view. The page stays where it is.
 pub fn covered_by(mut p: page.Page, n: dom.NodeId) -> Option<dom.NodeId> {
     p.update_layout()
     if css.is_inert(p.css, p.dom, n) || p.css.style(n).pointer_events == .None { return .None }
-    let places = [(c.scroll_x, c.scroll_y) for c in p.dom.controls]
-    let (scrolled, rolled, adrift) = (p.scrolled.clone(), p.rolled.clone(), p.adrift)
-    // Without these the next layout would go back to where this led.
-    let (snapped, starts) = (p.web.snapped.clone(), p.web.starts.clone())
+    let places = scroll_places(p)
     let blocker: Option<dom.NodeId> = .None
     for target in [n, if p.dom.is_labelable(n) { label_of(p, n) } else { dom.NONE }] {
         if target.is_none() || !has_size(mut p, target) { continue }
@@ -698,17 +726,7 @@ pub fn covered_by(mut p: page.Page, n: dom.NodeId) -> Option<dom.NodeId> {
             .Err(x) => { if (blocker ?? dom.NONE).is_none() { blocker = .Some(x) } }
         }
     }
-    // Boxes that were never scrolled before have no place to go back to but their start.
-    for i in 0..p.dom.controls.len() {
-        let (x, y) = if i < places.len() { places[i] } else { (0.0f32, 0.0f32) }
-        p.dom.controls[i].scroll_x = x
-        p.dom.controls[i].scroll_y = y
-    }
-    p.scrolled = move scrolled
-    p.rolled = move rolled
-    p.adrift = adrift
-    p.web.snapped = move snapped
-    p.web.starts = move starts
+    scroll_back(mut p, move places)
     blocker
 }
 
@@ -739,6 +757,9 @@ pub fn is_beyond_edge(p: page.Page, n: dom.NodeId) -> bool {
     let (seen, (left, top), rects) = (p.shows(), view_place(p), p.tree.rects(p.dom, p.css, n))
     !rects.is_empty() && !rects.any({ r => r.x < left + seen.w && r.y < top + seen.h })
 }
+
+/// What of `n` and what is around it stays in the view while the page scrolls, or `NONE`.
+pub fn held_in_view(p: page.Page, n: dom.NodeId) -> dom.NodeId { chain(p.dom, n).find({ x => p.css.style(x).position == .Fixed }) ?? dom.NONE }
 
 /// The row of a table that `n` is in.
 pub fn row_of(p: page.Page, n: dom.NodeId) -> Option<dom.NodeId> { chain(p.dom, n).find({ x => p.dom.is_tag(x, .Tr) }) }
