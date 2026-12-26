@@ -494,7 +494,7 @@ priv fn add_turned(mut panes: Vec<Pane>, up: u32, m: paint.Matrix) -> u32 {
 pub fn cuts(t: Tree, d: dom.Dom, c: css.Css, b: BoxId) -> (bool, bool) {
     let x: view Box = t.boxes[b.i]
     let s: view css.Style = c.styles[x.style]
-    if x.kind == .Replaced && x.first.is_some() && d.nodes[x.node.i].tag is .Svg | .Input | .Progress { return (s.overflow_x != .Visible, s.overflow_y != .Visible) }
+    if x.kind == .Replaced && x.first.is_some() && d.nodes[x.node.i].tag is .Svg | .Input | .Progress { return cuts_off(s) }
     if x.kind == .Replaced && x.first.is_some() { return (true, true) }
     if x.kind == .Replaced {
         let one = x.lines.len > 0 || s.resize != .None && s.overflow_x != .Visible
@@ -531,17 +531,8 @@ pub fn Tree.stuck_by(t: Tree, d: dom.Dom, c: css.Css, b: BoxId) -> (f32, f32) {
 
 /// How much there is to scroll through.
 priv fn content_size(t: Tree, b: BoxId) -> (f32, f32) {
-    let x = t.boxes[b.i]
     if !t.sized_up.is_empty() && t.sized_up.get_cloned(b.i) is .Some(size) { return size }
-    let (width, height) = (x.scroll_width, x.scroll_height)
-    if x.kind == .Replaced {
-        for i in x.lines.from..x.lines.from + x.lines.len {
-            let line = t.lines[i]
-            width = width.max(if x.back.0 { x.width - x.border.right - line.x + x.padding.left } else { line.x - x.border.left + line.width + x.padding.right })
-            height = height.max(if x.back.1 { x.height - x.border.bottom - line.y + x.padding.top } else { line.y - x.border.top + line.height + x.padding.bottom })
-        }
-    }
-    (width, height)
+    (t.boxes[b.i].scroll_width, t.boxes[b.i].scroll_height)
 }
 
 /// What percentages in the transform of a box, and its origin, refer to, where the box is at `(x, y)`.
@@ -754,20 +745,40 @@ priv fn sliding(panes: Vec<Pane>, t: Tree, d: dom.Dom) -> Vec<u32> {
     out
 }
 
-/// What is in `Tree.drawn` of the drawings among the boxes from number `from` up to `to`.
+/// Whether something of a drawing or a picture may show outside of its box.
+priv fn spills(d: dom.Dom, c: css.Css, x: Box) -> bool {
+    if x.kind != .Replaced || x.pseudo != .None || x.node == d.html() || !(d.nodes[x.node.i].tag is .Svg | .Img | .Canvas | .Video) { return false }
+    let s: view css.Style = c.styles[x.style]
+    (cuts_off(s) != (true, true) || s.clip_margin.by > 0.0) && (d.is_tag(x.node, .Svg) || s.object_fit != .Fill || s.view_box != 0)
+}
+
+/// The box `x` with its corner at 0 as a shape, without round corners.
+priv fn plain_shape(x: Box) -> Shape {
+    let outer = Area { left: 0.0, top: 0.0, right: x.width, bottom: x.height }
+    let inner = inset(outer, x.border)
+    Shape { outer, radii: paint.SQUARE, border: x.border, inner, inner_radii: paint.SQUARE, content: inset(inner, x.padding) }
+}
+
+/// What is in `Tree.drawn` of the drawings and pictures among the boxes from number `from` up to `to`.
 fn drawn_outside(t: Tree, d: dom.Dom, c: css.Css, from: u32, to: u32) -> Vec<(u32, Area)> {
     let out: Vec<(u32, Area)> = []
-    let loose = [i for i in from..to if is_drawing(t, d, BoxId { i }) && paint.spills(d, c, t.boxes[i].node)]
+    let loose = [i for i in from..to if spills(d, c, t.boxes[i]) && !t.shots.contains(t.boxes[i].node.i)]
     if loose.is_empty() { return out }
     // shortcut: text counts in the built-in font, ask with those of the page once a drawing loses the edge of a word
     let fonts = font.Fonts.new()
     for i in loose {
         let x: view Box = t.boxes[i]
+        let window = shown_window(c.styles[x.style], plain_shape(x), x.padding).0
+        if !is_drawing(t, d, BoxId { i }) {
+            // shortcut: a picture counts as if it filled all of that, ask how large it is once that costs something
+            out.push((i, Area { left: bounded(window.left), top: bounded(window.top), right: bounded(window.right), bottom: bounded(window.bottom) }))
+            continue
+        }
         let (left, top) = (x.border.left + x.padding.left, x.border.top + x.padding.top)
         let (width, height) = (x.width - left - x.border.right - x.padding.right, x.height - top - x.border.bottom - x.padding.bottom)
         let .Some(part) = paint.svg_part(d, c, x.node, width, height, x.node) else { continue }
         let r = part.whole.bounds(part.extent(d, c, mut fonts, true))
-        let a = Area { left: bounded(r.x), top: bounded(r.y), right: bounded(r.x + r.w), bottom: bounded(r.y + r.h) }.moved(left, top)
+        let a = Area { left: bounded(r.x), top: bounded(r.y), right: bounded(r.x + r.w), bottom: bounded(r.y + r.h) }.moved(left, top).meet(window)
         if a.left < 0.0 || a.top < 0.0 || a.right > x.width || a.bottom > x.height { out.push((i, a)) }
     }
     out
