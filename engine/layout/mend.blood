@@ -208,7 +208,7 @@ priv fn Tree.mend_box(
     w.t.grids = std.mem.take(mut w.old.grids)
     w.t.gaps = std.mem.take(mut w.old.gaps)
     let glyphs = w.t.glyphs.len()
-    let reached = false
+    let (reached, done): (bool, Option<Graft>) = (false, .None)
     let found = w.mend(b, way)
     // What goes by an anchor has to see all of the page.
     if w.out.any({ x => w.c.styles[w.t.boxes[x.i].style].anchoring != 0 }) { found = .None }
@@ -222,7 +222,7 @@ priv fn Tree.mend_box(
         w.t.lines = std.mem.take(mut w.finished)
         w.reach(n)
         reached = !w.reaches_as_far(n, b)
-        w.graft(n, b, mut news, sees, reached)
+        done = .Some(w.graft(n, b, mut news, sees, reached))
         for x in m.missing { if !(stale[x.0.i] && is_within(d, x.0, w.old.boxes[b.i].node)) { w.missing.push(x) } }
         m.missing = std.mem.take(mut w.missing)
     } else {
@@ -237,9 +237,18 @@ priv fn Tree.mend_box(
     m.info = std.mem.take(mut w.old_info)
     m.out = std.mem.take(mut w.old_out)
     m.sizes = std.mem.take(mut w.sizes)
-    if found.is_none() { return false }
-    t.drawn = .None
-    if reached { let _ = t.reach_again(mut m, d, c, [b]) }
+    let g = done ?? return false
+    let stage = std.mem.replace(mut t.stage, .None)
+    if move stage is .Some(x) {
+        let now = g.renewed(mut t, d, c, move x)
+        t.stage = move now
+    }
+    if t.stage.is_none() { t.drawn = .None }
+    // Whatever has more or less in it than before may be scrolled elsewhere, or not at all any more.
+    if reached && !t.reach_again(mut m, d, c, [b]).0 { t.stage = .None } else if reached && move std.mem.replace(mut t.stage, .None) is .Some(x) {
+        x.turn()
+        t.stage = .Some(move x)
+    }
     true
 }
 
@@ -423,7 +432,7 @@ priv fn Work.reaches_as_far(w: Work, n: BoxId, b: BoxId) -> bool {
 
 /// Things in a list that others take the place of: those from `from` on were there, those from `new` on come.
 @derive(Copy)
-priv struct Patch {
+struct Patch {
     priv from: u32
     priv len: u32
     priv new: u32
@@ -431,9 +440,11 @@ priv struct Patch {
 }
 
 /// How everything gets the number that it has afterwards.
-priv struct Graft {
+struct Graft {
     /// The box, how many there were with those in it, and the same here.
     priv b: BoxId
+    /// The box around it, by the number that it had.
+    priv up: BoxId
     priv size: u32
     priv n: BoxId
     priv count: u32
@@ -451,7 +462,7 @@ priv fn more_before(all: Vec<Patch>, at: u32) -> u32 {
 }
 
 /// The number of a box that was outside of it, or of `b` itself.
-priv fn Graft.moved(g: Graft, b: BoxId) -> BoxId {
+fn Graft.moved(g: Graft, b: BoxId) -> BoxId {
     if b.i < g.b.i + g.size { return b }
     BoxId { i: b.i.wrapping_add(g.count).wrapping_sub(g.size).wrapping_add(more_before(g.pieces, b.i)) }
 }
@@ -490,10 +501,10 @@ priv fn brought_range(r: Range, all: Vec<Patch>, part: u64) -> Range {
 }
 
 /// Puts box `n` with everything in it into the last layout, in the place of box `b`. `reached`: boxes around have more or less to scroll.
-priv fn Work.graft(mut w: Work, n: BoxId, b: BoxId, mut news: Changes, sees: bool, reached: bool) {
+priv fn Work.graft(mut w: Work, n: BoxId, b: BoxId, mut news: Changes, sees: bool, reached: bool) -> Graft {
     let size = w.old_info[b.i].size
     let (first, last) = (first_of(w.old_out, b.i + 1), first_of(w.old_out, b.i + size))
-    let g = Graft { b, size, n, count: w.info[n.i].size, pieces: [], lines: [], runs: [] }
+    let g = Graft { b, up: w.old.boxes[b.i].parent, size, n, count: w.info[n.i].size, pieces: [], lines: [], runs: [] }
     // The boxes around it, and those among them that have its lines, too: none beyond the one that is placed on its own with it, if there is one.
     let (chain, holders, at, apart): (Vec<BoxId>, Vec<BoxId>, BoxId, u32) = ([], [], b, 0)
     while at.is_some() {
@@ -515,15 +526,12 @@ priv fn Work.graft(mut w: Work, n: BoxId, b: BoxId, mut news: Changes, sees: boo
         g.runs.push(Patch { from: x.runs.from, len: x.runs.len, new: y.runs.from, count: y.runs.len })
     }
 
-    // What looks different from the last picture. That one says where things were as long as all boxes have the numbers that they had then.
-    if w.old.stage.is_some() { w.old.past = std.mem.replace(mut w.old.stage, .None) }
-    let past = std.mem.replace(mut w.old.past, .None)
+    // What looks different from the last picture.
     let still = g.count == size && w.out.len() == last - first && g.pieces.all({ x => x.count == x.len })
-    if sees && !(past is .Some(stage) && w.compare(stage, b, n, mut news)) { news.areas.push(EVERYWHERE) }
-    if sees && reached && past is .Some(stage) {
+    if sees && !(w.old.stage is .Some(stage) && w.compare(stage, b, n, mut news)) { news.areas.push(EVERYWHERE) }
+    if sees && reached && w.old.stage is .Some(stage) {
         for o in chain { if w.c.styles[w.old.boxes[o.i].style].overflow_y != .Visible { for a in stage.edges(o) { news.areas.push(stage.on_page(a)) } } }
     }
-    if still { w.old.past = move past }
 
     // What came out, with the numbers that it gets.
     let (boxes, infos): (Vec<Box>, Vec<Info>) = ([], [])
@@ -636,6 +644,7 @@ priv fn Work.graft(mut w: Work, n: BoxId, b: BoxId, mut news: Changes, sees: boo
     put(mut w.old_out, first.to_u32(), (last - first).to_u32(), [g.brought(chain, o) for o in w.out])
     // Sizes that boxes around had in other rooms before that may be others now.
     for o in chain { w.forget_old_sizes(g.moved(o)) }
+    g
 }
 
 /// The boxes that `finish` comes to after box `b` in those `around` it, from the inside out: whatever stands behind it there. By their numbers
