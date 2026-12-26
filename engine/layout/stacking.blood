@@ -704,7 +704,7 @@ pub fn inner_radii(r: paint.Radii, by: css.Edges<f32>) -> paint.Radii {
 // --- One pass over all boxes --------------------------------------------------------------------
 
 /// Stands for how far everything is scrolled, but for these controls.
-priv fn scroll_mark(d: dom.Dom, but: Vec<u32>) -> u64 {
+fn scroll_mark(d: dom.Dom, but: Vec<u32>) -> u64 {
     let out: u64 = 0
     for i in 0..d.controls.len() {
         let x: view dom.Control = d.controls[i]
@@ -719,7 +719,6 @@ priv fn scroll_mark(d: dom.Dom, but: Vec<u32>) -> u64 {
 /// The stage of the boxes as they are now: the last one, if nothing changed since. Whoever takes it gives it back.
 fn Tree.take_stage(mut t: Tree, d: dom.Dom, c: css.Css) -> Stage {
     let scroll = scroll_mark(d, [])
-    t.past = .None
     if move std.mem.replace(mut t.stage, .None) is .Some(known) {
         if known.scroll == scroll { return known }
         if known.still is .Some(still) && still == scroll_mark(d, sliding(known.panes, t, d)) {
@@ -729,7 +728,8 @@ fn Tree.take_stage(mut t: Tree, d: dom.Dom, c: css.Css) -> Stage {
         }
     }
     if t.drawn is .None {
-        let found = drawn_outside(t, d, c)
+        let found = t.shots_outside(c)
+        for (i, a) in drawn_outside(t, d, c, 0, t.boxes.len().to_u32()) { found.insert(i, a) }
         t.drawn = .Some(move found)
     }
     let s = Stack.arranged(t, d, c)
@@ -743,10 +743,10 @@ priv fn sliding(panes: Vec<Pane>, t: Tree, d: dom.Dom) -> Vec<u32> {
     out
 }
 
-/// `Tree.drawn`
-priv fn drawn_outside(t: Tree, d: dom.Dom, c: css.Css) -> Map<u32, Area> {
-    let out = t.shots_outside(c)
-    let loose = [i for i in 0..t.boxes.len() if is_drawing(t, d, BoxId { i: i.to_u32() }) && paint.spills(d, c, t.boxes[i].node)]
+/// What is in `Tree.drawn` of the drawings among the boxes from number `from` up to `to`.
+fn drawn_outside(t: Tree, d: dom.Dom, c: css.Css, from: u32, to: u32) -> Vec<(u32, Area)> {
+    let out: Vec<(u32, Area)> = []
+    let loose = [i for i in from..to if is_drawing(t, d, BoxId { i }) && paint.spills(d, c, t.boxes[i].node)]
     if loose.is_empty() { return out }
     // shortcut: text counts in the built-in font, ask with those of the page once a drawing loses the edge of a word
     let fonts = font.Fonts.new()
@@ -757,7 +757,7 @@ priv fn drawn_outside(t: Tree, d: dom.Dom, c: css.Css) -> Map<u32, Area> {
         let .Some(part) = paint.svg_part(d, c, x.node, width, height, x.node) else { continue }
         let r = part.whole.bounds(part.extent(d, c, mut fonts, true))
         let a = Area { left: bounded(r.x), top: bounded(r.y), right: bounded(r.x + r.w), bottom: bounded(r.y + r.h) }.moved(left, top)
-        if a.left < 0.0 || a.top < 0.0 || a.right > x.width || a.bottom > x.height { out.insert(i.to_u32(), a) }
+        if a.left < 0.0 || a.top < 0.0 || a.right > x.width || a.bottom > x.height { out.push((i, a)) }
     }
     out
 }
@@ -855,14 +855,27 @@ fn Stack.arranged(t: Tree, d: dom.Dom, c: css.Css) -> Stack {
     let s = Stack { t, d, c, panes: [], seats: [], steps: [], apart: [], marks: [], contexts: [], loose: [], glass: [], round: 0, own: [], still: .None, looks: false, outlined: [], scrollers: [] }
     if n <= PAGE.i { return s }
     s.panes.push(view_pane(t, NO_AREA))
-    s.seats = Vec.filled<Seat>(n, Seat { x: 0.0, y: 0.0, left: 0.0, top: 0.0, pane: 0, inner: 0 })
-    s.marks = Vec.filled<Mark>(n, Mark {
-        reach: NO_AREA, context: PAGE, whole: PAGE, lifted: NO_BOX, next: NO_BOX, lined: NO_BOX, z: 0, role: .Flow,
-        known: false, has_floats: false, has_blocks: false, has_outline: false, items: false, framed: 0,
-    })
+    s.seats = Vec.filled<Seat>(n, NO_SEAT)
+    s.marks = Vec.filled<Mark>(n, UNKNOWN_MARK)
+    s.visit(PAGE)
+    s.own = [s.marks[b.i].reach for b in s.contexts]
+    s.spread()
+    s.still = s.stays()
+    s
+}
+
+const NO_SEAT: Seat = Seat { x: 0.0, y: 0.0, left: 0.0, top: 0.0, pane: 0, inner: 0 }
+
+const UNKNOWN_MARK: Mark = Mark {
+    reach: NO_AREA, context: PAGE, whole: PAGE, lifted: NO_BOX, next: NO_BOX, lined: NO_BOX, z: 0, role: .Flow,
+    known: false, has_floats: false, has_blocks: false, has_outline: false, items: false, framed: 0,
+}
+
+/// Finds the places of a box and of those in it, once that of the box around it is known.
+fn Stack.visit(mut s: Stack, first: BoxId) {
     // A box that is placed elsewhere can come before the one it belongs to. Then it waits until that is known.
     let waiting: std.VecDeque<BoxId> = std.VecDeque.new()
-    waiting.push_back(PAGE)
+    waiting.push_back(first)
     let put_off: u64 = 0
     while waiting.pop_front() is .Some(top) {
         let b = top
@@ -873,27 +886,28 @@ fn Stack.arranged(t: Tree, d: dom.Dom, c: css.Css) -> Stack {
                 put_off += 1
             } else {
                 put_off = 0
-                s.seats[b.i] = seat_in(t, d, c, mut s.panes, s.seats[t.boxes[b.i].parent.i], b)
-                next = t.boxes[b.i].first
+                s.seats[b.i] = seat_in(s.t, s.d, s.c, mut s.panes, s.seats[s.t.boxes[b.i].parent.i], b)
+                next = s.t.boxes[b.i].first
                 s.enter(b)
                 if next.is_none() { s.leave(b) }
             }
             // Out of everything that ends here, up to a box with one after it.
             while next.is_none() && b != top {
-                next = t.boxes[b.i].next
-                b = t.boxes[b.i].parent
+                next = s.t.boxes[b.i].next
+                b = s.t.boxes[b.i].parent
                 if next.is_none() { s.leave(b) }
             }
             b = next
         }
     }
-    s.own = [s.marks[b.i].reach for b in s.contexts]
-    s.spread()
-    // What goes by an anchor, sticks in space, or is seen in perspective by a box that scrolls, is somewhere else after scrolling.
+}
+
+/// `Stage.still`: what goes by an anchor, sticks in space, or is seen in perspective by a box that scrolls, is somewhere else after scrolling.
+fn Stack.stays(s: Stack) -> Option<u64> {
     let sticks = s.panes.count({ x => x.slides is .Stick(_) })
-    let sees = s.panes.any({ x => x.slides is .Scroll(b) && c.styles[t.boxes[b.i].style].perspective.is_some() })
-    if t.anchored.is_empty() && !sees && sticks == s.loose.count({ b => c.styles[t.boxes[b.i].style].position == .Sticky }) { s.still = .Some(scroll_mark(d, sliding(s.panes, t, d))) }
-    s
+    let sees = s.panes.any({ x => x.slides is .Scroll(b) && s.c.styles[s.t.boxes[b.i].style].perspective.is_some() })
+    if !s.t.anchored.is_empty() || sees || sticks != s.loose.count({ b => s.c.styles[s.t.boxes[b.i].style].position == .Sticky }) { return .None }
+    .Some(scroll_mark(s.d, sliding(s.panes, s.t, s.d)))
 }
 
 /// What a style says about the order of painting.
@@ -1045,7 +1059,7 @@ priv fn Stack.enter(mut s: Stack, b: BoxId) {
 }
 
 /// Whether a box is a drawing. The boxes in one are HTML, which it paints itself where it comes to it: `draw_html`.
-priv fn is_drawing(t: Tree, d: dom.Dom, b: BoxId) -> bool { t.boxes[b.i].kind == .Replaced && d.is_tag(t.boxes[b.i].node, .Svg) }
+fn is_drawing(t: Tree, d: dom.Dom, b: BoxId) -> bool { t.boxes[b.i].kind == .Replaced && d.is_tag(t.boxes[b.i].node, .Svg) }
 
 /// The step after this one, and after all that this one paints with it.
 fn Stack.after(s: Stack, i: u64) -> u64 {
@@ -1098,6 +1112,22 @@ priv fn Stack.leave(mut s: Stack, b: BoxId) {
     if is_drawing(s.t, s.d, up) { reach = seen_from(s.panes, reach, s.seats[b.i].pane, s.seats[up.i].inner) }
     s.marks[up.i].reach = s.marks[up.i].reach.join(reach)
     if m.role == .Float || m.has_floats && m.role is .Flow | .Inline { s.marks[up.i].has_floats = true }
+}
+
+/// The reach of a box and whether there are floats in it, from what is known about the boxes in it.
+fn Stack.look_again(mut s: Stack, b: BoxId) -> (Area, bool) {
+    let (was, at) = (s.marks[b.i], s.t.boxes[b.i].first)
+    s.marks[b.i].reach = NO_AREA
+    s.marks[b.i].has_floats = false
+    while at.is_some() {
+        let m = s.marks[at.i]
+        if m.role != .Lifted { s.marks[b.i].reach = s.marks[b.i].reach.join(m.reach) }
+        if m.role == .Float || m.has_floats && m.role is .Flow | .Inline { s.marks[b.i].has_floats = true }
+        at = s.t.boxes[at.i].next
+    }
+    let out = (s.reach(b), s.marks[b.i].has_floats)
+    s.marks[b.i] = was
+    out
 }
 
 /// The pane that cuts off what is in a box, if one does.
@@ -1186,7 +1216,7 @@ fn line_room(c: css.Css, s: css.Style) -> f32 {
 priv fn cast(a: Area, shadow: css.Shadow) -> Area { a.moved(shadow.x, shadow.y).grow(shadow.spread + shadow.blur * 1.5) }
 
 /// Lets every stacking context reach as far as the boxes it lifts, from the inside out.
-priv fn Stack.spread(mut s: Stack) {
+fn Stack.spread(mut s: Stack) {
     let i = s.contexts.len()
     while i > 0 {
         i -= 1

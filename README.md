@@ -129,7 +129,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
 - Dates before the time zones of today: `Temporal` and `Intl` know only the rules that hold now, and `Temporal` no calendars but `iso8601`, `gregory`, `buddhist` and `persian`.
 - In PDF files: filling in forms.
-- Dictionaries: `hyphens: auto` divides no words, and lines in Thai, Lao, Khmer and Burmese end between syllables, not always between words.
+- Dictionaries: `hyphens: auto` divides words of English and German only, and lines in Lao, Khmer and Burmese end between syllables, not always between words.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.
 - HTTP/3; requests go over HTTP/2 and HTTP/1.1.
 
@@ -137,4 +137,4 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 
 Hemoglobin is free software under the [GNU General Public License, version 3](LICENSE).
 
-Its data about characters and languages comes from Unicode, under the [Unicode License](UNICODE-LICENSE.txt).
+Its data about characters and languages comes from Unicode, under the [Unicode License](UNICODE-LICENSE.txt), and the patterns that divide words from TeX, under [licenses of their own](HYPHENS-LICENSE.txt).

@@ -183,6 +183,8 @@ pub struct Control {
     /// The elements that it stopped for, across and down: `scroll-snap-align`.
     pub snap_x: NodeId = NONE
     pub snap_y: NodeId = NONE
+    /// What it was scrolled to last, unless something else scrolled it since.
+    pub aim: NodeId = NONE
 }
 
 pub struct File {
@@ -302,10 +304,15 @@ pub struct Dom {
     pub hover: NodeId
     /// The part of that control which the mouse is over, as `layout.part_number` counts them, or 0.
     pub hover_part: u8 = 0
+    /// In which states markers and buttons for scrolling are, by their element and the number of their `css.Pseudo`: a bit for each
+    /// `css.PartState`. With 0 it is the element itself.
+    pub part_states: Map<(u32, u32), u16> = Map.new()
     pub active: NodeId
     /// The control of the label that `active` is in.
     pub pressed: NodeId
     pub focus: NodeId
+    /// It is for a marker or a button that belongs to the box: `Leads.focus` of `web`. Then `:focus` isn't about the box itself.
+    pub focus_apart: bool = false
     /// Focus came from the keyboard or a script, so `:focus-visible` applies.
     pub focus_visible: bool
     /// The element the URL's fragment names, for `:target`.
@@ -323,6 +330,9 @@ pub struct Dom {
     pub turning: Option<Vec<str>> = .None
     /// The elements that have a picture there instead of being painted where they are.
     pub cast: Vec<NodeId> = []
+    /// What stands for the columns of a box as long as rules ask for `::column`: a fragment whose `host` is that box, which doesn't know of
+    /// it, with an element for each in it. See `count_columns`.
+    pub columns: Map<u32, NodeId> = Map.new()
     /// Changes since a script last looked. Kept only while `watching`.
     pub changes: Vec<Change>
     pub watching: bool
@@ -491,6 +501,7 @@ pub fn Dom.free_tree(mut d: Dom, n: NodeId) {
         if !d.sized_by.is_empty() { let _ = d.sized_by.remove(x.i) }
         if !d.turned_out.is_empty() { let _ = d.turned_out.remove(x.i) }
         if !d.states.is_empty() { let _ = d.states.remove(x.i) }
+        if !d.columns.is_empty() { work.push(d.columns.remove(x.i) ?? NONE) }
         d.nodes[x.i] = Node { turn: d.nodes[x.i].turn.wrapping_add(1), ..blank(.Free) }
         d.free.push(x.i)
     }
@@ -684,7 +695,41 @@ pub fn Dom.parent_element(d: Dom, n: NodeId) -> NodeId {
 pub fn Dom.outer_element(d: Dom, n: NodeId) -> NodeId {
     let p = d.nodes[n.i].parent
     if p.is_none() || d.is_element(p) { return p }
-    if d.is_shadow(p) { d.nodes[p.i].host } else { NONE }
+    if d.is_shadow(p) || d.is_column(n) { d.nodes[p.i].host } else { NONE }
+}
+
+/// Whether `n` stands for a column of its `outer_element`.
+pub fn Dom.is_column(d: Dom, n: NodeId) -> bool {
+    let p = d.nodes[n.i].parent
+    !d.columns.is_empty() && p.is_some() && d.columns.get_cloned(d.nodes[p.i].host.i) == .Some(p)
+}
+
+/// Who everybody else takes `n` for, if that is a column.
+pub fn Dom.behind_column(d: Dom, n: NodeId) -> NodeId { if d.is_column(n) { d.outer_element(n) } else { n } }
+
+/// The elements that stand for the columns of `n`.
+pub fn Dom.columns_of(d: Dom, n: NodeId) -> Vec<NodeId> { if !d.columns.is_empty() && d.columns.get_cloned(n.i) is .Some(top) { d.children(top) } else { [] } }
+
+/// Has as many of them stand for columns of `n`. Answers whether it had others.
+pub fn Dom.count_columns(mut d: Dom, n: NodeId, count: u64) -> bool {
+    let all = d.columns_of(n)
+    if all.len() == count { return false }
+    let top = d.columns.get_cloned(n.i) ?? d.add(.Fragment)
+    if all.is_empty() {
+        d.nodes[top.i].host = n
+        d.nodes[top.i].flags |= CONNECTED
+        d.columns.insert(n.i, top)
+    }
+    for _ in all.len()..count { d.append(top, d.new_element(" column")) }
+    for x in all.slice(std.num.min(count, all.len()), all.len()) {
+        d.remove(x)
+        d.free_tree(x)
+    }
+    if count == 0 {
+        let _ = d.columns.remove(n.i)
+        d.free_tree(top)
+    }
+    true
 }
 
 pub fn Dom.prev_element(d: Dom, n: NodeId) -> NodeId {

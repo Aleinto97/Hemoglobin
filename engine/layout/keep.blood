@@ -64,12 +64,10 @@ pub fn Tree.update(
     t.still = view.still || view.touch
     let changed: Vec<dom.NodeId> = []
     let stale = m.stale(t, d, c, fonts.version, images, view, touched, mut changed)
-    if stale is .Some(nodes) {
-        let news = t.mend(mut m, d, c, mut fonts, images, view, nodes, changed, sees)
-        if news.is_some() {
-            m.note_styles(c)
-            return news
-        }
+    let found = Changes {}
+    if stale is .Some(nodes) && t.mend(mut m, d, c, mut fonts, images, view, nodes, changed, sees, mut found) {
+        m.note_styles(c)
+        return .Some(move found)
     }
     let news: Option<Changes> = .None
     m.round = m.round.wrapping_add(1)
@@ -86,13 +84,13 @@ pub fn Tree.update(
         // Glyphs stay where they are. Those that nobody shows any more go when there are too many.
         w.t.glyphs = std.mem.take(mut w.old.glyphs)
         w.t.grids = std.mem.take(mut w.old.grids)
+        w.t.groups = std.mem.take(mut w.old.groups)
         w.t.gaps = std.mem.take(mut w.old.gaps)
     } else { m.glyphs = 0 }
     w.took = std.mem.take(mut m.took)
     w.lay_out()
     // What came on top of everything lies over all of it.
     if sees && !changed.contains(dom.NONE) && !d.curtain_shows && move std.mem.replace(mut w.old.stage, .None) is .Some(stage) {
-        let found = Changes {}
         if w.compare(stage, PAGE, PAGE, mut found) { news = .Some(move found) }
     }
     m.took = std.mem.take(mut w.took)
@@ -203,7 +201,9 @@ priv fn Memory.stale(
         let also: Vec<(u32, u32)> = [keys[i] for i in 0..keys.len() if !is_same_style(c, m.of_pseudo.get_cloned(keys[i]) ?? 0, styles[i])]
         for k in m.of_pseudo.keys_view() { if !c.of_pseudo.contains(k) { also.push(k) } }
         for k in also {
-            changed.push(if k.1 == css.Pseudo.index(.Backdrop).to_u32() { dom.NONE } else { dom.NodeId { i: k.0 } })
+            // Some stand elsewhere.
+            let outside = k.1 == css.Pseudo.index(.Backdrop).to_u32() || k.1 >= css.Pseudo.index(.ScrollMarkerGroup).to_u32() && k.1 <= css.Pseudo.index(.ScrollDown).to_u32()
+            changed.push(if outside { dom.NONE } else { dom.NodeId { i: k.0 } })
             mark(mut out, d, dom.NodeId { i: k.0 })
         }
     }
@@ -212,6 +212,11 @@ priv fn Memory.stale(
     for n in m.top { if !d.top.any({ x => x.node == n }) { top.push(n) } }
     if !top.is_empty() { changed.push(dom.NONE) }
     for n in top { mark(mut out, d, n) }
+    // What goes by an anchor in columns gets its place before anything that stayed as it was is there again.
+    if c.anchorings.len() > 1 && c.styles.any({ s => has_columns(s) }) {
+        for i in 0..c.of_node.len() { if c.styles[c.of_node[i]].anchor_name != 0 { mark(mut out, d, dom.NodeId { i: i.to_u32() }) } }
+        for i in 0..keys.len() { if c.styles[styles[i]].anchor_name != 0 { mark(mut out, d, dom.NodeId { i: keys[i].0 }) } }
+    }
     for x in m.missing { if !images.at(c.strings[x.1]).is_missing() {
         changed.push(x.0)
         mark(mut out, d, x.0)
