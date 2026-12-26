@@ -30,6 +30,8 @@ struct Pipe {
 /// The kinds that text goes by, the best first.
 const TEXTS: [str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
 const FILES: str = "text/uri-list"
+/// A tab that the user carries from one of our windows to another.
+const TAB: str = "application/x-hemoglobin-tab"
 /// For programs that write down what was copied. The name comes from KDE, but others know it, too.
 const HINT: str = "x-kde-passwordManagerHint"
 
@@ -37,19 +39,54 @@ const HINT: str = "x-kde-passwordManagerHint"
 const MOST_PIPES: u64 = 32
 const MOST_OFFERS: u64 = 64
 
+/// The user carries a tab away from a window, whose mouse button is still down, and this picture of it goes along. From now on
+/// `EventKind.Carried` tells where it is, and nobody hears of the mouse. Answers whether that works: in X the window goes on hearing of the
+/// mouse, wherever that is.
+pub fn Display.carry(mut d: Display, w: Window, width: u32, height: u32, pixels: [u32]) -> bool needs { hemo.Paper, std.os.Libc } {
+    let source = if d.way.seat.data == 0 { 0 } else { get_from(mut d, global(d, "wl_data_device_manager"), 0, .Source, []) }
+    if source == 0 { return false }
+    let move_it: u32 = 2
+    say_text(mut d, source, 0, [], TAB, [])
+    if version(d, "wl_data_device_manager") >= 3 { say(mut d, source, 2, [move_it]) } // set_actions
+    let (views, scale) = (global(d, "wp_viewporter"), d.scale_of(w))
+    let picture = if views == 0 || pixels.len == 0 { 0 } else { get_from(mut d, global(d, "wl_compositor"), 0, .Nothing, []) }
+    say(mut d, d.way.seat.data, 0, [source, w.id, picture, d.way.seat.serial]) // start_drag
+    d.way.seat.carried = [source]
+    d.way.seat.gives = w.id
+    if picture == 0 { return true }
+    let (view, buffer) = (get_from(mut d, views, 1, .Nothing, [picture]), share_pixels(mut d, width, height, pixels))
+    say(mut d, view, 2, [std.num.max((x.to_f32() / scale).round().to_u32(), 1) for x in [width, height]]) // set_destination
+    say(mut d, picture, 1, [buffer, 0, 0]) // attach
+    say(mut d, picture, 9, [0, 0, width, height]) // damage_buffer
+    say(mut d, picture, COMMIT, [])
+    d.way.seat.carried.append_move([x for x in [view, buffer, picture] if x != 0])
+    true
+}
+
+/// The user let go of it.
+priv fn end_carry(mut d: Display) {
+    let all = std.mem.take(mut d.way.seat.carried)
+    for i in 0..all.len() { end_object(mut d, all[i], if i == 0 { 1 } else { DESTROY }) }
+}
+
 priv fn hear_offers(mut d: Display, mut events: Vec<Event>, kind: Kind, id: u32, what: u16, m: [u8]) {
     let (a, b) = (word_at(m, 8), word_at(m, 12))
     match kind {
         .Data => match what {
             0 => new_offer(mut d, a, false) // data_offer
-            1 => if b == d.way.surface { // enter: serial, surface, x, y, offer
+            1 => if d.way.tops.any({ t => t.surface == b }) { // enter: serial, surface, x, y, offer
                 let offer = word_at(m, 24)
                 let i = d.way.seat.offers.find_index({ o => o.id == offer }) ?? return
                 let kind = (d.way.seat.offers[i].kinds.find({ x => x != HTML && x != PNG }) ?? return).clone()
+                // A private window is another program, and its tabs stay its own.
+                if kind == TAB && d.way.seat.carried.is_empty() { return }
                 say_text(mut d, offer, 0, [a], kind, []) // accept
-                let copy: u32 = 1
-                say(mut d, offer, 4, [copy, copy]) // set_actions
-                d.drag = .Some(Drag { source: offer, window: d.way.surface, x: fixed(word_at(m, 16)), y: fixed(word_at(m, 20)) })
+                let is_tab = kind == TAB
+                let (copy, move_it) = (1u32, 2u32)
+                let what = if is_tab { move_it } else { copy }
+                say(mut d, offer, 4, [what, what]) // set_actions
+                d.drag = .Some(Drag { source: offer, window: b, is_tab, asked: is_tab, x: fixed(word_at(m, 16)), y: fixed(word_at(m, 20)) })
+                if is_tab { move_drag(mut d, mut events, fixed(word_at(m, 16)), fixed(word_at(m, 20))) }
             }
             2 => { // leave, which also follows after some drops
                 let g = std.mem.take(mut d.drag) ?? return
@@ -58,11 +95,15 @@ priv fn hear_offers(mut d: Display, mut events: Vec<Event>, kind: Kind, id: u32,
                     return
                 }
                 drop_offer(mut d, g.source)
-                add(d, mut events, d.way.surface, .MouseLeft)
+                add(d, mut events, g.window, .MouseLeft)
             }
             3 => move_drag(mut d, mut events, fixed(b), fixed(word_at(m, 16))) // motion
             4 => { // drop
                 let g = std.mem.take(mut d.drag) ?? return
+                if g.is_tab {
+                    add(d, mut events, g.window, .Carried { x: g.x, y: g.y, dropped: true })
+                    return finish_drag(mut d, g.source)
+                }
                 g.dropped = true
                 d.drag = .Some(g)
                 end_drag(mut d, mut events)
@@ -81,7 +122,7 @@ priv fn hear_offers(mut d: Display, mut events: Vec<Event>, kind: Kind, id: u32,
             let i = d.way.seat.offers.find_index({ o => o.id == id }) ?? return
             if what == 0 {
                 let name = words_at(m, 8)
-                if (name == FILES || name == HTML || name == PNG || TEXTS[..].any({ x => x == name })) && !d.way.seat.offers[i].kinds.contains(name) { d.way.seat.offers[i].kinds.push(name) }
+                if (name == FILES || name == HTML || name == PNG || name == TAB || TEXTS[..].any({ x => x == name })) && !d.way.seat.offers[i].kinds.contains(name) { d.way.seat.offers[i].kinds.push(name) }
             } else if what == 2 { d.way.seat.offers[i].action = a }
         }
         .Source | .PrimarySource => {
@@ -94,10 +135,15 @@ priv fn hear_offers(mut d: Display, mut events: Vec<Event>, kind: Kind, id: u32,
                 let data = if kind == PNG && !is_primary { d.clipboard.image.clone() } else { std.bytes.of_str(text) }
                 if d.way.seat.pipes.len() < MOST_PIPES { d.way.seat.pipes.push(Pipe { fd, is_out: true, data: std.bytes.Bytes.from_vec(data) }) } else { d.way.seat.spent.push(fd) }
             } else if what == cancelled {
+                if d.way.seat.carried.contains(id) {
+                    // No window of ours took it.
+                    end_carry(mut d)
+                    return add(d, mut events, d.way.seat.gives, .LetGo)
+                }
                 end_object(mut d, id, 1) // destroy
                 if is_primary && d.way.seat.primary_source == id { d.primary = "" }
                 if !is_primary && d.way.seat.source == id { d.clipboard = page.Clip { text: "" } }
-            }
+            } else if what == 4 && d.way.seat.carried.contains(id) { end_carry(mut d) } // dnd_finished
         }
         _ => {}
     }
@@ -147,7 +193,7 @@ fn paste_way(mut d: Display, mut events: Vec<Event>, from: Selection) needs { st
     let id = if from == .Primary { d.way.seat.selected } else { d.way.seat.copied }
     d.way.seat.got = page.Clip { text: "" }
     if !receive(mut d, id, TEXTS[..], 0) {
-        if from == .Primary || !receive(mut d, id, [PNG][..], 0) { return add(d, mut events, d.way.surface, .Pasted(page.Clip { text: "" })) }
+        if from == .Primary || !receive(mut d, id, [PNG][..], 0) { return add(d, mut events, d.way.seat.pastes, .Pasted(page.Clip { text: "" })) }
         d.way.seat.pipes[d.way.seat.pipes.len() - 1].is_image = true
         return
     }
@@ -192,7 +238,7 @@ priv fn work_pipes(mut d: Display, mut events: Vec<Event>) needs { std.os.Libc, 
         if p.is_out || p.drag != 0 { continue }
         if p.is_html { d.way.seat.got.html = html_in(p.data) } else if p.is_image { d.way.seat.got.image = p.data.view_of().to_vec() } else { d.way.seat.got.text = std.text.from_utf8_lossy(p.data) }
         if d.way.seat.pipes.any({ x => !x.is_out && x.drag == 0 }) { continue }
-        add(d, mut events, d.way.surface, .Pasted(std.mem.replace(mut d.way.seat.got, page.Clip { text: "" })))
+        add(d, mut events, d.way.seat.pastes, .Pasted(std.mem.replace(mut d.way.seat.got, page.Clip { text: "" })))
     }
 }
 

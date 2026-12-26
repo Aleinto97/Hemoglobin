@@ -135,9 +135,8 @@ priv fn open_window(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw }
     if goal.new_tab || text != "" {
         // Scripts reach into tabs of their own origin, and right away, before anything has come.
         let near: u32 = 0
-        let view = p.view
-        // With a window all tabs have its size.
-        if p.opening.may_open {
+        let (view, is_apart) = (p.view, goal.new_tab && wants_window(features))
+        if is_apart {
             if feature_number(features, "width") is .Some(x) && x > 0.0 { view.width = x.clamp(100.0, 10000.0) }
             if feature_number(features, "height") is .Some(x) && x > 0.0 { view.height = x.clamp(100.0, 10000.0) }
         }
@@ -147,7 +146,8 @@ priv fn open_window(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw }
         p.leave(page.Navigation {
             url: u.text(), method: "GET", body: [], content_type: "", replace: false, new_tab: goal.new_tab, reload: false, by_user: active,
             referrer: if silent { "" } else { own_referrer(p) }, target: goal.target.clone(), window: goal.window, near,
-            size: if goal.new_tab && view != p.view { .Some((view.width, view.height)) } else { .None },
+            // Where there are no windows, only a size makes a difference.
+            size: if is_apart && (view != p.view || !p.opening.may_open) { .Some((view.width, view.height)) } else { .None },
         })
     }
     if goal.new_tab { use_up_click(mut p) }
@@ -189,6 +189,14 @@ priv fn window_features(text: str) -> Vec<(str, str)> {
 
 priv fn is_between(c: u8) -> bool { c is ' ' | '\t' | '\n' | '\r' | 12 | '=' | ',' }
 
+/// Whether these ask for a window and not for a tab: "check if a popup window is requested".
+priv fn wants_window(all: Vec<(str, str)>) -> bool {
+    if all.view_of().all({ f => f.0 is "noopener" | "noreferrer" }) { return false }
+    if all.view_of().any({ f => f.0 == "popup" }) { return has_feature(all, "popup") }
+    !has_feature(all, "location") && !has_feature(all, "toolbar") || !has_feature(all, "menubar") || !has_feature(all, "scrollbars") || !has_feature(all, "status")
+        || all.view_of().any({ f => f.0 == "resizable" }) && !has_feature(all, "resizable")
+}
+
 /// The number at the start of the value that a feature got last.
 priv fn feature_number(all: Vec<(str, str)>, name: str) -> Option<f32> {
     let i = all.len()
@@ -217,5 +225,9 @@ test "the features of window.open" {
     assert feature_number(all, "width") == .Some(401.0) && feature_number(all, "height") == .Some(300.0) && feature_number(all, "left") == .Some(-7.0) && feature_number(all, "top").is_none()
     for (text, on) in [("noopener", true), ("=noopener", true), ("noopener=", true), ("noopener=0", false), ("noopener=1", true), ("noopener=yes", true), ("noopener=false", false), ("x=noopener", false), ("noopener=1,noopener=0", false)] {
         assert has_feature(window_features(text), "noopener") == on
+    }
+    let whole = "toolbar,menubar,scrollbars,status"
+    for (text, on) in [("", false), ("noopener,noreferrer", false), ("popup", true), ("popup=0,width=300", false), ("width=300,height=200", true), ("$whole", false), ("$whole,resizable=no", true), ("toolbar", true), ("noopener,left=3", true)] {
+        assert wants_window(window_features(text)) == on
     }
 }
