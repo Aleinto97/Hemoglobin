@@ -57,8 +57,9 @@ for x in https://example.com/ https://en.wikipedia.org/wiki/Hemoglobin https://n
   n=$(echo "$x" | tr -c 'a-z\n' '-'); time hemo open "$x" then screenshot "out/$n.png" | cut -c1-200 | sed -n 2,3p
 done
 processes; sleep 10; processes
-# A new Windows fetches most of its roots only when a program asks for one. This machine has them all, so some go first: not those that the machine itself
-# needs to tell GitHub how this went.
+# A new Windows fetches most of its roots only when a program asks for one. This machine has them all and may fetch none, so that changes, and some go first:
+# not those that the machine itself needs to tell GitHub how this went.
+reg delete 'HKLM\SOFTWARE\Policies\Microsoft\SystemCertificates\AuthRoot' //v DisableRootAutoUpdate //f
 powershell -NoProfile -Command "Get-ChildItem Cert:\\LocalMachine\\Root, Cert:\\LocalMachine\\AuthRoot | Where-Object Subject -match 'SSL Corp' | ForEach-Object { \$_.PSPath; Remove-Item \$_.PSPath }"
 time hemo --once open https://www.ssl.com/ | head -c 400 | tee out/root.txt
 grep -q '^SSL Certificate' out/root.txt
