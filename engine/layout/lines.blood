@@ -145,8 +145,19 @@ pub fn Work.break_lines(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: In
     // The end of the floats that a line break at the end of the last line goes below.
     let cleared = -FAR_AWAY
     if p.solid > 0 { w.settle(mut f) }
+    // What `text-box-trim` cuts off a first line in the font of the block. Floats and a first letter beside it begin that much higher, too.
+    let early = 0.0f32
+    if trims & 1 != 0 && p.solid > 0 {
+        let s = w.strut(p.style, goes_by_middle(w.c.styles[p.style]))
+        early = first_gap(Line { x: 0.0, y: 0.0, width: 0.0, height: s.height(), baseline: s.above, runs: NOTHING }, edges, flips)
+        f.y -= early + raised
+    }
+    // Floats without that letter, and where it was put.
+    let (others, begin) = (Floats.new(), 0.0f32)
     if lettered > 0 {
         w.put_floats(p, 0, lettered - 1, mut f, left, right)
+        others = f.floats.clone()
+        begin = f.y
         w.put_letter(p.items[lettered - 1].box, mut f, left, right, indent)
         // All lines beside it begin right there.
         indent = 0.0
@@ -156,6 +167,8 @@ pub fn Work.break_lines(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: In
     // Lines that begin in these places or after them are filled up to that width only.
     let plan = w.plan_lines(p, f, left, right, indents)
     let (planned, end) = (0u64, FAR_AWAY)
+    // How much of the line before is only there for a reading after its letters, which may stand in what is empty of the next one.
+    let spare = 0.0f32
     while at.item < p.solid {
         while planned < plan.len() && !at.is_before(plan[planned].0) {
             end = left + plan[planned].1
@@ -167,26 +180,46 @@ pub fn Work.break_lines(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: In
         let stop = w.fill_up(mut p, mut plan, mut whole, at, mut f, mut floated, left, right, end, height, indent, open)
         stop = w.fit_line(mut p, mut fits, at, stop, right - left - indent)
         if w.fit != 1.0 { edges = w.text_edges(p.style, goes_by_middle(w.c.styles[p.style])) }
-        let (high, baseline) = (0.0f32, 0.0f32)
+        let (high, baseline, lent) = (0.0f32, 0.0f32, spare)
         loop {
             if stop.narrow {
                 f.y = f.floats.next_line(f.y) ?? f.y
                 height = least
+                lent = 0.0
             } else {
                 let size = if letter { w.ink(p).0 } else { w.align(p, at, stop.to, open) }
                 if letter { size.1 -= w.strut(p.style, goes_by_middle(w.c.styles[p.style])).drop }
-                if f.beside.is_some() && w.meet_markers(b, mut f, size.1) {
+                if f.beside.is_some() && w.meet_markers(b, mut f, size.1 + if at == START { early } else { 0.0 }) {
                     // There may be other floats beside it now.
                     stop = w.fill_up(mut p, mut plan, mut whole, at, mut f, mut floated, left, right, end, height, indent, open)
                     stop = w.fit_line(mut p, mut fits, at, stop, right - left - indent)
                     continue
                 }
+                // What readings and marks add before the line and after it.
+                let (before, after) = (0.0f32, 0.0f32)
                 if !w.perches.is_empty() || w.marked != UNMARKED {
                     f.lean()
-                    size = w.make_room(size.0, size.1, f.y - f.low, flips)
+                    let now = w.make_room(size.0, size.1, f.y - f.low, flips)
+                    let (above, below) = (now.1 - size.1, now.0 - now.1 - size.0 + size.1)
+                    before = if flips { below } else { above }
+                    after = if flips { above } else { below }
+                    size = now
                 }
                 high = size.0
                 baseline = size.1
+                f.y -= lent.min((if flips { high - baseline } else { baseline }) - w.farthest(!flips)).max(0.0)
+                lent = 0.0
+                spare = after
+                if lettered > 0 && at == START && before > 0.0 && others.bands.len() > 0 {
+                    // The first letter goes down with the text of its line.
+                    let y = f.y
+                    f.floats = std.mem.replace(mut others, Floats.new())
+                    others.bands.clear()
+                    f.y = begin
+                    w.t.boxes[p.items[lettered - 1].box.i].margin.top += before
+                    w.put_letter(p.items[lettered - 1].box, mut f, left, right, indents.first)
+                    f.y = y
+                }
                 if high <= height || f.floats.line_room(f.y, high, left, right) == f.floats.line_room(f.y, height, left, right) { break }
                 height = high
             }
@@ -201,7 +234,7 @@ pub fn Work.break_lines(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: In
         let x = if letter { left - w.ink(p).1.0 } else { w.aligned(p.style, p.level_at(at) == 1, l, r, indent, if line.room > stop.width { line.room } else { stop.width }, stop.forced) }
         line.free = (x - l, r - x - stop.width)
         let made = Line { x, y: f.y, width: stop.width, height: high, baseline, runs: NOTHING }
-        if trims & 1 != 0 && at == START { f.y -= first_gap(made, edges, flips) }
+        if trims & 1 != 0 && at == START { f.y -= first_gap(made, edges, flips) - early }
         w.t.lines.push(Line { y: f.y, ..made })
         w.broken.push(line)
         f.touch(f.y + if flips { high - baseline } else { baseline } + w.farthest(flips))
@@ -281,8 +314,8 @@ priv fn Work.fill_up(
 priv fn Work.sink_letter(mut w: Work, b: BoxId, style: u32) -> f32 {
     let own = w.t.boxes[b.i].style
     let (size, sink) = (w.c.styles[own].letter_size, w.c.styles[own].letter_sink)
-    let s = w.strut(style)
-    if goes_by_middle(w.c.styles[style]) {
+    let (s, middle) = (w.strut(style), goes_by_middle(w.c.styles[style]))
+    if middle {
         // It stands in the middle of the lines that it is as large as.
         w.t.boxes[b.i].margin.top += (size * s.height() - w.t.boxes[b.i].height) / 2.0
     } else {
@@ -292,8 +325,8 @@ priv fn Work.sink_letter(mut w: Work, b: BoxId, style: u32) -> f32 {
         w.t.boxes[b.i].margin.top += s.above - caps + high - (w.baseline(b, false) ?? high)
     }
     let x = w.t.boxes[b.i]
-    // The room of one that is smaller than that goes on below it.
-    if sink > size { w.t.boxes[b.i].margin.bottom = x.margin.bottom.max(sink * s.height() - x.margin.top - x.height) }
+    // The room of one that is smaller than that goes on below it, and so does that of a thin one in the middle of its lines.
+    if sink > size || middle { w.t.boxes[b.i].margin.bottom = x.margin.bottom.max(sink * s.height() - x.margin.top - x.height) }
     (size - sink).max(0.0) * s.height()
 }
 
@@ -301,10 +334,13 @@ priv fn Work.sink_letter(mut w: Work, b: BoxId, style: u32) -> f32 {
 /// below the letter of a paragraph above. It begins twice as far in as its line would, as in Chrome.
 priv fn Work.put_letter(mut w: Work, b: BoxId, mut f: Flow, left: f32, right: f32, indent: f32) {
     f.y = f.y.max(f.floats.letter.1)
-    let top = std.mem.replace(mut f.floats.top, -FAR_AWAY)
+    let (top, ends) = (std.mem.replace(mut f.floats.top, -FAR_AWAY), (f.floats.left_end, f.floats.right_end))
     let side = w.style_float(b)
     if side == .Right { w.put_float(b, mut f, left, right - 2.0 * indent, f.y) } else { w.put_float(b, mut f, left + 2.0 * indent, right, f.y) }
     f.floats.top = f.floats.top.max(top)
+    // It is no float to others that clear these.
+    f.floats.left_end = ends.0
+    f.floats.right_end = ends.1
     f.floats.letter = (side, f.y + w.t.boxes[b.i].margin.top + w.outer_height(b) + w.t.boxes[b.i].margin.bottom)
 }
 
@@ -322,6 +358,8 @@ priv fn Work.ink(mut w: Work, p: Passage) -> ((f32, f32), (f32, f32)) {
         for g in item.glyphs..p.words[item.words.from + item.words.len - 1].end {
             let one = w.t.glyphs[g]
             let b = w.fonts.outline(one.face, one.id, w.font_size(item.style)).bounds()
+            // One that stands upright in a line that runs down has its right side where the others have their top.
+            if item.stand == .Down { b = paint.Rect { x: b.y, y: -b.x - b.w, w: b.h, h: b.w } }
             up = up.max(-(b.y + one.y))
             down = down.max(b.y + b.h + one.y)
             if b.w > 0.0 {
@@ -757,7 +795,7 @@ fn Work.fill_line(
                     room = r.min(most) - l - indent - tail
                 } else if late == NOWHERE {
                     let (side, clear) = (w.style_float(item.box), w.style_clear(item.box))
-                    let below = clear is .Left | .Both && beside.0 || clear is .Right | .Both && beside.1 || f.floats.end(clear) > f.y
+                    let below = clear is .Left | .Both && beside.0 || clear is .Right | .Both && beside.1 || f.floats.floats_end(clear) > f.y
                     if below || x - hang + width > room + SLACK { late = i } else {
                         if w.outer_height(item.box) > 0.0 { room -= width.max(0.0) }
                         beside = (beside.0 || side == .Left, beside.1 || side == .Right)
