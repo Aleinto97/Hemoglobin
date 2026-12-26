@@ -299,16 +299,33 @@ pub fn Tree.rects(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId) -> Vec<paint.R
     let b = if n.i < t.of_node.len() { t.of_node[n.i] } else { NO_BOX }
     if b.is_none() && d.is_tag(n, .Option) { return t.row_rect(d, c, n) }
     if b.is_none() && d.is_column(n) { return t.column_rect(d, c, n) }
+    let pieces: Vec<BoxId> = []
     while b.is_some() {
+        pieces.push(b)
+        b = t.boxes[b.i].more
+    }
+    // As in Chrome, an element isn't on the line yet that ends with its first space. A box around a block in it has another style.
+    let first: u64 = if pieces.len() > 1 && t.boxes[pieces[1].i].style == t.boxes[pieces[0].i].style && t.is_ahead(c, pieces[0]) { 1 } else { 0 }
+    for b in pieces[first..] {
         let cuts = t.boxes[b.i].cuts
         if cuts.len == 0 { out.push(t.rect_of(d, c, b)) } else {
             let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
             let seat = find_seat(t, d, c, mut panes, b)
-            for x in t.cuts.slice(cuts.from.to_u64(), (cuts.from + cuts.len).to_u64()) { out.push(on_page(t, d, panes[seat.pane], x.area().moved(seat.x, seat.y).rect())) }
+            for x in t.cuts.slice(cuts.from.to_u64(), (cuts.from + cuts.len).to_u64()) { if !x.hung { out.push(on_page(t, d, panes[seat.pane], x.area().moved(seat.x, seat.y).rect())) } }
         }
-        b = t.boxes[b.i].more
     }
     out
+}
+
+/// Whether the first box of an inline element has nothing in it but others that begin and that nobody sees, and doesn't show either.
+priv fn Tree.is_ahead(t: Tree, c: css.Css, b: BoxId) -> bool {
+    let at = b
+    while at.is_some() {
+        let x: view Box = t.boxes[at.i]
+        if x.kind != .Inline || x.ends || x.width > 0.0 || x.runs.len > 0 || x.next.is_some() && at != b || !(c.styles[x.style].white_space is .Normal) || !shows_nothing(c, c.styles[x.style]) { return false }
+        at = x.first
+    }
+    true
 }
 
 /// Where the option of a list box is, if it has a row there.
@@ -357,30 +374,55 @@ pub fn Tree.drawing_of(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId) -> Option
     .Some((root, x.width - left - x.border.right - x.padding.right, x.height - top - x.border.bottom - x.padding.bottom, place))
 }
 
-/// Where text between two byte offsets of a text node is drawn, one rectangle per line, in page
-/// coordinates. Equal offsets give the place of a caret, which has no width.
+/// Whether nothing is between two pieces of a line, and both are as high. A first letter that is larger is a piece of its own.
+priv fn are_joined(a: paint.Rect, b: paint.Rect) -> bool {
+    let (beside, below) = (a.x <= b.x + b.w + SLACK && b.x <= a.x + a.w + SLACK, a.y <= b.y + b.h + SLACK && b.y <= a.y + a.h + SLACK)
+    beside && is_at(a.y, b.y) && is_at(a.h, b.h) || below && is_at(a.x, b.x) && is_at(a.w, b.w)
+}
+
+priv fn is_at(x: f32, y: f32) -> bool { (x - y).abs() <= SLACK }
+
+/// Where text between two byte offsets of a text node is drawn, in page coordinates: a rectangle per line, or one for each part of it that runs
+/// one way. Equal offsets give the place of a caret, which has no width.
 pub fn Tree.text_rects(t: Tree, d: dom.Dom, c: css.Css, text: dom.NodeId, from: u32, to: u32) -> Vec<paint.Rect> {
     let out: Vec<paint.Rect> = []
-    let last: Option<u32> = .None
+    let last: Option<(u32, bool)> = .None
     for i in 0..t.runs.len().to_u32() {
         let run = t.runs[i]
-        if run.node != text || to < run.from || from > run.to || from < to && (to == run.from || from == run.to) { continue }
+        if run.node != text || run.dots || to < run.from || from > run.to || from < to && (to == run.from || from == run.to) { continue }
         let holds = line_holder(t, run.parent)
-        let Some(line) = line_of(t, holds, i) else { continue }
+        let Some(line) = line_near(t, holds, i) else { continue }
         let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
         let seat = find_seat(t, d, c, mut panes, holds)
         let area = run_area(t, seat, line, i)
-        let (a, b) = (x_in_run(t, run, shown_at(run, from)), x_in_run(t, run, shown_at(run, to)))
-        area = area.stretch(t.lines[line].turn, a.min(b), a.max(b))
+        let (a, b) = reach_in_run(t, run, shown_at(run, from), shown_at(run, to))
+        area = area.stretch(t.lines[line].turn, a, b)
         let r = on_page(t, d, panes[seat.inner], area.rect())
-        if last is .Some(before) && before == line {
+        if last == .Some((line, run.back)) && are_joined(out[out.len() - 1], r) {
             let k = out.len() - 1
             out[k] = area_of(out[k]).join(area_of(r)).rect()
             continue
         }
         out.push(r)
         if from == to { return out }
-        last = .Some(line)
+        last = .Some((line, run.back))
+    }
+    out
+}
+
+/// Where the text between two byte offsets would be, which doesn't show: where what shows before it ends, and where what follows begins.
+pub fn Tree.unseen_rects(t: Tree, d: dom.Dom, c: css.Css, text: dom.NodeId, from: u32, to: u32) -> Vec<paint.Rect> {
+    let (before, after): (Option<u32>, Option<u32>) = (.None, .None)
+    for run in t.runs {
+        if run.node != text { continue }
+        if run.to <= from { before = .Some(std.num.max(before ?? 0, run.to)) }
+        if run.from >= to { after = .Some(std.num.min(after ?? run.from, run.from)) }
+    }
+    // Only the first of several spaces stands at the end of the line before.
+    if after.is_some() && before != .Some(from) { before = .None }
+    let out: Vec<paint.Rect> = []
+    for at in [before, after] {
+        if at is .Some(i) { for r in t.text_rects(d, c, text, i, i) { if !out.contains(r) { out.push(r) } } }
     }
     out
 }
@@ -627,16 +669,14 @@ priv fn Tree.put_styles(
     let (stays, turned, lined): (bool, bool, Vec<BoxId>) = (out.is_empty(), false, [])
     if !out.is_empty() { t.drawn = .None }
     for run in mut t.runs {
-        // An ellipsis looks like the block that has no room, not like the text that it follows.
-        let is_dots = run.from == run.to && run.text is "…" | "..."
-        if !news[run.node.i] && !is_dots || is_list(d, run.node) { continue }
+        if !news[run.node.i] && !run.dots || is_list(d, run.node) { continue }
         let b = run.parent
-        while b.is_some() && (t.boxes[b.i].node.is_none() || is_dots && t.boxes[b.i].kind == .Inline) { b = t.boxes[b.i].parent }
+        while b.is_some() && (t.boxes[b.i].node.is_none() || run.dots && t.boxes[b.i].kind == .Inline) { b = t.boxes[b.i].parent }
         let x = t.boxes[b.i]
         // Of the text in a control, only a hint has another style than the box.
         let pseudo: css.Pseudo = if x.kind == .Replaced && run.style != x.style { .Placeholder } else { x.pseudo }
         // Elements with `display: contents` have no box, but their text has their style.
-        let style = (if pseudo == .FirstLetter { letter_style(c, d, run.node) } else { Option<u32>.None }) ?? (if pseudo == x.pseudo { style_of_pseudo(t.boxes, c, b) } else { pseudo_style(c, x.node, pseudo) }) ?? own_style(c, if is_dots { x.node } else if d.kind(run.node) == .Text { css.flat_parent(d, run.node) } else { run.node })
+        let style = (if pseudo == .FirstLetter { letter_style(c, d, run.node) } else { Option<u32>.None }) ?? (if pseudo == x.pseudo { style_of_pseudo(t.boxes, c, b) } else { pseudo_style(c, x.node, pseudo) }) ?? own_style(c, if run.dots { x.node } else if d.kind(run.node) == .Text { css.flat_parent(d, run.node) } else { run.node })
         if (style != run.style || c.rewritten.contains(style)) && !(out.len() > 0 && out[out.len() - 1] == b) { out.push(b) }
         run.style = style
         if pseudo == .FirstLetter && x.style != style {

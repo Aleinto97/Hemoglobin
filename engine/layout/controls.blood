@@ -135,7 +135,7 @@ pub fn natural_size(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Image
         }
         .Area => {
             let (cols, rows) = (whole_attr(d, n, "cols", 1, 20.0), whole_attr(d, n, "rows", 1, 2.0))
-            ((cols * letter).ceil() + 15.0 * z, rows * line)
+            ((cols * letter).ceil() + bar_room(c, s), (rows * line).max(SPECK))
         }
         .Moment => {
             // Every part has room for the widest text that it can hold, and for a pixel on both sides whatever a page gives it.
@@ -146,7 +146,7 @@ pub fn natural_size(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Image
                 wide += widest + if slot.typed { 2.0 * z } else { 0.0 }
             }
             let around = c.styles[c.pseudo(n, .Groove) ?? 0].padding
-            (wide.ceil() + beside.0, beside.1.max(line + c.px(around.top, 0.0) + c.px(around.bottom, 0.0)))
+            (wide.ceil() + beside.0, beside.1.max(line + plain_px(c, around.top) + plain_px(c, around.bottom)))
         }
         .Menu => {
             let widest = 0.0f32
@@ -155,10 +155,10 @@ pub fn natural_size(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Image
                 if option.is_none() { continue }
                 let text = d.option_label(option)
                 if is_grouped(d, option) && !s.fits_text { text = "$INDENT$text" }
-                widest = widest.max(text_width(mut fonts, s, text))
+                widest = widest.max(text_width(mut fonts, s, text, true))
             }
             if !s.fits_text { widest = widest.ceil() }
-            if s.plain { (widest, line) } else { (widest + (MENU_LEFT + MENU_RIGHT) * z, line + 2.0 * z) }
+            if s.plain { (widest.max(SPECK), line) } else { (widest + (MENU_LEFT + MENU_RIGHT) * z, line + 2.0 * z) }
         }
         .List => {
             let rows = list_rows(d, c, n)
@@ -169,8 +169,7 @@ pub fn natural_size(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Image
                 widest = widest.max(text_width(mut fonts, own, row_text(d, row)) + around.left + around.right + if is_grouped(d, row) { GROUP_LEFT * z } else { 0.0 })
                 high = high.max(tall)
             }
-            let (bar, count) = if s.fits_text { (0.0f32, rows.len().to_f32()) } else { (15.0f32, d.list_size(n).to_f32()) }
-            (widest + bar * z, count * high)
+            if s.fits_text { (widest, rows.len().to_f32() * high) } else { ((widest + bar_room(c, s)).max(SPECK), d.list_size(n).to_f32() * high) }
         }
         .Check | .Radio => (13.0f32 * z, 13.0f32 * z)
         .Range => (129.0f32 * z, if s.plain || d.list_of(n).is_none() { slider_height(c, n) } else { slider_height(c, n).max(2.0 * (TICK_TOP + TICK_HIGH) * z) })
@@ -186,9 +185,18 @@ pub fn natural_size(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Image
     Natural { width: width.min(BEYOND).max(0.0), height: height.min(BEYOND).max(0.0), ratio: if kind == .Image && width == height && width > SPECK && d.quirks { 1.0 } else { 0.0 } }
 }
 
+/// How much room a text area or a list leaves for a scrollbar, as in Chrome: none where its style wants no such thing.
+priv fn bar_room(c: css.Css, s: css.Style) -> f32 {
+    if s.overflow_y is .Hidden | .Clip { return 0.0 }
+    s.zoom * match c.scrollings[s.scrolling].bar { .Auto => 15.0f32, .Thin => 10.0, .None => 0.0 }
+}
+
 /// How far below the middle of a slider the marks for its `<datalist>` begin, and how high they are.
 const TICK_TOP: f32 = 7.0
 const TICK_HIGH: f32 = 4.0
+
+/// A length in pixels where a percentage counts for nothing.
+priv fn plain_px(c: css.Css, l: css.Length) -> f32 { in_64ths(bounded(c.px(l, 0.0))) }
 
 /// How high a slider is: as its groove with the margins, and that as the handle if its style doesn't say how high.
 priv fn slider_height(c: css.Css, n: dom.NodeId) -> f32 {
@@ -196,21 +204,22 @@ priv fn slider_height(c: css.Css, n: dom.NodeId) -> f32 {
     for part in [css.Pseudo.Handle, .Groove] {
         let own_style: view css.Style = c.styles[c.pseudo(n, part) ?? 0]
         let s = turned_style(own_style, own_style.writing_mode)
-        let edges = s.border.top + s.border.bottom + c.px(s.padding.top, 0.0).max(0.0) + c.px(s.padding.bottom, 0.0).max(0.0)
+        let edges = s.border.top + s.border.bottom + plain_px(c, s.padding.top).max(0.0) + plain_px(c, s.padding.bottom).max(0.0)
         high = if s.display == .None { 0.0 } else { own_height(c, s, s.height, edges) ?? high.max(0.0) + edges }
-        if s.display != .None { for m in [s.margin.top, s.margin.bottom] { if m is .Length(l) { high += c.px(l, 0.0) } } }
+        if s.display != .None { for m in [s.margin.top, s.margin.bottom] { if m is .Length(l) { high += plain_px(c, l) } } }
     }
     high.max(SPECK)
 }
 
-/// The line in a control. In fields it is never lower than letters need, and as in Chrome just that high where their height is
-/// a percentage. Menus have no gap between lines, and in the look of the system no line height at all.
-fn line_in(m: font.Metrics, s: css.Style, kind: Kind) -> Line {
+/// The line in a control. In fields it is as high as letters need where the style says no more whole pixels than the size of these, and as
+/// in Chrome also where their height is a percentage, or leaves more `room` than that line. Menus have no gap between lines, and in the look
+/// of the system no line height at all.
+fn line_in(m: font.Metrics, s: css.Style, kind: Kind, room: f32 = 0.0) -> Line {
     let (letters, normal) = (m.ascent.round() + m.descent.round(), plain_line(m))
-    let height = match s.line_height { .Normal => normal, .Number(k) => font.measured(k * s.font_size), .Px(x) => font.measured(x) }
+    let height = said_line(s.line_height, s.font_size) ?? normal
     if kind == .Menu && (!s.plain || s.line_height is .Normal) { height = letters }
-    if kind == .Field { height = if has_percent(s.height) { normal } else { height.max(normal) } }
-    Line { x: 0.0, y: 0.0, width: 0.0, height, baseline: ((height - letters) / 2.0).floor() + m.ascent.round(), runs: NOTHING }
+    if kind == .Field && (has_percent(s.height) || room > height || height.floor() <= s.font_size) { height = normal }
+    Line { x: 0.0, y: 0.0, width: 0.0, height, baseline: half_leading(height - letters) + m.ascent.round(), runs: NOTHING }
 }
 
 /// How high a line is that has no height of its own.
@@ -224,7 +233,7 @@ fn row_style(c: css.Css, row: dom.NodeId, select: dom.NodeId) -> view css.Style 
 /// What a row of a list box keeps free around its text, and how high it is with that. Its line height counts for nothing.
 fn list_row(c: css.Css, mut fonts: font.Fonts, s: css.Style) -> (css.Edges<f32>, f32) {
     let (p, b) = (s.padding, s.border)
-    let around = css.Edges { top: bounded(b.top + c.px(p.top, 0.0)), right: bounded(b.right + c.px(p.right, 0.0)), bottom: bounded(b.bottom + c.px(p.bottom, 0.0)), left: bounded(b.left + c.px(p.left, 0.0)) }
+    let around = css.Edges { top: b.top + plain_px(c, p.top), right: b.right + plain_px(c, p.right), bottom: b.bottom + plain_px(c, p.bottom), left: b.left + plain_px(c, p.left) }
     let down = around.top + around.bottom
     let tall = own_height(c, s, s.height, down) ?? plain_line(fonts.metrics(s.font(), s.font_size)) + down
     (around, bounded(tall.max(own_height(c, s, s.min_height, down) ?? 0.0)))
@@ -234,7 +243,7 @@ fn list_row(c: css.Css, mut fonts: font.Fonts, s: css.Style) -> (css.Edges<f32>,
 priv fn own_height(c: css.Css, s: css.Style, size: css.Size, down: f32) -> Option<f32> {
     let .Length(l) = size else { return .None }
     if has_percent(size) { return .None }
-    let high = font.measured(c.px(l, 0.0))
+    let high = plain_px(c, l)
     .Some(if s.box_sizing == .Border { high.max(down) } else { high + down })
 }
 
@@ -245,21 +254,28 @@ priv fn with_ratio(width: f32, height: f32) -> Natural {
     Natural { width, height, ratio: if width > 0.0 && height > 0.0 { width / height } else { 0.0 } }
 }
 
-/// How wide a text is on one line, in the case and with the spacing that a style asks for.
-priv fn text_width(mut fonts: font.Fonts, s: css.Style, text: str) -> f32 {
+/// How wide a text is on one line, in the case and with the spacing that a style asks for. `apart`: its words are measured one by one,
+/// as Chrome does it in menus, where no letter comes closer to a space.
+priv fn text_width(mut fonts: font.Fonts, s: css.Style, text: str, apart: bool = false) -> f32 {
     let p = Passage { one_line: true, ..Passage.new(0, []) }
     p.add_text(text, dom.NONE, s, 0)
     let glyphs: Vec<font.Glyph> = []
-    fonts.shape_line(s.font(), s.font_size, p.text, false, mut glyphs)
+    if apart {
+        for word in p.text.split(" ") {
+            if !glyphs.is_empty() { fonts.shape_line(s.font(), s.font_size, " ", false, mut glyphs) }
+            fonts.shape_line(s.font(), s.font_size, word, false, mut glyphs)
+        }
+    } else { fonts.shape_line(s.font(), s.font_size, p.text, false, mut glyphs) }
     let out = glyphs.len().to_f32() * s.letter_spacing
     for g in glyphs { out += g.advance }
-    out
+    up_to_64ths(out)
 }
 
-/// What stands in the place of a picture that is missing. A button always has something.
+/// What stands in the place of a picture that is missing. A button always has something, unless it says that it wants nothing.
 fn alt_text(d: dom.Dom, n: dom.NodeId) -> str {
-    let alt = d.attr_or_empty(n, "alt")
-    if alt == "" && d.is_tag(n, .Input) { "Submit" } else { alt }
+    if !d.is_tag(n, .Input) { return d.attr_or_empty(n, "alt") }
+    for name in ["alt", "title", "value"] { if d.has_attr(n, name) { return d.attr_or_empty(n, name) } }
+    "Submit"
 }
 
 /// An attribute that counts something, from `least` on. Far more than anyone needs is still held to be a mistake.
@@ -440,8 +456,8 @@ fn control_gaps(d: dom.Dom, c: css.Css, n: dom.NodeId) -> Vec<(u32, f32)> {
             for slot in moment_slots(d, n) {
                 let end = at + slot.text.len().to_u32()
                 if slot.typed {
-                    out.push((at, c.px(room.left, 0.0)))
-                    out.push((end, c.px(room.right, 0.0)))
+                    out.push((at, plain_px(c, room.left)))
+                    out.push((end, plain_px(c, room.right)))
                 }
                 at = end
             }

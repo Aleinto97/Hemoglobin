@@ -1,0 +1,134 @@
+/// The windows of the browser: which tab shows in each, how large its pages are, and when its screen takes their next pictures. Agents and
+/// test suites that have no window count as one.
+namespace hemo
+
+struct Front {
+    id: u32
+    /// The number of the tab that shows; 0 without any.
+    active: u32 = 0
+    /// The one that showed before it, if that is new and at the end, and the user went nowhere else.
+    came_from: u32 = 0
+    /// How large its pages are, without the zoom of their tab, and how they look.
+    view: page.View
+    /// A page opened it, and wanted this size.
+    size: Option<(f32, f32)> = .None
+    /// The user took a tab out of another one for it, to have both side by side.
+    is_apart: bool = false
+    /// It is minimized, so nobody sees its pages.
+    is_away: bool = false
+    /// Somebody has to know when the screen begins with its next picture: `beat`. How many that were so far, and when the last one began, in
+    /// milliseconds of `std.sys.Clock.now`, or 0 if nobody knows.
+    wants_beat: bool = false
+    beats: u64 = 1
+    beat_at: f64 = 0.0
+}
+
+/// How large a window is while it doesn't have all the room of the screen, in CSS pixels, and whether it has that.
+@derive(Copy, Eq)
+pub struct Shape { pub width: f32, pub height: f32, pub is_large: bool }
+
+/// The window that the user had last with this profile, for the next one.
+pub fn last_shape(options: Options) -> Option<Shape> needs { std.sys.Fs, std.sys.Env } {
+    let name = if options.profile == "" { options.private_of } else { options.profile }
+    if name == "" { return .None }
+    let text = std.sys.Fs.read_text("${profile_folder(name)}/window") ?? ""
+    let words = text.trim().split(" ")
+    if words.len() < 2 { return .None }
+    let (width, height) = ((std.num.parse_f64(words[0]) ?? 0.0).to_f32(), (std.num.parse_f64(words[1]) ?? 0.0).to_f32())
+    if width >= 100.0 && width <= 32000.0 && height >= 100.0 && height <= 32000.0 { .Some(Shape { width, height, is_large: words.len() > 2 }) } else { .None }
+}
+
+/// Remembers it. A private window leaves no trace.
+pub fn Browser.save_shape(b: Browser, s: Shape) needs { std.sys.Fs } {
+    if b.profile.folder != "" { std.sys.Fs.write_atomic("${b.profile.folder}/window", std.bytes.of_str("${s.width} ${s.height}${if s.is_large { " large" } else { "" }}\n")) ?? () }
+}
+
+/// Opens another window with an address in it. Whoever shows the browser hears of it by `News.Opens`.
+pub fn Browser.open_window(mut b: Browser, address: str) needs { Machine } {
+    let id = b.add_front(.None)
+    let _ = b.open_tab(address, true, 0, 0, id)
+}
+
+/// Another window, without tabs so far. Answers its number.
+fn Browser.add_front(mut b: Browser, size: Option<(f32, f32)>) -> u32 {
+    let (id, view) = (b.take_number(), b.view())
+    if size is .Some((width, height)) { view = page.View { width, height, ..view } }
+    b.fronts.push(Front { id, view, size })
+    b.news.push(.Opens(id))
+    id
+}
+
+/// How large a page wanted this window to be, and whether the user took a tab out for it.
+pub fn Browser.size_of(b: Browser, id: u32) -> Option<(f32, f32)> { b.fronts[b.front_at(id)].size }
+pub fn Browser.is_apart(b: Browser, id: u32) -> bool { b.fronts[b.front_at(id)].is_apart }
+
+/// Moves a tab into a window of its own, unless it has one.
+pub fn Browser.move_out(mut b: Browser, tab: u32) {
+    let t = b.tab(tab) ?? return
+    let from = b.tabs[t].window
+    if !b.tabs.any({ x => x.window == from && x.id != tab }) { return }
+    let to = b.add_front(.None)
+    let k = b.front_at(to)
+    b.fronts[k].is_apart = true
+    b.move_over(tab, to, 0)
+}
+
+/// A window is gone, and so are its interface and whatever tabs it still has. The browser always keeps one.
+pub fn Browser.close_front(mut b: Browser, id: u32) needs { Machine } {
+    for tab in [t.id for t in b.tabs if t.window == id] { b.close_tab(tab) }
+    for number in [p.number for p in b.pages if p.role == .Interface(id)] { b.drop_page(number) }
+    if b.fronts.len() > 1 { b.fronts.retain({ f => f.id != id }) }
+}
+
+/// The window has the keyboard now. The one that had it last counts as the one in front of the user, whatever they do elsewhere.
+pub fn Browser.use_front(mut b: Browser, id: u32) {
+    let k = b.fronts.find_index({ f => f.id == id }) ?? return
+    if b.fronts.try_remove(k) is .Some(f) { b.fronts.push(f) }
+}
+
+/// The numbers of the windows, the one that was used last first.
+pub fn Browser.front_to_back(b: Browser) -> Vec<u32> { [b.fronts[b.fronts.len() - 1 - i].id for i in 0..b.fronts.len()] }
+
+/// How many windows there are.
+pub fn Browser.windows(b: Browser) -> u64 { b.fronts.len() }
+
+/// The number of the window in front of the user, and how large its pages are.
+pub fn Browser.front(b: Browser) -> u32 { b.fronts[b.fronts.len() - 1].id }
+fn Browser.view(b: Browser) -> page.View { b.fronts[b.fronts.len() - 1].view }
+
+/// The tab in front of the user, and the one that shows in a window; 0 without any.
+pub fn Browser.active(b: Browser) -> u32 { b.fronts[b.fronts.len() - 1].active }
+pub fn Browser.active_in(b: Browser, id: u32) -> u32 { b.fronts[b.front_at(id)].active }
+
+/// Whether a tab shows in its window.
+fn Browser.is_up(b: Browser, id: u32) -> bool { b.fronts.any({ f => f.active == id }) }
+
+/// The place of a window in `fronts`, or that of the one in front.
+fn Browser.front_at(b: Browser, id: u32) -> u64 { b.fronts.find_index({ f => f.id == id }) ?? b.fronts.len() - 1 }
+
+/// The window that a page is in, or 0.
+pub fn Browser.window_of(b: Browser, number: u32) -> u32 {
+    if b.page(number) is .Some(i) && b.pages[i].role is .Interface(id) { return id }
+    if b.top_of(number) is .Some((_, tab)) && b.tab(tab) is .Some(t) { b.tabs[t].window } else { 0 }
+}
+
+/// Moves a tab into another window, to this place in its strip, and goes there with it.
+pub fn Browser.move_over(mut b: Browser, tab: u32, to: u32, at: u64) {
+    let t = b.tab(tab) ?? return
+    let from = b.front_at(b.tabs[t].window)
+    if b.tabs[t].window == to || !b.fronts.any({ f => f.id == to }) { return }
+    if b.fronts[from].active == tab {
+        b.leave_full(tab)
+        b.tell_shown(from, false)
+        b.fronts[from].active = 0
+        let next = b.next_of(t)
+        b.tabs[t].window = to
+        if next != tab { b.bring_up(next) }
+    }
+    b.tabs[t].window = to
+    b.tabs[t].beside = 0
+    b.move_tab(tab, at)
+    b.select(tab)
+    b.fit_all()
+    b.news.push(.Tabs)
+}

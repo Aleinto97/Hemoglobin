@@ -1,0 +1,356 @@
+/// The windows, and the pictures in them.
+namespace cocoa
+
+/// What we keep with each window, in the room of its view. A new one is all zeros, and an address of 0 stands for nothing.
+@derive(Copy)
+struct Pane {
+    id: u32
+    /// The memory that the browser puts its pixels into.
+    sheet: u64
+    /// It is on the screen.
+    is_out: bool
+    /// Its pictures: the one that shows, and the one that is being made of it.
+    leaves: [Leaf; 3]
+    front: u64
+    next: u64
+    is_making: bool
+    scale: f32
+    /// Tells when the screen begins with a picture, whether somebody wants to know, and how often nobody did.
+    link: u64
+    wants_beat: bool
+    idle: u32
+    /// The mouse pointer, and the event with which the mouse button went down last.
+    cursor: u64
+    press: u64
+    /// Where the caret is, and how high.
+    caret: Rect
+    /// What the input method is writing: its text, how long that is and where the caret is in it, in units of UTF-16.
+    draft: u64
+    drafted: u64
+    at: u64
+    /// It has a key right now, and what it did with that so far: text, another draft, or a command such as `moveLeft:`.
+    has_key: bool
+    typed: u64
+    has_drafted: bool
+    has_command: bool
+}
+
+/// A picture, in memory that the screen reads.
+@derive(Copy)
+struct Leaf {
+    surface: u64
+    width: u32
+    height: u32
+    /// What changed in the window since this was the one that shows.
+    old: Area
+}
+
+const NOTHING: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+
+/// The smallest part with both in it.
+fn Area.with(a: Area, b: Area) -> Area {
+    if a.width == 0 { return b }
+    let (x, y) = (std.num.min(a.x, b.x), std.num.min(a.y, b.y))
+    Area { x, y, width: std.num.max(a.x + a.width, b.x + b.width) - x, height: std.num.max(a.y + a.height, b.y + b.height) - y }
+}
+
+/// As much of it as a picture of this size has.
+fn Area.within(a: Area, width: u32, height: u32) -> Area {
+    let (x, y) = (std.num.min(a.x, width), std.num.min(a.y, height))
+    Area { x, y, width: std.num.min(a.width, width - x), height: std.num.min(a.height, height - y) }
+}
+
+/// Whether it is inside of a picture of this size.
+fn Area.fits(a: Area, width: u32, height: u32) -> bool { a.x <= width && a.y <= height && a.width <= width - a.x && a.height <= height - a.y }
+
+/// Where the pixels of a part come from when the picture slides, as far as there are any: the part of that that it fills, and from which
+/// place.
+fn landing(a: Area, width: u32, height: u32, right: i32, down: i32) -> Option<(Area, u32, u32)> {
+    let (w, h) = (width.to_i64(), height.to_i64())
+    let (x0, y0) = (std.num.max(a.x.to_i64(), right.to_i64()), std.num.max(a.y.to_i64(), down.to_i64()))
+    let (x1, y1) = (std.num.min(a.x.to_i64() + a.width.to_i64(), w + right.to_i64()), std.num.min(a.y.to_i64() + a.height.to_i64(), h + down.to_i64()))
+    if x0 >= x1 || y0 >= y1 { return .None }
+    .Some((Area { x: x0.to_u32(), y: y0.to_u32(), width: (x1 - x0).to_u32(), height: (y1 - y0).to_u32() }, (x0 - right.to_i64()).to_u32(), (y0 - down.to_i64()).to_u32()))
+}
+
+test "a part of a picture that slides is filled from where that was" {
+    let all = Area { x: 0, y: 10, width: 100, height: 90 }
+    assert landing(all, 100, 100, 0, -30) == .Some((Area { height: 60, ..all }, 0, 40))
+    assert landing(all, 100, 100, 0, 30) == .Some((Area { y: 30, height: 70, ..all }, 0, 0))
+    assert landing(all, 100, 100, 7, 0) == .Some((Area { x: 7, width: 93, ..all }, 0, 10))
+    assert landing(all, 100, 100, -7, 0) == .Some((Area { width: 93, ..all }, 7, 10))
+    assert landing(all, 100, 100, 0, -100).is_none() && landing(all, 100, 100, 200, 0).is_none()
+    assert all.with(NOTHING) == Area { y: 0, height: 100, ..all } && NOTHING.with(all) == all
+    assert all.within(100, 50) == Area { height: 40, ..all } && all.within(60, 5) == Area { x: 0, y: 5, width: 60, height: 0 } && all.within(500, 500) == all
+    assert all.fits(100, 100) && !all.fits(99, 100) && !all.fits(100, 99) && !Area { x: 4_000_000_000, y: 0, width: 4_000_000_000, height: 1 }.fits(100, 100)
+}
+
+fn pane(view: Obj) -> Pane needs { Kit, std.Unsafe } { std.ffi.Ptr.from_raw<Pane>(room_of(view)).read() }
+fn keep(view: Obj, p: Pane) needs { Kit, std.Unsafe } { std.ffi.MutPtr.from_raw<Pane>(room_of(view)).write(p) }
+
+/// An address that we kept, as what it is.
+fn object(raw: u64) -> Option<Obj> { if raw == 0 { .None } else { .Some(Obj { raw }) } }
+
+/// Keeps another object in the place of the one that is there.
+fn swap(mut raw: u64, x: Option<Obj>) needs { Kit } {
+    let old = raw
+    raw = if x is .Some(o) && Kit.keep(o) is .Some(kept) { kept.raw } else { 0 }
+    if object(old) is .Some(o) { Kit.release(o) }
+}
+
+fn app() -> Obj needs { Kit } { sure(get(class(c"NSApplication"), c"sharedApplication")) }
+
+/// The objects of an `NSArray`.
+fn all_of(list: Option<Obj>) -> Vec<Obj> needs { Kit } {
+    let list = list ?? return []
+    let out: Vec<Obj> = []
+    for i in 0..number(list, c"count") { if get_at(list, c"objectAtIndex:", i) is .Some(x) { out.push(x) } }
+    out
+}
+
+fn array(all: [Obj]) -> Obj needs { Kit } {
+    let out = sure(get(class(c"NSMutableArray"), c"array"))
+    for x in all { set(out, c"addObject:", .Some(x)) }
+    out
+}
+
+/// The view of a window of ours. The system may have others in this process.
+fn view_of(window: Obj) -> Option<Obj> needs { Kit } {
+    let view = get(window, c"contentView")?
+    if Kit.class_of(view) == Kit.class(c"HemoView") { .Some(view) } else { .None }
+}
+
+/// The window that the browser calls so, and its view.
+fn find(id: u32) -> Option<(Obj, Obj)> needs { Kit, std.Unsafe } {
+    for w in all_of(get(app(), c"windows")) { if view_of(w) is .Some(view) && pane(view).id == id { return .Some((w, view)) } }
+    .None
+}
+
+/// Opens a window. Our own bar lies below its buttons, and all of it is ours to draw.
+fn open_window(id: u32, title: str, width: f32, height: f32, dark: bool, sheet: u64) needs { Kit, std.Unsafe } {
+    let place = Rect { x: 0.0, y: 0.0, width: width.to_f64(), height: height.to_f64() }
+    let (has_title_and_buttons, whole, buffered) = (1u64 | 2 | 4 | 8, 1u64 << 15, 2u64)
+    let w = sure(Kit.get_window(alloc(c"NSWindow"), Kit.sel(c"initWithContentRect:styleMask:backing:defer:"), place, has_title_and_buttons | whole, buffered, false))
+    set_flag(w, c"setReleasedWhenClosed:", false)
+    set(w, c"setTitle:", .Some(text(title)))
+    let hidden: u64 = 1
+    set_number(w, c"setTitleVisibility:", hidden)
+    set_flag(w, c"setTitlebarAppearsTransparent:", true)
+    let no_line: u64 = 1
+    set_number(w, c"setTitlebarSeparatorStyle:", no_line)
+    // An empty toolbar makes the bar as high as our tabs are, with the buttons in the middle of that.
+    let bar = sure(get_one(alloc(c"NSToolbar"), c"initWithIdentifier:", .Some(text("hemo"))))
+    set(w, c"setToolbar:", .Some(bar))
+    Kit.release(bar)
+    let compact: u64 = 4
+    set_number(w, c"setToolbarStyle:", compact)
+    // Our tabs are enough.
+    let no_tabs: u64 = 2
+    set_number(w, c"setTabbingMode:", no_tabs)
+    let fills_screen: u64 = 1 << 7
+    set_number(w, c"setCollectionBehavior:", fills_screen)
+    set(w, c"setColorSpace:", get(class(c"NSColorSpace"), c"sRGBColorSpace"))
+    if dark { set(w, c"setAppearance:", get_one(class(c"NSAppearance"), c"appearanceNamed:", .Some(text("NSAppearanceNameDarkAqua")))) }
+
+    let view = sure(Kit.get_placed(alloc(c"HemoView"), Kit.sel(c"initWithFrame:"), place))
+    keep(view, Pane { id, sheet, scale: 1.0, ..pane(view) })
+    let layer = new(c"CALayer")
+    // While somebody pulls the window larger, what shows stays where it is.
+    set(layer, c"setContentsGravity:", .Some(text("topLeft")))
+    set_flag(layer, c"setOpaque:", true)
+    set(view, c"setLayer:", .Some(layer))
+    Kit.release(layer)
+    set_flag(view, c"setWantsLayer:", true)
+    let never: u64 = 0
+    set_number(view, c"setLayerContentsRedrawPolicy:", never)
+    let (comes_and_goes, moves, always, all) = (1u64, 2u64, 0x80u64, 0x200u64)
+    let area = sure(Kit.get_area(alloc(c"NSTrackingArea"), Kit.sel(c"initWithRect:options:owner:userInfo:"), place, comes_and_goes | moves | always | all, view, .None))
+    set(view, c"addTrackingArea:", .Some(area))
+    Kit.release(area)
+    set(view, c"registerForDraggedTypes:", .Some(array([text("public.file-url"), text("public.utf8-plain-text")])))
+    set(w, c"setContentView:", .Some(view))
+    set(w, c"setDelegate:", .Some(view))
+    let _ = Kit.flag_one(w, Kit.sel(c"makeFirstResponder:"), .Some(view))
+    Kit.release(view)
+
+    send(w, c"center")
+    // The next one stands a bit beside the one that is there.
+    if get(app(), c"keyWindow") is .Some(other) {
+        let r = rect(other, c"frame")
+        Kit.send_point(w, Kit.sel(c"setFrameTopLeftPoint:"), Point { x: r.x + 24.0, y: r.y + r.height - 24.0 })
+    }
+    if Kit.get_for(view, Kit.sel(c"displayLinkWithTarget:selector:"), view, Kit.sel(c"hemoBeat:")) is .Some(link) {
+        let p = pane(view)
+        swap(mut p.link, .Some(link))
+        keep(view, p)
+        set_flag(link, c"setPaused:", true)
+        set2(link, c"addToRunLoop:forMode:", get(class(c"NSRunLoop"), c"mainRunLoop"), .Some(text("kCFRunLoopCommonModes")))
+    }
+    tell_about(w, view)
+}
+
+fn close_window(w: Obj, view: Obj) needs { Kit, std.Unsafe } {
+    let p = pane(view)
+    if object(p.link) is .Some(link) { send(link, c"invalidate") }
+    for raw in [p.link, p.cursor, p.press, p.draft, p.typed, p.leaves[0].surface, p.leaves[1].surface, p.leaves[2].surface] { if object(raw) is .Some(x) { Kit.release(x) } }
+    // It may still hear something until it is gone for good.
+    keep(view, Pane { link: 0, cursor: 0, press: 0, draft: 0, typed: 0, drafted: 0, is_making: false, is_out: false, leaves: [Leaf { surface: 0, width: 0, height: 0, old: NOTHING }; 3], ..p })
+    set(w, c"setDelegate:", .None)
+    send(w, c"close")
+    Kit.release(w)
+}
+
+/// What there is to know of a window, or without one of the screen that it would come to.
+fn about(window: Option<Obj>, view: Option<Obj>) -> About needs { Kit } {
+    let screens = class(c"NSScreen")
+    let first = get(sure(get(screens, c"screens")), c"firstObject") ?? return About {}
+    // One that is nowhere has none.
+    let screen = (if window is .Some(w) { get(w, c"screen") } else { get(screens, c"mainScreen") }) ?? first
+    let (all, free) = (rect(screen, c"frame"), rect(screen, c"visibleFrame"))
+    let still = flag(sure(get(class(c"NSWorkspace"), c"sharedWorkspace")), c"accessibilityDisplayShouldReduceMotion")
+    let out = About {
+        scale: real(screen, c"backingScaleFactor").to_f32(), rate: number(screen, c"maximumFramesPerSecond").to_f32(), screen_width: all.width.to_f32(), screen_height: all.height.to_f32(),
+        free_width: free.width.to_f32(), free_height: free.height.to_f32(), still, dark: is_dark(view ?? app()),
+    }
+    let (Some(w), Some(view)) = (window, view) else { return out }
+    let (frame, size, top) = (rect(w, c"frame"), rect(view, c"bounds"), rect(first, c"frame").height)
+    out.left = frame.x.to_f32()
+    out.top = (top - frame.y - frame.height).to_f32()
+    out.width = size.width.to_f32()
+    out.height = size.height.to_f32()
+    out.scale = real(w, c"backingScaleFactor").to_f32()
+    let (is_full, is_visible) = (1u64 << 14, 2u64)
+    out.focused = flag(w, c"isKeyWindow")
+    out.seen = number(w, c"occlusionState") & is_visible != 0
+    out.full = number(w, c"styleMask") & is_full != 0
+    out.large = flag(w, c"isZoomed")
+    let zoom: u64 = 2
+    if !out.full && get_at(w, c"standardWindowButton:", zoom) is .Some(button) {
+        let r = Kit.rect_with(button, Kit.sel(c"convertRect:toView:"), rect(button, c"bounds"), .None)
+        let free = rect(w, c"contentLayoutRect")
+        out.bar = (frame.height - free.y - free.height).to_f32()
+        out.buttons = (r.x + r.width).to_f32()
+    }
+    out
+}
+
+/// How a view or the whole program looks.
+priv fn is_dark(x: Obj) -> bool needs { Kit } { words(get(get(x, c"effectiveAppearance") ?? return false, c"name")).contains("Dark") }
+
+fn tell_about(w: Obj, view: Obj) needs { Kit, std.Unsafe } { tell(.Is { id: pane(view).id, about: about(.Some(w), .Some(view)) }) }
+
+// --- Pictures -----------------------------------------------------------------------------------
+
+/// Where the pixels of a surface are, and how many bytes a row has.
+priv fn pixels(surface: Obj) -> (u64, u64) needs { Kit } { (Kit.address(surface, Kit.sel(c"baseAddress")), number(surface, c"bytesPerRow")) }
+
+/// Begins with the next picture, in memory that the screen doesn't read. It is as the last one if that has the same size.
+fn begin(view: Obj, width: u32, height: u32, scale: f32) needs { Kit, std.Unsafe } {
+    let p = pane(view)
+    if width == 0 || height == 0 { return }
+    let next = 3u64
+    // The screen lets go of one with its next picture, so that seldom takes two more, and never long.
+    for _ in 0..20 {
+        for i in 0..3u64 {
+            let is_free = i != p.front && (object(p.leaves[i].surface) is .Some(x) && !flag(x, c"isInUse"))
+            if is_free && next == 3 { next = i }
+        }
+        for i in 0..3u64 { if next == 3 && p.leaves[i].surface == 0 { next = i } }
+        if next < 3 { break }
+        let _ = Kit.usleep(1000)
+    }
+    if next == 3 { next = (p.front + 1) % 3 }
+    let (all, l) = (Area { x: 0, y: 0, width, height }, p.leaves[next])
+    if (l.width, l.height) != (width, height) || l.surface == 0 {
+        if object(l.surface) is .Some(old) { Kit.release(old) }
+        l = Leaf { surface: new_surface(width, height).raw, width, height, old: all }
+    }
+    let (to, last) = (sure(object(l.surface)), p.leaves[p.front])
+    let _ = Kit.lock(to, Kit.sel(c"lockWithOptions:seed:"), 0, 0)
+    if last.surface != 0 && next != p.front {
+        let only_read: u32 = 1
+        let from = sure(object(last.surface))
+        let _ = Kit.lock(from, Kit.sel(c"lockWithOptions:seed:"), only_read, 0)
+        // Something changed in it when the window was larger, too.
+        let old = l.old.within(width, height)
+        if (last.width, last.height) == (width, height) { move_pixels(from, old, old.x, old.y, to) }
+    }
+    l.old = NOTHING
+    p.leaves[next] = l
+    p.next = next
+    p.scale = scale
+    p.is_making = true
+    keep(view, p)
+}
+
+/// Memory for a picture. The colours in it are those that style sheets mean.
+priv fn new_surface(width: u32, height: u32) -> Obj needs { Kit } {
+    let how = sure(get(class(c"NSMutableDictionary"), c"dictionary"))
+    let numbers = class(c"NSNumber")
+    // `BGRA`: 0xAARRGGBB, as our processors write it.
+    for (name, value) in [("IOSurfaceWidth", width.to_u64()), ("IOSurfaceHeight", height.to_u64()), ("IOSurfaceBytesPerElement", 4u64), ("IOSurfacePixelFormat", 0x4247_5241u64)] {
+        set2(how, c"setObject:forKey:", get_at(numbers, c"numberWithUnsignedLongLong:", value), .Some(text(name)))
+    }
+    let made = sure(get_one(alloc(c"IOSurface"), c"initWithProperties:", .Some(how)))
+    set2(made, c"setAttachment:forKey:", .Some(text("kCGColorSpaceSRGB")), .Some(text("IOSurfaceColorSpace")))
+    made
+}
+
+/// Copies a part of one surface to `a` in another, from (x, y) on.
+priv fn move_pixels(from: Obj, a: Area, x: u32, y: u32, to: Obj) needs { Kit } {
+    let ((source, across), (goal, wide)) = (pixels(from), pixels(to))
+    for row in 0..a.height.to_u64() { let _ = Kit.copy(goal + (a.y.to_u64() + row) * wide + a.x.to_u64() * 4, source + (y.to_u64() + row) * across + x.to_u64() * 4, a.width.to_u64() * 4) }
+}
+
+/// This part of the next picture isn't as in the others.
+priv fn note_fresh(mut p: Pane, a: Area) { for i in 0..3u64 { if i != p.next { p.leaves[i].old = p.leaves[i].old.with(a) } } }
+
+fn put(view: Obj, a: Area, from: u64) needs { Kit, std.Unsafe } {
+    let p = pane(view)
+    let l = p.leaves[p.next]
+    if !p.is_making || !a.fits(l.width, l.height) { return }
+    let ((goal, wide), size) = (pixels(sure(object(l.surface))), a.width.to_u64() * 4)
+    for row in 0..a.height.to_u64() { let _ = Kit.copy(goal + (a.y.to_u64() + row) * wide + a.x.to_u64() * 4, p.sheet + from * 4 + row * size, size) }
+    note_fresh(mut p, a)
+    keep(view, p)
+}
+
+fn slide(view: Obj, right: i32, down: i32, parts: [Area]) needs { Kit, std.Unsafe } {
+    let p = pane(view)
+    let (l, last) = (p.leaves[p.next], p.leaves[p.front])
+    if !p.is_making || p.next == p.front || (l.width, l.height) != (last.width, last.height) { return }
+    let (from, to) = (sure(object(last.surface)), sure(object(l.surface)))
+    for a in parts {
+        if !a.fits(l.width, l.height) { continue }
+        if landing(a, l.width, l.height, right, down) is .Some((there, x, y)) { move_pixels(from, there, x, y, to) }
+        note_fresh(mut p, a)
+    }
+    keep(view, p)
+}
+
+/// The picture that was made shows with the next one of the screen. A window that wasn't there yet comes with it.
+fn show(w: Obj, view: Obj) needs { Kit, std.Unsafe } {
+    let p = pane(view)
+    if !p.is_making { return }
+    let (now, last) = (sure(object(p.leaves[p.next].surface)), object(p.leaves[p.front].surface))
+    let _ = Kit.lock(now, Kit.sel(c"unlockWithOptions:seed:"), 0, 0)
+    if last is .Some(x) && p.next != p.front { let _ = Kit.lock(x, Kit.sel(c"unlockWithOptions:seed:"), 1, 0) }
+    let (changes, layer) = (class(c"CATransaction"), sure(get(view, c"layer")))
+    send(changes, c"begin")
+    // Or the last one would fade away.
+    set_flag(changes, c"setDisableActions:", true)
+    set_real(layer, c"setContentsScale:", p.scale.to_f64())
+    set(layer, c"setContents:", .Some(now))
+    send(changes, c"commit")
+    p.front = p.next
+    p.is_making = false
+    let is_new = !std.mem.replace(mut p.is_out, true)
+    keep(view, p)
+    tell(.Shown(p.id))
+    if is_new { bring(w) }
+}
+
+fn bring(w: Obj) needs { Kit } {
+    set(w, c"makeKeyAndOrderFront:", .None)
+    set_flag(app(), c"activateIgnoringOtherApps:", true)
+}

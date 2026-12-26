@@ -105,13 +105,17 @@ pub struct Word {
     priv gap: f32
     /// The glyph from which it vanishes at the end of a line, or `NOWHERE`: a space that isn't kept. Others only hang there.
     priv trim: u32
-    /// How much wider it is at the start of a line, or narrower if that is less than nothing.
+    /// How much wider it is at the start of a line, or narrower if that is less than nothing. The same at its end: `let_go`.
     priv lead: f32 = 0.0
+    priv free: f32 = 0.0
     /// A line may begin with it.
     priv before: bool
     /// The same, but only if the text around it, which has one reading or is one phrase, doesn't fit on a line.
     priv tied: bool = false
 }
+
+/// Whether the word, which begins at glyph `g`, is only a space that vanishes at the edge of a line.
+fn Word.is_bare(x: Word, g: u32) -> bool { x.space == g && x.trim == g && x.gap > 0.0 }
 
 pub fn Passage.new(style: u32, move open: Vec<BoxId>) -> Passage {
     Passage {
@@ -278,8 +282,11 @@ fn Passage.add_part(mut p: Passage, text: str, from: u64, n: u64, node: dom.Node
             p.in_word = false
             i += 1
         } else if is_space(b) {
-            let from = i
-            while i < end && is_space(text.byte(i)) && !(text.byte(i) == '\n' && how == .PreLine) { i += 1 }
+            let (from, feeds) = (i, false)
+            while i < end && is_space(text.byte(i)) && !(text.byte(i) == '\n' && how == .PreLine) {
+                feeds = feeds || text.byte(i) == '\n'
+                i += 1
+            }
             if p.space {
                 // It vanishes, but the line may still end here.
                 let last = p.items.len()
@@ -290,7 +297,8 @@ fn Passage.add_part(mut p: Passage, text: str, from: u64, n: u64, node: dom.Node
                     p.space_wraps = true
                     run = p.start(node, style, i)
                 }
-            } else {
+            } else if !feeds || !(i < end && text.byte(i) == 0xE2 && is_mark(text, i)) && !p.ends_in_wrap(run) {
+                // Beside a zero width space the end of a line is nothing.
                 run = p.in_step(run, from)
                 p.text.push(" ")
                 p.space = true
@@ -305,10 +313,8 @@ fn Passage.add_part(mut p: Passage, text: str, from: u64, n: u64, node: dom.Node
                 to = i + if b == 0xC2 { 2 } else { 3 }
                 p.finish(run)
                 // Though nobody sees it, there is a line for it.
-                if whole {} else if b != 0xC2 {
-                    p.add(.Wrap, NO_BOX, true)
-                    p.space = false
-                } else if s.hyphens != .None {
+                if !whole { p.space = false }
+                if whole {} else if b != 0xC2 { p.add(.Wrap, NO_BOX, true) } else if s.hyphens != .None {
                     p.add(.Hyphen, NO_BOX, true)
                     p.items[p.items.len() - 1].style = style
                 }
@@ -348,6 +354,16 @@ priv fn ends_in_word(text: str) -> bool {
         let c = text.decode_char(i).c
         // An apostrophe is part of the word that it follows.
         if stays_in_word(false, c) || !stays_in_word(true, c) { return stays_in_word(false, c) }
+    }
+    false
+}
+
+/// Whether a zero width space or a `<wbr>` is the last thing before the text that `run` begins.
+priv fn Passage.ends_in_wrap(p: Passage, run: Item) -> bool {
+    let i = if p.text.len() > run.from { 0 } else { p.items.len() }
+    while i > 0 {
+        i -= 1
+        if !(p.items[i].kind is .Open | .Close | .Float | .Absolute) { return p.items[i].kind == .Wrap }
     }
     false
 }
@@ -680,9 +696,11 @@ priv fn may_break(before: u32, a: u32, b: u32, after: u32, how: Breaking) -> boo
         // Dots that belong together, and hyphens after an ideograph.
         return how.line == .Loose && (b is 0x2025 | 0x2026 && a is 0x2025 | 0x2026 || b is 0x2010 | 0x2013 && x == .Wide)
     }
-    // A hyphen in front of a word is part of it, and in Hebrew "and/or" stays in one piece.
+    // A hyphen in front of a word is part of it. In Hebrew "and/or" stays in one piece, and so does a word with a hyphen and something in another script.
     if line_bits(b) & 15 == 0 && a is '-' | 0x2010 | 0x2012 | 0x2013 && (before == 0 || is_spacing(before)) && !(b >= '0' && b <= '9') { return false }
-    if a == '/' && b >= 0x5D0 && b <= 0x5F2 && !all { return false }
+    if !all && if is_hebrew(b) { a == '/' } else { a is '-' | 0x5BE | 0x2010 | 0x2012 | 0x2013 && is_hebrew(before) } { return false }
+    // A number goes on after its signs with that of a currency.
+    if !all && y is .Prefix | .Postfix && a is '/' | '.' | ',' | ':' | ';' | ')' | ']' | '}' && (before >= '0' && before <= '9' || before >= 0x660 && before <= 0x669 || before >= 0x6F0 && before <= 0x6F9) { return false }
     match x {
         .Letter => y is .Wide | .Dash || y == .Open && is_eastern(b)
         .Wide => y != .Postfix
@@ -692,6 +710,8 @@ priv fn may_break(before: u32, a: u32, b: u32, after: u32, how: Breaking) -> boo
         _ => true
     }
 }
+
+priv fn is_hebrew(c: u32) -> bool { c >= 0x5D0 && c <= 0x5F2 }
 
 /// Whether a phrase of Japanese begins at `at`, where a line may end: a word with all that hangs on it.
 // shortcut: goes by the kinds of letters alone, since words mostly begin with others than what hangs on them; ask a list of words once
@@ -864,7 +884,7 @@ pub fn Work.shape(mut w: Work, mut p: Passage) {
                 gap.free = false
             }
             .Wrap | .Hyphen => {
-                gap.free = gap.last != 0
+                gap.free = gap.last != 0 && (item.kind == .Wrap || wraps_lines(w.white_space(p, item.style)))
                 gap.soft = item.kind == .Hyphen && w.c.styles[gap.style].word_break == .AutoPhrase
             }
             .Float | .Absolute | .Base | .Reading => {}
@@ -910,7 +930,7 @@ priv fn Work.alike(w: Work, p: Passage, i: u64, far: bool) -> u64 {
         let x = p.items[k]
         let own: view css.Style = w.c.styles[if x.kind is .Open | .Close { w.info[x.box.i].text_style } else { x.style }]
         if x.kind is .Open | .Close {
-            if !far || own.vertical_align != .Baseline || w.takes_room(x.box, (x.kind == .Open) == (own.direction == .Ltr)) { break }
+            if !far || own.vertical_align != .Baseline || own.unicode_bidi != .Normal || w.takes_room(x.box, x.kind == .Open) || w.speaks_another(x.box) { break }
             continue
         }
         let same = x.style == p.items[i].style || far && own.font() == s.font() && own.font_size == s.font_size && own.letter_spacing == s.letter_spacing && own.word_spacing == s.word_spacing
@@ -920,6 +940,36 @@ priv fn Work.alike(w: Work, p: Passage, i: u64, far: bool) -> u64 {
     last + 1
 }
 
+/// Whether an element says that it is in another language than what is around it.
+priv fn Work.speaks_another(w: Work, b: BoxId) -> bool {
+    let n = w.t.boxes[b.i].node
+    n.is_some() && css.said_language(w.d, n).is_some() && css.language_of(w.d, n) != css.language_of(w.d, w.d.nodes[n.i].parent)
+}
+
+/// How much wider a glyph is at the end of a line. Elsewhere the letter after it may have come closer. `first`: at the beginning, where
+/// it goes by the letter before it.
+fn Work.let_go(w: Work, p: Passage, item: Item, g: u32, first: bool = false) -> f32 {
+    let x = w.t.glyphs[g]
+    let c = p.text.scalar_at(x.at.to_u64())
+    // Spaces may be wider for `word-spacing`, signs over a letter have no width of their own, and from here on letters keep away from each other or
+    // have their own rules.
+    if c <= ' ' || c == 0xA0 || c >= 0x2018 || font.is_cursive(c) || item.stand != .Along || g > item.glyphs && w.t.glyphs[g - 1].at == x.at { return 0.0 }
+    // What brings a letter closer to the one on its left moves it, too.
+    let more = -x.x
+    if (item.level & 1 == 0) != first { more = w.fonts.lone_glyph(x.face, x.id, w.font_size(item.style), 0).advance + space_px(w.c.styles[item.style].letter_spacing) + x.x - x.advance }
+    if more.abs() < 0.001 { 0.0 } else { more }
+}
+
+/// Makes a glyph that wide.
+fn Work.free_glyph(mut w: Work, p: Passage, item: Item, g: u32, first: bool) {
+    let more = w.let_go(p, item, g, first)
+    w.t.glyphs[g].advance += more
+    if (item.level & 1 == 0) == first { w.t.glyphs[g].x += more }
+}
+
+/// A distance between letters in whole 65536ths of a pixel, as in Chrome: many of them add up to something.
+fn space_px(x: f32) -> f32 { (bounded(x) * 65536.0).trunc() / 65536.0 }
+
 /// Appends the glyphs for `text[from..to]`, letter and word spacing included. `back`: it runs from right to left. Answers how they
 /// stand, now that it is known how wide they are.
 priv fn Work.shape_run(mut w: Work, text: str, style: u32, from: u32, to: u32, back: bool, stand: Stand) -> Stand {
@@ -927,7 +977,7 @@ priv fn Work.shape_run(mut w: Work, text: str, style: u32, from: u32, to: u32, b
     let glyphs = std.mem.take(mut w.t.glyphs)
     let first = glyphs.len()
     let size = w.font_size(style)
-    let (letters, spaces) = (bounded(w.c.styles[style].letter_spacing), bounded(w.c.styles[style].word_spacing))
+    let (letters, spaces) = (space_px(w.c.styles[style].letter_spacing), space_px(w.c.styles[style].word_spacing))
     w.fonts.shape(font.Query { down: stand == .Down, ..w.c.styles[style].font() }, size, text, from.to_u64(), to.to_u64(), back, mut glyphs)
     if letters != 0.0 || spaces != 0.0 { for (i, more) in room_between(glyphs.view_of()[first..], text, letters, spaces, back) { glyphs[first + i].advance += more } }
     w.t.glyphs = move glyphs
@@ -1004,7 +1054,7 @@ priv fn Work.shape_together(mut w: Work, text: str, style: u32, from: u32, to: u
     }
     let share = (s.size * TOGETHER / width).min(1.0)
     // Its letters reach as far above that place as below it, and as far to the left of the middle of the line as to the right.
-    let base = s.ascent + ((s.size - s.ascent - s.descent) / 2.0).floor()
+    let base = s.ascent + half_leading(s.size - s.ascent - s.descent)
     let middle = below_middle(s.ascent, s.descent)
     let pen = -width / 2.0
     for i in 0..glyphs.len() {
@@ -1055,7 +1105,7 @@ priv fn Work.fit_signs(w: Work, item: Item, first: u32, last: u32, mut word: Wor
     if from == to { return }
     let s: view css.Style = w.c.styles[item.style]
     let q = font.Query { down: item.stand == .Down, ..s.font() }
-    let (size, letters, trim) = (w.font_size(item.style), bounded(s.letter_spacing), s.text_spacing.trim)
+    let (size, letters, trim) = (w.font_size(item.style), space_px(s.letter_spacing), s.text_spacing.trim)
     let (a, b) = (w.t.glyphs[from], w.t.glyphs[to - 1])
     let (room, is_there) = w.fonts.empty_half(q, size, first, font.Glyph { advance: a.advance - letters, ..a }, true)
     let trims = trim == .TrimStart || trim == .SpaceFirst && !begins
@@ -1113,6 +1163,7 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
     let whole = item.stand is .Together(_)
     let wraps = wraps_lines(space) && !whole
     let anywhere = how.line == .Anywhere && wraps
+    let exact = w.ends_exactly(p.style)
     // Where spaces take room like letters they are part of words.
     let hangs = !(space is .Pre | .BreakSpaces) && !whole
     let parts = w.c.styles[item.style].text_spacing.auto == .Normal
@@ -1120,6 +1171,7 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
     let g = gap.glyph.to_u64()
     let first = p.words.len().to_u32()
     p.items[k].glyphs = gap.glyph
+    item.glyphs = gap.glyph
     let to = item.to.to_u64()
     let at = item.from.to_u64()
     if item.kind == .Tab {
@@ -1130,7 +1182,7 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
         let c = char_at(p.text, at)
         // Wide spaces after an ordinary one may begin a line, as in Chrome.
         let begins = if gap.last == 0 || hangs && is_spacing(c) { gap.last == ' ' && c != ' ' && wraps }
-            else if c == ' ' { (gap.last == ' ' || anywhere) && wraps }
+            else if c == ' ' { (gap.last == ' ' || anywhere || gap.last == BOX && space == .BreakSpaces) && wraps }
             else if gap.free { true }
             else if gap.last == ' ' || !wraps_lines(w.white_space(p, gap.style)) { false }
             else if gap.last == BOX { parts_from_box(c) }
@@ -1175,6 +1227,7 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
         // Before a space a bracket stays as it is.
         if font.is_half(gap.last) || font.is_half(c) { w.fit_signs(item, c, if at < to && is_spacing(char_at(p.text, at)) { 0 } else { gap.last }, mut word, begin, g, is_first) }
         if parted { word.lead = -room }
+        if wraps && at < to && g > begin && (exact || !is_spacing(char_at(p.text, at))) { word.free = w.let_go(p, item, (g - 1).to_u32()) }
         if hangs && at < to && is_spacing(char_at(p.text, at)) {
             let is_wide = false
             while at < to && is_spacing(char_at(p.text, at)) {

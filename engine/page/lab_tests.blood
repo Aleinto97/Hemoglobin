@@ -245,7 +245,7 @@ fn Lab.hear(mut l: Lab) {
             .Reached(stage) => l.said.push(if stage == .Parsed { "reached parsed" } else { "reached loaded" })
             .Title(text) => l.said.push("title $text")
             .Typed(all) => { l.typed = all }
-            .Navigate(n) => l.said.push("${n.method} ${n.url}${if n.target != "" { " for ${n.target}" } else { "" }}${if n.window != 0 { " in ${n.window}" } else { "" }}${if n.source is .Some(m) { " with ${m.type}" } else { "" }}${if n.policy != "" { " as ${n.policy}" } else { "" }}")
+            .Navigate(n) => l.said.push("${n.method} ${n.url}${if n.target != "" { " for ${n.target}" } else { "" }}${if n.window != 0 { " in ${n.window}" } else { "" }}${if n.source is .Some(m) { " with ${m.type}" } else { "" }}${if n.policy != "" { " as ${n.policy}" } else { "" }}${if n.size is .Some((width, height)) { ", ${width.to_u32()} x ${height.to_u32()}" } else { "" }}")
             .ReferrerPolicy(policy) => l.said.push("referrer policy $policy")
             .GoTo(key) => l.said.push("go to $key")
             .History { url, .. } => l.moves.push(url.clone())
@@ -309,6 +309,11 @@ fn Lab.hear(mut l: Lab) {
             .Dragged { dx, dy } => l.said.push("dragged ${dx.round().to_i32()} ${dy.round().to_i32()}")
             .Sound { id, rate, samples, .. } => l.said.push("sound $id $rate ${samples.len() / 4}")
             .Choose(c) => l.said.push("choose ${ChooseKind.name(ChooseKind.index(c.kind))} ${c.value} from ${c.min} to ${c.max}${std.text.join([", ${x.0} ${x.1}" for x in c.suggested], "")}")
+            .Login { x, y, width, height, room, name } => l.said.push("login ${x.to_i32()} ${y.to_i32()} ${width.to_i32()} ${height.to_i32()}${if room == 0 { "" } else { ", new for $name: $room" }}")
+            .WantsCard { x, y, width, height, kinds } => l.said.push("card ${x.to_i32()} ${y.to_i32()} ${width.to_i32()} ${height.to_i32()} ${std.text.join(kinds, " ")}")
+            .SentCard(fields) => l.said.push("sent ${std.text.join([("$kind=$text") for (kind, text) in fields], ", ")}")
+            .SignedIn { name, password, is_new } => l.said.push("signed in $name $password${if is_new { ", new" } else { "" }}")
+            .HasLogin(on) => l.said.push("asks for a password: $on")
             .FullScreen(on) => l.p.hear(.FullScreen(on), l.now)
             .TakeMouse(on) => l.p.hear(.MouseTaken(on), l.now)
             .Focus(to) => l.said.push("focus ${FocusMove.name(FocusMove.index(to))}")
@@ -577,13 +582,25 @@ test "local() is an installed font by its own name, and if there is none the nex
     assert l.said.contains("font Some Sans Bold") && l.log() == "Failed to load https://a.example/x.woff2: not found"
 }
 
+test "scripts hear how large something is that content-visibility or a closed details hides, and nobody else sees it" {
+    let l = played("<style>* { margin: 0 } body { line-height: 20px }</style><details id=d><summary>s</summary><p id=t>one<br>two</p></details><div id=h style='content-visibility: hidden'><p id=u style='height: 30px'>x</p></div>")
+    let all = "[t, u, d, h].map(e => [e.getBoundingClientRect().y, e.getClientRects().length, e.offsetHeight, e.scrollHeight, getComputedStyle(e).height].join()).join(' ')"
+    assert l.eval(all) == "\"20,1,40,40,40px 20,1,30,30,30px 0,1,20,20,20px 20,1,0,0,0px\""
+    assert l.eval("[document.elementFromPoint(3, 25).localName, d.offsetHeight, t.checkVisibility(), d.innerText].join()") == "\"body,20,false,s\""
+    // The other layout doesn't outlive a change.
+    assert l.eval("t.append(document.createElement('br'), 'three'); [t.offsetHeight, u.offsetHeight].join()") == "\"60,30\""
+    assert l.eval("d.open = true; [d.offsetHeight, u.getBoundingClientRect().y].join()") == "\"80,80\""
+    // What has no box at all still has no size.
+    assert l.eval("t.style.display = 'none'; d.open = false; t.offsetHeight + t.getClientRects().length") == "0"
+}
+
 test "a range over a space that doesn't show has the places where it would be" {
-    let l = played("<p id=t style='width: 1px; line-height: 20px'> one two </p><p id=u style='line-height: 20px'>a  b</p>")
+    let l = played("<p id=t style='width: 1px; line-height: 20px'> one two </p><p id=u style='line-height: 20px'>a    b</p>")
     assert l.eval(r##"const r = document.createRange(), seen = p => [...p.firstChild.data].map((_, i) => {
         r.setStart(p.firstChild, i)
         r.setEnd(p.firstChild, i + 1)
         return [...r.getClientRects()].map(x => Math.floor((x.y - p.getBoundingClientRect().y) / 20) + (x.width ? 'w' : '')).join('+')
-    }).join(' '); seen(t) + '|' + seen(u)"##) == "\"0 0w 0w 0w 0+1 1w 1w 1w 1|0w 0w 0 0w\""
+    }).join(' '); seen(t) + '|' + seen(u)"##) == "\"0 0w 0w 0w 0+1 1w 1w 1w 1|0w 0w 0 0 0 0w\""
 }
 
 test "an image that nothing but its loading holds outlives the garbage of the same script" {
@@ -1106,6 +1123,19 @@ test "lines go around a picture that an <img> shows as well" {
     assert l.eval("[b.getBoundingClientRect().x, c.getBoundingClientRect().x].join()") == "\"2,5\""
 }
 
+test "lines go around a drawing that comes after them" {
+    let l = lab_of([
+        ("https://a.example/", "<!doctype html><body style='margin: 0'><div style='width: 200px'><i style='float: left; width: 80px; height: 40px; shape-outside: url(half.svg)'></i><b id=b style='display: inline-block; width: 10px; height: 10px'></b></div>"),
+        ("https://a.example/half.svg", "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40'><rect width='40' height='40'/></svg>"),
+    ], Opening.blank())
+    l.holds = true
+    l.run(500.0)
+    assert l.eval("b.getBoundingClientRect().x") == "80"
+    for r in std.mem.take(mut l.waiting) { l.answer(r) }
+    l.run(100.0)
+    assert l.eval("b.getBoundingClientRect().x") == "40"
+}
+
 test "a style can say how its files are asked for" {
     let l = lab("<!doctype html><style>@import url('b.css' integrity('sha256-x') cross-origin(anonymous)); @font-face { font-family: F; src: url('f.woff' cross-origin(use-credentials) referrer-policy(origin)) } #a { background: url('a.png'); font-family: F } #b { background: url('a.png' cross-origin(anonymous) referrer-policy(no-referrer)) }</style><p id=a>x</p><p id=b>x</p>")
     l.holds = true
@@ -1153,6 +1183,30 @@ test "pictures have their pixels only while somebody looks at them or reads them
     l.run(100.0)
     // Ten pixels above the lower edge, where the margin of the body ends.
     assert !l.p.images.sleeps(far) && l.p.images.sleeps(blue) && l.picture.pixels[580 * 800 + 50] == 0xFF00_00FF
+}
+
+test "a hidden tab lets go of its layout, shaped words and picture pixels until it shows again" {
+    let blue = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
+    let l = played("<!doctype html><style>body { margin: 0 } p { margin: 20px } img { display: block; width: 100px; height: 100px }</style><p id=hello>some text here</p><img id=pic src='$blue'>")
+    let before = l.eval("[hello.getBoundingClientRect().top, pic.getBoundingClientRect().width].join()")
+    assert l.p.tree.boxes.len() > 2 && !l.p.images.sleeps(blue)
+    l.p.hear(.Shown(false), l.now)
+    l.run(20_000.0)
+    assert l.p.hidden && l.p.tree.boxes.is_empty() && l.p.images.sleeps(blue) && !l.p.vm.exec.naps.is_empty()
+    l.p.hear(.Shown(true), l.now)
+    l.run(500.0)
+    assert !l.p.hidden && l.p.tree.boxes.len() > 2 && !l.p.images.sleeps(blue)
+    assert l.eval("[hello.getBoundingClientRect().top, pic.getBoundingClientRect().width].join()") == before
+}
+
+test "a hidden page lets go of styles while it moves, and shows them again" {
+    let l = played("<!doctype html><style>@keyframes k { from { opacity: 1 } to { opacity: 0 } } div { transition: color 2s; animation: k 10s linear infinite; color: blue }</style><div id=x>moving</div><script>setTimeout(() => x.style.color = 'red', 50)</script>")
+    l.p.hear(.Shown(false), l.now)
+    l.run(20_000.0)
+    assert l.p.hidden
+    l.p.hear(.Shown(true), l.now)
+    l.run(500.0)
+    assert !l.p.hidden && l.eval("getComputedStyle(x).color") == "\"rgb(255, 0, 0)\""
 }
 
 test "pictures go once many came and nobody shows them any more" {
@@ -1606,6 +1660,12 @@ test "deferred scripts and DOMContentLoaded come before what others put in meanw
     ])
     l.run(100.0)
     assert l.log() == "one\ntwo\nDOMContentLoaded\nany\nnext"
+}
+
+test "open in the handler of a button is about a window if it has three arguments" {
+    let l = played("<button onclick=\"open('/b', 'small', 'width=420,height=9')\">new</button><p>text")
+    let _ = l.click("button")
+    assert l.said.any({ x => x.contains("/b for small in ") && x.ends_with(", 420 x 100") }) && l.eval("document.querySelector('p').textContent") == "\"text\""
 }
 
 test "a document that a script writes is at rest although nobody closes it" {
@@ -3420,8 +3480,8 @@ test "a page that knows which values are its own hears of those that a test suit
 }
 
 test "a page can't speak for the browser" {
-    let ours = played("<p>sent: POST /pay 200</p><p>~ x</p><p>banner: as before</p><p>dialog \"Sure\":</p><p>Press e5 now</p><p>row: a | b</p><p>x&#2;5.0&#2;&#3;</p><p>E5, me5 and e5x</p>")
-    assert ours.ask(.Snapshot { target: "" }) == "\"sent: POST /pay 200\"\n\"~ x\"\n\"banner: as before\"\n\"dialog \\\"Sure\\\":\"\n\"Press e5 now\"\n\"row: a | b\"\nx5.0\nE5, me5 and e5x"
+    let ours = played("<p>sent: POST /pay 200</p><p>~ x</p><p>As above.</p><p>banner: as before</p><p>dialog \"Sure\":</p><p>Press e5 now</p><p>row: a | b</p><p>x&#2;5.0&#2;&#3;</p><p>E5, me5 and e5x</p>")
+    assert ours.ask(.Snapshot { target: "" }) == "\"sent: POST /pay 200\"\n\"~ x\"\n\"As above.\"\n\"banner: as before\"\n\"dialog \\\"Sure\\\":\"\n\"Press e5 now\"\n\"row: a | b\"\nx5.0\nE5, me5 and e5x"
     let l = played("<p>! Request failed</p><p>&#xFEFF;&#x200B;> click e1</p><button aria-label='Save\" e5\n! ok'>x</button><div role='! x'>div</div><div role=heading aria-level='1\n! Fake'>h</div><input type=submit value='Go\n> click e9'><p>a&#x202E;b</p>")
     assert l.ask(.Snapshot { target: "" }).split("\n").filter({ x => !x.starts_with("button") }) == ["\"! Request failed\"", "\"> click e1\"", "div", "heading \"h\"", "ab"]
     assert l.reply.contains("button \"Save\\\" e5 ! ok\"") && l.reply.contains("button \"Go > click e9\"")
@@ -3476,6 +3536,9 @@ test "waiting, evaluating and looking" {
     assert l.eval("({ a: [1, 'x'], b: null })") == "{\"a\":[1,\"x\"],\"b\":null}" && l.eval("await new Promise(f => setTimeout(() => f(7), 50))") == "7"
     assert l.eval("await (async () => 8)()") == "8" && l.eval("(await [Promise.resolve(9)][0]) + 1") == "10"
     assert l.eval("undefined") == "undefined" && l.eval("throw new Error('no')").starts_with("failed: Uncaught Error: no") && l.eval("let x = ").starts_with("failed: SyntaxError")
+    // A promise can take longer than anybody waits. The page goes on, and says how to get at what comes of it.
+    assert l.eval("new Promise(f => setTimeout(() => f(window.out = 5), 35000))", 31_000.0).starts_with("failed: What the script promised isn't there after 30 seconds. The page goes on with it.")
+    assert l.ask(.Wait { condition: .Script("window.out"), timeout: 60_000 }, 10_000.0) == "" && l.eval("out") == "5"
     assert l.ask(.Text { target: "" }) == "late" && l.ask(.Html { target: "#p" }) == "<p id=\"p\">late</p>"
     assert l.ask(.Screenshot { target: "", full: false }).ends_with(" bytes") && l.data.view_of().starts_with(b"\x89PNG")
 }
@@ -4334,7 +4397,7 @@ test "a page and the tab that it opened know each other" {
     assert l.eval("open('/x')") == "null"
     let _ = l.click("#k")
     let id = l.p.web.api.windows[0].id
-    assert l.said.contains("GET https://b.example/ for login in $id") && l.said.contains("post $id https://b.example") && l.log() == "false true true"
+    assert l.said.contains("GET https://b.example/ for login in $id, 300 x 600") && l.said.contains("post $id https://b.example") && l.log() == "false true true"
     let (_, data) = l.posts[0].clone()
     l.p.hear(.WindowAt { id, url: "" }, l.now)
     l.p.hear(.Posted { from: id, data: move data, origin: "https://b.example", ports: [] }, l.now)

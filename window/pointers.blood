@@ -24,6 +24,10 @@ pub fn Display.set_cursor(mut d: Display, w: Window, cursor: css.Cursor) needs {
     let .Some(i) = find(d, w.id) else { return }
     if d.windows[i].cursor == .Some(cursor) { return }
     d.windows[i].cursor = .Some(cursor)
+    if std.os.target() is .MacOs {
+        let (name, edge) = mac_cursor(cursor)
+        return want(mut d, .Cursor { id: w.id, name, edge })
+    }
     if d.way.is_on {
         d.due = 0
         return
@@ -37,11 +41,20 @@ pub fn Display.set_cursor(mut d: Display, w: Window, cursor: css.Cursor) needs {
 
 /// Gives the pointer to the window alone, or gives it back. Answers whether that works. In X the window has to put it back itself
 /// before it reaches the edge; on Wayland `put_pointer` only counts as long as this is on, and nobody sees where it is.
-pub fn Display.hold_pointer(mut d: Display, on: bool) -> bool { !d.way.is_on || hold_mouse(mut d, on) }
+pub fn Display.hold_pointer(mut d: Display, w: Window, on: bool) -> bool {
+    if std.os.target() is .MacOs {
+        d.mac.at = if on { .Some((0.0, 0.0)) } else { .None }
+        want(mut d, .Hold { id: w.id, on })
+        return true
+    }
+    !d.way.is_on || hold_mouse(mut d, w, on)
+}
 
 /// Puts the pointer to a place in the window, in device pixels.
 pub fn Display.put_pointer(mut d: Display, w: Window, x: u32, y: u32) {
-    if d.way.is_on { return put_mouse(mut d, x.to_f32() / d.scale, y.to_f32() / d.scale) }
+    let scale = d.scale_of(w)
+    if std.os.target() is .MacOs { return if d.mac.at.is_some() { d.mac.at = .Some((x.to_f32() / scale, y.to_f32() / scale)) } }
+    if d.way.is_on { return put_mouse(mut d, x.to_f32() / scale, y.to_f32() / scale) }
     request(mut d, WARP_POINTER, 0, [0, w.id, 0, 0, pair(std.num.min(x, 32767).to_u16(), std.num.min(y, 32767).to_u16())], [])
 }
 
@@ -93,7 +106,7 @@ priv fn find_cursor(mut d: Display, cursor: css.Cursor) -> u32 needs { std.sys.F
         request(mut d, CREATE_CURSOR, 0, [id, pixmap, pixmap, 0, 0, 0, 0], [])
         request(mut d, FREE_GC, 0, [gc], [])
         request(mut d, FREE_PIXMAP, 0, [pixmap], [])
-    } else if themed(d, [css.keyword_text(cursor), name]) is .Some(p) {
+    } else if themed(d, [css.keyword_text(cursor), name], d.scale) is .Some(p) {
         make_cursor(mut d, id, p)
     } else {
         // Black with a white edge. The picture after each one is its mask.
@@ -133,11 +146,11 @@ priv fn find_format(m: [u8]) -> u32 {
 }
 
 /// A pointer from the user's theme. `names`: what it may be called there.
-priv fn themed(d: Display, names: [str]) -> Option<Pointer> needs { std.sys.Fs, std.sys.Env } {
+priv fn themed(d: Display, names: [str], scale: f32) -> Option<Pointer> needs { std.sys.Fs, std.sys.Env } {
     if d.see_through == 0 && !d.way.is_on { return .None }
     let given = std.num.parse_u64(std.sys.Env.var("XCURSOR_SIZE") ?? "") ?? d.pointer_size
     // Some desktops give the size without the scale of the screen, those with Wayland always.
-    let size = if d.way.is_on && given > 0 { (given.to_f32() * d.scale).round().to_u64() } else { std.num.max(given, (24.0 * d.scale).round().to_u64()) }
+    let size = if d.way.is_on && given > 0 { (given.to_f32() * scale).round().to_u64() } else { std.num.max(given, (24.0 * scale).round().to_u64()) }
     parse_pointer(find_pointer(std.sys.Env.var("XCURSOR_THEME") ?? d.theme, names), size)
 }
 

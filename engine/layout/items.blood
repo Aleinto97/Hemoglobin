@@ -7,7 +7,7 @@ priv const NO_LIMIT: f32 = std.f32.INFINITY
 priv const HUGE: f32 = 3.0e7
 
 /// A gap, or another length that can't be negative.
-priv fn gap_px(c: css.Css, l: css.Length, basis: f32) -> f32 { c.px(l, basis).max(0.0).min(HUGE) }
+priv fn gap_px(c: css.Css, l: css.Length, basis: f32) -> f32 { in_64ths(c.px(l, basis).max(0.0).min(HUGE)) }
 
 /// The gap between items.
 priv fn gap_size(c: css.Css, x: css.Size, basis: f32) -> f32 { if x is .Length(l) { gap_px(c, l, basis) } else { 0.0 } }
@@ -190,12 +190,12 @@ priv fn held_height(w: Work, s: css.Style, inner: Inner, height: f32, down: f32)
 
 /// The width that goes with a height, for an item with a ratio.
 priv fn ratio_width(x: Wish, height: f32) -> f32 {
-    if x.ratio_of_border { (height * x.ratio).max(x.across).min(HUGE) } else { ((height - x.down).max(0.0) * x.ratio).min(HUGE) + x.across }
+    if x.ratio_of_border { by_ratio(height * x.ratio).max(x.across) } else { by_ratio((height - x.down).max(0.0) * x.ratio) + x.across }
 }
 
 /// The height that goes with a width, for an item with a ratio.
 priv fn ratio_height(x: Wish, width: f32) -> f32 {
-    if x.ratio_of_border { (width / x.ratio).max(x.down).min(HUGE) } else { ((width - x.across).max(0.0) / x.ratio).min(HUGE) + x.down }
+    if x.ratio_of_border { by_ratio(width / x.ratio).max(x.down) } else { by_ratio((width - x.across).max(0.0) / x.ratio) + x.down }
 }
 
 /// How wide an item is by its own style, its ratio if its height is known, or its content.
@@ -263,7 +263,7 @@ priv fn inside_widths(mut w: Work, b: BoxId, s: css.Style, height: Option<f32>) 
     let room = w.info[b.i].room
     if known is .None && room is .None && s.aspect_ratio is .None && !s.calculated && !(is_set(s.width) || is_set(s.min_width) || is_set(s.max_width)) {
         let x = w.widths(b)
-        let across = s.border.left + s.border.right + w.c.px(s.padding.left, 0.0).max(0.0) + w.c.px(s.padding.right, 0.0).max(0.0)
+        let across = s.border.left + s.border.right + w.px(s.padding.left, 0.0).max(0.0) + w.px(s.padding.right, 0.0).max(0.0)
         return Widths { min: x.min - across, max: x.max - across }
     }
     let key = Space { width: -1.0, height: known, fixed_width: room }
@@ -301,8 +301,8 @@ fn Work.still_has(mut w: Work, b: BoxId, x: Known) -> bool {
 }
 
 /// Whether `b` is a picture or a form field that follows the width of its container, and so has no say in how narrow that
-/// gets. Fields don't do it for a `max-width`.
-priv fn gives_way(w: Work, b: BoxId, s: css.Style) -> bool { w.t.boxes[b.i].kind == .Replaced && !is_check(w.d, w.t.boxes[b.i].node) && (has_percent(s.width) || w.is_picture(b) && has_percent(s.max_width)) }
+/// gets. Fields don't do it for a `max-width`, and those for dates and times don't do it at all.
+priv fn gives_way(w: Work, b: BoxId, s: css.Style) -> bool { w.t.boxes[b.i].kind == .Replaced && !is_check(w.d, w.t.boxes[b.i].node) && kind_of(w.d, w.t.boxes[b.i].node) != .Moment && (has_percent(s.width) || w.is_picture(b) && has_percent(s.max_width)) }
 
 /// Whether a width of this kind counts even while the room isn't known.
 priv fn is_set(size: css.Size) -> bool { is_fixed(size) || size is .MinContent | .MaxContent }
@@ -340,7 +340,7 @@ priv fn auto_height(mut w: Work, b: BoxId, s: css.Style, width: f32, basis: f32)
         }
         _ if w.t.boxes[b.i].kind == .Replaced => {
             let n = natural_of(mut w, b)
-            down + if n.ratio > 0.0 { inner.width / n.ratio } else { n.height }
+            down + if n.ratio > 0.0 { by_ratio(inner.width / n.ratio) } else { n.height }
         }
         .Flex | .InlineFlex => {
             w.unsettle(b)
@@ -372,7 +372,7 @@ priv fn ratio_inside(w: Work, b: BoxId, s: css.Style, inner: Inner) -> Option<f3
     if !(ratio > 0.0 && ratio < NO_LIMIT) || is_fixed(s.height) { return .None }
     let (across, down) = w.around(b)
     let (beside_x, beside_y) = w.beside_ratio(b, s)
-    .Some(((inner.width + across - beside_x) / ratio + beside_y - down).max(0.0).min(HUGE))
+    .Some((by_ratio((inner.width + across - beside_x) / ratio) + beside_y - down).max(0.0))
 }
 
 /// The content box of a container before its items are placed. With a ratio its height is known, so
@@ -396,21 +396,20 @@ priv fn settled_inner(mut w: Work, b: BoxId, s: css.Style, inner: Inner) -> Inne
 
 // --- Alignment ----------------------------------------------------------------------------------
 
-/// `align-content` and `justify-content`: the space before the first of `n` things and the extra
-/// space between them, when `free` is left over. `reversed` tells that they run from end to start.
-priv fn share_out(align: css.Align, free: f32, n: u64, reversed: bool) -> (f32, f32) {
-    let many = n.to_f32()
+/// `align-content` and `justify-content`, when `free` is left over: the space before the first of `n` things, and which
+/// part of `free` comes between them, as one of so many, or 0. `reversed` tells that they run from end to start.
+priv fn share_out(align: css.Align, free: f32, n: u64, reversed: bool) -> (f32, u64) {
     match align.with(free) {
-        .Center => (free / 2.0, 0.0)
-        .Start | .Baseline if reversed => (free, 0.0)
-        .End | .LastBaseline if !reversed => (free, 0.0)
-        .FlexEnd => (free, 0.0)
-        .SpaceBetween if free > 0.0 && n > 1 => (0.0, free / (many - 1.0))
-        .SpaceAround if free > 0.0 => (free / many / 2.0, free / many)
-        .SpaceEvenly if free > 0.0 => (free / (many + 1.0), free / (many + 1.0))
+        .Center => (in_64ths(free / 2.0), 0)
+        .Start | .Baseline if reversed => (free, 0)
+        .End | .LastBaseline if !reversed => (free, 0)
+        .FlexEnd => (free, 0)
+        .SpaceBetween if free > 0.0 && n > 1 => (0.0, n - 1)
+        .SpaceAround if free > 0.0 => (cut_share(free, 0.5, n.to_f32()), n)
+        .SpaceEvenly if free > 0.0 => (cut_share(free, 1.0, (n + 1).to_f32()), n + 1)
         // They fall back to `safe center`, and what doesn't fit then goes to the start.
-        .SpaceAround | .SpaceEvenly if reversed => (free, 0.0)
-        _ => (0.0, 0.0)
+        .SpaceAround | .SpaceEvenly if reversed => (free, 0)
+        _ => (0.0, 0)
     }
 }
 
@@ -449,7 +448,7 @@ fn relative_shift(c: css.Css, position: css.Position, inset: css.Edges<css.Size>
 priv fn inset_px(c: css.Css, size: css.Size, basis: Option<f32>) -> Option<f32> {
     let .Length(l) = size else { return .None }
     if basis is .None && has_percent(size) { return .None }
-    .Some(c.px(l, basis ?? 0.0).max(-HUGE).min(HUGE))
+    .Some(in_64ths(c.px(l, basis ?? 0.0).max(-HUGE).min(HUGE)))
 }
 
 /// Where the placed item `i` of the container `b` has its top, without its `position: relative`.

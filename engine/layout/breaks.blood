@@ -30,6 +30,9 @@ struct Strip {
     /// table, or the edges of a box with `box-decoration-break: clone`.
     above: f32 = 0.0
     below: f32 = 0.0
+    /// Of boxes with such edges: the pane where their own height is used up, and what they add above and below. What sticks out of them goes over their lower edge
+    /// there, and has nothing around it in further panes.
+    spent: Vec<(u32, f32, f32)> = []
     head: BoxId = NO_BOX
     foot: BoxId = NO_BOX
     /// How much room there is in this pane for the box that is asked how much of it has to stay together.
@@ -39,6 +42,8 @@ struct Strip {
     /// It is asked how much would fit if the pane were higher, so what is empty counts in full. And how much more that was than what has to be there.
     full: bool = false
     more: f32 = 0.0
+    /// Something in the flow that has a height came already.
+    begun: bool = false
     /// How often something went on in another pane.
     turns: u32 = 0
     /// How far down the box that is broken now was in the layout without breaks, and where things went on after the last box that goes
@@ -164,10 +169,23 @@ fn Strip.restart(mut s: Strip) {
 fn Strip.fill(mut s: Strip, a: At) { s.filled[a.pane] = s.filled[a.pane].max(a.y.min(s.edges[a.pane + 1]) - s.edges[a.pane]) }
 
 /// How much fits between `a` and the end of its pane.
-fn Strip.left(s: Strip, a: At) -> f32 { if a.pane >= s.stop { LARGEST } else { s.edges[a.pane + 1] - s.below - a.y } }
+fn Strip.left(s: Strip, a: At) -> f32 { if a.pane >= s.stop { LARGEST } else { s.edges[a.pane + 1] - s.lower(a.pane) - a.y } }
+
+/// `above` and `below` in pane `k`.
+fn Strip.upper(s: Strip, k: u32) -> f32 {
+    let out = s.above
+    for x in s.spent { if k > x.0 { out -= x.1 } }
+    out
+}
+
+fn Strip.lower(s: Strip, k: u32) -> f32 {
+    let out = s.below
+    for x in s.spent { if k >= x.0 { out -= x.2 } }
+    out
+}
 
 /// Whether nothing can stand above `a` in its pane.
-fn Strip.is_first(s: Strip, a: At) -> bool { a.y <= s.edges[a.pane] + s.above + SLACK }
+fn Strip.is_first(s: Strip, a: At) -> bool { a.y <= s.edges[a.pane] + s.upper(a.pane) + SLACK }
 
 /// Whether `a` is where a box out of the flow begins, and nothing in that came yet.
 fn Strip.begins(s: Strip, a: At) -> bool { s.start is .Some(x) && a.pane == x.pane && a.y <= x.y + SLACK }
@@ -181,14 +199,15 @@ fn Strip.next(mut s: Strip, a: At) -> At {
     s.fill(a)
     while s.edges.len() < k.to_u64() + 2 { s.open() }
     s.seen = std.num.max(s.seen, k)
-    At { pane: k, y: s.edges[k] + s.above }
+    At { pane: k, y: s.edges[k] + s.upper(k) }
 }
 
 /// So much further down, over as many panes as that takes.
 fn Strip.down(mut s: Strip, a: At, by: f32) -> At {
     let (at, rest) = (a, by)
     loop {
-        let room = s.left(at).max(0.0)
+        // However much its edges take, something of a box is in each pane.
+        let room = s.left(at).max(if s.is_first(at) { 1.0 } else { 0.0 })
         if rest <= room + SLACK || at.pane + 2 >= MOST_PANES { return At { y: at.y + rest, ..at } }
         rest -= room
         s.miss(rest)
@@ -231,9 +250,9 @@ fn Strip.pane_at(s: Strip, y: f32) -> u32 {
 fn Strip.want(mut s: Strip, a: At, need: f32) {
     let g = s.found_in ?? s.part
     if need > s.most { return }
-    s.parts[g].tallest = s.parts[g].tallest.max(need + s.above + s.below)
+    s.parts[g].tallest = s.parts[g].tallest.max(need + s.upper(a.pane) + s.lower(a.pane))
     // They don't get higher because of where something out of the flow begins.
-    if s.found_in.is_none() { s.asked[a.pane] = s.asked[a.pane].max(a.y - s.edges[a.pane] + need + s.below) }
+    if s.found_in.is_none() { s.asked[a.pane] = s.asked[a.pane].max(a.y - s.edges[a.pane] + need + s.lower(a.pane)) }
 }
 
 /// Panes would have to be that much higher for something to fit.
@@ -242,14 +261,19 @@ fn Strip.miss(mut s: Strip, by: f32) {
     s.parts[g].short = s.parts[g].short.min(by.max(0.01))
 }
 
+/// Balanced panes are no lower than this, which stands at `a`.
+fn Strip.hold(mut s: Strip, a: At, need: f32) {
+    let g = s.found_in ?? s.part
+    if need <= s.most { s.parts[g].tallest = s.parts[g].tallest.max(need + s.upper(a.pane) + s.lower(a.pane)) }
+}
+
 /// Whether something of this height can stand at `a`. It has to if nothing is before it.
 fn Strip.fits(mut s: Strip, a: At, need: f32) -> bool {
-    let g = s.found_in ?? s.part
-    if need <= s.most { s.parts[g].tallest = s.parts[g].tallest.max(need + s.above + s.below) }
+    s.hold(a, need)
     let left = s.left(a)
     if need <= left + SLACK { return true }
     if s.is_first(a) && !s.gets_higher(a) {
-        s.asked[a.pane] = s.asked[a.pane].max(need + s.more + s.above + s.below)
+        s.asked[a.pane] = s.asked[a.pane].max(need + s.more + s.upper(a.pane) + s.lower(a.pane))
         return true
     }
     s.miss(need + s.more - left)
@@ -877,6 +901,20 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
     let floated = if apart { std.mem.take(mut w.floated) } else { [] }
     let start = w.strip.down(top, upper)
     if w.is_out(b) || w.strip.begins(top) { w.strip.start = .Some(start) }
+    let spent = w.strip.spent.len()
+    if clones && w.is_high(b) {
+        let turns = w.strip.turns
+        let (own, rest) = if s.box_sizing == .Border { (top, x.height) } else { (start, (x.height - upper - lower).max(0.0)) }
+        if s.box_sizing == .Border {
+            w.strip.above = above
+            w.strip.below = below
+        }
+        let last = w.strip.down(own, rest).pane
+        w.strip.above = above + upper
+        w.strip.below = below + lower
+        w.strip.spent.push((last, upper, lower))
+        w.strip.turns = turns
+    }
     let room = x.height - lower
     let stop = w.strip.stop
     if !w.strip.paper && w.is_high(b) && cuts(w.t, w.d, w.c, b).1 {
@@ -887,6 +925,7 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
     let (old, end) = w.break_inside(b, top, start, room, tail)
     w.strip.stop = stop
     if apart {
+        w.strip.fill(end)
         for f in w.floated { if f.old <= room + SLACK || f.within != b { end = later(end, f.end) } }
         w.floated = move floated
     }
@@ -900,11 +939,13 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
     }
     w.strip.above = above
     w.strip.below = below
+    w.strip.spent.truncate(spent)
     let content = end
     // The lower edge isn't cut if there is room for it anywhere.
     let whole = if lower <= w.strip.most - above - below { lower } else { x.border.bottom }
     end = w.strip.down(end, lower - whole)
-    if whole > 0.0 { end = w.strip.seat(end, 0.0, whole, whole) }
+    // Edges that every piece has are right below what sticks out of a column.
+    if whole > 0.0 && !(clones && !w.strip.paper && w.strip.left(end) < -SLACK) { end = w.strip.seat(end, 0.0, whole, whole) }
     end.y += whole
     if !adds && (keeps || grows) {
         // What went across the columns took none of its height, but it goes on after that. A height that a style sets doesn't count that.
@@ -929,6 +970,7 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
             a = w.info[a.i].after
         }
     }
+    if end.y > top.y + SLACK && !w.is_out(b) && w.style_float(b) == .None { w.strip.begun = true }
     w.info[b.i].last_pane = end.pane
     w.info[b.i].far_pane = if w.strip.part != part || w.strip.paper || cuts(w.t, w.d, w.c, b).1 { end.pane } else { std.num.max(content.pane, if w.strip.seen > seen { w.strip.seen } else { end.pane }) }
     w.info[b.i].cut = w.strip.turns != turns || (w.t.boxes[b.i].height - x.height).abs() > SLACK
@@ -1038,7 +1080,7 @@ priv fn Work.break_blocks(mut w: Work, b: BoxId, top: At, start: At, room: f32, 
             // Cells that reach down to here from rows further up hold this one open.
             for x in w.tall { if x.old <= z + SLACK { end = later(end, x.end) } }
             w.stretch_row(c, z, spot, end)
-            for k in spot.pane..end.pane { w.row_ends.push(At { pane: k, y: w.strip.edges[k + 1] - w.strip.below }) }
+            for k in spot.pane..end.pane { w.row_ends.push(At { pane: k, y: w.strip.edges[k + 1] - w.strip.lower(k) }) }
             w.row_ends.push(end)
         }
         ends.push((c, z, end))
@@ -1213,7 +1255,7 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
         if role is .Grid | .InlineGrid { spots.push((from, line, spot.y - top.y, end.y - top.y)) }
         if ruled {
             // Lines begin with the row, not with what is in it.
-            let by = if r < tracks.len() { (from - tracks[r].0).max(0.0).min(spot.y - w.strip.edges[spot.pane] - w.strip.above) } else { 0.0 }
+            let by = if r < tracks.len() { (from - tracks[r].0).max(0.0).min(spot.y - w.strip.edges[spot.pane] - w.strip.upper(spot.pane)) } else { 0.0 }
             moves.push((from - by, line, At { y: spot.y - by, ..spot }, end))
         }
         old = line
@@ -1322,6 +1364,15 @@ priv fn Work.break_passage(mut w: Work, b: BoxId, top: At, start: At, tail: Tail
     // A paragraph with too few lines for both panes is only cut if what comes after it has no room at all.
     let kept = if solid.len() < first + last { tail.least } else { tail.kept }
     let (edge, sum) = if solid.is_empty() { (0.0f32, 0.0f32) } else { (w.glued(b, far, tail.edge), w.glued(b, far, tail.edge + kept)) }
+    if !w.strip.paper && !solid.is_empty() {
+        // Columns have room for the lines that belong together at its start, and for those at its end. As in Chrome, the former don't count for both where
+        // nothing comes before them, and then fewer may be left. Nothing makes columns higher for that later on.
+        let few = std.num.min(first, solid.len())
+        let line = w.t.lines[r.from + solid[few - 1].to_u32()]
+        w.strip.hold(start, line.height + was[solid[few - 1]] - was[solid[0]] + if w.strip.begun { 0.0 } else { start.y - w.strip.edges[0] })
+        let left = std.num.min(last, solid.len() - if w.strip.begun { 0 } else { few })
+        if left > 0 { w.strip.hold(start, far - was[solid[solid.len() - left]]) }
+    }
     while k < solid.len() {
         let l = r.from + solid[k].to_u32()
         let high = w.t.lines[l].height
@@ -1332,14 +1383,10 @@ priv fn Work.break_passage(mut w: Work, b: BoxId, top: At, start: At, tail: Tail
         if k == 0 && spot.pane > 0 && gap > -SLACK && w.strip.is_first(spot) { spot.y -= upper }
         let after = if k + 1 < solid.len() || k == begun { 0.0 } else if begun == 0 { sum } else { edge }
         if !w.strip.fits(spot, high + if after > 0.0 { after } else { -lower }) {
-            // Some of those before it may have to go along.
-            let cut = std.num.min(k, std.num.max(std.num.max(solid.len(), last) - last, begun + first))
-            // Columns get higher where too few lines are left on one side.
-            if !w.strip.paper && cut > begun && (begun == 0 && cut < first || solid.len() - cut < last) {
-                let y = top.y + w.t.lines[r.from + solid[begun].to_u32()].y
-                w.strip.want(At { y, ..spot }, spot.y + high - y)
-            }
-            at = w.strip.next(if cut < k { At { y: top.y + w.t.lines[r.from + solid[cut].to_u32()].y, ..spot } } else { at })
+            // Some of those before it may have to go along, but not from a pane that it has left already, below a float.
+            let is_past = spot.pane > at.pane
+            let cut = if is_past { k } else { std.num.min(k, std.num.max(std.num.max(solid.len(), last) - last, begun + first)) }
+            at = w.strip.next(if is_past { spot } else if cut < k { At { y: top.y + w.t.lines[r.from + solid[cut].to_u32()].y, ..spot } } else { at })
             k = cut
             begun = cut
             l = r.from + solid[k].to_u32()

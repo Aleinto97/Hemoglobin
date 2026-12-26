@@ -397,6 +397,13 @@ priv fn pieces_of(markup: str) -> str {
 
 priv fn block_of(high: u32, class: str = "", id: str = "") -> str { "<div class='c $class' ${if id.is_empty() { "" } else { "id=$id" }} style='height: ${high}px'></div>" }
 
+test "what is only placed in a box gives that no more pieces" {
+    let out = "<div class=c style='position: absolute; top: 120px; height: 50px'></div>"
+    assert pieces_of("<div id=x style='position: relative; height: 40px'>$out</div>") == "x 0,0 40"
+    // What sticks out of it in the flow does.
+    assert pieces_of("<div id=x style='position: relative; height: 40px'>${block_of(50)}${block_of(120)}</div>") == "x 0,0 40 | 100,0 0"
+}
+
 test "boxes that a style keeps together go on in the next column from the first of them" {
     let three = "${block_of(40, "a", "x")}${block_of(40, "a", "y")}${block_of(40, "", "z")}"
     // Also if they are too high for one, and then the wish is broken as late as can be.
@@ -430,8 +437,23 @@ test "it is better to have too few lines in a column than to part what belongs t
     // Nothing is before what comes first in a box, so it is cut rather than sent on.
     assert pieces_of("<div style='padding-top: 10px'><p class=i id=p>$four<br>e</p></div>") == "p 0,10 90 | 100,0 40"
     assert pieces_of("<div style='padding-top: 70px'><p id=p>a<br>b</p></div>") == "p 0,70 30 | 100,0 20"
-    // Columns that share get higher for that.
-    assert in_columns("columns: 4; line-height: 20px; orphans: 1; widows: 2", "<p id=a>a<br>b</p><p id=b>a<br>b</p>") == "a 0,0 50x40, b 50,0 50x40"
+}
+
+test "columns that share have room for the lines that belong together, but don't get higher for those that are left alone" {
+    for (orphans, widows, first, second, high) in [
+        (2u32, 2u32, 3u64, 0u64, 2u32), (2, 2, 5, 0, 2), (1, 2, 2, 0, 1), (1, 2, 3, 0, 2), (1, 3, 3, 0, 2), (1, 3, 4, 0, 3), (2, 4, 5, 0, 3), (2, 4, 6, 0, 4), (3, 1, 5, 0, 3),
+        // One that isn't the first has room for all of the last ones.
+        (1, 2, 2, 2, 2), (1, 3, 2, 3, 3), (2, 2, 2, 3, 2), (2, 3, 2, 4, 3), (2, 4, 2, 4, 4), (3, 5, 2, 6, 5),
+    ] {
+        let (a, b) = (std.text.join(["x" for _ in 0..first], "<br>"), std.text.join(["x" for _ in 0..second], "<br>"))
+        let all = in_columns("", "<div id=m style='columns: 5; line-height: 20px; orphans: $orphans; widows: $widows'><p>$a</p><p>$b</p></div>")
+        assert "$orphans $widows, $first and $second: $all" == "$orphans $widows, $first and $second: m 0,0 200x${high * 20}"
+    }
+    // A line with a tall picture goes on in the next column, too.
+    let picture = "<i style='display: inline-block; width: 9px; height: 100px'></i>"
+    assert in_columns("", "<div id=m style='columns: 2'><p id=a>x</p><p id=b>$picture</p></div>") == "m 0,0 200x105, a 0,0 90x23, b 110,0 90x105"
+    // An edge above it is nothing.
+    assert in_columns("", "<div id=m style='columns: 2; line-height: 20px; orphans: 1'><p style='padding-top: 5px'>x<br>x</p></div>") == "m 0,0 200x25"
 }
 
 test "captions stand below the height of a table without rows, and can be cut like blocks" {
@@ -442,4 +464,26 @@ test "captions stand below the height of a table without rows, and can be cut li
 
 test "what sticks out of a box takes it along into the next columns without any height" {
     assert pieces_of("<div id=x style='height: 150px'><div id=y style='height: 250px'></div></div>") == "x 0,0 100 | 100,0 50 | 200,0 0; y 0,0 100 | 100,0 100 | 200,0 50"
+}
+
+test "text and boxes go around a float where that is, once it had to go on in the next column" {
+    let float = "<div style='height: 70px'></div><div id=f style='float: left; break-inside: avoid; width: 100px; height: 100px'></div>"
+    // The first line has room above it, and the others go below it, in a column further on.
+    assert pieces_of("$float<p id=p style='orphans: 1; widows: 1'>a<br>b<br>c</p>") == "f 100,0 100; p 0,70 30 | 100,0 100 | 200,0 40"
+    // What still fits in the first column isn't beside it.
+    let some = "<div style='width: 50px; height: 50px'></div><div id=f style='float: left; width: 50px; line-height: 60px'><br></div>"
+    assert pieces_of("$some<div id=x style='width: 50px; height: 50px; display: flow-root'></div>") == "f 100,0 60; x 0,50 50"
+}
+
+test "a box with its edges on each piece goes on without them once its own height is used up" {
+    let k = "box-decoration-break: clone; border: solid; border-width: 10px 0"
+    assert pieces_of("<div id=x style='$k; height: 80px'><div id=y style='height: 150px'></div></div>") == "x 0,0 100 | 100,0 0; y 0,10 90 | 100,0 60"
+    assert pieces_of("<div id=x style='$k; height: 150px'><div id=y style='height: 200px'></div></div>") == "x 0,0 100 | 100,0 90 | 200,0 0; y 0,10 80 | 100,10 90 | 200,0 30"
+    assert pieces_of("<div id=x style='$k; border-width: 40px 0; height: 40px'><div id=y style='height: 280px'></div></div>") == "x 0,0 100 | 100,0 100 | 200,0 0 | 300,0 0; y 0,40 20 | 100,40 60 | 200,0 100 | 300,0 100"
+    assert pieces_of("<div id=x style='$k; height: 150px; box-sizing: border-box'></div>") == "x 0,0 100 | 100,0 50"
+    // The lower one comes right after what sticks out of a column.
+    assert pieces_of("<div id=x style='$k; border-width: 20px 0'><div style='height: 10px'></div><div class=c id=y style='height: 150px'></div></div>") == "x 0,0 100 | 100,0 190; y 100,20 150"
+    // Columns that share get high enough for the edges.
+    assert in_columns("columns: 2; width: 100px", "<div id=x style='$k; border-width: 20px 0; height: 0'><div id=a style='margin-top: -20px; height: 80px'></div><div id=b style='column-span: all; height: 20px'></div><div id=c style='height: 80px'></div></div>")
+        == "x 0,0 50x40, a 0,0 100x40, b 0,40 100x20, c 0,60 100x40"
 }

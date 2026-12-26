@@ -123,7 +123,7 @@ priv fn Work.details(mut w: Work, n: dom.NodeId, mut f: Fill, a: Around) {
     let b = w.add_box(w.block_parent(mut f), .Block, dom.NONE, .None, 0)
     w.info[b.i].role = if open { .Block } else { .FlowRoot }
     w.info[b.i].text_style = a.style
-    if !open { return }
+    if !open && !w.opens { return }
     let rest = Fill { box: b, passage: Passage.new(a.style, []), open: [], held: 0, blocks: false, items: false, parts: false }
     w.behind_summary(n, mut rest, a)
     let _ = w.end_passage(mut rest, true)
@@ -293,13 +293,16 @@ priv fn Work.new_box(mut w: Work, n: dom.NodeId, pseudo: css.Pseudo, style: u32,
     }
     // A picture is no part of a table.
     if pseudo == .None && is_part_of_table(display) && is_replaced(w.d, n) { display = .Inline }
+    // The words for one that is missing stand in the line as one thing.
+    let is_said = pseudo == .None && w.missed_text(n, style) != ""
+    if is_said && display == .Inline { display = .InlineBlock }
     let position = w.c.styles[style].position
     let out = position is .Absolute | .Fixed
     let floats = !out && !f.items && w.c.styles[style].float != .None && !w.info[f.box.i].role.is_math()
     let in_line = !out && !floats && !f.items && display.is_inline()
     // In an inline element parts of tables stand between the text.
     let loose = is_part_of_table(display) && !out && !floats && !f.items && !f.open.is_empty()
-    let kind: BoxKind = if instead.is_some() || pseudo == .None && draws_as(w.d, n, w.c.styles[style].plain) && w.missed_text(n, style) == "" { .Replaced } else if in_line && display == .Inline { .Inline } else { .Block }
+    let kind: BoxKind = if instead.is_some() || pseudo == .None && draws_as(w.d, n, w.c.styles[style].plain) && !is_said { .Replaced } else if in_line && display == .Inline { .Inline } else { .Block }
     // Beside items it isn't part of the text around it.
     if out && f.items { let _ = w.end_passage(mut f, false) }
     let parent = if out { if position == .Fixed { a.fixed } else { a.absolute } } else if floats || in_line { NO_BOX } else if loose { w.loose_table(mut f, a.style) } else { w.block_parent(mut f) }
@@ -339,7 +342,7 @@ priv fn Work.new_box(mut w: Work, n: dom.NodeId, pseudo: css.Pseudo, style: u32,
 
 /// Fills the new box `b`.
 fn Work.fill(mut w: Work, b: BoxId, n: dom.NodeId, pseudo: css.Pseudo, display: css.Display, a: Around) {
-    if skips(w.c.styles[a.style]) { return }
+    if skips(w.c.styles[a.style]) && !w.opens { return }
     let maths: Option<MathKind> = if pseudo == .None && w.d.nodes[n.i].space == .Math && (display.is_math() || display == .TableCell && w.d.tag_name(n) == "mtd") { .Some(math_kind(w.d.tag_name(n))) } else { .None }
     if maths == .Some(.Space) { return }
     let wordless = maths.is_some() && !(maths is .Some(.Token | .Operator))
@@ -357,6 +360,12 @@ fn Work.fill(mut w: Work, b: BoxId, n: dom.NodeId, pseudo: css.Pseudo, display: 
     // Where there was no letter, the one of the block around may still come.
     if own.is_some() && w.letter.is_some() { w.letter = around }
     let _ = w.end_passage(mut f, true)
+    if pseudo is .Before | .After && is_table(display) && w.t.boxes[b.i].first.is_none() {
+        // What is generated stands in a cell even if it is nothing. In a table of old pages, the room beside that cell is there, too.
+        let c = w.add_box(b, .Block, dom.NONE, .None, 0)
+        w.info[c.i].role = .TableCell
+        w.info[c.i].text_style = a.style
+    }
     if f.parts { w.mend_table(b) }
     if pseudo == .None && w.d.is_tag(n, .Fieldset) { w.info[b.i].legend = legend_in(w.t, w.d, w.c, w.t.boxes[b.i]) ?? NO_BOX }
     if maths is .Some(.Sqrt | .Root) { w.add_root_sign(b, n, a.style) }
@@ -365,7 +374,7 @@ fn Work.fill(mut w: Work, b: BoxId, n: dom.NodeId, pseudo: css.Pseudo, display: 
 }
 
 priv fn Work.content(mut w: Work, n: dom.NodeId, pseudo: css.Pseudo, mut f: Fill, a: Around) {
-    if pseudo == .DetailsContent { if w.c.styles[a.style].own_visibility || w.d.has_attr(n, "open") { w.behind_summary(n, mut f, a) } }
+    if pseudo == .DetailsContent { if w.c.styles[a.style].own_visibility || w.d.has_attr(n, "open") || w.opens { w.behind_summary(n, mut f, a) } }
     else if pseudo == .ScrollMarkerGroup { w.add_scroll_markers(n, mut f, a) }
     else if pseudo != .None { w.generate(n, pseudo, mut f, a) }
     // A button made with `<input>` is an ordinary box with its label inside, and a check box what the page makes of it.
@@ -418,6 +427,9 @@ fn Work.missed_text(w: Work, n: dom.NodeId, style: u32) -> str {
 fn Work.is_missing(w: Work, n: dom.NodeId) -> bool {
     n.is_some() && w.d.is_tag(n, .Img) && !w.images.awaited.contains(n.i) && w.images.of(n).is_missing() && instead_of(w.d, w.c, n, w.c.style(n)) is .None
 }
+
+/// Whether somebody asked for the picture of an `<img>` that is missing.
+fn Work.is_broken(w: Work, n: dom.NodeId) -> bool { w.is_missing(n) && (w.d.has_attr(n, "src") || w.d.has_attr(n, "srcset")) }
 
 /// The picture that shows in the place of an element and all that is in it: its `content`, when that is nothing else.
 pub fn instead_of(d: dom.Dom, c: css.Css, n: dom.NodeId, s: css.Style) -> Option<css.ImageSource> {
@@ -553,11 +565,11 @@ priv fn Work.fill_parts(mut w: Work, b: BoxId, n: dom.NodeId, a: Around) {
     }
 }
 
-/// Whether an inline element takes room on its left or right even with nothing inside. Its box may have lost its style to one
+/// Whether an inline element takes room where it begins (`first`) or ends, even with nothing inside. Its box may have lost its style to one
 /// for blocks by now.
-fn Work.takes_room(w: Work, b: BoxId, left: bool) -> bool {
+fn Work.takes_room(w: Work, b: BoxId, first: bool) -> bool {
     let s: view css.Style = w.c.styles[w.info[b.i].text_style]
-    let side = side_on_page(if left { 3 } else { 1 }, w.info[b.i].now).to_u64()
+    let side = side_on_page(if first != (s.direction == .Rtl) { 3 } else { 1 }, w.info[b.i].now).to_u64()
     s.border.at(side) != 0.0 || !is_zero(s.padding.at(side)) || (if s.margin.at(side) is .Length(l) { !is_zero(l) } else { false })
 }
 
@@ -620,6 +632,7 @@ priv fn Work.block_parent(mut w: Work, mut f: Fill) -> BoxId {
         if i + fresh < f.open.len() { piece = w.another_piece(piece) }
         w.t.boxes[piece.i].begins = false
         w.t.boxes[piece.i].ends = false
+        w.info[piece.i].parts_line = true
         // Backgrounds and borders don't go around blocks, but opacity and position do.
         let s = w.style(piece)
         if s.opacity == 1.0 && s.filter == 0 && s.position == .Static { w.t.boxes[piece.i].style = 0 }

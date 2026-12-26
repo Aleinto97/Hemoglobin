@@ -241,8 +241,8 @@ priv fn settle(to: To, lo: f32, hi: f32, size: f32, start: f32, room: f32, back:
         .Held(share) => return lo + (hi - lo - size) * share
         .Start => lo
         .End => hi - size
-        .Middle => (lo + hi - size) / 2.0
-        .Over(middle) => middle - size / 2.0
+        .Middle => in_64ths((lo + hi - size) / 2.0)
+        .Over(middle) => in_64ths(middle - size / 2.0)
         .All | .Edges => if back { hi - size } else { lo }
     }
     if size <= hi - lo { return at.min(hi - size).max(lo) }
@@ -263,7 +263,7 @@ priv fn along(
     match (from, to) {
         (.Some(a), .Some(z)) => {
             let free = room - a - z - size - before - after
-            if auto_before && auto_after && (free >= 0.0 || up_down) { a + free / 2.0 }
+            if auto_before && auto_after && (free >= 0.0 || up_down) { a + in_64ths(free / 2.0) }
             else if auto_before && !auto_after || back && auto_before == auto_after { a + free + before }
             else { a + before }
         }
@@ -282,7 +282,7 @@ priv fn Work.is_around_blocks(w: Work, b: BoxId) -> bool {
 
 /// The containing block that `b` is for absolutely positioned boxes: its padding box, from the corner of
 /// its border box. An inline element reaches from its first line, even if a block in it comes before anything else, to its last
-/// one that has something in it.
+/// one that has something in it. Where text runs both ways, it may have several pieces on each.
 priv fn Work.padding_box(w: Work, b: BoxId) -> paint.Rect {
     let x = w.t.boxes[b.i]
     let (left, top) = (x.border.left, x.border.top)
@@ -297,13 +297,43 @@ priv fn Work.padding_box(w: Work, b: BoxId) -> paint.Rect {
         at = z.more
     }
     if last.is_none() { return paint.Rect { x: if w.is_rtl(b) { x.width } else { 0.0 }, y: 0.0, w: 0.0, h: 0.0 } }
-    let (from, to, z) = (w.place_of(b), w.place_of(last), w.t.boxes[last.i])
-    // Where lines begin at the right, or follow each other to the left, the last piece says how far it goes to the left, and so on.
     let m = axes_of(w.info[w.block_from(b).i].mode)
+    let (first, end, from) = (w.on_line_with(b, b, m.swap), w.on_line_with(b, last, m.swap), w.place_of(b))
+    // Where lines begin at the right, or follow each other to the left, the last piece says how far it goes to the left, and so on.
     let (back_x, back_y) = if m.swap { (m.back_y, m.back_x != w.is_rtl(b)) } else { (w.is_rtl(b), false) }
-    let (x0, x1) = if back_x { (to.0 + z.border.left - from.0, x.width - x.border.right) } else { (left, to.0 + z.width - z.border.right - from.0) }
-    let (y0, y1) = if back_y { (to.1 + z.border.top - from.1, x.height - x.border.bottom) } else { (top, to.1 + z.height - z.border.bottom - from.1) }
-    paint.Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
+    let wide = (if back_x { first.right - end.left } else { end.right - first.left }).max(0.0)
+    let high = (if back_y { first.bottom - end.top } else { end.bottom - first.top }).max(0.0)
+    paint.Rect { x: (if back_x { first.right - wide } else { first.left }) - from.0, y: (if back_y { first.bottom - high } else { first.top }) - from.1, w: wide, h: high }
+}
+
+/// Where on the page all pieces of the inline element `b` are that are on the line of its piece `like`, without borders. Those with
+/// nothing in them only count if there is no other.
+priv fn Work.on_line_with(w: Work, b: BoxId, like: BoxId, swap: bool) -> Area {
+    let (out, at) = (NO_AREA, b)
+    while at.is_some() {
+        let x = w.t.boxes[at.i]
+        if x.width > 0.0 && x.height > 0.0 && !w.is_around_blocks(at) && w.are_beside(at, like, swap) { out = out.join(w.inside_of(at)) }
+        at = x.more
+    }
+    if out.right < out.left { w.inside_of(like) } else { out }
+}
+
+/// Whether two pieces of an inline element are on the same line.
+priv fn Work.are_beside(w: Work, a: BoxId, b: BoxId, swap: bool) -> bool {
+    let (i, k) = (a, b)
+    while i != k {
+        let (x, y) = (w.t.boxes[i.i], w.t.boxes[k.i])
+        if x.kind != .Inline || y.kind != .Inline || (if swap { x.x != y.x } else { x.y != y.y }) { return false }
+        i = x.parent
+        k = y.parent
+    }
+    true
+}
+
+/// Where the padding box of `b` is on the page.
+priv fn Work.inside_of(w: Work, b: BoxId) -> Area {
+    let ((x, y), z) = (w.place_of(b), w.t.boxes[b.i])
+    Area { left: x + z.border.left, top: y + z.border.top, right: x + z.width - z.border.right, bottom: y + z.height - z.border.bottom }
 }
 
 /// The corner of a border box on the page.
