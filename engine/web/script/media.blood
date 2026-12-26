@@ -108,9 +108,10 @@ const load = (el, asked = false) => {
   settle(state, $.domError('AbortError', 'The play() request was interrupted by a new load request.'))
   if (had === LOADING || had === IDLE) tell(el, 'abort')
   if (had !== EMPTY) {
-    tell(el, 'emptied')
+    const at = $.filmTime(el)
     close(el, state)
-    if ($.filmTime(el)) tell(el, 'timeupdate')
+    tell(el, 'emptied')
+    if (at) tell(el, 'timeupdate')
     state.network = EMPTY
     state.ready = 0
     state.paused = true
@@ -136,13 +137,12 @@ const close = (el, state) => {
   state.source = null
 }
 
-// Finds something to play: once the script that runs is done, as it may add more.
+// Finds something to play: once the script that runs is done, as it may add more, and after the events that are due.
 const choose = (el, state) => {
   const { run } = state
   state.network = NO_SOURCE
   state.covered = true
-  const p = $.promise()
-  $.when(p, () => {
+  $.later(() => {
     if (state.run !== run || (state.isFar = $.isFar(el))) return
     tracks()?.wait(el)
     state.left = null
@@ -167,7 +167,6 @@ const choose = (el, state) => {
       tryNext(el, state)
     }
   })
-  $.resolve(p)
 }
 const begin = (el, state) => {
   state.network = LOADING
@@ -232,9 +231,9 @@ const volumeOf = state => state.muted ? 0 : state.volume
 
 // It can't go on. `code`: one of the numbers of MediaError.
 const fail = (el, state, message, code = 4) => {
-  if (code === 4 || !state.source) close(el, state)
-  else $.runFilm(el, false, state.rate)
+  const ends = code === 4 || !state.source
   if (code === 4 && state.left && state.tried) {
+    close(el, state)
     tell(state.tried, 'error')
     return tryNext(el, state)
   }
@@ -242,6 +241,8 @@ const fail = (el, state, message, code = 4) => {
   state.network = code === 4 ? NO_SOURCE : IDLE
   if (code === 4) settle(state, $.domError('NotSupportedError', 'Failed to load because no supported source was found.'))
   tell(el, 'error')
+  if (ends) close(el, state)
+  else $.runFilm(el, false, state.rate)
 }
 
 // Whether a film may make a noise without a click.
@@ -279,25 +280,29 @@ const pause = el => {
 }
 
 const seek = (el, time) => {
-  const state = stateOf(el)
-  if (!state.ready) return state.from = time
+  const state = stateOf(el), had = state.ready
+  if (!had) return state.from = time
   if (state.duration >= 0) time = Math.min(time, state.duration)
   time = Math.max(time, 0)
   state.seeking = true
   state.ended = false
+  // Until it is there nothing shows.
+  state.ready = 1
   uncover(el, state)
   tracks()?.jump(el)
   $.seekFilm(el, time)
   // Its end may be there at once, but listeners have to hear of the beginning first.
-  const { run } = state
+  const { run } = state, waits = had >= FUTURE && !state.paused
   state.starts++
   $.later(() => {
     if (state.run !== run) return
     state.starts--
     fire(el, 'seeking')
-    if (state.held && !state.starts) $.later(() => { if (state.run === run) look(el) })
+    if (waits && state.run === run) fire(el, 'waiting')
+    if (state.held && !state.starts) lookLater(el, run)
   })
 }
+const lookLater = (el, run) => $.later(() => { if (stateOf(el).run === run) look(el) })
 
 // There is something new about the film of an element, or time went on. Or its page slept.
 const look = (el, slept) => {
@@ -305,50 +310,53 @@ const look = (el, slept) => {
   const state = states.get(el), now = state && $.filmState(el)
   if (!now) return
   const [there, duration, width, height, isOver, seeks, isLoading, frames, dropped, moves, broken, lost] = now
-  const had = state.ready, sought = state.seeking, said = type => fire(el, type), ready = there > CURRENT && tracks()?.isPending(el) ? CURRENT : there
+  const { run, ready: had } = state, said = type => fire(el, type)
+  let ready = there > CURRENT && tracks()?.isPending(el) ? CURRENT : there
   if (broken || lost && !isLoading && there < ENOUGH) return fail(el, state, broken || lost, had ? broken ? 3 : 2 : 4)
   state.frames = frames
   state.dropped = dropped
-  if (state.source ? state.source.isOpen() : isLoading) state.network = LOADING
+  if (isLoading || state.source) state.network = LOADING
   // It goes on with the next one, if a listener wants something else.
-  const { run } = state
-  if (state.network === LOADING && !isLoading && had | ready && !state.source?.isOpen()) {
+  if (state.network === LOADING && !isLoading && had | ready && !state.source) {
     said('progress')
     if (state.run !== run) return
     state.network = IDLE
     tell(el, 'suspend')
   }
-  const length = duration || (ready ? Infinity : NaN)
-  if (ready && !(length === state.duration)) {
-    state.duration = length
-    said('durationchange')
-  }
-  if (width && (width !== state.width || height !== state.height)) {
+  const length = duration || (ready ? Infinity : NaN), lasts = ready && !(length === state.duration), turns = width && (width !== state.width || height !== state.height)
+  if (lasts) state.duration = length
+  if (turns) {
     state.width = width
     state.height = height
-    said('resize')
   }
-  if (state.run !== run) return
-  state.ready = ready
-  if (!had && ready) {
+  if (ready && !had) {
+    // First listeners hear what it is, even if all of it is there already.
+    state.ready = 1
     const { from } = state
     state.from = 0
     if (from) seek(el, from)
-    said('loadedmetadata')
+  }
+  for (const [is, type] of [[lasts, 'durationchange'], [turns, 'resize'], [ready && !had, 'loadedmetadata']]) {
+    if (is) said(type)
     if (state.run !== run) return
   }
-  if (ready >= CURRENT && state.shows !== run) {
-    state.shows = run
-    said('loadeddata')
-  }
-  // Unless a listener just now sent it to another time.
-  state.held = state.seeking && !seeks && state.starts > 0
-  if (sought && state.seeking && !seeks && !state.starts) {
+  if (ready && !had) return lookLater(el, run)
+  if (state.seeking) {
+    // Listeners hear of the beginning before the end.
+    state.held = !seeks && state.starts > 0
+    if (seeks || state.held) return
     state.seeking = false
+    state.ready = ready
     tracks()?.march(el, true)
     if (state.run !== run) return
     said('timeupdate')
     said('seeked')
+    if (state.run !== run || state.seeking) return
+  }
+  state.ready = ready
+  if (ready >= CURRENT && state.shows !== run) {
+    state.shows = run
+    said('loadeddata')
   }
   if (had < FUTURE && ready >= FUTURE) {
     said('canplay')
@@ -371,7 +379,7 @@ const look = (el, slept) => {
     }
   }
   if (state.run !== run) return
-  if (had >= FUTURE && ready < FUTURE && !state.paused && !isOver && !state.seeking) said('waiting')
+  if (had >= FUTURE && ready < FUTURE && !state.paused && !isOver) said('waiting')
   if (moves) note(state.played, $.filmTime(el))
   if (moves || isOver) tracks()?.march(el, true)
   if (state.run !== run) return
@@ -463,7 +471,7 @@ class MediaSource extends EventTarget {
       state: 'closed', el: null, duration: NaN, all: [], buffers, active,
       isOpen() { return this.state === 'open' },
       attach(el) {
-        if (this.state !== 'closed') return false
+        if (this.el || this.state !== 'closed') return false
         this.el = el
         $.later(() => {
           if (this.el !== el) return
@@ -477,15 +485,17 @@ class MediaSource extends EventTarget {
         this.state = 'closed'
         this.duration = NaN
         for (const b of this.all) b.isGone = true
+        const had = this.all.length
         this.all = []
         this.list()
+        if (had) $.later(() => fire(buffers, 'removesourcebuffer'))
         $.later(() => fire(source, 'sourceclose'))
       },
       list() {
         setList(buffers, this.all.map(b => b.owner))
         const before = active.length
         setList(active, this.all.filter(b => b.isActive).map(b => b.owner))
-        if (active.length > before) $.later(() => fire(active, 'addsourcebuffer'))
+        if (active.length > before) fire(active, 'addsourcebuffer')
         else if (active.length < before) $.later(() => fire(active, 'removesourcebuffer'))
       },
       // The highest time at which something buffered starts.
@@ -494,16 +504,26 @@ class MediaSource extends EventTarget {
         for (const b of this.all) last = Math.max(last, $.reelState(b.reel)[4])
         return last
       },
+      // And the highest at which something ends.
+      end() {
+        let end = 0
+        for (const b of this.all) end = Math.max(end, $.reelState(b.reel)[5])
+        return end
+      },
       setDuration(time) {
         if (time < this.last()) $.fail('InvalidStateError', 'The new duration is less than the start of something that is buffered.')
+        this.lengthen(Math.max(time, this.end()))
+      },
+      // Listeners hear of it later.
+      lengthen(time) {
         if (time === this.duration) return
         this.duration = time
         this.show()
-        const { el } = this
-        if (el) {
-          if ($.filmTime(el) > time) seek(el, time)
-          look(el)
-        }
+        const { el } = this, state = el && stateOf(el)
+        if (!state?.ready) return
+        state.duration = time
+        tell(el, 'durationchange')
+        if ($.filmTime(el) > time) seek(el, time)
       },
       // Tells the player what there is.
       show() { if (this.el) $.setReels(this.el, this.duration || 0, this.state === 'ended', this.all.map(b => b.reel)) },
@@ -513,15 +533,11 @@ class MediaSource extends EventTarget {
         this.show()
         $.later(() => fire(source, 'sourceopen'))
       },
-      end(why) {
+      finish(why) {
         this.state = 'ended'
-        if (!why) {
-          let end = 0
-          for (const b of this.all) for (const x of $.reelRanges(b.reel)) end = Math.max(end, x)
-          this.duration = end
-        }
-        this.show()
         $.later(() => fire(source, 'sourceended'))
+        if (!why) this.lengthen(this.end())
+        this.show()
         if (why && this.el) fail(this.el, stateOf(this.el), 'The media source gave up.', stateOf(this.el).ready ? why === 'network' ? 2 : 3 : 4)
       },
     })
@@ -549,6 +565,7 @@ class MediaSource extends EventTarget {
     if (!isKnown(`${type}`)) $.fail('NotSupportedError', `Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('${type}') is unsupported.`)
     if (own.state !== 'open') $.fail('InvalidStateError', 'Failed to execute \'addSourceBuffer\' on \'MediaSource\': The MediaSource\'s readyState is not \'open\'.')
     const buffer = new SourceBuffer(KEY, own)
+    inside(buffer).take(`${type}`)
     own.all.push(inside(buffer))
     own.list()
     own.show()
@@ -570,7 +587,7 @@ class MediaSource extends EventTarget {
     if (why !== undefined) word(why, ['network', 'decode'], 'EndOfStreamError')
     const own = inside(this)
     if (own.state !== 'open' || own.all.some(b => b.updating)) $.fail('InvalidStateError', 'Failed to execute \'endOfStream\' on \'MediaSource\': The MediaSource\'s readyState is not \'open\'.')
-    own.end(why)
+    own.finish(why)
   }
   setLiveSeekableRange(start, end) {
     need(arguments, 2, 'execute \'setLiveSeekableRange\' on \'MediaSource\'')
@@ -584,7 +601,8 @@ class MediaSource extends EventTarget {
   }
 }
 handlers(MediaSource, 'sourceopen sourceended sourceclose')
-const isKnown = type => /^\s*(audio|video)\/(mp4|webm|mpeg|aac)\b/i.test(type) && $.plays(type) > 0
+// These say what is in them, but for the last two, which can only have one thing.
+const isKnown = type => (/^\s*(audio|video)\/(mp4|webm)\s*;/i.test(type) ? $.plays(type) === 2 : /^\s*audio\/(mpeg|aac)\s*(;(?!.*codecs)|$)/i.test(type) && $.plays(type) > 0)
 
 // Whether bytes begin with a fragment of an MP4 file: `moof`, or what comes before it.
 const isPart = bytes => {
@@ -610,16 +628,21 @@ class SourceBuffer extends EventTarget {
           try { work() } catch { good = false }
           this.updating = this.isCutting = false
           this.turn = null
-          const [hasPictures, hasSound] = $.reelState(this.reel)
+          const [hasPictures, hasSound] = $.reelState(this.reel), { el } = source
+          source.show()
           if (!this.isActive && hasPictures | hasSound) {
             this.isActive = true
             source.list()
           }
-          source.show()
-          if (source.el) look(source.el)
-          if (!good) $.later(() => source.state === 'open' && source.end('decode'))
           fire(buffer, good ? 'update' : 'error')
           fire(buffer, 'updateend')
+          if (!good) $.later(() => source.state === 'open' && source.finish('decode'))
+          // What that means for the film is another matter, and comes after it.
+          else if (el) $.later(() => {
+            if (source.el !== el) return
+            look(el)
+            if (source.el === el && stateOf(el).ready) fire(el, 'progress')
+          })
         })
       },
       stop() {
@@ -636,6 +659,17 @@ class SourceBuffer extends EventTarget {
         if (this.isGone) $.fail('InvalidStateError', 'This SourceBuffer has been removed from the parent media source.')
         if (this.updating) $.fail('InvalidStateError', 'This SourceBuffer is still processing an \'appendBuffer\' or \'remove\' operation.')
       },
+      // The same for what may only change between two parts.
+      checkParts() {
+        this.check()
+        this.source.reopen()
+        if ($.reelState(this.reel)[6]) $.fail('InvalidStateError', 'This SourceBuffer is in the middle of a media segment.')
+      },
+      // Frames without times follow each other.
+      take(type) {
+        this.isTimeless = /^\s*audio\/(mpeg|aac)/i.test(type)
+        if (this.isTimeless) this.mode = 'sequence'
+      },
     })
   }
   get mode() { return inside(this).mode }
@@ -643,21 +677,23 @@ class SourceBuffer extends EventTarget {
     const own = inside(this)
     if (mode !== 'segments' && mode !== 'sequence') return
     own.check()
-    own.source.reopen()
+    if (own.isTimeless && mode === 'segments') throw new TypeError('Failed to set the \'mode\' property on \'SourceBuffer\': The mode value provided (\'segments\') is invalid for a byte stream format that uses generated timestamps.')
+    own.checkParts()
     own.mode = mode
   }
   get updating() { return inside(this).updating }
   get buffered() {
     const own = inside(this)
     if (own.isGone) $.fail('InvalidStateError', 'This SourceBuffer has been removed from the parent media source.')
-    return new TimeRanges(KEY, $.reelRanges(own.reel))
+    const all = $.reelRanges(own.reel)
+    if (own.source.state === 'ended' && all.length) all[all.length - 1] = $.reelState(own.reel)[5]
+    return new TimeRanges(KEY, all)
   }
   get timestampOffset() { return inside(this).offset }
   set timestampOffset(time) {
     const own = inside(this)
     time = double(time)
-    own.check()
-    own.source.reopen()
+    own.checkParts()
     own.offset = time
     $.restartReel(own.reel, true)
   }
@@ -694,10 +730,10 @@ class SourceBuffer extends EventTarget {
     }
     own.run(() => {
       own.offset = $.appendReel(reel, bytes, own.offset, own.from, own.until, own.mode === 'sequence')
-      const [, , length] = $.reelState(reel)
+      const [hasPictures, hasSound, length, , , end, , isStrange] = $.reelState(reel)
       if (source.duration !== source.duration && source.all.some(b => $.reelState(b.reel)[0] || $.reelState(b.reel)[1])) source.duration = length || Infinity
-      for (const x of $.reelRanges(reel)) if (x > source.duration) source.duration = x
-      if (!$.reelState(reel)[0] && !$.reelState(reel)[1] && size > 8 && isPart(bytes)) throw new TypeError('A part of a film without its beginning')
+      if (end > source.duration) source.duration = end
+      if (!hasPictures && !hasSound && (isStrange || size > 8 && isPart(bytes))) throw new TypeError('A part of a film without its beginning, or one of a kind that nobody can read')
     })
   }
   remove(start, end) {
@@ -728,6 +764,7 @@ class SourceBuffer extends EventTarget {
     if (!isKnown(`${type}`)) $.fail('NotSupportedError', `Failed to execute 'changeType' on 'SourceBuffer': The type provided ('${type}') is not supported.`)
     own.source.reopen()
     $.restartReel(own.reel)
+    own.take(`${type}`)
   }
 }
 handlers(SourceBuffer, 'updatestart update updateend error abort')
