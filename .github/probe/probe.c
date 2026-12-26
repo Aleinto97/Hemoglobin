@@ -27,7 +27,10 @@
 
 static double now(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return c.QuadPart * 1e3 / f.QuadPart; }
 
-enum { AC = 1, LPAC = 2, JOB = 4, CHILDREN = 8, TOKEN = 16, HANDLES = 32, NOPIPE = 64, STRICTTOKEN = 128, PROFILE = 256 };
+enum { AC = 1, LPAC = 2, JOB = 4, CHILDREN = 8, TOKEN = 16, HANDLES = 32, CONSOLE = 64, STRICTTOKEN = 128, PROFILE = 256, ENV_LITTLE = 512, ENV_ROOT = 1024, ENV_LOCAL = 2048, LOWBOX = 4096, KEEP_PROFILE = 8192, OF_PROFILE = 16384, ENV_NONE = 32768 };
+static WCHAR moniker[60];
+typedef NTSTATUS(NTAPI *CreateLowBox)(HANDLE *, HANDLE, ACCESS_MASK, void *, PSID, ULONG, void *, ULONG, HANDLE *);
+typedef HRESULT(WINAPI *DeriveChild)(PSID, PCWSTR, PSID *);
 
 static WCHAR self[MAX_PATH];
 static HANDLE job_of_child;
@@ -70,8 +73,9 @@ static DWORD go(const char *name, int how, DWORD64 mit1, DWORD64 mit2, const WCH
     if (!InitializeProcThreadAttributeList(at, 8, 0, &size)) printf("  attributes need %zu: %lu\n", size, GetLastError());
     SECURITY_CAPABILITIES caps = { 0 }; DWORD all = 1, kids = 1; DWORD64 mit[2] = { mit1, mit2 }; HANDLE give[3] = { in_r, w, sheet };
     if (how & PROFILE) {
-        WCHAR moniker[60]; swprintf(moniker, 60, L"HemoglobinProbe%lu", GetTickCount()); PSID s = 0; double t = now();
-        HRESULT hr = CreateAppContainerProfile(moniker, L"Probe", L"Probe", 0, 0, &s); printf("  CreateAppContainerProfile: %08lx in %.1f ms\n", hr, now() - t); caps.AppContainerSid = s;
+        static int n; if (!moniker[0] || !(how & KEEP_PROFILE)) swprintf(moniker, 60, L"HemoglobinProbe%lu.%d", GetTickCount(), ++n); PSID s = 0; double t = now();
+        HRESULT hr = CreateAppContainerProfile(moniker, L"Probe", L"Probe", 0, 0, &s); if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) hr = DeriveAppContainerSidFromAppContainerName(moniker, &s); if (!quiet || hr) printf("  CreateAppContainerProfile: %08lx in %.1f ms\n", hr, now() - t); caps.AppContainerSid = s;
+        if (how & OF_PROFILE) { WCHAR child_name[60]; swprintf(child_name, 60, L"Page%d", n * 7 + (int)GetTickCount()); DeriveChild dc = (void *)GetProcAddress(LoadLibraryW(L"userenv.dll"), "DeriveRestrictedAppContainerSidFromAppContainerSidAndRestrictedName"); PSID c = 0; hr = dc ? dc(s, child_name, &c) : -1; char *cs = "-"; if (c) ConvertSidToStringSidA(c, &cs); if (!quiet || hr) printf("  a child of it: %08lx %s\n", hr, cs); caps.AppContainerSid = c; }
     } else caps.AppContainerSid = new_sid();
     if (how & (AC | LPAC)) if (!UpdateProcThreadAttribute(at, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof caps, 0, 0)) printf("  caps: %lu\n", GetLastError());
     if (how & LPAC) if (!UpdateProcThreadAttribute(at, 0, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, &all, sizeof all, 0, 0)) printf("  lpac: %lu\n", GetLastError());
@@ -81,11 +85,15 @@ static DWORD go(const char *name, int how, DWORD64 mit1, DWORD64 mit2, const WCH
     if (mit1 || mit2) if (!UpdateProcThreadAttribute(at, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, mit, mit2 ? 16 : 8, 0, 0)) { printf("  %-34s UpdateProcThreadAttribute: %lu\n", name, GetLastError()); return ~0u; }
     si.StartupInfo.cb = sizeof si; si.lpAttributeList = at; si.StartupInfo.dwFlags = STARTF_USESTDHANDLES; si.StartupInfo.hStdInput = in_r; si.StartupInfo.hStdOutput = w; si.StartupInfo.hStdError = w;
     WCHAR line[600]; swprintf(line, 600, L"probe child %ls %lu %llu %llu", what, GetCurrentProcessId(), (DWORD64)sheet, (DWORD64)secret);
+    static WCHAR little[] = L"BLOOD_THREADS=5\0", none[] = L"\0", root[] = L"SystemRoot=C:\\Windows\0", local[] = L"LOCALAPPDATA=C:\\Users\\Public\0";
+    WCHAR *env = how & ENV_LITTLE ? little : how & ENV_ROOT ? root : how & ENV_LOCAL ? local : how & ENV_NONE ? none : 0; DWORD flags = EXTENDED_STARTUPINFO_PRESENT | (how & CONSOLE ? CREATE_NO_WINDOW : DETACHED_PROCESS) | (env ? CREATE_UNICODE_ENVIRONMENT : 0);
     HANDLE token = how & STRICTTOKEN ? less_token(2) : how & TOKEN ? less_token(0) : 0; double t = now(); SetLastError(0);
-    BOOL ok = token ? CreateProcessAsUserW(token, self, line, 0, 0, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, 0, L"C:\\", &si.StartupInfo, &pi) : CreateProcessW(self, line, 0, 0, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, 0, L"C:\\", &si.StartupInfo, &pi);
+    if (how & LOWBOX) { CreateLowBox cl = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "NtCreateLowBoxToken"); HANDLE base = token, lb = 0; if (!base) OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &base); NTSTATUS st = cl(&lb, base, TOKEN_ALL_ACCESS, 0, caps.AppContainerSid, 0, 0, 0, 0); if (st) printf("  NtCreateLowBoxToken: %08lx\n", st); token = lb; }
+    BOOL ok = token ? CreateProcessAsUserW(token, self, line, 0, 0, TRUE, flags, env, L"C:\\", &si.StartupInfo, &pi) : CreateProcessW(self, line, 0, 0, TRUE, flags, env, L"C:\\", &si.StartupInfo, &pi);
     DWORD e = GetLastError(); double took = now() - t;
     if (!ok) { printf("  %-34s CreateProcess REFUSED: %lu\n", name, e); fflush(stdout); return ~0u; }
     CloseHandle(w); CloseHandle(in_r);
+    if (how & PROFILE && !(how & KEEP_PROFILE)) { double d = now(); HRESULT hr = DeleteAppContainerProfile(moniker); if (!quiet || hr) printf("  its profile goes at once: %08lx in %.1f ms\n", hr, now() - d); }
     if (!quiet) printf("== %s (started in %.1f ms)\n", name, took); fflush(stdout);
     char b[4096]; DWORD n; WriteFile(in_w, "abc", 3, &n, 0); SIZE_T all_out = 0;
     while (ReadFile(r, b, sizeof b, &n, 0) && n) { if (!quiet) fwrite(b, 1, n, stdout); all_out += n; }
@@ -241,10 +249,16 @@ int wmain(int argc, WCHAR **argv) {
     HANDLE pipe = CreateNamedPipeW(L"\\\\.\\pipe\\hemo-probe", PIPE_ACCESS_DUPLEX, PIPE_REJECT_REMOTE_CLIENTS, 5, 4096, 4096, 0, 0); HANDLE ev = CreateEventW(0, 0, 0, L"Local\\hemo-probe-parent"); HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, 0, PAGE_READWRITE, 0, 4096, L"Local\\hemo-probe-map"); printf("pipe %d, event %d, map %d\n", pipe != INVALID_HANDLE_VALUE, ev != 0, map != 0);
     folder_rights(); sockets(); lifetime();
 
-    const DWORD64 one = 1; int all = LPAC | JOB | CHILDREN | HANDLES;
-    go("nothing locked", 0, 0, 0, L"deeds", 0, 0);
+    const DWORD64 one = 1;
+    if (argc > 1) go("nothing locked", 0, 0, 0, L"deeds", 0, 0);
     printf("== does it start?\n");
-    go("AppContainer", AC, 0, 0, L"nothing", 0, 1); go("LPAC", LPAC, 0, 0, L"nothing", 0, 1); go("LPAC with a profile", LPAC | PROFILE, 0, 0, L"nothing", 0, 1); go("job", JOB, 0, 0, L"nothing", 0, 1); go("children", CHILDREN, 0, 0, L"nothing", 0, 1); go("handles", HANDLES, 0, 0, L"nothing", 0, 1); go("less token", TOKEN, 0, 0, L"nothing", 0, 1); go("strict token", STRICTTOKEN, 0, 0, L"nothing", 0, 1);
+    go("job", JOB, 0, 0, L"nothing", 0, 1); go("children", CHILDREN, 0, 0, L"nothing", 0, 1); go("children, with a console", CHILDREN | CONSOLE, 0, 0, L"nothing", 0, 1); go("handles", HANDLES, 0, 0, L"nothing", 0, 1); go("less token", TOKEN, 0, 0, L"nothing", 0, 1); go("strict token", STRICTTOKEN, 0, 0, L"nothing", 0, 1);
+    go("LPAC, our environment", LPAC, 0, 0, L"nothing", 0, 1); go("LPAC, little environment", LPAC | ENV_LITTLE, 0, 0, L"nothing", 0, 1); go("LPAC, SystemRoot", LPAC | ENV_ROOT, 0, 0, L"nothing", 0, 1); go("LPAC, LOCALAPPDATA", LPAC | ENV_LOCAL, 0, 0, L"nothing", 0, 1); go("LPAC, empty environment", LPAC | ENV_NONE, 0, 0, L"nothing", 0, 1); go("LPAC, less token, little", LPAC | TOKEN | ENV_LITTLE, 0, 0, L"nothing", 0, 1);
+    go("lowbox token", LOWBOX | ENV_LITTLE, 0, 0, L"nothing", 0, 1); go("less lowbox token", LOWBOX | TOKEN | ENV_LITTLE, 0, 0, L"nothing", 0, 1);
+    go("LPAC with a profile", LPAC | PROFILE, 0, 0, L"nothing", 0, 0); go("LPAC with a profile, little", LPAC | PROFILE | ENV_LITTLE, 0, 0, L"nothing", 0, 0);
+    go("LPAC, a child of a profile", LPAC | PROFILE | KEEP_PROFILE | OF_PROFILE | ENV_LITTLE, 0, 0, L"nothing", 0, 0); go("LPAC, another child of it", LPAC | PROFILE | KEEP_PROFILE | OF_PROFILE | ENV_LITTLE, 0, 0, L"nothing", 0, 0); { HRESULT hr = DeleteAppContainerProfile(moniker); printf("  the profile goes: %08lx\n", hr); moniker[0] = 0; }
+    // From here on with what works in any case.
+    int all = LPAC | JOB | CHILDREN | HANDLES | PROFILE | ENV_LITTLE;
     go("all of these", all, 0, 0, L"nothing", 0, 1); go("  and the less token", all | TOKEN, 0, 0, L"nothing", 0, 1); go("  and the strict token", all | STRICTTOKEN, 0, 0, L"nothing", 0, 1);
     struct { const char *name; int bit, second; } m[] = { { "DEP", 0, 0 }, { "SEHOP", 2, 0 }, { "force relocate", 8, 0 }, { "heap terminate", 12, 0 }, { "bottom-up ASLR", 16, 0 }, { "high entropy ASLR", 20, 0 }, { "strict handles", 24, 0 }, { "no win32k", 28, 0 }, { "no extension points", 32, 0 }, { "no dynamic code", 36, 0 }, { "CFG", 40, 0 }, { "only Microsoft's DLLs", 44, 0 }, { "no fonts", 48, 0 }, { "no remote images", 52, 0 }, { "no low images", 56, 0 }, { "System32 first", 60, 0 },
         { "loader integrity", 4, 1 }, { "strict CFG", 8, 1 }, { "module tampering", 12, 1 }, { "indirect branches", 16, 1 }, { "speculative store bypass", 24, 1 }, { "shadow stacks", 28, 1 }, { "context IP", 32, 1 }, { "no CET APIs in process", 48, 1 }, { "redirection trust", 52, 1 }, { "no FSCTL", 56, 1 } };
@@ -254,7 +268,7 @@ int wmain(int argc, WCHAR **argv) {
     go("and all policies", all, a1, a2, L"deeds", 0, 0);
     go("and the less token", all | TOKEN, a1, a2, L"deeds", 0, 0);
     go("and the strict token", all | STRICTTOKEN, a1, a2, L"deeds", 0, 0);
-    go("AppContainer, all policies", AC | JOB | CHILDREN | HANDLES, a1, a2, L"deeds", 0, 0);
+    go("AppContainer, all policies", AC | JOB | CHILDREN | HANDLES | PROFILE | ENV_LITTLE, a1, a2, L"deeds", 0, 0);
     go("memory, 512 MB at most", all, a1, a2, L"eat", 512ull << 20, 0); go("a crash", all, a1, a2, L"crash", 0, 0);
     double t = now(); for (int i = 0; i < 20; i++) go("speed", all | TOKEN, a1, a2, L"nothing", 0, 1); printf("  %.1f ms each\n", (now() - t) / 20);
     return 0;
