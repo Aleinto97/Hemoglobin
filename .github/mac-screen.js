@@ -15,5 +15,8 @@ function run([seconds]) {
   how.hiDPI = 1
   how.modes = $([$.CGVirtualDisplayMode.alloc.initWithWidthHeightRefreshRate(1512, 982, 120)])
   console.log(`The sharp screen is there: ${screen.applySettings(how)}`)
+  delay(3)
+  const all = $.NSScreen.screens, high = all.objectAtIndex(0).frame.size.height, { origin, size } = all.objectAtIndex(all.count - 1).frame
+  console.log(`It is at ${origin.x} ${high - origin.y - size.height}`)
   delay(+seconds)
 }
