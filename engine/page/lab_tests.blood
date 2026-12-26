@@ -248,6 +248,7 @@ fn Lab.hear(mut l: Lab) {
             .Stays(key) => l.said.push("stays at $key")
             .Reply { reply, .. } => match move reply {
                 .Text(text) => { l.reply = text }
+                .Waited { still, meanwhile } => { l.reply = still; l.passed = meanwhile }
                 .Shows(s) => { l.reply = numbered(s.lines) }
                 .Left { note, to } => { l.reply = "${numbered(note)}\nLeft for $to" }
                 .Did { note, sight, focus, lost, meanwhile, .. } => { l.passed = meanwhile; l.reply = numbered("$note\n${sight.lines}${if focus == "" { "" } else { "\nfocus: $focus" }}${if lost { "\nlost" } else { "" }}") }
@@ -1953,10 +1954,13 @@ test "what goes wrong is told" {
 test "text, pictures and broken XML make a page" {
     let l = lab_with([("https://a.example/notes.txt", "a <b> &amp; c")])
     l.run(1000.0)
-    assert l.eval("document.querySelector('pre').textContent") == "\"a <b> &amp; c\""
+    assert l.eval("document.querySelector('pre').textContent + ' ' + document.contentType") == "\"a <b> &amp; c text/plain\""
     let l = lab_with([("https://a.example/x.svg", "<svg xmlns='http://www.w3.org/2000/svg'><circle r='5'/></svg>")])
     l.run(1000.0)
     assert l.eval("document.documentElement.localName + document.querySelectorAll('circle').length") == "\"svg1\""
+    let l = lab_with([("https://a.example/a%20b.gif", "")])
+    l.run(1000.0)
+    assert l.eval("document.title + ' ' + document.images.length") == "\"a b.gif 1\""
 }
 
 // --- The loop -----------------------------------------------------------------------------------
@@ -2519,6 +2523,19 @@ test "what a style sets in motion is over for scripts when it is for the eye" {
     assert l.eval("seen + ' ' + (first === document.getAnimations()[0])") == "\"0 0 true\""
 }
 
+test "popstate finds the page where the user left it, and scripts can keep it there" {
+    for (mode, back, want) in [("auto", 500.0f32, "700 then 500"), ("manual", -1.0, "700 then 700")] {
+        let source = "<body style='height: 5000px'><script>history.scrollRestoration = '$mode'; const said = []; onpopstate = () => said.push(scrollY)</script>"
+        let l = lab_of([("https://a.example/", source)], Opening { entries: [Entry { key: "k0", id: "i0", url: "https://a.example/" }], ..Opening.blank() })
+        l.run(100.0)
+        let _ = l.eval("scrollTo(0, 500); history.pushState(1, '', '?one'); scrollTo(0, 700); 0")
+        l.p.hear(.Traverse { url: "https://a.example/", state: .None, scroll_y: back, key: "k0" }, l.now)
+        assert l.p.out.any({ m => m is .Scrolled { key, y } && key != "k0" && y == (if back < 0.0 { -1.0 } else { 700.0 }) })
+        l.run(100.0)
+        assert l.eval("said.join() + ' then ' + scrollY") == "\"$want\"" && l.eval("history.scrollRestoration") == "\"$mode\""
+    }
+}
+
 test "a movement begins with the first frame that shows it, however long that takes to come" {
     let l = played("<style>#a { height: 30px } .move { transition: transform 100ms linear }</style><body style='margin: 0'><div id=a></div>")
     let place = "a.getBoundingClientRect().y"
@@ -2889,6 +2906,28 @@ test "a file has a storage, and what has no origin has none" {
     }
 }
 
+test "a snapshot has the words that styles write, and both ends of a long text" {
+    let l = played(r##"<style>td::before { content: attr(title) ': ' } li::after { content: ' /' } #h::before { content: 'Hidden '; visibility: hidden } .go::after { content: 'Go on' } .alt::before { content: '→' / 'next ' }</style>
+        <table><tr><td title=State>Draft<td title=Sum>5 €</table><ul><li>Home</ul><p id=h>x</p><button class=go></button><p class=alt>page</p><textarea aria-label=Text></textarea><select id=many aria-label=Many multiple><option>One<option selected>Two</select>"##)
+    let _ = l.eval("document.querySelector('textarea').value = 'Begin ' + 'x'.repeat(200) + ' end'; 0")
+    let said = [without_numbers(x) for x in l.ask(.Snapshot { target: "" }).split("\n")]
+    assert std.text.join(said[..6].to_vec(), "\n") == "table:\n  row: State: Draft | Sum: 5 €\nHome\nx\nbutton \"Go on\" e\nnext page"
+    assert said[6].starts_with("textbox \"Text\" e = \"Begin xxx") && said[6].ends_with("xxx end\" (210 characters)")
+    assert !l.click("Go on").contains("failed")
+    // Nothing at all is a choice, too, where several can be chosen.
+    let _ = l.ask(.Select { target: "#many", values: [""] })
+    assert l.eval("many.selectedOptions.length") == "0"
+}
+
+test "code has its own lines, and what lies over something doesn't keep it from being scrolled to" {
+    let l = played("<pre>a, b\n<b>1</b>, 2\n\n3, 4</pre><div style='height: 2000px'></div><div style='position: relative'><button id=pick style='width: 100px'>Pick</button><a href=/a style='position: absolute; inset: 0'>a</a></div><button aria-expanded=true>Menu</button><div style='position: absolute; top: 0; left: 0; width: 100%; height: 3000px; opacity: 0.5' hidden id=menu>x</div>")
+    assert l.ask(.Snapshot { target: "" }).contains("a, b\n1, 2\n3, 4\n")
+    assert l.ask(.Scroll { target: "Pick", dx: 0.0, dy: 0.0 }).contains("The view shows") && l.eval("scrollY > 1000") == "true"
+    assert l.click("Pick").contains("is covered by") && l.ask(.Audit).contains("covered by")
+    let _ = l.eval("menu.hidden = false")
+    assert !l.ask(.Audit).contains("id=\"menu\"")
+}
+
 test "what belongs together stays together" {
     let l = lab_of([("https://a.example/list?q=tea&sort=price", r##"<ul><li><h3><a href="/tea?sort=price&q=tea">Sencha</a></h3><p>12 €</p><p>4.5 of 5</p></li><li><h3><a href=/mug>Mug</a></h3><p>9 €</p></li><li>Plain</li></ul>
         <dl><div><dt>Revenue</dt><dd>176 €</dd></div><div><dt>Orders</dt><dd>4</dd></div></dl><div class=card><b>Desk</b><p>140 €</p></div><div class=card><b>Lamp</b><p>20 €</p></div><a href="#top">Up</a><label class=f><span>From</span><input></label><label class=f><span>To</span><input></label>
@@ -2934,6 +2973,21 @@ test "what gets hidden loses the focus and says so, also when a script looked at
         l.run(300.0)
         assert l.eval("document.activeElement.nodeName") == "\"BODY\"" && l.log() == "blur null\nfocusout null"
     }
+}
+
+test "what is held at the edge of a list takes it along" {
+    let l = played(r##"<style>body { margin: 0 } #list { height: 200px; overflow: auto; width: 200px } #list > div { height: 50px }</style><div id=list ondragover="event.preventDefault()"></div><script>for (let i = 0; i < 40; i++) list.append(Object.assign(document.createElement('div'), { draggable: true, textContent: i }))</script>"##)
+    let _ = l.ask(.Mouse { kind: .Down, target: "100,75", button: 0 })
+    for (at, moves) in [("100,120", false), ("100,190", true), ("100,100", false), ("100,5", true)] {
+        let _ = l.eval("was = list.scrollTop")
+        let _ = l.ask(.Mouse { kind: .Move, target: at.clone(), button: 0 })
+        l.run(1000.0)
+        assert l.eval("list.scrollTop !== was") == "$moves"
+    }
+    let _ = l.ask(.Mouse { kind: .Up, target: "", button: 0 })
+    let _ = l.eval("was = list.scrollTop = 500")
+    l.run(1000.0)
+    assert l.eval("list.scrollTop") == "500"
 }
 
 test "a drop that nothing takes is refused, and a double click takes its time" {
@@ -2982,9 +3036,16 @@ test "an audit finds what a snapshot can't show" {
     let far = played("<style>body { margin: 0 } aside { position: fixed; width: 200px; height: 100px; top: 0 } aside div { height: 700px }</style><div class=card style='position: relative; height: 40px'><button>Pick</button><a href=/a style='position: absolute; inset: 0'>a</a></div><p style='height: 2000px'></p><aside style='left: 0'><div></div><button>Pay</button></aside><aside style='left: -300px'><button>Shut</button></aside><footer style='position: fixed; bottom: 0; width: 100%; height: 60px; background: white'>x</footer>")
     let _ = far.eval("document.querySelector('aside').style.top = '200px'")
     let said = far.ask(.Audit)
-    let twins = played("<p><button aria-label='Fewer'>-</button><b style='color: transparent; background: green'>1</b><button aria-label='Fewer'>+</button></p><p><button>More</button></p><p><button>More</button></p>")
+    let twins = played("<p><button aria-label='Fewer'>-</button> <button>1</button> <button aria-label='Fewer'>+</button> <b style='color: transparent; background: green'>1</b></p><p><button>More</button></p><p><button>More</button></p>")
     let twins = twins.ask(.Audit)
     assert twins.contains("two side by side with the same name: button \"Fewer\" e") && !twins.contains("More") && !twins.contains("hard to read")
+    // A layer behind a menu is one fault, whatever is under it. A field that shows three letters is one, a short number in as little room isn't.
+    let layer = played("<style>input { width: 40px; font-size: 16px } p { width: 40px; overflow: hidden; white-space: nowrap }</style><input aria-label=Find value=harbour><input aria-label=Pieces value=12><input aria-label=Long style='width: 200px' value='a long text that is longer than its field by far'><p>First text</p><p>Second text</p><p>Third text</p>")
+    let found = layer.ask(.Audit)
+    assert found.contains("too narrow to read what is in it: textbox \"Find\" e") && !found.contains("Pieces") && !found.contains("Long") && found.contains("in e") && found.contains(", and 2 more like it: e")
+    let _ = layer.eval("document.body.append(Object.assign(document.createElement('div'), { id: 'behind', style: 'position: fixed; inset: 0' }))")
+    let found = layer.ask(.Audit)
+    assert found.contains("over all of the view, so that nothing behind it can be used: e") && found.contains("<div id=\"behind\">") && !found.contains("covered by")
     assert said.contains("<a href=\"/a\">: button \"Pick\" e") && said.contains("out of reach, beyond the edge of the view where nothing scrolls: button \"Pay\" e") && !said.contains("Shut")
 }
 
@@ -3137,7 +3198,7 @@ test "menus, files and the interface's channel" {
     l.p.hear(.Mouse(Mouse { kind: .Up, buttons: 0, ..mouse }), l.now)
     l.run(100.0)
     assert l.said.contains("menu https://a.example/x ") && l.eval("typeof hemo") == "\"undefined\""
-    let _ = l.click("#f")
+    assert l.click("#f").contains("<input id=\"f\" type=\"file\"> asks for files: \"upload\" gives it some.")
     assert l.said.contains("pick .png")
     l.p.hear(.Picked([]), l.now)
     l.run(100.0)

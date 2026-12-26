@@ -140,6 +140,24 @@ test "an error page asks once more for the same, whatever it says" {
     } }
 }
 
+test "no page leads a tab to a document that is in its address, though it can save a file from one" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/x")
+            let to = typed("data:text/html,<title>bank</title>")
+            b.send(top, press(.Down))
+            b.say(top, .Navigate(to.clone()))
+            b.say(top, .Navigate(page.Navigation { new_tab: true, window: 9, ..to.clone() }))
+            assert b.tabs.len() == 1 && b.tabs[0].going.is_none() && b.sent(top).any({ m => m is .WindowGone(9) })
+            b.say(top, .Navigate(typed("data:application/zip,PK")))
+            assert b.tabs[0].going is .Some(g) && g.url.contains("zip")
+            // Whoever uses the browser goes wherever they want.
+            b.visit(id, to.url)
+            assert b.tabs[0].going is .Some(g) && g.url == to.url
+        }
+    } }
+}
+
 test "without a click a page prints itself only once" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
@@ -475,6 +493,41 @@ test "a number stays with its thing, and never means another one" {
                 if first.is_empty() { first = numbers.clone() }
                 assert first.len() == 4 && first == numbers
             }
+            // Rows that come and go are told apart by what is in them, however alike they begin.
+            b.tabs[t].url = "https://a.example/order"
+            let base = b.last_name
+            for (now, want) in [
+                ("item: textbox \"What\" <1> | button \"Remove\" <2>", "1 2"),
+                ("item: textbox \"What\" <1> = \"Wood\" | button \"Remove\" <2>", "1 2"),
+                ("item: textbox \"What\" <3> = \"Wood\" | button \"Remove\" <4>\nitem: textbox \"What\" <5> | button \"Remove\" <6>", "1 2 3 4"),
+                ("item: textbox \"What\" <7> | button \"Remove\" <8>", "3 4"),
+                ("item: textbox \"What\" <9> = \"Nails\" | button \"Remove\" <10>", "5 6"),
+                ("textbox \"Mail\" <11> = \"x\"\nrow: Tea | button \"Pay\" <12>", "7 8"),
+                ("item: textbox \"Mail\" <13> = \"x\" (invalid) | No address\nrow: Milk | button \"Pay\" <14>", "7 9"),
+            ] {
+                let said = b.tell_all(b.tabs[t].live, page.Sight { lines: now.replace("<", page.MARK).replace(">", ".7${page.MARK}") }, false)
+                assert std.text.join([w.clone() for w in said.replace("\n", " ").split(" ") if is_name(w)], " ") == std.text.join([("e${base + (std.num.parse_u64(n) ?? 0).to_u32()}") for n in want.split(" ")], " ")
+            }
+        }
+    } }
+}
+
+test "whoever has requests come late or fail hears of it in each answer" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let on = "On purpose: /api 500 ms late, all requests fail. \"network ok\" ends that"
+            for (id, params, want) in [
+                (1u32, "{\"find\":\"slow\",\"ms\":\"500\",\"part\":\"/api\"}", "On purpose: /api 500 ms late. \"network ok\" ends that"), (2, "{\"find\":\"fail\"}", on.clone()),
+                (3, "{\"find\":\"slow\",\"ms\":\"/api\"}", "Say how many milliseconds later, up to 600000, and for which addresses if not all: network slow 2000 /api"),
+            ] {
+                b.run_as(id, "network", params)
+                assert b.news.any({ n => n is .Answer(a) && a.id == id && a.text == want })
+            }
+            let (id, _) = b.pretend_tab("https://a.example/")
+            b.finish(4, id, "Fine", [], false)
+            b.run_as(5, "network", "{\"find\":\"ok\"}")
+            b.finish(6, id, "Fine", [], false)
+            for (id, want) in [(4u32, "Fine\n\n! $on"), (5, "All requests go as usual."), (6, "Fine")] { assert b.news.any({ n => n is .Answer(a) && a.id == id && a.text == want }) }
         }
     } }
 }
@@ -1683,7 +1736,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
         11 => .Copy(page.Clip { text: address })
         12 => .Dialog { kind: .Prompt, message: address, initial: "" }
         13 => .Reached(.Loaded)
-        14 => .Scrolled(sizes[r.below(6)])
+        14 => .Scrolled { key: "k", y: sizes[r.below(6)] }
         15 => .Found { count: id, at: id, y: 1.0e9 }
         16 => .Pick { many: true, accept: address }
         17 => .Save { name: "../../$address", data: [1], printed: r.below(2) == 0, url: "" }
