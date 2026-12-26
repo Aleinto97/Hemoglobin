@@ -1,0 +1,151 @@
+/// Several windows of one browser: which tabs are where, what each shows, and who hears of it.
+namespace hemo
+
+/// The tabs of each window from left to right, with a star at the one that shows, and the window in front at the end.
+priv fn windows_of(b: Browser) -> str {
+    std.text.join([std.text.join([("${if t.id == f.active { "*" } else { "" }}${name_of("", if t.going is .Some(g) { g.url } else { t.url })}") for t in b.tabs if t.window == f.id], " ") for f in b.fronts], " | ")
+}
+
+/// What the page heard of being seen, since the last time.
+priv fn shown_since(mut b: Browser, number: u32) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for m in b.sent(number) { if m is .Shown(on) { out.push(on) } }
+    out
+}
+
+test "a tab goes to a window of its own and back, and each window shows one of its own tabs" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (a, on_a) = b.pretend_tab("https://a.example/a")
+            let (z, on_z) = b.pretend_tab("https://z.example/z")
+            let (y, _) = b.pretend_tab("https://z.example/y")
+            b.select(z)
+            assert windows_of(b) == "a *z y"
+            for n in [on_a, on_z] { let _ = shown_since(mut b, n) }
+            let one = b.front()
+            b.move_out(z)
+            let two = b.front()
+            // The neighbour takes its place, and nobody who shows hears that they don't.
+            assert windows_of(b) == "a *y | *z" && b.news.any({ n => n is .Opens(id) && id == two }) && b.active() == z && b.active_in(one) == y
+            assert shown_since(mut b, on_z) == [false, true] && b.window_of(on_z) == two && b.window_of(on_a) == one
+            b.resize(page.View { width: 300.0, height: 200.0, ..DEFAULT_VIEW }, two)
+            assert b.view_of(z).width == 300.0 && b.view_of(a).width == DEFAULT_VIEW.width
+            // Alone in its window it stays there.
+            b.move_out(z)
+            assert b.windows() == 2
+            // What is selected elsewhere brings that window to the front, and one that is put away shows nothing.
+            b.news = []
+            b.select(a)
+            assert windows_of(b) == "*z | *a y" && b.news.any({ n => n is .Raise(_) }) && b.is_shown(a) && b.is_shown(z) && !b.is_shown(y)
+            b.put_away(two, true)
+            assert !b.is_shown(z) && b.is_shown(a) && shown_since(mut b, on_z) == [false]
+            b.put_away(two, false)
+            // Places count within a window.
+            b.move_tab(y, 0)
+            assert windows_of(b) == "*z | y *a"
+            // Whoever puts a tab into another window goes there, too.
+            b.news = []
+            b.move_over(y, two, 0)
+            assert windows_of(b) == "*a | *y z" && b.news.any({ n => n is .Raise(_) })
+            b.move_over(y, one, 0)
+            assert windows_of(b) == "*z | *y a"
+            b.move_over(z, one, 1)
+            assert windows_of(b) == " | y *z a" && b.windows() == 2
+            b.close_front(two)
+            assert b.windows() == 1 && b.front() == one
+            // The last one stays, whatever anybody says.
+            b.close_front(one)
+            assert b.windows() == 1 && b.tabs.is_empty() && b.active() == 0
+        }
+    } }
+}
+
+test "a window closes with its own tabs once none of them objects, and the others go on" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (_, on_a) = b.pretend_tab("https://a.example/a")
+            let (z, on_z) = b.pretend_tab("https://z.example/z")
+            b.move_out(z)
+            let (one, two) = (b.window_of(on_a), b.window_of(on_z))
+            for n in [on_a, on_z] { b.say(n, .Minds { before: true }) }
+            for stays in [true, false] {
+                b.news = []
+                // Twice, as with a double click.
+                for _ in 0..2 { b.ask_to_end(two) }
+                assert b.sent(on_z).any({ m => m is .Leave(.Ask) }) && !b.sent(on_a).any({ m => m is .Leave(_) }) && b.is_ending()
+                b.say(on_z, .Left { may: false })
+                assert !b.is_ending()
+                b.answer(z, if stays { .None } else { .Some("") })
+                assert b.news.count({ n => n is .Ends(id) && id == two }) == (if stays { 0 } else { 1 }) && !b.news.any({ n => n is .Quit })
+            }
+            b.close_front(two)
+            assert windows_of(b) == "*a" && b.page(on_z) is .None && b.front() == one
+            // Its tab comes back in the window that is left.
+            b.reopen()
+            assert windows_of(b) == "a *z"
+        }
+    } }
+}
+
+test "a page with a size for the window that it opens gets one, and the rest opens beside it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (a, on_a) = b.pretend_tab("https://a.example/a")
+            for (name, size, behind) in [("one", Option<(f32, f32)>.None, false), ("two", .Some((400.0, 300.0)), false), ("three", .Some((400.0, 300.0)), true), ("four", .Some((1.0, 1.0)), true)] {
+                b.send(on_a, .Paste(page.Clip { text: "" }))
+                b.say(on_a, .Navigate(page.Navigation { new_tab: true, behind, size, ..typed("https://a.example/$name") }))
+            }
+            assert windows_of(b) == "a *one three four | *two" && b.size_of(b.front()) == .Some((400.0, 300.0)) && b.view_of(b.active()).width == 400.0
+            // Without a click there is none, and an answer that the user may still say yes to is for the window with that page.
+            b.say(on_a, .Navigate(page.Navigation { new_tab: true, size: .Some((400.0, 300.0)), ..typed("https://a.example/five") }))
+            assert b.windows() == 2 && b.news.any({ n => n is .Popup { page: number, .. } && b.window_of(number) == b.tabs[b.tab(a) ?? 0].window })
+            // A small window closes with its page, and leaves nothing behind in the other.
+            b.close_tab(b.active())
+            assert windows_of(b) == "a *one three four | "
+        }
+    } }
+}
+
+test "the tabs of the last time come back in their windows" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let ids = [b.pretend_tab("https://a.example/$name").0 for name in ["a", "b", "c", "d"]]
+            b.select(ids[0])
+            b.move_out(ids[2])
+            b.move_over(ids[3], b.front(), 1)
+            b.select(ids[2])
+            assert windows_of(b) == "*a b | *c d"
+            b.save()
+            for id in ids { b.close_tab(id) }
+            b.close_front(b.front())
+            b.closed = b.profile.past_tabs()
+            assert b.can_reopen() && b.last_tabs().len() == 4
+            b.reopen_last()
+            assert windows_of(b) == "*a b | *c d" && !b.can_reopen() && b.news.any({ n => n is .Opens(id) && id == b.front() })
+            // Both that show load.
+            b.wake_tab()
+            assert [t.is_asleep for t in b.tabs] == [false, true, false, true]
+        }
+    } }
+}
+
+test "each window goes by its own screen" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (_, on_a) = b.pretend_tab("https://a.example/a")
+            let (z, on_z) = b.pretend_tab("https://z.example/z")
+            b.move_out(z)
+            let (one, two) = (b.window_of(on_a), b.window_of(on_z))
+            for n in [on_a, on_z] {
+                // The first picture, and one more that has to wait for the screen.
+                b.painted(n)
+                b.painted(n)
+                let _ = b.sent(n)
+            }
+            b.beat(two, 1_000_000_000)
+            assert b.sent(on_a).is_empty() && b.sent(on_z).any({ m => m is .Taken(at) && at == 1000.0 }) && b.wants_beat(one)
+            b.beat(one, 1_005_000_000)
+            assert b.sent(on_a).any({ m => m is .Taken(at) && at == 1005.0 })
+        }
+    } }
+}

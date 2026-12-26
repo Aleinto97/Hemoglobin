@@ -19,14 +19,22 @@ struct LastTold {
     page: u32 = 0
     origin: str = ""
     url: str = ""
+    title: str = ""
     lines: Vec<Said> = []
     wide: str = ""
     /// For the last websites in the tab, by origin.
     sites: Vec<(str, Known)> = []
-    /// What the last pages in the tab showed when somebody left them, by their addresses.
-    left: Vec<(str, Vec<Said>)> = []
     /// `note_heard`
-    heard: Vec<str> = []
+    heard: Map<str, str> = Map.new()
+}
+
+/// What a page showed when somebody left it.
+struct LeftPage {
+    tab: u32
+    /// Without a place on the page: `page_at`.
+    url: str
+    title: str
+    lines: Vec<Said>
 }
 
 /// By what the things of a website are known again.
@@ -67,9 +75,10 @@ const MAX_NAMES: u64 = 200_000
 const MAX_READ: u64 = 20_000
 /// No honest line is longer: `MAX_NAME` in `engine/page/snapshot.blood`.
 const MAX_LINE: u64 = 10_000
-/// How many pages somebody may come back to, and how many lines those have.
-const MAX_LEFT: u64 = 8
+/// How many pages somebody may come back to, and how many lines and bytes each of them has.
+const MAX_LEFT: u64 = 48
 const MAX_LEFT_LINES: u64 = 2000
+const MAX_LEFT_BYTES: u64 = 200_000
 /// How much is told of what showed only for a moment.
 const MOST_PASSING: u64 = 3
 const MAX_PASSING_PARTS: u64 = 12
@@ -139,10 +148,12 @@ priv fn Said.ways(l: Said, x: u64, place: str) -> Vec<(str, bool)> {
         if own.contains("\"") || more != "" && !is_link { out.push((own, true)) }
         return out
     }
-    let (cells, before) = (l.parts(), l.part(0))
+    let cells = l.parts()
     if cells.find({ c => c.contains("${page.MARK} -> ") }) is .Some(c) && !is_link { out.push(("${what_is(c, false)} | $own", true)) }
-    if !cells[0].contains(page.MARK) {
-        out.push(("${before[..before.rfind(" | ") ?? 0]} | $own", true))
+    let texts = cells.find_index({ c => c.contains(page.MARK) }) ?? 0
+    if texts > 0 {
+        // On a phone the same row may be told as an item, with other texts apart.
+        out.push(("${std.text.join(cells[..texts].to_vec(), " ")} | $own", true))
         return out
     }
     // Rows that begin with a field or a box go by what is in it and beside it.
@@ -198,9 +209,15 @@ priv fn in_common(lines: Vec<Said>) -> Vec<bool> {
 
 /// An address without what comes after its path. Some apps have the paths of their pages behind a `#`.
 priv fn path_of(address: str) -> str {
-    let parts = address.split("#")
+    let parts = page_at(address).split("#")
     let path = parts[0].split("?")[0].clone()
-    if parts.len() > 1 && (parts[1].starts_with("/") || parts[1].starts_with("!/")) { "$path#${parts[1].split("?")[0]}" } else { path }
+    if parts.len() > 1 { "$path#${parts[1].split("?")[0]}" } else { path }
+}
+
+/// An address without a place on its page.
+priv fn page_at(address: str) -> str {
+    let at = address.find("#") ?? return address.clone()
+    if address[at + 1..].starts_with("/") || address[at + 1..].starts_with("!/") { address.clone() } else { address[..at].clone() }
 }
 
 /// The lines with the query of their page where links only say that theirs is the same: on the next page that is another one.
@@ -411,14 +428,16 @@ priv fn kind_of_line(line: str) -> str {
     line[..line.find_from(" ", at) ?? line.len()].clone()
 }
 
-/// An answer to one of several commands, before the last one.
-fn on_the_way(text: str) -> str { std.text.join(fewer(text.split("\n"), MOST_ON_THE_WAY), "\n") }
+/// An answer to one of several commands, before the last one. Whoever sorts a list wants to see its whole order.
+fn on_the_way(text: str) -> str { std.text.join(fewer(text.split("\n"), if text.contains(NEW_ORDER) { MOST_ALIKE } else { MOST_ON_THE_WAY }), "\n") }
+
+const NEW_ORDER: str = "The order changed. It is now:"
 
 /// What is new in `b`: `-` is in front of what is gone, `+` of what came, and `~` of what was there and is different now.
 /// `pairs`: what `paired` says of them. `with_focus`: says what has the focus, too. `is_elsewhere`: it is another page to its
 /// user, so nobody wants to read what isn't there any more.
-/// `heard`: rows and parts of the page that were told before, by `Said.told` and `part_text`.
-fn news(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, with_focus: bool, is_elsewhere: bool, heard: Set<str>) -> Vec<str> {
+/// `heard`: how rows and parts of the page were when they were told last.
+fn news(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, with_focus: bool, is_elsewhere: bool, heard: Map<str, str>) -> Vec<str> {
     let stays: Vec<bool> = Vec.filled(a.len(), false)
     for x in pairs { if x > 0 { stays[x - 1] = true } }
     // Where the others were and are, by their first number.
@@ -472,11 +491,15 @@ fn news(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, with_focus: bool, is_elsewh
                 if !known { last = .Some((n, b[n].depth)) }
                 let place = if !moved.contains(n) { "" } else if n == 0 { " (moved to the top)" } else { " (moved: now after ${b[n - 1].briefly()})" }
                 let after = part_end(b, n)
-                let line = if was.get_cloned(y[n]) is .Some(at) { b[n].changed(a[at], with_focus) } else if after > n + MIN_PART && after <= to && heard.contains(part_text(b, n, after)) {
+                let held: Vec<u64> = []
+                let line = if was.get_cloned(y[n]) is .Some(at) { b[n].changed(a[at], with_focus) } else if after > n + MIN_PART && after <= to && heard.get_cloned(b[n].told(false)) == .Some(part_text(b, n, after)) {
                     skipped = after
-                    "${b[n].told(with_focus)} as before (${after - n - 1} lines)"
-                } else if b[n].text.len() > MAX_BRIEF * 2 && heard.contains(b[n].told(false)) { "${b[n].briefly()} …" } else { b[n].told(with_focus) }
+                    // Whoever opens a form again wants to know whether what they typed is still in it.
+                    held = [q for q in n + 1..after if b[q].holds()]
+                    "${b[n].told(with_focus)} as before (${after - n - 1} lines)${if held.is_empty() { "" } else { ", with:" }}"
+                } else if b[n].text.len() > MAX_BRIEF * 2 && heard.get_cloned(b[n].briefly()) == .Some(b[n].told(false)) { "${b[n].briefly()} …" } else { b[n].told(with_focus) }
                 out.push("${if known { "~" } else { "+" }} ${"  ".repeat(b[n].depth - base)}$line$place")
+                for q in held { out.push("+ ${"  ".repeat(b[q].depth - base)}${b[q].told(with_focus)}") }
             }
             if next >= to { break }
             i = until + 1
@@ -497,7 +520,7 @@ fn news(a: Vec<Said>, b: Vec<Said>, pairs: Vec<u64>, with_focus: bool, is_elsewh
     }
     if lost > 0 { out.insert(0, "- ($lost lines of the page before)") ?? () }
     if order.1 > 0 {
-        out.push("The order changed. It is now:")
+        out.push(NEW_ORDER.clone())
         for k in order.0..order.1 { out.push("${if pairs[k] > 0 || moved.contains(k) { " " } else if was.contains(y[k]) { "~" } else { "+" }} ${b[k].told(with_focus)}") }
     }
     fewer(out, MOST_ALIKE)
@@ -536,14 +559,18 @@ priv fn part_end(b: Vec<Said>, n: u64) -> u64 {
 
 priv fn part_text(b: Vec<Said>, n: u64, end: u64) -> str { std.text.join([("${b[k].depth - b[n].depth} ${b[k].told(false)}") for k in n..end], "\n") }
 
-/// The rows and the parts that somebody has heard of by now.
-priv fn note_heard(mut heard: Vec<str>, all: Set<str>, b: Vec<Said>) {
+/// How the rows and the parts are that somebody has heard of by now, by what they begin with. Only the last time counts: nobody could tell
+/// which one "as before" means.
+priv fn note_heard(mut heard: Map<str, str>, b: Vec<Said>) {
     for n in 0..b.len() {
         let end = part_end(b, n)
-        if b[n].text.len() > MAX_BRIEF * 2 && !all.contains(b[n].told(false)) { heard.push(b[n].told(false)) }
-        if end > n + MIN_PART && end <= n + MAX_PART && !all.contains(part_text(b, n, end)) { heard.push(part_text(b, n, end)) }
+        if b[n].text.len() > MAX_BRIEF * 2 { heard.insert(b[n].briefly(), b[n].told(false)) }
+        if end > n + MIN_PART && end <= n + MAX_PART { heard.insert(b[n].told(false), part_text(b, n, end)) }
     }
 }
+
+/// Whether something in the line has a value, or is in a state that its user gave it.
+priv fn Said.holds(l: Said) -> bool { l.text.contains("${page.MARK} = ") || l.parts().any({ x => states_in(x).any({ s => s is "checked" | "mixed" | "pressed" | "selected" | "expanded" | "invalid" }) }) }
 
 /// So much of that is kept.
 const MAX_HEARD: u64 = 2000
@@ -551,6 +578,8 @@ const MAX_HEARD: u64 = 2000
 /// A line that is different now, with what was there instead. Of a row only the first cell, those that changed, and a few short ones.
 priv fn Said.changed(l: Said, old: Said, with_focus: bool) -> str {
     let (now, before) = (l.told(with_focus).split(" | "), old.told(false).split(" | "))
+    // That it was an item on a phone is no news.
+    if l.is_row() && old.is_row() { before[0] = "${now[0][..now[0].find(":") ?? 0]}${before[0][before[0].find(":") ?? 0..]}" }
     if !l.is_row() || now.len() != before.len() {
         let gone = if l.names.is_empty() { old_number(old, l) } else { states_gone(old.text, l.text) }
         return "${l.told(with_focus)}${if gone == "" { "" } else { " (was $gone)" }}"
@@ -587,10 +616,15 @@ priv fn states_gone(old: str, new: str) -> str {
     if has.any({ x => !had.contains(x) }) { "" } else { std.text.join([x.clone() for x in had if !has.contains(x)], ", ") }
 }
 
-/// What is in brackets at the end of a line.
+/// What is in brackets at the end of a line, if that belongs to the last thing there. In its name and its value there may be anything.
 priv fn states_in(text: str) -> Vec<str> {
     let at = text.rfind(" (") ?? return []
-    if !text.ends_with(")") || text.contains(" | ") { return [] }
+    let from: u64 = 0
+    if text.contains(page.MARK) {
+        from = (text.rfind(page.MARK) ?? 0) + page.MARK.len()
+        from += own_part(text[from..]).len()
+    }
+    if at < from || !text.ends_with(")") || text[from..].contains(" | ") { return [] }
     let inner = text[at + 2..text.len() - 1].clone()
     inner.split(", ")
 }
@@ -620,27 +654,33 @@ priv fn tell_gone(mut out: Vec<str>, a: Vec<Said>, x: Vec<u32>, is: Map<u32, u64
 /// All lines. `before`: whoever reads them knows these already, so of what pages have in common, such as their navigation, only
 /// the name is told if it is as it was, and what is different, which is mostly the link to the page itself.
 fn whole(b: Vec<Said>, before: Option<(Vec<Said>, Vec<u64>)>) -> Vec<str> {
-    let out: Vec<str> = []
+    let (out, same): (Vec<str>, Vec<str>) = ([], [])
     let common = in_common(b)
     let j: u64 = 0
     while j < b.len() {
         let end = j + 1
         while end < b.len() && b[end].depth > b[j].depth { end += 1 }
-        if before is .Some((a, pairs)) && b[j].depth == 0 && b[j].is_head() && end - j > 2 && pairs[j] > 0 {
+        // `Skip to the content`
+        if before is .Some((_, pairs)) && b[j].depth == 0 && pairs[j] > 0 && b[j].focus.is_none() && b[j].text.contains("${page.MARK} -> #") {
+            same.push(last_thing(b[j].part(0)))
+            j = end
+            continue
+        }
+        if before is .Some((a, pairs)) && b[j].depth == 0 && b[j].is_head() && (end - j > 2 || end - j == 2 && b[j + 1].text.len() > MAX_BRIEF) && pairs[j] > 0 {
             let first = pairs[j]
             let k = j
             while k < end && pairs[k] == first + k - j { k += 1 }
             // What is in a frame is told with it.
             let is_same = k == end && (first - 1 + end - j >= a.len() || a[first - 1 + end - j].depth == 0) && !b[j..end].any({ l => l.text.contains("\u{1}") })
             if is_same {
-                out.push("${b[j].text} as before")
+                same.push(b[j].text[..b[j].text.len() - 1].clone())
                 j = end
                 continue
             }
             let last = first
             while last < a.len() && a[last].depth > a[first - 1].depth { last += 1 }
             let own = [(if pairs[k] >= first && pairs[k] <= last { pairs[k] - first + 1 } else { 0u64 }) for k in j..end]
-            let new = if common[j] { news(a[first - 1..last].to_vec(), b[j..end].to_vec(), own, true, false, Set.new()) } else { [] }
+            let new = if common[j] { news(a[first - 1..last].to_vec(), b[j..end].to_vec(), own, true, false, Map.new()) } else { [] }
             if !new.is_empty() && new.len() * 2 < end - j {
                 out.push("${b[j].text} as before, but for:")
                 for x in new { out.push("  $x") }
@@ -651,6 +691,7 @@ fn whole(b: Vec<Said>, before: Option<(Vec<Said>, Vec<u64>)>) -> Vec<str> {
         out.push("${"  ".repeat(b[j].depth)}${b[j].told(true)}")
         j += 1
     }
+    if !same.is_empty() { out.insert(0, "As before: ${std.text.join(same, ", ")}") ?? () }
     out
 }
 
@@ -755,20 +796,97 @@ fn Browser.learn(mut b: Browser, number: u32, sight: page.Sight) -> (Vec<Said>, 
     // Pages without an origin, such as ours that say why there is none, are all strangers to each other.
     if origin != "null" { sites.push((origin.clone(), move site)) }
     if sites.len() > MAX_SITES { let _ = sites.try_remove(0) }
-    let left = known.left.clone()
-    if !stays && known.url != "" {
-        left.retain({ x => x.0 != path_of(known.url) })
-        if known.lines.len() <= MAX_LEFT_LINES { left.push((path_of(known.url), known.lines.clone())) }
-        if left.len() > MAX_LEFT { let _ = left.try_remove(0) }
-    }
-    let heard: Vec<str> = if known.heard.len() > MAX_HEARD { [] } else { known.heard.clone() }
-    let all: Set<str> = Set.new()
-    for x in heard { let _ = all.insert(x.clone()) }
-    note_heard(mut heard, all, after)
-    let now = LastTold { page: number, origin, url: if t is .Some(k) { b.tabs[k].url.clone() } else { "" }, lines: after.clone(), wide: sight.wide.clone(), sites, left, heard }
+    let (url, title) = if t is .Some(k) { (b.tabs[k].url.clone(), b.tabs[k].title.clone()) } else { ("", "") }
+    // One that asks for a password can be at the very address of the page behind it.
+    if t is .Some(k) && (known.page != number || page_at(known.url) != page_at(url) || known.title != title && is_mostly_new(after, pairs)) { b.leave_told(b.tabs[k].id, known) }
+    let heard = if known.heard.len() > MAX_HEARD { Map.new() } else { known.heard.clone() }
+    note_heard(mut heard, after)
+    let now = LastTold { page: number, origin, url, title, lines: after.clone(), wide: sight.wide.clone(), sites, heard }
     if t is .Some(k) { b.tabs[k].last_told = move now } else { b.pages[i].last_told = move now }
     (before, after, pairs)
 }
+
+/// Keeps what a page showed, for whoever comes back to it.
+priv fn Browser.leave_told(mut b: Browser, tab: u32, known: LastTold) {
+    if known.url == "" || known.origin == "null" || known.lines.len() > MAX_LEFT_LINES || bytes_in([l.text.clone() for l in known.lines]) > MAX_LEFT_BYTES { return }
+    let page = LeftPage { tab, url: page_at(known.url), title: known.title.clone(), lines: known.lines.clone() }
+    b.left.retain({ x => !(x.tab == tab && x.url == page.url && x.title == page.title) })
+    b.left.push(move page)
+    if b.left.len() > MAX_LEFT { let _ = b.left.try_remove(0) }
+}
+
+priv fn bytes_in(lines: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for l in lines { n += l.len() }
+    n
+}
+
+/// What is different on the page of a tab from what somebody knows of it, and what that is. Nothing if telling so isn't much shorter than telling all.
+/// `here`: only from what was at the same address in the same tab.
+priv fn Browser.since_left(b: Browser, t: u64, now: Vec<Said>, here: bool) -> Option<(Vec<Said>, Vec<str>)> {
+    let (tab, url) = (b.tabs[t].id, page_at(b.tabs[t].url))
+    if b.tabs[t].last_told.origin == "null" { return .None }
+    let all = [x.clone() for x in b.left if path_of(x.url) == path_of(url)]
+    for x in b.tabs {
+        let l = x.last_told
+        if x.id != tab && l.origin != "null" && path_of(l.url) == path_of(url) { all.push(LeftPage { tab: x.id, url: page_at(l.url), title: "", lines: l.lines.clone() }) }
+    }
+    // An agent in the user's window knows only the one tab.
+    if b.options.only_opens { all.retain({ x => x.tab == tab }) }
+    all.reverse()
+    // "Before" is the last time in this tab, or the one before that, if the last was nothing like it.
+    for x in all { if x.tab == tab && x.url == url && as_before("", x.lines, now) is .Some(out) { return .Some((x.lines.clone(), out)) } }
+    if here { return .None }
+    // The others say where they are. Of the last state of each it is the one that is most like it.
+    let seen: Vec<(u32, str)> = [(tab, url.clone())]
+    let best: Option<(u64, u64)> = .None
+    for i in 0..all.len() {
+        let place = (all[i].tab, all[i].url.clone())
+        if seen.contains(place) { continue }
+        let far = apart(all[i].lines, now)
+        if best.is_none() || best is .Some((least, _)) && far < least { best = .Some((far, i)) }
+        seen.push(place)
+    }
+    let (_, i) = best?
+    let x = all[i].clone()
+    let old = if x.tab == tab { x.lines.clone() } else { as_here(x.lines, now) }
+    let origin = b.tabs[t].last_told.origin.clone()
+    let place = "${if x.tab == tab { "" } else { " in tab ${x.tab}" }}${if x.url == url { "" } else { " at ${start_of(if x.url.starts_with("$origin/") { x.url[origin.len()..].clone() } else { x.url.clone() })}" }}"
+    let out = as_before(place, old, now)?
+    .Some((old, out))
+}
+
+/// How many lines only one of both has.
+priv fn apart(a: Vec<Said>, b: Vec<Said>) -> u64 {
+    let (left, both) = (counts(a), 0u64)
+    for l in b {
+        let n = left.get_cloned(l.text) ?? 0
+        if n > 0 { left.insert(l.text.clone(), n - 1); both += 1 }
+    }
+    a.len() + b.len() - 2 * both
+}
+
+/// Lines that were told in another tab, with the numbers that the same things have in this one, or none.
+priv fn as_here(a: Vec<Said>, b: Vec<Said>) -> Vec<Said> {
+    let pairs = paired([l.numbered(0) for l in a], [l.numbered(0) for l in b])
+    let same: Vec<u64> = Vec.filled(a.len(), std.u64.MAX)
+    // What says something else now goes by its name, if nothing else is called so.
+    let of: Map<str, u64> = Map.new()
+    for j in 0..b.len() {
+        if pairs[j] > 0 { same[pairs[j] - 1] = j; continue }
+        if b[j].names.is_empty() || b[j].is_row() { continue }
+        let name = last_thing(b[j].part(0))
+        of.insert(name.clone(), if of.contains(name) { std.u64.MAX } else { j })
+    }
+    let out: Vec<Said> = []
+    for i in 0..a.len() {
+        let j = if same[i] == std.u64.MAX && !a[i].names.is_empty() && !a[i].is_row() { of.remove(last_thing(a[i].part(0))) ?? std.u64.MAX } else { same[i] }
+        out.push(if j < b.len() && b[j].names.len() == a[i].names.len() { Said { names: b[j].names.clone(), focus: .None, ..a[i].clone() } } else { Said { text: a[i].text.replace(" ${page.MARK}", "").replace(page.MARK, ""), names: [], focus: .None, ..a[i].clone() } })
+    }
+    out
+}
+
+priv fn Said.numbered(l: Said, n: u32) -> Said { Said { names: Vec.filled(l.names.len(), n), ..l.clone() } }
 
 /// How often each text is there.
 priv fn counts(lines: Vec<Said>) -> Map<str, u64> { counts_of([l.text.clone() for l in lines]) }
@@ -781,11 +899,13 @@ priv fn counts_of(all: Vec<str>) -> Map<str, u64> {
 
 /// What is different on a page since it was told, to whoever comes back to it or loads it again. Nothing if that is not much
 /// shorter than all of it. What is in frames is new each time. Whoever doesn't know the page, although somebody does, hears how to see it.
-priv fn as_before(a: Vec<Said>, b: Vec<Said>) -> Option<Vec<str>> {
+/// `place`: where it was like that, if not here. Then it has to be less than half of the text: nobody has two pages in mind at once.
+priv fn as_before(place: str, a: Vec<Said>, b: Vec<Said>) -> Option<Vec<str>> {
     let own = [l.clone() for l in a if !l.text.contains("\u{1}")]
-    let out = news(own, b, paired(own, b), true, false, Set.new())
-    if !out.is_empty() && out.len() * 2 >= b.len() { return .None }
-    out.insert(0, "As before (\"snapshot\" shows all)${if out.is_empty() { "." } else { ", but for:" }}") ?? ()
+    let out = news(own, b, paired(own, b), true, false, Map.new())
+    let is_short = if place == "" { out.len() * 2 < b.len() } else { bytes_in(out) * 2 < bytes_in([l.text.clone() for l in b]) }
+    if !out.is_empty() && !is_short { return .None }
+    out.insert(0, "As before$place (\"snapshot\" shows all)${if out.is_empty() { "." } else { ", but for:" }}") ?? ()
     // Forms put it where something is wrong.
     if !out.any({ x => x.contains(" (focused)") }) && b.find_index({ l => l.focus is .Some(_) }) is .Some(j) { out.push("focus: ${b[j].focused()}") }
     .Some(out)
@@ -794,7 +914,8 @@ priv fn as_before(a: Vec<Said>, b: Vec<Said>) -> Option<Vec<str>> {
 /// What has the focus on a line.
 priv fn Said.focused(l: Said) -> str {
     let part = l.told(true).split(" | ").find({ x => x.contains(" (focused)") }) ?? ""
-    part.replace(" (focused)", "").replace("item: ", "").replace("row: ", "")
+    let name = part.replace(" (focused)", "").replace("item: ", "").replace("row: ", "")
+    if name.ends_with(":") { name[..name.len() - 1].clone() } else { name }
 }
 
 /// What asks for an answer or warns on the page before and on this one, too: as news nobody would hear of it.
@@ -829,25 +950,18 @@ priv fn is_mostly_new(b: Vec<Said>, pairs: Vec<u64>) -> bool {
     new * 2 >= own
 }
 
-/// What the page at the address of a tab showed when somebody left it.
-priv fn LastTold.left_as(l: LastTold) -> Option<Vec<Said>> { if l.left.find_index({ x => x.0 == path_of(l.url) }) is .Some(k) { .Some(l.left[k].1.clone()) } else { .None } }
-
 /// What a page shows, all of it. `known`: without what whoever reads it has seen on the page before.
 fn Browser.tell_all(mut b: Browser, number: u32, sight: page.Sight, known: bool) -> str {
     let t = b.tabs.find_index({ t => t.live == number })
-    let from = if t is .Some(k) { path_of(b.tabs[k].last_told.url) } else { "" }
     let (before, after, pairs) = b.learn(number, sight)
     b.tell_width(number, "")
     if !known && front_of(after) is .Some(out) { return readable(out.clone()) }
-    if known && t is .Some(k) {
-        // It came anew: somebody changed its code, or a form leads back to it. Or somebody comes back.
-        let old: Option<Vec<Said>> = if from == path_of(b.tabs[k].url) { .Some(before.clone()) } else { b.tabs[k].last_told.left_as() }
-        if old is .Some(a) && as_before(a, after) is .Some(out) {
-            let out = out.clone()
-            // An alert that comes again with the next page is news.
-            out.append_move(still_there(after, paired(a, after)))
-            return readable(move out)
-        }
+    // It came anew: somebody changed its code, or a form leads back to it. Or somebody comes back.
+    if known && t is .Some(k) && b.since_left(k, after, false) is .Some((old, new)) {
+        let out = new.clone()
+        // An alert that comes again with the next page is news.
+        out.append_move(still_there(after, paired(old, after)))
+        return readable(move out)
     }
     readable(whole(after, if known { .Some((before, pairs)) } else { .None }))
 }
@@ -902,29 +1016,29 @@ fn Browser.tell_news(mut b: Browser, number: u32, sight: page.Sight, focus: str,
     if t is .Some(k) && known.page != number { return "${b.title_line(b.tabs[k].id)}\n\n${b.tell_all(number, sight, true)}" }
     let (before, after, pairs) = b.learn(number, sight)
     let is_elsewhere = t is .Some(k) && path_of(known.url) != path_of(b.tabs[k].url)
-    let old: Option<Vec<Said>> = if is_elsewhere && t is .Some(k) { b.tabs[k].last_told.left_as() } else { .None }
-    let again: Option<Vec<str>> = if old is .Some(a) { as_before(a, after) } else { .None }
-    // Of a page where most is new, what is not would be missing.
-    let is_whole = again is .None && is_elsewhere && is_mostly_new(after, pairs)
+    // The next week, the same list by another order, or what comes once somebody signed in.
+    let is_new = is_mostly_new(after, pairs)
+    let is_other = t is .Some(k) && (page_at(known.url) != page_at(b.tabs[k].url) || known.title != b.tabs[k].title && is_new)
     let out: Vec<str> = []
-    if again is .Some(x) {
-        out = x.clone()
-        for l in announced(after, pairs) { if !out.any({ y => y.ends_with(l[2..]) }) { out.push(l.clone()) } }
-    } else if is_whole {
-        out = whole(after, .Some((before, pairs)))
+    // Of a page where most is new, what is not would be missing.
+    if is_elsewhere && is_new {
+        out = whole(after, .Some((before, pairs.clone())))
         out.insert(0, "") ?? ()
     } else {
-        let heard: Set<str> = Set.new()
-        for x in known.heard { let _ = heard.insert(x.clone()) }
-        out = news(before, after, pairs, with_focus || focus != "", is_elsewhere, heard)
+        out = news(before, after, pairs, with_focus || focus != "", is_elsewhere || is_other && is_new, known.heard)
         if is_elsewhere {
             let left = still_there(after, pairs)
             // Under a new heading it was told already.
             if !left[std.num.min(1, left.len())..].all({ x => out.contains(x) }) { out.append_move(left) }
         }
     }
+    // Whoever was there before knows it. But who chose something on a page thinks of that, and of no other address.
+    if is_other && t is .Some(k) && b.since_left(k, after, !is_elsewhere) is .Some((_, x)) && x.len() < out.len() {
+        out = x.clone()
+        for l in announced(after, pairs) { if !out.any({ y => y.ends_with(l[2..]) }) { out.push(l.clone()) } }
+    }
     if focus != "" && !out.any({ x => x.contains(" (focused)") || x.starts_with("focus: ") }) { out.push("focus: ${b.named(number, focus)}") }
-    if t is .Some(k) && known.url != b.tabs[k].url { out.insert(0, b.title_line(b.tabs[k].id)) ?? () }
+    if t is .Some(k) && (is_other || known.url != b.tabs[k].url) { out.insert(0, b.title_line(b.tabs[k].id)) ?? () }
     b.tell_width(number, known.wide)
     readable(move out)
 }
@@ -954,7 +1068,7 @@ priv fn lines_for(text: str) -> Vec<Said> {
 
 priv fn new_in(a: str, b: str) -> str {
     let (x, y) = (lines_for(a), lines_for(b))
-    std.text.join(news(x, y, paired(x, y), false, false, Set.new()), "\n")
+    std.text.join(news(x, y, paired(x, y), false, false, Map.new()), "\n")
 }
 
 test "what is new is told in few words" {
@@ -975,9 +1089,11 @@ test "what is new is told in few words" {
     assert new_in("1 to 10 of 412\n€5.10", "1 to 9 of 9\n€7,005.00") == "~ 1 to 9 of 9 (was 1 to 10 of 412)\n~ €7,005.00 (was €5.10)" && new_in("x\nheading 1 \"9 to 13 May\"", "x\nheading 1 \"16 to 20 May\"") == "~ heading 1 \"16 to 20 May\" (was \"9 to 13 May\")" && new_in("3 €\n4 €\n12", "5 €\n6 €\n13") == "- 3 €\n- 4 €\n- 12\n+ 5 €\n+ 6 €\n+ 13"
     assert new_in("link \"A\" e1 -> /a (current)\nlink \"B\" e2 -> /b", "link \"A\" e1 -> /a\nlink \"B\" e2 -> /b (current)") == "~ link \"A\" e1 -> /a (was current)\n~ link \"B\" e2 -> /b (current)"
     assert new_in("button \"A\" e1 (expanded)", "button \"A\" e1 (collapsed)") == "~ button \"A\" e1 (collapsed)"
+    assert new_in("radio \"A | B (c)\" e1 (checked)", "radio \"A | B (c)\" e1") == "~ radio \"A | B (c)\" e1 (was checked)" && new_in("textbox \"A\" e1 = \"x | y\" (invalid)", "textbox \"A\" e1 = \"x | y\"") == "~ textbox \"A\" e1 = \"x | y\" (was invalid)"
     // Of a long row only what is different, and which one it is.
     let row = "row: checkbox \"LM-1\" e1 | link \"LM-1\" e2 -> /1 | 14 May | Paid | 4"
     assert new_in(row, "row: checkbox \"LM-1\" e1 (checked) | link \"LM-1\" e2 -> /1 | 14 May | Paid | 4") == "~ row: checkbox \"LM-1\" e1 (checked) | …"
+    assert new_in(row, "item: checkbox \"LM-1\" e1 | link \"LM-1\" e2 -> /1 | 14 May | Paid | 5") == "~ item: checkbox \"LM-1\" e1 | … | 5 (was 4)"
     assert new_in(row, "row: checkbox \"LM-1\" e1 | link \"LM-1\" e2 -> /1 | 14 May | Shipped | 4") == "~ row: checkbox \"LM-1\" e1 | … | Shipped (was Paid) | …"
     assert new_in("x\nitem: Total | €15.90 | 1:02:03", "x\nitem: Total | €33.52 | 1:02:04") == "~ item: Total | €33.52 (was €15.90) | 1:02:04"
     let card = "item: draggable \"Story\" e1 | link \"Long read\" e2 -> /?card=8 | button \"Menu of Long read\" e3"
@@ -1007,14 +1123,14 @@ test "long lists are told in part" {
     assert few == ["~ heading 1 \"All\"", "+   row: 0 | x", "+   row: 1 | x", "+   row: 2 | x", "+   row: 3 | x", "+   (95 more like these: \"snapshot\" shows all)", "+   row: 99 | x"]
     // It has to be worth a line.
     assert fewer(rows[..8].to_vec(), 5).len() == 8 && fewer(["", "+", "+ a"], 1).len() == 3
-    assert on_the_way(std.text.join(rows, "\n")).lines().len() == 10
+    assert on_the_way(std.text.join(rows, "\n")).lines().len() == 10 && on_the_way("$NEW_ORDER\n${std.text.join(rows[..20].to_vec(), "\n")}").lines().len() == 21
     assert fewer([("+ row: a$i …") for i in 0..12u32], 26) == ["+ row: a0 …", "+ row: a1 …", "+ row: a2 …", "+ (8 more like these: \"snapshot\" shows all)", "+ row: a11 …"]
 }
 
 test "whoever comes back hears what the page says anew" {
     let told = "main:\n  status:\n    Order 5 saved.\n  a\n  b\n  c"
     let (list, order) = (lines_for(told), lines_for("main:\n  dialog \"Order 5\":\n    button \"Save\" e1\n  a\n  b\n  c"))
-    assert as_before(list, list) == .Some(["As before (\"snapshot\" shows all)."])
+    assert as_before("", list, list) == .Some(["As before (\"snapshot\" shows all)."])
     assert announced(list, paired(order, list)) == ["+ Order 5 saved."] && announced(list, paired(list, list)).is_empty()
 }
 
@@ -1050,8 +1166,8 @@ test "what is made anew is known by what nothing else is" {
         // With what is in it or beside it, and by itself only if that is a remark.
         ("item: textbox \"What\" e1 = \"Wood (dry)\" (required) | spinbutton \"How many\" e2 = \"3\"", "+textbox \"What\" = \"Wood (dry)\" | spinbutton \"How many\" | /p textbox \"What\", -/p textbox \"What\""),
         ("item: checkbox \"Yes\" e1 (invalid) | We need this.", "+checkbox \"Yes\" | We need this. | /p checkbox \"Yes\", +/p checkbox \"Yes\""),
-        ("row: Tea | 2 € | button \"Pay\" e1 | x", "+row: Tea | 2 € | /p button \"Pay\""),
-        ("row: Tea | button \"More\" e1 | 2 | button \"More\" e2", "+row: Tea | /p button \"More\" 1 of 2"),
+        ("row: Tea | 2 € | button \"Pay\" e1 | x", "+Tea 2 € | /p button \"Pay\""), ("item: Tea 2 € | button \"Pay\" e1", "+Tea 2 € | /p button \"Pay\""),
+        ("row: Tea | button \"More\" e1 | 2 | button \"More\" e2", "+Tea | /p button \"More\" 1 of 2"),
         ("item: button \"Menu\" e1 | link \"Tea\" e2 -> /tea | 2 €", "+link \"Tea\" -> /tea | /p button \"Menu\", +button \"Menu\" | link \"Tea\" -> /tea | /p button \"Menu\", -/p button \"Menu\""),
     ] {
         let said = std.text.join([("${if w.1 { "+" } else { "-" }}${w.0}") for w in lines_for(line)[0].ways(0, "/p")], ", ")
@@ -1061,13 +1177,13 @@ test "what is made anew is known by what nothing else is" {
 
 test "what a page shows as before" {
     let a = lines_for("main:\n  a\n  b\n  c\n  d")
-    assert as_before(a, a) == .Some(["As before (\"snapshot\" shows all)."])
+    assert as_before("", a, a) == .Some(["As before (\"snapshot\" shows all)."]) && as_before(" in tab 2", a, a) == .Some(["As before in tab 2 (\"snapshot\" shows all)."])
     let (lines, _) = read_lines("main:\n  a\n  item: b | textbox \"Name\" \u{2}7.0\u{2} (invalid)\u{3} | c\n  d")
     lines[2].names = [1]
-    assert as_before(lines, lines) == .Some(["As before (\"snapshot\" shows all).", "focus: textbox \"Name\" e1 (invalid)"])
+    assert as_before("", lines, lines) == .Some(["As before (\"snapshot\" shows all).", "focus: textbox \"Name\" e1 (invalid)"])
     // A frame is told with what is in it.
     let framed = lines_for("main:\n  a\n  b\n  c\n  d\n  frame\u{1}1")
-    assert as_before(framed, framed) == .Some(["As before (\"snapshot\" shows all), but for:", "+ frame\u{1}1"])
+    assert as_before("", framed, framed) == .Some(["As before (\"snapshot\" shows all), but for:", "+ frame\u{1}1"])
     let (x, y) = (lines_for("main:\n  alert:\n    No server\n  x"), lines_for("main:\n  alert:\n    No server\n  y"))
     assert still_there(y, paired(x, y)) == ["Still there:", "  alert:", "    No server"] && still_there(y, paired([], y)).is_empty()
 }
@@ -1075,13 +1191,28 @@ test "what a page shows as before" {
 test "of a new page only what is new in it" {
     let a = lines_for("banner:\n  link \"A\" e1\n  link \"B\" e2\n  link \"C\" e3\nmain:\n  x")
     let b = lines_for("banner:\n  link \"A\" e1\n  link \"B\" e2\n  link \"C\" e3\nmain:\n  y")
-    assert news(a, b, paired(a, b), false, true, Set.new()) == ["- (1 lines of the page before)", "+ y"]
-    assert whole(b, .Some((a, paired(a, b)))) == ["banner: as before", "main:", "  y"]
+    assert news(a, b, paired(a, b), false, true, Map.new()) == ["- (1 lines of the page before)", "+ y"]
+    assert whole(b, .Some((a, paired(a, b)))) == ["As before: banner", "main:", "  y"]
     assert whole(b, .None).len() == 6
     let c = lines_for("banner:\n  link \"A\" e1\n  link \"B\" e2\n  link \"C\" e3\n  link \"D\" e4\nmain:\n  x")
     assert whole(b, .Some((c, paired(c, b)))) == ["banner: as before, but for:", "  - link \"D\" e4", "main:", "  y"]
+    // A long line is worth it, too.
+    let (d, e) = (lines_for("link \"Skip\" e9 -> #main\nmain:\n  x\ncontentinfo:\n  ${"open ".repeat(20)}"), lines_for("link \"Skip\" e9 -> #main\nmain:\n  y\ncontentinfo:\n  ${"open ".repeat(20)}"))
+    assert whole(e, .Some((d, paired(d, e)))) == ["As before: link \"Skip\", contentinfo", "main:", "  y"]
     // One of many more would be all of it.
     assert whole(b, .Some((lines_for("banner:\n  link \"E\" e5\nmain:\n  x"), [1, 0, 0, 0, 3, 0]))).len() == 6
+}
+
+test "a form that opens again says what is in it, and is told in full once that isn't as it was" {
+    let rest = std.text.join([("\n    line $i") for i in 0..11u32], "")
+    let (closed, open) = (lines_for("main:\n  x"), lines_for("main:\n  dialog \"New\":\n    textbox \"Name\" e1 = \"Ada\"$rest\n  x"))
+    let heard: Map<str, str> = Map.new()
+    note_heard(mut heard, open)
+    assert news(closed, open, paired(closed, open), false, false, heard) == ["+ dialog \"New\": as before (12 lines), with:", "+   textbox \"Name\" e1 = \"Ada\""]
+    // Whoever hears "as before" thinks of the last time.
+    let other = lines_for("main:\n  dialog \"New\":\n    textbox \"Name\" e1 = \"Bo\"$rest\n  x")
+    note_heard(mut heard, other)
+    assert news(closed, open, paired(closed, open), false, false, heard).len() == 13
 }
 
 test "a dialog in front of everything is told alone" {
