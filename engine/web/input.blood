@@ -728,7 +728,7 @@ pub fn run_hook(mut p: page.Page, h: Hook, args: [js.Value]) -> js.Outcome {
 priv fn hook(mut p: page.Page, h: Hook) -> js.Value {
     let i = Hook.index(h)
     if p.web.hooks[i].is_undefined() {
-        let part = match h { .Mouse | .Files | .Wheel | .Key | .Paste | .Compose | .MouseTaken => "input", .ChildFocus | .WindowFocus => "focus", .FullScreen => "fullscreen", .Film => "media", .PortPosted => "messages", .Act => "act", .Drive => "driver", .Picked | .Chosen => "forms", .Told => "hemo", .Service => "service", .Reveals => "transitions", .Posted | .WorkerEnded | .WorkerThrew => "remotes", _ => { return js.UNDEFINED } }
+        let part = match h { .Mouse | .Files | .Wheel | .Key | .Paste | .Compose | .MouseTaken => "input", .ChildFocus | .WindowFocus => "focus", .FullScreen => "fullscreen", .Film => "media", .PortPosted => "messages", .Act => "act", .Drive => "driver", .Picked | .Chosen | .Login => "forms", .Told => "hemo", .Service => "service", .Reveals => "transitions", .Posted | .WorkerEnded | .WorkerThrew => "remotes", _ => { return js.UNDEFINED } }
         if find_part(part) is .Some(k) { let _ = use_part(mut p, k) }
     }
     p.web.hooks[i]
@@ -750,6 +750,7 @@ pub fn drop_focus(mut p: page.Page) -> js.Outcome { run_hook(mut p, .WindowFocus
 /// What follows when the page looks different though the user did nothing: something else may be under
 /// the mouse. The page calls it after each layout for a frame.
 pub fn page_moved(mut p: page.Page) -> js.Outcome {
+    tell_login(mut p, false)
     if p.web.input.fills && p.dom.full().is_none() {
         p.web.input.fills = false
         p.out.push(.FullScreen(false))
@@ -772,12 +773,15 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             let kind = page.MouseKind.index(e.kind)
             let (far_x, far_y) = if p.opening.kind == .Frame { (e.far_x, e.far_y) } else { (p.view.left, p.view.top) }
             p.web.input.by_finger = e.finger != 0
+            let is_click = e.kind == .Up && e.button == 0
+            if is_click { note_login(mut p) }
             let done = run_hook(mut p, .Mouse, [
                 js.Value.int(kind), js.Value.num(e.x.to_f64()), js.Value.num(e.y.to_f64()), js.Value.int(e.button.to_u64()),
                 js.Value.int(e.buttons.to_u64()), js.Value.int(e.clicks.to_u64()), js.Value.int(e.mods.to_u64()), js.UNDEFINED, js.Value.num(far_x.to_f64()), js.Value.num(far_y.to_f64()),
                 js.Value.int(e.finger.to_u64()), js.Value.int(e.time.to_u64()),
             ])
             if std.mem.replace(mut p.web.input.by_finger, false) { tell_under(mut p, "", "") }
+            if is_click && e.clicks < 2 { offer_login(mut p, .Some((e.x, e.y))) }
             done
         }
         .MouseRests { x, y } => {
@@ -805,6 +809,8 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             ])
         }
         .Key(k) => {
+            if k.down && k.key is "Enter" | " " { note_login(mut p) }
+            if k.down && k.key == "ArrowDown" && k.mods == 0 { offer_login(mut p, .None) }
             let (key, code, text) = (text_value(mut p, k.key.clone()), text_value(mut p, k.code.clone()), text_value(mut p, k.text.clone()))
             run_hook(mut p, .Key, [js.Value.bool(k.down), key, code, text, js.Value.int(k.mods.to_u64()), js.Value.bool(k.repeat), js.Value.int(k.ask.to_u64())])
         }
@@ -824,6 +830,15 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
         .Chosen { value, done } => {
             let v = text_value(mut p, value.clone())
             run_hook(mut p, .Chosen, [v, js.Value.bool(done)])
+        }
+        .Login { name, password } => {
+            let all = login_texts(mut p, name, password)
+            run_hook(mut p, .Login, [all])
+        }
+        .HasLogin => {
+            p.update_layout()
+            p.out.push(.HasLogin(has_login(p)))
+            return .Some(.Done(js.UNDEFINED))
         }
         .MouseTaken(on) => run_hook(mut p, .MouseTaken, [js.Value.bool(on)])
         .Told { id, text } => {
@@ -1180,6 +1195,10 @@ priv fn show_cursor(mut p: page.Page, look: css.Cursor) {
 // --- The focus ----------------------------------------------------------------------------------
 
 priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool) {
+    if n.is_some() && p.dom.is_tag(n, .Input) && p.dom.input_type(n) == .Password {
+        p.web.logins.typed = n
+        keep_logins(mut p)
+    }
     let old = std.mem.replace(mut p.dom.focus, n)
     p.dom.focus_visible = visible
     let lead = lead_of(p, n)
