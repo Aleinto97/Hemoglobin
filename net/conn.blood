@@ -2,7 +2,7 @@ namespace hemo.net
 
 /// What the network needs from the system.
 pub bundle Outside = {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.os.Libc
 }
 
 /// The thread that does a job, and its way of waiting: for the server, a deadline, or the loop.
@@ -42,6 +42,30 @@ const HEAD_START: u64 = SECOND / 4
 /// How long a server may stay silent.
 const SILENCE: u64 = 300 * SECOND
 const FOREVER: u64 = std.u64.MAX
+
+/// Nanoseconds since 1970. This clock goes on while the computer sleeps, unlike `Clock.now`: no connection survives that.
+fn wall_now() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() }
+
+/// The other side may take nothing of what goes out for so long, in milliseconds: on a connection that carried something before, where nobody says
+/// so if a router has forgotten it, and on that of a socket.
+const OLD_CONN_TIME: i32 = 15_000
+priv const SOCKET_TIME: i32 = 60_000
+
+/// Has the system ask on a connection whether anybody is still there, once nothing came for 45 seconds. Otherwise routers forget it, and nobody
+/// tells us.
+priv fn watch_over(fd: std.os.Fd) needs { std.os.Libc } {
+    let (keeps_alive, idle, every, times) = if std.os.target() is .MacOs { (8i32, 0x10i32, 0x101i32, 0x102i32) } else { (9i32, 4i32, 5i32, 6i32) }
+    for (level, what, value) in [(std.os.SOL_SOCKET, keeps_alive, 1i32), (std.os.IPPROTO_TCP, idle, 45), (std.os.IPPROTO_TCP, every, 10), (std.os.IPPROTO_TCP, times, 3)] {
+        let _ = std.os.Libc.setsockopt(fd.borrow().raw_fd(), level, what, std.os.SockOpt { value }, 4) ?? 0
+    }
+}
+
+/// Ends the connection once the other side has taken nothing of what goes out for so many milliseconds. With 0 the system decides, which waits a
+/// quarter of an hour.
+fn bound(fd: std.os.BorrowedFd, time: i32) needs { std.os.Libc } {
+    let (what, value) = if std.os.target() is .MacOs { (0x80i32, time / 1000) } else { (18i32, time) }
+    let _ = std.os.Libc.setsockopt(fd.raw_fd(), std.os.IPPROTO_TCP, what, std.os.SockOpt { value }, 4) ?? 0
+}
 
 /// Waits until the server is ready, but not longer than `until`. Fails once the job is stopped.
 fn Hand.wait(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys.Interest, until: u64) -> Wake
@@ -138,6 +162,7 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u
     // What an HTTP proxy can read it passes on request by request: `head_of`.
     if !secure && !is_socket && proxy is .Some(p) && p.kind == "http" { proxy = .None }
     let road = Road { address, host: host.clone(), port, proxy: move proxy }
+    if is_socket { bound(fd.borrow(), SOCKET_TIME) }
     let fd = n.pass(mut h, move fd, road, until)?
     if !secure { return Conn { line: .Plain(tls.io.Wire.new(move fd)), to: destination(u), space } }
     let shared = many && n.has_trunk_room(destination(u))
@@ -235,6 +260,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
     match move won {
         .Some((i, fd)) => {
             std.sys.Poll.deregister_fd(mut h.poll, fd.borrow()) ?? ()
+            watch_over(fd)
             (fd, i)
         }
         .None => {
@@ -360,6 +386,17 @@ priv fn Net.encrypt(n: Net, mut h: Hand, move fd: std.os.Fd, host: str, until: u
                 }
             }
         }
+    }
+}
+
+/// `bound` for a connection of its own.
+fn Conn.bound(c: Conn, time: i32) needs { std.os.Libc } {
+    match c.line {
+        .Plain(w) => bound(w.borrow(), time)
+        .Secure(s) => bound(s.borrow_fd(), time)
+        .Older(o) => bound(o.borrow(), time)
+        .Curved(o) => bound(o.borrow(), time)
+        .Stream(_, _) | .Closed => {}
     }
 }
 
