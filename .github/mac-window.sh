@@ -6,7 +6,7 @@ sw_vers
 cat > site/index.html <<'PAGE'
 <!doctype html><html lang=en><title>Tasks</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 6px 0 } .long { height: 3000px; background: linear-gradient(#fff, #9cf) }</style>
 <h1 onclick="this.requestPointerLock()">Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
-<textarea id=t cols=40 rows=3></textarea> <button onclick="document.documentElement.requestFullscreen()">Fill the screen</button> <a href="/second.html">A link</a>
+<textarea id=t cols=40 rows=3></textarea> <button onclick="document.documentElement.requestFullscreen()">Fill the screen</button> <a href="/second.html">A link</a> <a href="/second.html" download=second.txt>Keep it</a> <a href="mailto:me@example.com">Write</a>
 <p style="font-size: 32px">😀 Grüße, 日本語</p><div class=long></div>
 <script>
 // The title of the window tells what the page has heard.
@@ -69,6 +69,8 @@ hands key 24 cmd key 24 cmd wait 500; title zoomed; hands key 29 cmd wait 300
 hands press $(at 495 230) cmd wait 800; title 'a link with Command'; hands key 48 ctrl wait 800; title 'the next tab'; hands key 13 cmd wait 500
 hands click $(at 495 230) wait 1000; title 'a link'; hands key 33 cmd wait 1000; title 'back'; hands key 30 cmd wait 1000; title 'forward'
 hands move $(at 500 500) fingers 12 0 8 wait 200; shot swipe; hands fingers 12 0 12 wait 200; shot 'swipe-far'; hands off wait 1200; title 'back by two fingers'
+hands click $(at 545 230) wait 1500; echo "a download: $(cat ~/Downloads/second.txt), $(xattr -p com.apple.quarantine ~/Downloads/second.txt)"
+hands click $(at 600 230) wait 1000; shot outside; hands key 53 wait 300
 for menu in Hemoglobin Edit View Window; do events "click menu bar item \"$menu\" of menu bar 1 of $US" > /dev/null & sleep 1; shot "menu-$menu"; hands key 53; wait $!; sleep 0.5; done
 events "click menu item \"New Window\" of menu \"File\" of menu bar 1 of $US" > /dev/null; sleep 2; shot 'two-windows'
 hands key 50 cmd wait 500; title 'the other window'; hands key 50 cmd wait 300 key 13 cmd wait 800; echo "windows: $(events "get name of every window of $US")"
