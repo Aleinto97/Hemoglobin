@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uses the hemo of this folder the way agents do, and leaves pictures in out/.
+# Uses the hemo of this folder the way agents and test suites do, and leaves pictures in out/.
 set -eux
 mkdir -p out site
 cat > site/index.html <<'PAGE'
@@ -16,14 +16,45 @@ trap 'kill $server; ./hemo quit || true' EXIT
 sleep 1
 ./hemo --once open http://127.0.0.1:8765/ then fill '#n' 'Buy bread' then press Enter then screenshot out/once.png | tee out/once.txt
 grep -q 'Buy bread' out/once.txt
+for i in 1 2 3; do time ./hemo --once open http://127.0.0.1:8765/ > /dev/null; done
 ./hemo --size 800x600@2 open http://127.0.0.1:8765/ then screenshot out/session.png then pdf out/page.pdf
-# Some of the processes that it runs in, with their memory.
-ps -axo pid,ppid,rss,%cpu,command | grep '[h]emo' | tee out/processes.txt
+for i in 1 2 3; do time ./hemo reload > /dev/null; done
 ./hemo open https://example.com/ then screenshot out/example.png
-./hemo open https://en.wikipedia.org/wiki/Hemoglobin then screenshot out/wikipedia.png then text | head -5
-./hemo open https://news.ycombinator.com/ then screenshot out/news.png | tail -3
+./hemo open https://en.wikipedia.org/wiki/Hemoglobin then screenshot out/wikipedia.png | tail -2
+./hemo open https://news.ycombinator.com/ then screenshot out/news.png | tail -2
+# Its processes with their memory.
+ps -axo pid,ppid,rss,%cpu,command | grep '[h]emo' | tee out/processes.txt
+# Films are unpacked by several threads.
+./hemo open https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4 then wait 3000 then screenshot out/film.png
+./hemo console
 ./hemo quit
 sleep 1
-# Nothing stays behind.
-! ps -axo command | grep '[h]emo --'
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"try","version":"1"}}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | ./hemo mcp | cut -c1-300
+if ps -axo command | grep '[h]emo --'; then echo 'something stays behind'; exit 1; fi
+{ echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"try","version":"1"}}}'; echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open","arguments":{"url":"http://127.0.0.1:8765/"}}}'; sleep 5; } | ./hemo mcp | cut -c1-600 | tee out/mcp.txt
+grep -q 'Tasks' out/mcp.txt
+npm install --no-save --ignore-scripts --silent puppeteer-core@26.3.0 playwright-core
+cat > suite.mjs <<'SUITE'
+import puppeteer from 'puppeteer-core'
+import { firefox } from 'playwright-core'
+const at = 'http://127.0.0.1:8765/', executablePath = process.cwd() + '/hemo'
+const b = await puppeteer.launch({ browser: 'firefox', executablePath })
+const p = await b.newPage()
+await p.goto(at)
+await p.type('#n', 'Milk')
+await p.click('button')
+console.log('Puppeteer:', await b.version(), await p.$eval('#list', x => x.innerText), await p.evaluate(() => navigator.platform + ' ' + navigator.userAgent))
+await b.close()
+const f = await firefox.launch({ executablePath, channel: 'moz-firefox' })
+const q = await f.newPage()
+await q.goto(at)
+await q.getByLabel('New').fill('Tea and more')
+await q.getByLabel('New').press('ControlOrMeta+a')
+await q.keyboard.type('Tea')
+await q.getByRole('button', { name: 'Add' }).click()
+console.log('Playwright:', await q.locator('#list').innerText())
+await q.screenshot({ path: 'out/playwright.png' })
+await f.close()
+SUITE
+node suite.mjs | tee out/suites.txt
+grep -q 'Milk MacIntel' out/suites.txt && grep -q 'Playwright: Tea$' out/suites.txt
