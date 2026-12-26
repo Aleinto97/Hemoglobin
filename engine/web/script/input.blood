@@ -126,6 +126,7 @@ const mouse = (kind, x, y, button, held, clicks, mods, about, left = farX, top =
     movementX: moved ? screenX - at.screenX : 0, movementY: moved ? screenY - at.screenY : 0, ...keysHeld(mods), ...about,
   }
   if (doing?.drag) {
+    if (kind === MOVE && !doing.pulls) pull(doing, 200)
     const isTaken = doing.drag(kind, x, y)
     if (isTaken !== undefined) {
       wasTaken = isTaken
@@ -252,12 +253,35 @@ const move = (hit, x, y) => {
       $.pick(doing.x, doing.y, 1, false)
     } else return drags($.use('drag').startText(doing.text, tell), hit, x, y)
   }
-  if (doing?.text) doing.stays || $.pickTo(x, y)
+  if (doing?.text) {
+    if (!doing.stays) $.pickTo(x, y), doing.follows || follow(doing)
+  }
   else if (doing?.slide) slide(doing.slide, x, y)
   else if (doing?.corner) $.pullCorner(x, y)
   else if (list) list.move(x, y)
   else if (doing?.source && (isFar(x - doing.x) || isFar(y - doing.y))) return drags($.use('drag').start(doing.source, tell), hit, x, y)
   $.showPointer(hit, x, y)
+}
+
+// What is selected goes on beyond the view for as long as the mouse is there. In a window that fills the screen that gets no further
+// than the last pixel.
+const follow = mine => {
+  mine.follows = doing === mine && $.isConnected(mine.text) && $.pullAlong(mine.text, at.clientX, at.clientY, 2)
+  if (!mine.follows) return
+  $.pickTo(at.clientX, at.clientY)
+  $.timer(() => follow(mine), 50)
+}
+
+// What is held at the edge of something that scrolls takes that along, but not when it only passes there.
+const pull = (mine, ms) => {
+  mine.pulls = true
+  $.timer(() => {
+    const { clientX: x, clientY: y } = at
+    mine.pulls = false
+    if (doing !== mine || !$.pullAlong($.hit(x, y), x, y, 20)) return
+    mine.drag(MOVE, x, y)
+    pull(mine, 50)
+  }, ms)
 }
 
 // Something is dragged from now on, unless the page prevented that.
@@ -431,7 +455,7 @@ const files = (x, y, isDropped) => {
   at = { view: window, clientX: x, clientY: y, screenX: x + farX, screenY: y + farY, button: LEFT, buttons: 1, movementX: 0, movementY: 0, ...keysHeld(0) }
   if (!doing?.drag) doing = { drag: $.use('drag').carry(tell) }
   doing.drag(MOVE, x, y)
-  if (!isDropped) return
+  if (!isDropped) return void (doing.pulls || pull(doing, 200))
   doing.drag(UP, x, y)
   letGo()
 }
@@ -452,6 +476,7 @@ const wheel = (x, y, dx, dy, mods) => {
   // Old scripts read `wheelDelta`: 120 for a step up.
   const wheelDeltaX = -1.2 * dx, wheelDeltaY = -1.2 * dy
   if (!tell(hit, 'wheel', { deltaX: dx, deltaY: dy, wheelDeltaX, wheelDeltaY, wheelDelta: wheelDeltaY || wheelDeltaX })) return $.wheeled(true)
+  if (mods & CONTROL) return $.zooms(dy), $.wheeled(true)
   const isAcross = mods & SHIFT && !dx
   $.wheeled($.scrollFrom(hit, isAcross ? dy : dx, isAcross ? 0 : dy, mods))
 }
@@ -464,12 +489,17 @@ let spaced = null
 let refusesPaste = false
 let expectsPaste = false
 
-const key = (isDown, name, code, text, mods, repeat) => {
+const key = (isDown, name, code, text, mods, repeat, ask) => {
   // Nobody gets to prevent that.
   if (isDown && name === 'Escape' && $.fullElement()) return $.use('fullscreen').leave()
+  // This one ends what the mouse drags, and the page doesn't hear of the key.
+  if (isDown && name === 'Escape' && doing?.drag) {
+    wasTaken = doing.drag(GONE, at.clientX, at.clientY)
+    return letGo()
+  }
   $.use('focus').editPage()
   const inner = $.focused()
-  if (inner && $.childOf(inner)) return $.keyToFrame(inner, isDown, name, code, text, mods, repeat)
+  if (inner && $.childOf(inner)) return $.keyToFrame(inner, isDown, name, code, text, mods, repeat, ask)
   const about = { view: window, key: name, code, repeat, location: $.keyLocation(code), isComposing: $.isDrafting(), ...keysHeld(mods) }
   const keyCode = $.keyCode(name, code)
   const from = $.focused() ?? $.body()
@@ -491,6 +521,11 @@ const key = (isDown, name, code, text, mods, repeat) => {
   const short = mods & (CONTROL | META) ? $.shortcutKey(name, code) : name
   const isPaste = !!(mods & (CONTROL | META)) && (short === 'v' || short === 'V') || !!(mods & SHIFT) && name === 'Insert'
   const kept = fire(from, 'keydown', { ...about, keyCode, which: keyCode })
+  if (ask) $.took(ask, !kept)
+  if (kept && (name === 'ContextMenu' || name === 'F10' && mods & SHIFT)) {
+    const [clientX, clientY] = $.menuPlace(from)
+    return void (fire(from, 'contextmenu', { view: window, clientX, clientY }) && $.showMenu(from, clientX, clientY))
+  }
   expectsPaste = isPaste && kept
   refusesPaste = isPaste && !kept
   if (!kept) return
@@ -564,7 +599,7 @@ const act = (el, kind, name, text, mods, repeat, isSame) => {
       if (isPlain && name === 'ArrowDown' && $.openMenu(el)) return
       if ($.use('edit').key(el, name, text, mods)) return
       if (name === 'Enter' && kind !== 'editable') return enter(el)
-      if (kind !== 'editable' && isPlain) return
+      if (kind !== 'editable' && isPlain && name !== 'PageUp' && name !== 'PageDown') return
       break
     case 'select':
     case 'list':
@@ -595,16 +630,16 @@ const compose = (text, at, isDone) => {
   $.use('edit').compose(inner, text, at, isDone)
 }
 
-const paste = (text, html, isPlain) => {
+const paste = (text, html, isPlain, image) => {
   const inner = $.focused()
-  if (inner && $.childOf(inner)) return $.pasteToFrame(inner, text, html, isPlain)
+  if (inner && $.childOf(inner)) return $.pasteToFrame(inner, text, html, isPlain, image)
   if (refusesPaste) {
     refusesPaste = false
     return
   }
   const isPaste = expectsPaste
   expectsPaste = false
-  $.use('edit').put($.focused(), text, isPaste, html, isPlain)
+  $.use('edit').put($.focused(), text, isPaste, html, isPlain, image)
 }
 
 $.setHook($.hook('mouse'), hand)
@@ -616,6 +651,8 @@ $.setHook($.hook('compose'), compose)
 
 $.part({
   mouse, hand, tap, slide, cancel, wheel, key, paste, tell,
+  // What a drop would do right here while something is dragged.
+  dropEffect: () => doing?.drag?.effect,
   takeDrop() {
     const is = wasTaken
     wasTaken = undefined
