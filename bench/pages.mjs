@@ -5,8 +5,9 @@
 //     curl -O https://docs.python.org/3/archives/python-3.15-docs-html.zip && unzip python-3.15-docs-html.zip
 //     node pages.mjs python-3.15-docs-html hemo=../hemo chrome=/usr/bin/google-chrome
 import { createServer } from 'node:http'
-import { readdirSync, readFileSync } from 'node:fs'
-import { extname, join, relative } from 'node:path'
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { cpus } from 'node:os'
+import { dirname, extname, join, relative } from 'node:path'
 import puppeteer from 'puppeteer-core'
 
 const [folder, ...browsers] = process.argv.slice(2)
@@ -47,9 +48,16 @@ function memory(of) {
     return sum / 1024
 }
 
+/** How much disk a program takes: Hemoglobin is one file, and others are a folder. */
+function size(program) {
+    const path = realpathSync(program)
+    if (program.includes('hemo')) return statSync(path).size / 1e6
+    return readdirSync(dirname(path), { recursive: true, withFileTypes: true }).filter(f => f.isFile()).reduce((sum, f) => sum + statSync(join(f.parentPath, f.name)).size, 0) / 1e6
+}
+
 const rest = ms => new Promise(done => setTimeout(done, ms))
 const median = numbers => numbers.sort((a, b) => a - b)[numbers.length >> 1]
-const rows = {}
+const names = [], rows = [], texts = []
 for (const [name, program] of browsers.map(b => b.split('='))) {
     const starts = []
     for (let i = 0; i < STARTS; i++) {
@@ -62,25 +70,26 @@ for (const [name, program] of browsers.map(b => b.split('='))) {
     const browser = await start(program), left = [...pages], pid = browser.process().pid
     await read(await browser.newPage(), pages[0])
     await rest(2000)
-    const alone = memory(pid)
-    let most = 0, words = 0, running = true
+    const alone = memory(pid), all = {}
+    let most = 0, running = true
     const watch = (async () => { while (running) { most = Math.max(most, memory(pid)); await rest(200) } })()
     const from = performance.now()
     await Promise.all(Array.from({ length: TABS }, async () => {
         const tab = await browser.newPage()
-        while (left.length) words += (await read(tab, left.shift()))[2]
+        for (let page; page = left.shift();) all[page] = await read(tab, page)
     }))
-    const all = performance.now() - from
+    const took = performance.now() - from
     running = false
     await watch
+    names.push(`${name} (${await browser.version()})`)
     await browser.close()
-    rows[name] = {
-        'start, read a page, end (ms)': Math.round(median(starts)),
-        [`${pages.length} pages in ${TABS} tabs (s)`]: +(all / 1000).toFixed(1),
-        'memory with one page (MB)': Math.round(alone),
-        'most memory for all pages (MB)': Math.round(most),
-        'characters read': words,
-    }
+    texts.push(all)
+    rows.push([`${size(program).toFixed(0)} MB`, `${median(starts).toFixed(0)} ms`, `${alone.toFixed(0)} MB`, `${(took / 1000).toFixed(1)} s`, `${most.toFixed(0)} MB`])
 }
-console.table(rows)
 server.close()
+console.log(`${cpus()[0].model}, ${cpus().length} cores\n\n| | ${names.join(' | ')} |\n|---|${names.map(() => '---:|').join('')}`)
+const what = ['The program on the disk', 'Start, read a page, end', 'Memory with one page open', `Read ${pages.length} pages in ${TABS} tabs`, 'Most memory for that']
+what.forEach((text, i) => console.log(`| ${text} | ${rows.map(row => row[i]).join(' | ')} |`))
+// Whoever leaves something out is quick.
+const odd = pages.filter(page => texts.some(all => JSON.stringify(all[page]) != JSON.stringify(texts[0][page])))
+console.log(odd.length ? `\nThey read something else on ${odd.length} pages: ${odd.map(page => new URL(page).pathname).join(' ')}` : '\nTitles, numbers of links and lengths of the texts are the same on all pages.')
