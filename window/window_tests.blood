@@ -442,6 +442,44 @@ test "smooth scrolling" {
     assert events.len() == 2 && events[0].kind is .Wheel { dy, .. } && dy == 120.0 && events[1].kind is .Mouse(_)
 }
 
+test "fingers on the screen, and no mouse that does the same" {
+    let d = stage()
+    d.smooth = true
+    // The server also moves the mouse along, and presses its button, for those who know no fingers.
+    let (as_mouse, pointer) = (0x1_0000u32, 0x2_0000u32)
+    let events = hear(mut d, [
+        input(6, 0, as_mouse, 0, 0, false), input(18, 700, pointer, 0, 0, false), input(4, 1, as_mouse, 0, 0, false), input(18, 701, 0, 0, 0, false),
+        input(19, 700, pointer, 0, 0, false), input(6, 0, as_mouse, 0, 0, false), input(20, 701, 0, 0, 0, false), input(20, 700, pointer, 0, 0, false), input(5, 1, as_mouse, 0, 0, false),
+    ])
+    assert by_fingers(events) == "1 down 10.5 20 1 1, 2 down 10.5 20 1 2, 1 move 10.5 20 1 2, 2 up 10.5 20 0 2, 1 up 10.5 20 0 2"
+    assert events[0].kind is .Mouse(m) && m.mods == page.CONTROL
+    // An old wheel is turned into fractions of a click, and those count.
+    let _ = hear(mut d, [axes(1)])
+    let events = hear(mut d, [input(6, 0, as_mouse, 3, 115, false), input(4, 5, as_mouse, 0, 0, false)])
+    assert events.len() == 1 && events[0].kind is .Wheel { dy, .. } && dy == 120.0
+}
+
+/// An answer about one device, which can touch in this way: 1 is a screen, 2 a touchpad.
+priv fn touches(d: Display, way: u32) -> std.bytes.Bytes {
+    let m = message(1, 0, 32, [(8, 1)])
+    m.push_bytes(to_bytes([pair(9, 3), pair(2, 1), pair(4, 1)]))
+    m.push_bytes(b"skin")
+    m.push_bytes(to_bytes([pair(8, 2), 9 | way << 16 | 10 << 24]))
+    m.put_u32_le(4, ((m.len() - 32) / 4).to_u32())
+    m.put_u16_le(2, d.sequence.to_u16())
+    m
+}
+
+test "a screen that takes fingers is known before anybody touches it" {
+    let d = stage()
+    for (way, want) in [(2u32, false), (1, true), (2, false)] {
+        ask_axes(mut d)
+        let had = d.has_touch()
+        let events = hear(mut d, [touches(d, way)])
+        assert d.has_touch() == want && events.len() == if had == want { 0 } else { 1 } && events.all({ e => e.kind is .Rescaled })
+    }
+}
+
 test "what scrolled elsewhere doesn't count" {
     let d = stage()
     d.smooth = true

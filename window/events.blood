@@ -11,7 +11,7 @@ pub struct Event {
 pub enum EventKind {
     /// The window has this size now. What it showed stays where it was.
     Resized { width: u32, height: u32 }
-    /// `Display.scale` or `Display.rate` is another now.
+    /// `Display.scale`, `Display.rate` or `Display.has_touch` is another now.
     Rescaled
     /// This part has to be drawn again.
     Exposed { x: u32, y: u32, width: u32, height: u32 }
@@ -22,7 +22,7 @@ pub enum EventKind {
     /// Whether anybody can see the window: it was minimized or lies under others, or that is over. Only Wayland tells.
     Seen(bool)
     Focused(bool)
-    /// `button` is also 3 for the "back" button and 4 for "forward", as on the web.
+    /// `button` is also 3 for the "back" button and 4 for "forward", as on the web. Or it is a finger on the screen.
     Mouse(page.Mouse)
     /// Positive scrolls down and right.
     Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: u8 }
@@ -151,16 +151,18 @@ priv fn take_answer(mut d: Display, mut events: Vec<Event>, question: Question, 
         .Formats => d.see_through = find_format(m)
         .MaxRequest => d.max_request = std.num.max(d.max_request, word_at(m, 8).to_u64() * 4)
         .InputVersion => {
-            // Scrolling came with version 2.1.
-            d.smooth = half_at(m, 8) == 2 && half_at(m, 10) >= 1
+            // Scrolling came with version 2.1, and fingers with 2.2.
+            d.smooth = half_at(m, 8) == 2 && half_at(m, 10) >= 2
             if d.smooth { ask_axes(mut d) }
         }
         .Axes => {
             let at: u64 = 32
+            let had = std.mem.replace(mut d.touches, false)
             for _ in 0..half_at(m, 8) {
                 let classes = at + 12 + padded(half_at(m, at + 8).to_u64())
-                at = read_axes(mut d.axes, half_at(m, at), m, classes, half_at(m, at + 6))
+                at = read_axes(mut d, half_at(m, at), m, classes, half_at(m, at + 6))
             }
+            if d.touches != had { for i in 0..d.windows.len() { add(d, mut events, d.windows[i].id, .Rescaled) } }
         }
         .Keymap => {
             let map = parse_keymap(m)
@@ -352,7 +354,7 @@ priv fn replaces(mut new: EventKind, old: EventKind) -> bool {
     match old {
         .Resized { .. } => new is .Resized { .. }
         .Files { dropped, .. } => !dropped && new is .Files { .. }
-        .Mouse(o) => new is .Mouse(n) && n.kind == .Move && o.kind == .Move && n.buttons == o.buttons
+        .Mouse(o) => new is .Mouse(n) && n.kind == .Move && o.kind == .Move && n.buttons == o.buttons && n.finger == o.finger
         .Wheel { dx: old_dx, dy: old_dy, mods: old_mods, .. } => {
             let .Wheel { x, y, dx, dy, mods } = new else { return false }
             if mods != old_mods { return false }
@@ -411,6 +413,25 @@ priv fn take_button(mut d: Display, mut events: Vec<Event>, s: Spot, number: u32
     add(d, mut events, s.window, .Mouse(mouse))
 }
 
+/// A finger on the screen did something. Without `at` it is where it was. One that is gone frees its place for the next.
+priv fn take_finger(mut d: Display, mut events: Vec<Event>, kind: page.MouseKind, id: u32, at: Option<(f32, f32)>, s: Spot) {
+    let known = d.fingers.find_index({ f => f is .Some(x) && x.0 == id })
+    let k = (if known.is_none() && kind == .Down { d.fingers.find_index({ f => f.is_none() }) } else { known }) ?? return
+    let (_, old_x, old_y) = d.fingers[k] ?? (id, 0.0, 0.0)
+    let ((x, y), is_down) = (at ?? (old_x, old_y), kind is .Down | .Move)
+    d.fingers[k] = if is_down { .Some((id, x, y)) } else { .None }
+    // Nobody taps the same place twice as well as with a mouse.
+    let (button, slip): (u8, f32) = (5, 20.0)
+    if kind == .Down { d.clicks.press(button, Spot { x, y, ..s }, slip) }
+    let mouse = page.Mouse {
+        kind, x, y, button: 0, buttons: if is_down { 1 } else { 0 }, clicks: d.clicks.count, mods: d.keyboard.map.mods(s.state), finger: (k + 1).to_u8(),
+    }
+    add(d, mut events, s.window, .Mouse(mouse))
+}
+
+/// Whether the screen takes fingers.
+pub fn Display.has_touch(d: Display) -> bool { d.touches || d.way.seat.touch != 0 }
+
 /// Counts double and triple clicks.
 @derive(Copy)
 struct Clicks {
@@ -424,9 +445,8 @@ fn Clicks.new() -> Clicks {
 }
 
 /// A press counts on when it comes soon after the last one, at about the same place.
-fn Clicks.press(mut c: Clicks, button: u8, s: Spot) {
+fn Clicks.press(mut c: Clicks, button: u8, s: Spot, distance: f32 = 4.0) {
     let milliseconds: u32 = 500
-    let distance: f32 = 4.0
     let near = (s.x - c.last.x).abs() <= distance && (s.y - c.last.y).abs() <= distance
     let again = c.count > 0 && button == c.button && s.window == c.last.window && near
         && s.time.wrapping_sub(c.last.time) <= milliseconds
@@ -456,11 +476,12 @@ priv fn take_beat(d: Display, mut events: Vec<Event>, m: [u8]) {
     add(d, mut events, word_at(m, 16), .Beat(at.wrapping_mul(1000)))
 }
 
-/// Asks for the axes of the mouse and where they are now.
+/// Asks for the axes of the mouse and where they are now, and what else there is. A screen shows by itself whether it takes fingers, and by
+/// the pointer only once somebody touched it.
 priv fn ask_axes(mut d: Display) {
-    let every_master: u32 = 1
+    let every_device: u32 = 0
     let input = extension(d, "XInputExtension").opcode
-    ask(mut d, .Axes, input, INPUT_QUERY_DEVICE, [every_master], [])
+    ask(mut d, .Axes, input, INPUT_QUERY_DEVICE, [every_device], [])
 }
 
 /// A 32.32 number, which the protocol sends upper half first.
@@ -470,9 +491,9 @@ priv fn fixed_at(m: [u8], at: u64) -> f64 {
 
 /// Reads what a device can do, from `at`, and replaces what we knew of its axes. Answers where
 /// that ends.
-priv fn read_axes(mut axes: Vec<Axis>, device: u16, m: [u8], from: u64, count: u16) -> u64 {
+priv fn read_axes(mut d: Display, device: u16, m: [u8], from: u64, count: u16) -> u64 {
     let at = from
-    axes.retain({ a => a.device != device })
+    d.axes.retain({ a => a.device != device })
     let values: Vec<(u16, f64)> = []
     for _ in 0..count {
         let size = half_at(m, at + 2).to_u64() * 4
@@ -482,13 +503,15 @@ priv fn read_axes(mut axes: Vec<Axis>, device: u16, m: [u8], from: u64, count: u
             2 => values.push((number, fixed_at(m, at + 28)))
             3 => {
                 let horizontal = half_at(m, at + 8) == 2
-                axes.push(Axis { device, number, horizontal, step: fixed_at(m, at + 16), value: 0.0, known: false })
+                d.axes.push(Axis { device, number, horizontal, step: fixed_at(m, at + 16), value: 0.0, known: false })
             }
+            // Touchpads have fingers that aren't where the pointer is.
+            8 => if byte_at(m, at + 6) == 1 { d.touches = true }
             _ => {}
         }
         at += size
     }
-    for a in mut axes {
+    for a in mut d.axes {
         for (number, value) in values {
             if a.device == device && a.number == number {
                 a.value = value
@@ -505,10 +528,11 @@ priv fn take_input(mut d: Display, mut events: Vec<Event>, m: [u8]) {
     let kind = half_at(m, 8)
     let device = half_at(m, 10)
     if kind == 1 { // DeviceChanged: another mouse, or a touchpad, took over
-        let _ = read_axes(mut d.axes, device, m, 32, half_at(m, 16))
+        let _ = read_axes(mut d, device, m, 32, half_at(m, 16))
         return
     }
-    if kind < 4 || kind > 6 || m.len() < 80 { return } // ButtonPress, ButtonRelease, Motion
+    // ButtonPress, ButtonRelease, Motion, and TouchBegin, TouchUpdate, TouchEnd
+    if !(kind >= 4 && kind <= 6 || kind >= 18 && kind <= 20) || m.len() < 80 { return }
     d.time = word_at(m, 12)
     let buttons = if half_at(m, 48) > 0 { word_at(m, 80) } else { 0 }
     let s = Spot {
@@ -516,11 +540,11 @@ priv fn take_input(mut d: Display, mut events: Vec<Event>, m: [u8]) {
         y: word_at(m, 44).to_i32().to_f32() / 65536.0 / d.scale, time: d.time,
         state: (word_at(m, 72) & 0xFF) | ((buttons >> 1) & 7) << 8,
     }
+    if kind >= 18 { return take_finger(mut d, mut events, match kind { 18 => .Down, 19 => .Move, _ => .Up }, word_at(m, 16), .Some((s.x, s.y)), s) }
+    // Scrolling comes as presses of a button, too, and the first finger as a mouse, for programs that only know those.
+    let emulated = word_at(m, 56) & 0x1_0000 != 0
     if kind != 6 {
-        // Scrolling comes as presses of a button, too, for programs that only know those.
-        let emulated = word_at(m, 56) & 0x1_0000 != 0
-        let number = word_at(m, 16)
-        if !(emulated && number >= 4 && number <= 7) { take_button(mut d, mut events, s, number, kind == 4) }
+        if !emulated { take_button(mut d, mut events, s, word_at(m, 16), kind == 4) }
         return
     }
     let mask = 80 + half_at(m, 48).to_u64() * 4
@@ -542,7 +566,7 @@ priv fn take_input(mut d: Display, mut events: Vec<Event>, m: [u8]) {
             if a.horizontal { dx += clicks } else { dy += clicks }
         }
     }
-    if dx == 0.0 && dy == 0.0 { take_move(d, mut events, s) } else { take_roll(d, mut events, s, dx, dy, true) }
+    if dx != 0.0 || dy != 0.0 { take_roll(d, mut events, s, dx, dy, true) } else if !emulated { take_move(d, mut events, s) }
 }
 
 /// Something scrolls by so many clicks of a wheel. `may_click`: it can be a wheel, and is one if these are whole.

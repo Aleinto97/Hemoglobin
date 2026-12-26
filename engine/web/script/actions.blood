@@ -305,21 +305,21 @@ const release = devices => {
 $.part({ plan, play, release, strike, keyboard, wait, rest })
 "##
 
-/// Fingers on the page: those of `hemo driver`, and on a phone whatever else would be the mouse. `$.use('touch')` has `down`,
-/// `move`, `up` and `cancel`: each takes the finger, what its events say besides, and the modifiers. `asMouse(kind, x, y, held,
-/// mods, left, top)` takes what a mouse does, and how far a frame is from the corner of the screen. What a finger touched first hears of it until it is gone. One that comes and goes in the same
-/// place is a click for scripts that know only a mouse, and one that goes further scrolls, where nobody prevents that.
-// shortcut: nobody throws what a finger scrolls, let them once a page needs that
+/// Fingers on the page: those on the screen, those of `hemo driver`, and on a phone whatever else would be the mouse. `$.use('touch')` has
+/// `down`, `move`, `up` and `cancel`: each takes the finger, what its events say besides, and the modifiers. `asMouse(kind, x, y, held,
+/// mods, left, top, clicks, finger)` takes what `In.Mouse` says, and how far a frame is from the corner of the screen. What a finger touched
+/// first hears of it until it is gone. One that comes and goes in the same place is a click for scripts that know only a mouse, one that
+/// stays there the right button, and one that goes further scrolls, where nobody prevents that. Several scroll and zoom.
 pub const SOURCE_TOUCH: str = r##"
 const { List, Math, Number, Object, TypeError, Symbol, define, need, KEY, illegal } = $.use('base')
 const { fire, EventTarget } = $.use('events')
-const { tell, tap, slide } = $.use('input')
+const { tell, tap, stay, slide } = $.use('input')
 const { commit } = $.use('focus')
-const MOVE = 0, DOWN = 1, UP = 2, LEFT = 0
-// So far it may slip and is still a tap.
-const SLIP = 15
-// One that was still for so many milliseconds in the end throws nothing.
-const STILL = 50
+const MOVE = 0, DOWN = 1, UP = 2, GONE = 3, LEFT = 0
+// So far it may slip and is still a tap, unless it stays for so many milliseconds.
+const SLIP = 15, HOLD = 500
+// One that was still for so many milliseconds in the end throws nothing. How fast it was goes by the last so many.
+const STILL = 50, STROKE = 100
 
 // --- What events say
 
@@ -438,26 +438,56 @@ const touch = (finger, type) => {
 
 // --- What they do
 
+// Tells the page in the frame that it is over.
+const pass = ({ frame, id, x, y, outX, outY, clicks }, kind, mods) => {
+  if ($.isConnected(frame)) $.mouseToFrame(frame, kind, x, y, LEFT, kind < UP ? 1 : 0, kind === MOVE ? 0 : clicks, mods, outX, outY, id - 1)
+}
+
 // `outX` and `outY`: the same place for the page around this frame, which may move under the finger.
-const down = ({ pointerId, x, y, outX = x, outY = y }, about, mods) => {
-  const target = $.hit(x, y)
+const down = ({ pointerId, x, y, outX = x, outY = y }, about, mods, clicks = 1) => {
+  // Nobody said that it went up.
+  cancel({ pointerId }, mods)
+  // What it stops it holds, and that is no tap. Neither are several fingers.
+  const caught = $.catchScroll(), target = $.hit(x, y), at = $.now(), isAlone = !fingers.length
   const finger = {
-    id: pointerId, target, x, y, outX, outY, from: { x, y }, at: $.now(), about, mods, isDown: true, isFirst: !fingers.length, isTap: true,
-    // Whether scripts want no mouse, and no scrolling.
-    isMuted: false, isHeld: false, over: null, captor: null, next: null, slides: null, frame: null,
+    id: pointerId, target, x, y, outX, outY, from: { x, y }, way: new List({ at, x, y }), about, mods, isDown: true, isFirst: isAlone, isTap: isAlone,
+    clicks: caught ? 0 : clicks,
+    // Whether scripts want no mouse, no scrolling, and not even the last step of that. And what waits for it to stay there.
+    isMuted: false, isHeld: false, isKept: true, hold: 0, over: null, captor: null, next: null, slides: null, frame: null,
     // What it scrolls, or `true` for the page around this one, and how far that was scrolled before.
-    scrolls: null, began: null,
+    scrolls: null, caught: caught?.[0], began: caught && [caught[1], caught[2]],
   }
+  for (const other of fingers) other.isTap = false
   fingers.push(finger)
   if ($.childOf(target)) {
     finger.frame = target
-    return $.mouseToFrame(target, DOWN, x, y, LEFT, 1, 1, mods, outX, outY)
+    return pass(finger, DOWN, mods)
   }
   finger.next = target
   cross(finger, target)
   finger.isMuted = !pointer(finger, 'pointerdown', target)
   finger.isHeld = !touch(finger, 'touchstart')
   if (!finger.isHeld && $.fieldKind(target) === 'range') finger.slides = target
+  return finger
+}
+
+const stays = finger => {
+  const { x, y, id, about, mods, isTap } = finger
+  if (!isTap) return
+  finger.clicks = 0
+  if (stay(x, y, mods, { ...about, isPrimary: false })) cancel({ pointerId: id }, mods)
+}
+
+const forget = finger => {
+  $.clearTimer(finger.hold)
+  fingers.splice(placeOf(finger.id), 1)
+}
+
+// Whether it is the browser's what several fingers do together.
+const canZoom = () => {
+  if (fingers.length < 2) return false
+  for (const { isHeld, isKept, slides, frame, target } of fingers) if (isHeld || !isKept || slides || frame || !$.canPinch(target)) return false
+  return true
 }
 
 const update = ({ pointerId, x, y, outX = x, outY = y }, about, mods) => {
@@ -470,30 +500,40 @@ const update = ({ pointerId, x, y, outX = x, outY = y }, about, mods) => {
   return { finger, moved, went }
 }
 
+// How many share in what this one scrolls. All of them together move it as far as their middle.
+const sharing = ({ scrolls }) => {
+  let count = 0
+  for (const other of fingers) if (other.scrolls === scrolls) count++
+  return count
+}
+
 const move = (source, about, mods) => {
   const { finger, moved, went } = update(source, about, mods) ?? {}
   if (!finger) return
-  const { frame, from, x, y } = finger
-  finger.at = $.now()
-  if (frame) return $.isConnected(frame) && $.mouseToFrame(frame, MOVE, x, y, LEFT, 1, 0, mods, finger.outX, finger.outY)
+  const { frame, from, way, x, y } = finger, at = $.now()
+  way.push({ at, x, y })
+  while (way[0].at < at - STROKE) way.shift()
+  if (frame) return pass(finger, MOVE, mods)
   const across = x - from.x, along = y - from.y, far = Math.hypot(across, along)
   const starts = finger.isTap && far > SLIP
   if (starts) finger.isTap = false
   if (!finger.scrolls) pointer(finger, 'pointermove', aim(finger))
   // It hasn't slipped so far that this would count, unless scripts want to know it all.
   if (finger.isTap && !finger.isHeld) return
-  const kept = touch(finger, 'touchmove')
-  if (finger.slides) return slide(finger.slides, x)
-  if (finger.scrolls === true) return $.dragAround(-went[0], -went[1])
-  if (finger.scrolls) return $.dragScroll(finger.scrolls, -moved[0], -moved[1])
-  if (!kept || finger.isHeld) return
-  const box = $.dragScroller(finger.target, -across, -along)
+  finger.isKept = touch(finger, 'touchmove')
+  if (finger.slides) return slide(finger.slides, x, y)
+  const zooms = canZoom(), share = sharing(finger)
+  if (zooms) $.zooms(0)
+  if (finger.scrolls === true) return $.dragAround(-went[0] / share, -went[1] / share)
+  if (finger.scrolls) return $.dragScroll(finger.scrolls, -moved[0] / share, -moved[1] / share)
+  if (!finger.isKept || finger.isHeld) return
+  const box = $.dragScroller(finger.target, -across, -along, zooms)
   if (!box) return
   // From here on it is the browser's.
   Object.assign(finger, { isDown: false, x: 0, y: 0 })
   letGo(finger)
   Object.assign(finger, { isDown: true, x, y, scrolls: box })
-  const rest = starts ? 1 - SLIP / far : 1
+  const rest = (starts ? 1 - SLIP / far : 1) / sharing(finger)
   if (box === true) return $.dragAround(-(starts ? across : went[0]) * rest, -(starts ? along : went[1]) * rest)
   finger.began = $.dragScroll(box, -(starts ? across : moved[0]) * rest, -(starts ? along : moved[1]) * rest)
 }
@@ -510,23 +550,30 @@ const letGo = finger => {
 const up = (source, about, mods) => {
   const { finger } = update(source, about, mods) ?? {}
   if (!finger) return
-  const { frame, scrolls, slides, target, x, y, id } = finger
+  const { frame, scrolls, slides, target, x, y, id, way } = finger
   if (frame) {
-    fingers.splice(placeOf(id), 1)
-    return $.isConnected(frame) && $.mouseToFrame(frame, UP, x, y, LEFT, 0, 1, mods, finger.outX, finger.outY)
+    forget(finger)
+    return pass(finger, UP, mods)
   }
   finger.isDown = false
   if (!scrolls) {
+    // Now scripts may do what takes the user's will.
+    $.pressed()
     pointer(finger, 'pointerup', aim(finger))
     if (finger.captor && $.isConnected(finger.captor)) pointer(finger, 'lostpointercapture', finger.captor)
     cross(finger, null)
   }
-  fingers.splice(placeOf(id), 1)
-  const kept = touch(finger, 'touchend')
-  if (scrolls) return scrolls === true || $.dropScroll(scrolls, finger.began[0], finger.began[1], $.now() - finger.at < STILL)
+  forget(finger)
+  const kept = touch(finger, 'touchend'), box = scrolls ?? finger.caught
+  if (box) {
+    // The last one lets go of it.
+    if (box === true || scrolls && sharing(finger)) return
+    const last = way[way.length - 1], ms = last.at - way[0].at, isFast = ms > 0 && $.now() - last.at < STILL
+    return $.dropScroll(box, finger.began[0], finger.began[1], isFast, isFast ? (way[0].x - last.x) / ms : 0, isFast ? (way[0].y - last.y) / ms : 0)
+  }
   if (slides && !finger.isTap) return commit(slides)
   // Something else can be there by now.
-  if (kept && !finger.isHeld && finger.isTap) tap(Math.round(x), Math.round(y), mods, { ...finger.about, pointerId: id, pointerType: 'touch', isPrimary: false }, finger.isMuted)
+  if (kept && !finger.isHeld && finger.isTap && finger.clicks) tap(Math.round(x), Math.round(y), mods, { ...finger.about, pointerId: id, pointerType: 'touch', isPrimary: false }, finger.isMuted, finger.clicks)
 }
 
 const cancel = (source, mods) => {
@@ -534,20 +581,21 @@ const cancel = (source, mods) => {
   if (!finger) return
   finger.mods = mods
   finger.isDown = false
-  if (!finger.scrolls && !finger.frame) letGo(finger)
-  fingers.splice(placeOf(finger.id), 1)
-  if (!finger.frame) touch(finger, 'touchcancel')
+  forget(finger)
+  if (finger.frame) return pass(finger, GONE, mods)
+  if (!finger.scrolls) letGo(finger)
+  touch(finger, 'touchcancel')
 }
 
-// The one finger that stands for the mouse of whoever has only that.
-const only = { pointerId: 2, x: 0, y: 0, outX: 0, outY: 0 }
-const asMouse = (kind, x, y, held, mods, left = 0, top = 0) => {
-  Object.assign(only, { x, y, outX: x + left, outY: y + top })
-  const about = { pointerId: 2, pointerType: 'touch' }
-  if (kind === DOWN) down(only, about, mods)
-  else if (kind === UP) up(only, about, mods)
-  else if (kind === MOVE && held) move(only, about, mods)
-  else if (kind !== MOVE) cancel(only, mods)
+// The mouse has the number 1. Whoever has only that is the first finger.
+const asMouse = (kind, x, y, held, mods, left = 0, top = 0, clicks = 1, finger = 0) => {
+  const pointerId = (finger || 1) + 1, source = { pointerId, x, y, outX: x + left, outY: y + top }, about = { pointerId, pointerType: 'touch' }
+  if (kind === DOWN) {
+    const it = down(source, about, mods, clicks)
+    if (it && it.isTap && !it.isHeld && !it.slides) it.hold = $.timer(() => stays(it), HOLD)
+  } else if (kind === UP) up(source, about, mods)
+  else if (kind !== MOVE) cancel(source, mods)
+  else if (held) move(source, about, mods)
 }
 
 $.part({

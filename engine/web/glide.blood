@@ -10,9 +10,9 @@ pub enum Pace {
     Smooth
 }
 
-/// What the user scrolls with. Fingers on a touchpad move things at once.
+/// What the user scrolls with. Fingers on a touchpad move things at once. `Throw`: a finger on the screen let go while it scrolled.
 @derive(Copy, Eq)
-priv enum Turner { Fingers, Wheel, Key }
+priv enum Turner { Fingers, Wheel, Key, Throw }
 
 /// Something on its way to where it was scrolled to.
 @derive(Copy)
@@ -21,7 +21,7 @@ pub struct Glide {
     pub node: dom.NodeId
     x: Way
     y: Way
-    /// In so many milliseconds it gets a quarter of its way.
+    /// In so many milliseconds it gets a quarter of its way, or if a finger threw it all of the rest.
     pace: f32
     /// Where it was put the last time, and when.
     put: (f32, f32)
@@ -79,6 +79,12 @@ const SLOWEST: f32 = 120.0
 const TURNING: f64 = 200.0
 /// So long the wheel stays with the box that it began in.
 const ROLLING: f64 = 500.0
+
+/// What a finger threw gets slower by so much in each millisecond, in pixels for each of them, and it never begins faster than that: as in
+/// Chrome. To where it likes to stop it takes so many milliseconds at the most.
+const BRAKE: f32 = 0.0026
+const FASTEST: f32 = 4.0
+const SETTLING: f32 = 400.0
 
 /// Whether what the user scrolls takes a moment. Agents want to see where it ends.
 priv fn can_glide(p: page.Page) -> bool { !p.css.still && !p.agent.busy }
@@ -159,6 +165,35 @@ priv fn turn(mut p: page.Page, n: dom.NodeId, by: (f32, f32), hand: Turner) -> b
     true
 }
 
+/// A finger that scrolled `n` from there let go of it at this speed, in pixels for each millisecond.
+// shortcut: on a phone the glass over the page stays where it is, throw that, too, once a window shows a page like one
+priv fn throw(mut p: page.Page, n: dom.NodeId, from: (f32, f32), speed: (f32, f32), onward: bool) {
+    let node = scroller(p.dom, n)
+    let (now, x, y) = (scroll_of(p.dom, node), if user_scrolls(p, n, true) { speed.0 } else { 0.0f32 }, if user_scrolls(p, n, false) { speed.1 } else { 0.0f32 })
+    let fast = x.hypot(y)
+    let k = if fast > FASTEST { FASTEST / fast } else { 1.0f32 }
+    let ms = fast * k / BRAKE
+    let free = (now.0 + x * k * ms / 2.0, now.1 + y * k * ms / 2.0)
+    let to = snapped(mut p, n, from, free, onward)
+    let far = (to.0 - now.0, to.1 - now.1)
+    if far == (0.0, 0.0) { return }
+    if to != free { ms = (2.0 * far.0.hypot(far.1) / (fast * k)).min(SETTLING) }
+    p.web.glides.all.retain({ g => g.node != node })
+    p.web.glides.all.push(Glide {
+        node, x: Way { at: now.0, speed: 2.0 * far.0 / ms, to: to.0 }, y: Way { at: now.1, speed: 2.0 * far.1 / ms, to: to.1 }, pace: ms, put: now, since: p.vm.now,
+        turn: .Some(Turn { from, to, last: p.vm.now, hand: .Throw }), call: 0,
+    })
+}
+
+/// Stops what fingers threw. Answers what that was, and from where they had scrolled it.
+priv fn catch_thrown(mut p: page.Page) -> Option<(dom.NodeId, (f32, f32))> {
+    let g = p.web.glides.all.find({ g => g.is_thrown() })?
+    p.web.glides.all.retain({ g => !g.is_thrown() })
+    .Some((g.node, if g.turn is .Some(t) { t.from } else { (0.0, 0.0) }))
+}
+
+priv fn Glide.is_thrown(g: Glide) -> bool { g.turn is .Some(t) && t.hand == .Throw }
+
 /// Takes all that is on its way a frame further.
 pub fn glide(mut p: page.Page) {
     for g in std.mem.take(mut p.web.glides.all) {
@@ -176,13 +211,17 @@ pub fn glide(mut p: page.Page) {
         }
         // What else moved it moved all of its way.
         let ms = (p.screen.time - g.since).max(0.0).to_f32()
-        let (x, y) = (g.x.after(now.0 - g.put.0, ms, g.pace), g.y.after(now.1 - g.put.1, ms, g.pace))
-        let is_there = (x.at - x.to).abs() < 1.0 && (y.at - y.to).abs() < 1.0
+        let (by_x, by_y, left) = (now.0 - g.put.0, now.1 - g.put.1, (1.0 - ms / g.pace).max(0.0))
+        let (x, y) = if g.is_thrown() { (g.x.slower(by_x, left), g.y.slower(by_y, left)) } else { (g.x.after(by_x, ms, g.pace), g.y.after(by_y, ms, g.pace)) }
+        // What a finger threw runs into the end of the box, and stops there.
+        let is_there = is_at_end(p, n, x, true) && is_at_end(p, n, y, false)
         put_scroll(mut p, n, if is_there { x.to } else { x.at }, if is_there { y.to } else { y.at })
-        if !is_there { p.web.glides.all.push(Glide { x, y, put: scroll_of(p.dom, g.node), since: p.screen.time, ..g }) }
+        if !is_there { p.web.glides.all.push(Glide { x, y, pace: if g.is_thrown() { g.pace - ms } else { g.pace }, put: scroll_of(p.dom, g.node), since: p.screen.time, ..g }) }
     }
     keep_promises(mut p)
 }
+
+priv fn is_at_end(p: page.Page, n: dom.NodeId, w: Way, across: bool) -> bool { (w.at - w.to).abs() < 1.0 || (held_scroll(p, n, w.at, across) - w.at).abs() >= 1.0 }
 
 priv fn resting(at: f32) -> Way { Way { at, speed: 0.0, to: at } }
 
@@ -191,6 +230,9 @@ priv fn Way.toward(w: Way, to: f32, pace: f32) -> Way {
     let most = (to - w.at) / pace
     Way { speed: if w.speed * most > 0.0 && w.speed.abs() > most.abs() { most } else { w.speed }, to, ..w }
 }
+
+/// When this share of its time is left, after something else moved it `by` so much: it loses its speed evenly.
+priv fn Way.slower(w: Way, by: f32, left: f32) -> Way { Way { at: w.to + by - (w.to - w.at) * left * left, speed: w.speed * left, to: w.to + by } }
 
 /// So many milliseconds later, after something else moved it `by` so much: like on a spring that comes to rest without swinging back.
 priv fn Way.after(w: Way, by: f32, ms: f32, pace: f32) -> Way {
