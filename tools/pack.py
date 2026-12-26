@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds the browser and packs it for others: as an archive for ~/.local or /usr/local, and as an AppImage, one file that runs as it is.
 Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
-an archive with the program, for that version of macOS and later.
+Hemoglobin.app in a zip, for that version of macOS and later.
 
     tools/pack.py [FOLDER]
 
@@ -14,7 +14,9 @@ import hashlib
 import os
 import pathlib
 import platform
+import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -81,19 +83,60 @@ def loosened(elf):
     return elf
 
 
-def drawn(hemo, size):
-    """The icon as a PNG of this size, drawn by the browser itself."""
+def drawn(hemo, size, margin=0):
+    """The icon as a PNG of this size, drawn by the browser itself. With a margin it has the shadow of icons on macOS, too."""
     svg = base64.b64encode((HERE / 'brand/icon.svg').read_bytes()).decode()
     script = f'''(async () => {{
         const image = new Image, canvas = document.createElement('canvas')
         image.src = 'data:image/svg+xml;base64,{svg}'
         await image.decode()
         canvas.width = canvas.height = {size}
-        canvas.getContext('2d').drawImage(image, 0, 0, {size}, {size})
+        const c = canvas.getContext('2d')
+        if ({margin}) {{
+            c.shadowColor = 'rgba(0, 0, 0, 0.3)'
+            c.shadowOffsetY = {size} * 10 / 1024
+            c.shadowBlur = {size} * 24 / 1024
+        }}
+        c.drawImage(image, {margin}, {margin}, {size - 2 * margin}, {size - 2 * margin})
         return canvas.toDataURL()
     }})()'''
     said = subprocess.run([hemo, '--once', 'open', 'about:blank', 'then', 'eval', script], check=True, capture_output=True, text=True).stdout
     return base64.b64decode(re.search(r'data:image/png;base64,([\w+/=]+)', said)[1])
+
+
+def mac_app(folder, hemo):
+    """Hemoglobin.app, signed for itself: that is enough for whoever gets it with install.sh. For a download with a browser an account of Apple has
+    to sign it: .github/notarize.sh."""
+    app, icons = folder / 'Hemoglobin.app', folder / 'Hemoglobin.iconset'
+    for path in app / 'Contents/MacOS', app / 'Contents/Resources', icons:
+        path.mkdir(parents=True)
+    shutil.copy(hemo, app / 'Contents/MacOS/hemo')
+    for path, name in LICENCES:
+        shutil.copy(HERE / name, app / 'Contents/Resources')
+    # Apple's grid leaves 100 of 1024 pixels free on each side. Smaller icons are missing on purpose: macOS makes them from these, while since
+    # version 26 it puts any that it is given onto a pale plate.
+    for size, margin in (128, 12), (256, 25), (512, 50), (1024, 100):
+        picture = drawn(hemo, size, margin)
+        if size < 1024:
+            (icons / f'icon_{size}x{size}.png').write_bytes(picture)
+        if size > 128:
+            (icons / f'icon_{size // 2}x{size // 2}@2x.png').write_bytes(picture)
+    subprocess.run(['iconutil', '-c', 'icns', icons, '-o', app / 'Contents/Resources/Hemoglobin.icns'], check=True)
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text())[1]
+    kinds = [
+        ('Web page', 'Default', ['public.html', 'public.xhtml']), ('PDF document', 'Alternate', ['com.adobe.pdf']),
+        ('Picture', 'Alternate', ['public.svg-image', 'public.png', 'public.jpeg', 'com.compuserve.gif', 'org.webmproject.webp', 'public.avif', 'com.microsoft.bmp', 'com.microsoft.ico']),
+    ]
+    (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleDevelopmentRegion': 'en', 'CFBundleExecutable': 'hemo', 'CFBundleIconFile': 'Hemoglobin', 'CFBundleIdentifier': 'io.hemoglobin.hemo',
+        'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleName': 'Hemoglobin', 'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version, 'CFBundleVersion': version,
+        'LSMinimumSystemVersion': platform.mac_ver()[0].split('.')[0] + '.0', 'NSHighResolutionCapable': True, 'NSRequiresAquaSystemAppearance': False,
+        'NSLocalNetworkUsageDescription': 'Without it no website on your own network opens, such as that of your router.',
+        'CFBundleURLTypes': [{'CFBundleURLName': 'Website', 'CFBundleTypeRole': 'Viewer', 'CFBundleURLSchemes': ['http', 'https']}],
+        'CFBundleDocumentTypes': [{'CFBundleTypeName': name, 'CFBundleTypeRole': 'Viewer', 'LSHandlerRank': rank, 'LSItemContentTypes': types} for name, rank, types in kinds],
+    }))
+    subprocess.run(['codesign', '--force', '--sign', '-', '--options', 'runtime', app], check=True)
+    return app
 
 
 def fill(app, hemo):
@@ -101,12 +144,10 @@ def fill(app, hemo):
         (app / path).parent.mkdir(parents=True, exist_ok=True)
         (app / path).write_bytes(data)
 
-    put('usr/bin/hemo', hemo.read_bytes() if MAC else loosened(hemo.read_bytes()))
+    put('usr/bin/hemo', loosened(hemo.read_bytes()))
     (app / 'usr/bin/hemo').chmod(0o755)
     for path, name in LICENCES:
         put(SHARE / path, (HERE / name).read_bytes())
-    if MAC:
-        return
     for size in 16, 24, 32, 48, 64, 128, 256, 512:
         put(SHARE / f'icons/hicolor/{size}x{size}/apps/hemoglobin.png', drawn(hemo, size))
     for path, name in [
@@ -126,16 +167,19 @@ def main():
     options.add_argument('folder', nargs='?', default='.')
     out = pathlib.Path(options.parse_args().folder).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    archive, image = out / f'hemoglobin-{"macos" if MAC else "linux"}-{CPU}.tar.gz', out / f'Hemoglobin-{CPU}.AppImage'
-    head = None if MAC else runtime()
+    if MAC:
+        archive = out / f'Hemoglobin-macos-{CPU}.zip'
+        with tempfile.TemporaryDirectory() as folder:
+            app = mac_app(pathlib.Path(folder), built(pathlib.Path(folder)))
+            subprocess.run(['ditto', '-c', '-k', '--norsrc', '--keepParent', app, archive], check=True)
+        print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
+        return
+    archive, image = out / f'hemoglobin-linux-{CPU}.tar.gz', out / f'Hemoglobin-{CPU}.AppImage'
+    head = runtime()
     with tempfile.TemporaryDirectory() as folder:
         folder = pathlib.Path(folder)
         app, packed = folder / 'app', folder / 'packed'
         fill(app, built(folder))
-        if MAC:
-            subprocess.run(['tar', '--uid', '0', '--gid', '0', '-C', app / 'usr', '-czf', archive, 'bin', 'share'], check=True)
-            print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
-            return
         subprocess.run(['tar', '--sort=name', '--owner=0', '--group=0', '--numeric-owner', '--mtime=@0', '-I', 'gzip -9n', '-C', app / 'usr', '-cf', archive, 'bin', 'share'], check=True)
         subprocess.run(['mksquashfs', app, packed, '-root-owned', '-noappend', '-comp', 'zstd', '-Xcompression-level', '19', '-all-time', '0', '-mkfs-time', '0', '-quiet', '-no-progress'], check=True)
         image.write_bytes(head + packed.read_bytes())
