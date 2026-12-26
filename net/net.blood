@@ -65,8 +65,9 @@ struct State {
     strict: Vec<Strict> = []
     consents: Vec<Consent> = []
     logins: Vec<Login> = []
-    /// The certificates we trust. The first secure connection loads them.
+    /// The certificates we trust. The first secure connection loads them. And those that count besides what the system has.
     roots: Option<std.sync.Shared<tls.TrustStore>> = .None
+    own_roots: Vec<Vec<u8>> = []
     /// Certificates that other ones named, by address, and those that a host forgets: `issuers.blood`.
     issuers: Vec<(str, Vec<u8>)> = []
     completed: Vec<(str, Completed)> = []
@@ -77,6 +78,7 @@ struct State {
     single: Set<str>
     /// Certificates of servers on this computer don't matter.
     trusts_here: bool = false
+    proxies: Proxies = Proxies {}
     hurdles: Vec<Hurdle> = []
     watch: Watch = Watch {}
     /// Whose storage a server wants gone: the user and the origin.
@@ -863,15 +865,23 @@ fn Net.keep_conn(n: Net, move c: Conn) needs { Outside } {
     for o in move old { o.close() }
 }
 
-fn trusted_here() -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
-    tls.TrustStore.system() catch { _ => fail .Failed("this system has no list of trusted certificates (package ca-certificates)") }
+fn Net.trusted_here(n: Net) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    let store = tls.TrustStore.system() catch { _ => fail .Failed("this system has no list of trusted certificates (package ca-certificates)") }
+    for der in std.sync.Shared.with_mutex(n.state, { mut s => s.own_roots.clone() }) { store.insert_der(der) ?? () }
+    store
+}
+
+/// Trusts the certificates of a file, too, `-----BEGIN CERTIFICATE-----` and so on. A proxy that reads along needs one of its own.
+pub fn Net.trust_file(n: Net, text: str) {
+    let all = [url.base64(piece[..piece.find("-----END") ?? 0]) ?? [] for piece in text.split("-----BEGIN CERTIFICATE-----")]
+    std.sync.Shared.with_mutex(n.state, { mut s => s.own_roots = all.clone() })
 }
 
 /// The certificates we trust.
 fn Net.roots(n: Net) -> std.sync.Shared<tls.TrustStore> from {} needs { std.sys.TlsRoots } fails { Error } {
     let known = std.sync.Shared.with_mutex(n.state, { mut s => s.trusted() })
     if move known is .Some(r) { return r }
-    let fresh = std.sync.Shared.new(trusted_here()?)
+    let fresh = std.sync.Shared.new(n.trusted_here()?)
     let mine = fresh.share()
     let old = std.sync.Shared.with_mutex(n.state, { mut s => std.mem.replace(mut s.roots, .Some(fresh)) })
     if move old is .Some(r) { r.release() }
