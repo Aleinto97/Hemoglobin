@@ -289,9 +289,9 @@ test "each pixel of a collapsed line is painted once, by one of the cells beside
     let s = Sketch.new(100.0)
     let thin = Rule { width: 1.0, style: .Solid, color: css.Color { rgba: 0x0000_0080 }, alone: false }
     let (outer, thick) = (Rule { alone: true, ..thin }, Rule { width: 4.0, color: RED, ..thin })
-    s.t.rules.push([outer, thin, outer, outer])
-    s.t.rules.push([outer, thick, outer, thin])
-    s.t.rules.push([outer, outer, outer, thick])
+    s.t.rules.push(Rules { sides: [outer, thin, outer, outer], joints: [NO_JOINT; 4] })
+    s.t.rules.push(Rules { sides: [outer, thick, outer, thin], joints: [NO_JOINT; 4] })
+    s.t.rules.push(Rules { sides: [outer, outer, outer, thick], joints: [NO_JOINT; 4] })
     let c = s.style(s.d.new_element("td"), filled(css.WHITE))
     for i in 0..3u32 {
         let b = s.push_box(BODY, .Block, dom.NONE, c, 10.5 + i.to_f32() * 20.0, 10.5, 20.0, 20.0)
@@ -622,3 +622,41 @@ test "a legend counts once for the width of a fieldset, and not for each of its 
         "<div style='width: 100px'><fieldset><legend></legend><div style='height: 210px; background: blue'></div></fieldset></div>")
     assert color_of(c, 84, 40) == 0xFF && color_of(c, 90, 40) == 0x8000 && color_of(c, 101, 40) == 0xFF_FFFF
 }
+
+test "a box that goes on in another column is painted piece by piece" {
+    let two = "<div style='columns: 2; column-fill: auto; column-gap: 0; height: 100px'>"
+    let (red, green, blank) = (0xFF_0000u32, 0x00_FF00u32, 0xFF_FFFFu32)
+    // A row shows in its cells, not between them, also where nobody wrote these.
+    let c = painted("td { padding: 0 }", "$two<table style='border-spacing: 10px; width: 100px'><tr style='background: #f00'><td style='height: 120px'><td></table></div>")
+    assert [color_of(c, x, y) for (x, y) in [(20u32, 50u32), (50, 50), (120, 10), (150, 10), (180, 10), (120, 40)]] == [red, blank, red, blank, red, blank]
+    let plain = painted("", "<div style='columns: 2; column-fill: auto; column-gap: 20px; height: 100px'><div style='display: table; height: 200px; width: 100%'><div style='display: table-row; background: #f00'><p></p></div></div></div>")
+    assert [color_of(plain, x, 50) for x in [80u32, 100, 120]] == [red, blank, red]
+    // What it cuts off is round where it begins and where it ends, and nowhere else.
+    let round = painted("", "$two<div style='overflow: clip; border-radius: 40px; height: 150px; background: #f00'><p style='height: 150px; background: #0f0'></p></div></div>")
+    assert [color_of(round, x, y) for (x, y) in [(1u32, 1u32), (1, 98), (50, 50), (101, 1), (150, 25), (101, 48)]] == [blank, green, green, green, green, blank] && pixels_of(round, red) == 0
+    // Each piece turns around its own middle, or whatever point a style says.
+    let turned = painted("", "$two<div style='transform: scaleY(0.5); transform-origin: bottom; height: 150px'><p style='height: 150px; background: #0f0'></p></div></div>")
+    assert [color_of(turned, x, y) for (x, y) in [(50u32, 25u32), (50, 75), (150, 10), (150, 40), (150, 60)]] == [blank, green, blank, green, blank]
+    // One that only moves takes along what sticks out of it.
+    let moved = painted("", "$two<div style='transform: translate(60px, 0)'><p style='height: 150px; margin-left: -60px; background: #0f0'></p></div></div>")
+    assert [color_of(moved, x, 25) for x in [5u32, 95, 105, 195]] == [green; 4]
+}
+
+test "collapsed lines meet in full corners, also beside cells without any" {
+    let rules = "table { border-collapse: collapse } td { padding: 0; width: 30px; height: 20px } .b { border: 10px solid #f00 }"
+    // The middle one of nine cells, whose neighbours paint their halves of its lines: 40 by 30 with its edge, and 10 by 10 pixels in each corner.
+    let one = "<tr><td><td><td>"
+    let c = painted(rules, "<table>$one<tr><td><td class=b><td>$one</table>")
+    let (left, top) = ([x for x in 0..200u32 if color_of(c, x, 40) == 0xFF_0000][0], [y for y in 0..100u32 if color_of(c, 50, y) == 0xFF_0000][0])
+    let wide = [x for x in 0..200u32 if color_of(c, x, top) == 0xFF_0000].len().to_u32()
+    let high = [y for y in 0..100u32 if color_of(c, left, y) == 0xFF_0000].len().to_u32()
+    assert (wide, high) == (50, 40) && pixels_of(c, 0xFF_0000) == 50 * 40 - 30 * 20
+    // The same at the edge of a table, where nobody else is outside, and with two that only touch at a corner.
+    assert pixels_of(painted(rules, "<table><tr><td><tr><td class=b></table>"), 0xFF_0000) == 50 * 40 - 30 * 20
+    assert pixels_of(painted(rules, "<table><tr><td class=b><td><tr><td><td class=b></table>"), 0xFF_0000) == 2 * (50 * 40 - 30 * 20) - 10 * 10
+    // Columns from the right, and lines that run down.
+    for way in ["direction: rtl", "writing-mode: vertical-rl", "writing-mode: vertical-lr"] {
+        assert pixels_of(painted(rules, "<table style='$way'><tr><td><td><tr><td class=b><td></table>"), 0xFF_0000) == 50 * 40 - 30 * 20
+    }
+}
+

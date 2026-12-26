@@ -381,3 +381,65 @@ test "the space between rows stays beside the parts of a table that show again, 
     let (_, _, t) = styled_page("<table style='border-spacing: 10px'><thead>$part</thead><tfoot>$part</tfoot>$rows</table>", css.Viewport { height: 200.0, print: true, ..PAGE_VIEW })
     assert [x.1 for x in t.repeats] == [200.0, 400.0, 180.0, 370.0]
 }
+
+/// The same for all pieces of those boxes, in columns of 100 by 100 with lines 20 high. All of these numbers are from Chrome.
+priv fn pieces_of(markup: str) -> str {
+    let fonts = even_fonts()
+    let rules = ".c { contain: size } .a { break-after: avoid } .b { break-before: avoid } .i { break-inside: avoid } p, body { margin: 0 }"
+    let (d, c, t) = page_in(mut fonts, rules, "<div style='columns: 3; column-fill: auto; column-gap: 0; width: 300px; height: 100px; line-height: 20px'>$markup</div>", PAGE_VIEW)
+    let out: Vec<str> = []
+    for i in 0..d.nodes.len().to_u32() {
+        let n = dom.NodeId { i }
+        if d.is_element(n) && d.has_attr(n, "id") { out.push("${d.attr_or_empty(n, "id")} ${std.text.join(["${shown(r.x)},${shown(r.y)} ${shown(r.h)}" for r in t.rects(d, c, n)], " | ")}") }
+    }
+    std.text.join(out, "; ")
+}
+
+priv fn block_of(high: u32, class: str = "", id: str = "") -> str { "<div class='c $class' ${if id.is_empty() { "" } else { "id=$id" }} style='height: ${high}px'></div>" }
+
+test "boxes that a style keeps together go on in the next column from the first of them" {
+    let three = "${block_of(40, "a", "x")}${block_of(40, "a", "y")}${block_of(40, "", "z")}"
+    // Also if they are too high for one, and then the wish is broken as late as can be.
+    assert pieces_of("${block_of(50)}$three") == "x 100,0 40; y 100,40 40; z 200,0 40"
+    assert pieces_of("${block_of(50)}<div id=f style='display: flex; flex-direction: column'>$three</div>") == "f 100,0 100 | 200,0 40; x 100,0 40; y 100,40 40; z 200,0 40"
+    // A grid stays where it is with its first row.
+    assert pieces_of("${block_of(50)}<div id=g style='display: grid'>$three</div>") == "g 0,50 50 | 100,0 80; x 0,50 40; y 100,0 40; z 100,40 40"
+    assert pieces_of("${block_of(20)}<div style='display: grid'>${block_of(30, "", "w")}$three</div>") == "w 0,20 30; x 100,0 40; y 100,40 40; z 200,0 40"
+    assert pieces_of("${block_of(50)}<table style='border-spacing: 0'><tr class=a id=x><td style='padding: 0'>${block_of(40)}<tr class=a id=y><td style='padding: 0'>${block_of(40)}<tr id=z><td style='padding: 0'>${block_of(40)}</table>")
+        == "x 100,0 40; y 100,40 40; z 200,0 40"
+    // What is empty can be cut anywhere.
+    assert pieces_of("${block_of(50)}${block_of(20, "a", "x")}<div class=a id=y style='height: 40px'></div>${block_of(20, "", "z")}") == "x 0,50 20; y 0,70 30 | 100,0 10; z 100,10 20"
+    // Of two that ask not to be cut the latter is.
+    assert pieces_of("${block_of(50)}${block_of(20, "a", "x")}<div class=i id=y style='height: 90px'></div>") == "x 100,0 20; y 100,20 80 | 200,0 10"
+    assert pieces_of("<div class=i id=x>${block_of(50)}${block_of(50)}</div>${block_of(100, "b", "y")}") == "x 0,0 100; y 100,0 100"
+    // The items of a flex box that go on beside each other each end for themselves.
+    assert pieces_of("${block_of(50)}<div id=f style='display: flex; flex-flow: column wrap; height: 50px'>${block_of(25)}${block_of(25, "a")}${block_of(50)}</div>${block_of(50, "", "z")}") == "f 100,0 50; z 100,50 50"
+}
+
+test "it is better to have too few lines in a column than to part what belongs together" {
+    let (four, three) = ("a<br>b<br>c<br>d", "a<br>b<br>c")
+    assert pieces_of("${block_of(70)}<p class=b id=p>$four</p>") == "p 0,70 30 | 100,0 60"
+    // Not even one line fits.
+    assert pieces_of("${block_of(90)}<p class=b id=p>$four</p>") == "p 100,0 80"
+    // The last lines go along for what comes after them, as long as the paragraph began in that column.
+    assert pieces_of("${block_of(20)}<p class=a id=p>$four</p>${block_of(30, "", "x")}") == "p 0,20 80 | 100,0 40; x 100,40 30"
+    assert pieces_of("${block_of(20)}<p class=a id=p>$three</p>${block_of(50, "", "x")}") == "p 100,0 100 | 200,0 20; x 200,20 50"
+    assert pieces_of("<p class=a id=p style='orphans: 1; widows: 1'>$four<br>$four<br>i</p>${block_of(30, "", "x")}") == "p 0,0 100 | 100,0 80; x 200,0 30"
+    // Of a box with an edge below, that comes along whatever column it is.
+    assert pieces_of("${block_of(20)}<div class=a id=x style='padding-bottom: 30px'><p>x<br>y</p></div><p class=b id=p>$three</p>") == "x 100,0 70; p 100,70 30 | 200,0 40"
+    // Nothing is before what comes first in a box, so it is cut rather than sent on.
+    assert pieces_of("<div style='padding-top: 10px'><p class=i id=p>$four<br>e</p></div>") == "p 0,10 90 | 100,0 40"
+    assert pieces_of("<div style='padding-top: 70px'><p id=p>a<br>b</p></div>") == "p 0,70 30 | 100,0 20"
+    // Columns that share get higher for that.
+    assert in_columns("columns: 4; line-height: 20px; orphans: 1; widows: 2", "<p id=a>a<br>b</p><p id=b>a<br>b</p>") == "a 0,0 50x40, b 50,0 50x40"
+}
+
+test "captions stand below the height of a table without rows, and can be cut like blocks" {
+    assert in_columns("", "<div id=t style='display: table; width: 50px; height: 60px'><div id=c style='display: table-caption; caption-side: bottom; height: 20px'></div></div>") == "t 0,0 50x80, c 0,60 50x20"
+    assert pieces_of("<div style='display: table; width: 100%; height: 200px'><div id=c style='display: table-caption; caption-side: bottom; height: 50px'></div></div>") == "c 200,0 50"
+    assert pieces_of("${block_of(50)}<div style='display: table-caption; width: 100px'>${block_of(30, "", "x")}${block_of(30, "", "y")}</div>${block_of(20, "b", "z")}") == "x 0,50 30; y 100,0 30; z 100,30 20"
+}
+
+test "what sticks out of a box takes it along into the next columns without any height" {
+    assert pieces_of("<div id=x style='height: 150px'><div id=y style='height: 250px'></div></div>") == "x 0,0 100 | 100,0 50 | 200,0 0; y 0,0 100 | 100,0 100 | 200,0 50"
+}
