@@ -7,8 +7,19 @@ priv const MAX_ISSUER: u64 = 64 * 1024
 /// So long one may take, and so many may be missing.
 priv const ISSUER_TIME: u64 = 5 * SECOND
 priv const MAX_ISSUERS: u64 = 2
-/// So many of them are remembered, and as many hosts that lack one.
+/// So many of them are remembered, and as many hosts that lack one. After a day everything about such a host is checked again.
 priv const MAX_KNOWN: u64 = 100
+priv const STAYS: u64 = 24 * 3600 * SECOND
+
+/// What a host forgets, and until when that counts.
+struct Completed { certificates: Vec<Vec<u8>>, until: u64 }
+
+/// Remembers something under a name. The oldest goes when there are too many.
+priv fn remember<T>(mut all: Vec<(str, T)>, name: str, move what: T) {
+    all.retain { x => x.0 != name }
+    if all.len() >= MAX_KNOWN { let _ = all.try_remove(0) }
+    all.push((name.clone(), move what))
+}
 
 /// How `tls_error` ends when nobody we trust signed the last certificate that is there.
 const UNKNOWN_ISSUER: str = "nobody we trust has signed its certificate"
@@ -102,7 +113,8 @@ priv fn length_in(bytes: [u8]) -> Option<u64> {
 /// The certificate at an address that another one names. Nobody learns there who asks, but for our address.
 priv fn Net.issuer_at(n: Net, mut h: Hand, u: url.Url, from: Space) -> Vec<u8> needs { Outside } fails { Error } {
     let (address, until) = (u.text(), std.sys.Clock.now() + ISSUER_TIME)
-    if std.sync.Shared.with_mutex(n.state, { mut s => s.issuers.get_cloned(address) }) is .Some(known) { return known }
+    let known = std.sync.Shared.with_mutex(n.state, { mut s => [x.1.clone() for x in s.issuers if x.0 == address] })
+    if known.try_pop() is .Some(der) { return der }
     let c = n.connect(mut h, u, from, false, ISSUER_TIME)?
     let r = try {
         c.send(n, mut h, write_request("GET", u, [("Accept", "*/*"), ("Connection", "close")]).view_of())?
@@ -126,7 +138,9 @@ priv fn Net.issuer_at(n: Net, mut h: Hand, u: url.Url, from: Space) -> Vec<u8> n
     }
     c.close()
     let der = r?
-    std.sync.Shared.with_mutex(n.state, { mut s => if s.issuers.len() < MAX_KNOWN { s.issuers.insert(address, der.clone()) } })
+    // The network of a hotel may answer with its own page.
+    let _ = tls.Cert.parse_anchor(der) catch { tls.CertRejected { .. } => fail .Failed("there is no certificate at $address") }
+    std.sync.Shared.with_mutex(n.state, { mut s => remember(mut s.issuers, address, der.clone()) })
     der
 }
 
@@ -148,17 +162,24 @@ fn Net.complete(n: Net, mut h: Hand, address: std.sys.SocketAddr, host: str, spa
             chain.push(n.issuer_at(mut h, u, space)?)
         }
         let more = [chain.at(i).to_vec() for i in sent..chain.spans.len()]
-        // Without any it was one from last time that no longer fits.
-        if holds { std.sync.Shared.with_mutex(n.state, { mut s => if more.is_empty() || s.completed.len() == MAX_KNOWN { let _ = s.completed.remove(host) } else { s.completed.insert(host.clone(), more.clone()) } }) }
+        if holds && !more.is_empty() { std.sync.Shared.with_mutex(n.state, { mut s => remember(mut s.completed, host, Completed { certificates: more.clone(), until: std.sys.Clock.now() + STAYS }) }) }
         holds
     }
     match r { .Ok(x) => x, .Err(.Aborted) => fail .Aborted, .Err(_) => false }
 }
 
-/// What the certificates of a host may end with: the roots, or for one that forgets some those that `complete` found. They only count for this name.
-fn Net.roots_for(n: Net, host: str) -> std.sync.Shared<tls.TrustStore> from {} needs { std.sys.TlsRoots } fails { Error } {
-    let found = std.sync.Shared.with_mutex(n.state, { mut s => s.completed.get_cloned(host) }) ?? return n.roots()?
-    let store = tls.TrustStore.new()
+/// What the certificates of a host may end with: the roots, and for one that forgets some also those that `complete` found. They only count for this name.
+fn Net.roots_for(n: Net, host: str) -> std.sync.Shared<tls.TrustStore> from {} needs { std.sys.TlsRoots, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    let found = std.sync.Shared.with_mutex(n.state, { mut s => missing_for(s.completed, host, now) })
+    if found.is_empty() { return n.roots()? }
+    let store = trusted_here()?
     for der in found { store.insert_der(der) ?? () }
     std.sync.Shared.new(move store)
+}
+
+/// The certificates that a host forgets, as far as they are known and still count.
+priv fn missing_for(all: Vec<(str, Completed)>, host: str, now: u64) -> Vec<Vec<u8>> {
+    let i = all.find_index({ x => x.0 == host && x.1.until > now }) ?? return []
+    all[i].1.certificates.clone()
 }
