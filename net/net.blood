@@ -510,7 +510,16 @@ pub fn Net.clear_cookies(n: Net, domain: str, since: i64 = 0) needs { std.sys.Cl
 }
 
 /// Forgets the answers that are kept for later.
-pub fn Net.forget_answers(n: Net) { std.sync.Shared.with_mutex(n.state, { mut s => s.cache = Cache {} }) }
+pub fn Net.forget_answers(n: Net) needs { std.sys.Fs } {
+    let folder = std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.cache = Cache { folder: s.cache.folder.clone() }
+        s.cache.folder.clone()
+    })
+    for e in if folder == "" { [] } else { std.sys.Fs.list(folder) ?? [] } { std.sys.Fs.remove("$folder/${e.name}") ?? () }
+}
+
+/// Keeps answers in this folder, too, and has those that are there. Nobody else may look into it.
+pub fn Net.keep_answers(n: Net, folder: str) { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.folder = folder.clone() }) }
 
 /// The cookies that outlive the browser, to be put in a file.
 pub fn Net.save_cookies(n: Net) -> Vec<u8> { std.sync.Shared.with_mutex(n.state, { mut s => s.jars[s.jar(0)].1.save() }) }
@@ -736,13 +745,44 @@ fn Net.is_strict(n: Net, host: str) -> bool needs { std.sys.Clock } {
     std.sync.Shared.with_mutex(n.state, { mut s => s.strict.any({ x => x.until > now && (x.host == host || x.below && host.ends_with(".${x.host}")) }) })
 }
 
-fn Net.stored(n: Net, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> {
-    std.sync.Shared.with_mutex(n.state, { mut s => s.cache.find(owner, address, sent) })
+fn Net.remembered(n: Net, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.find(owner, address, sent) }) }
+
+/// The same from a file if it must be.
+fn Net.stored(n: Net, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> needs { std.sys.Fs, std.sys.Clock } {
+    if n.remembered(owner, address, sent) is .Some(s) { return .Some(s) }
+    let folder = std.sync.Shared.with_mutex(n.state, { mut s => if s.cache.place(owner, address).is_some() { "" } else { s.cache.folder.clone() } })
+    if folder == "" { return .None }
+    // Nobody else waits for the disk.
+    let x = read_stored(folder, owner, address, wall_seconds()) ?? return .None
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.cache.put(x.clone())
+        s.cache.find(owner, address, sent)
+    })
 }
 
-fn Net.store(n: Net, move x: Stored) { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.put(move x) }) }
+/// `is_known`: a file has it already.
+fn Net.store(n: Net, move x: Stored, is_known: bool = false) needs { std.sys.Fs } {
+    let is_filed = x.lasts() && !is_known && x.body.len() <= MAX_STORED
+    let (folder, is_full) = std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.cache.put(x.clone())
+        if !is_filed || s.cache.folder == "" { return ("", false) }
+        s.cache.filed += x.body.len()
+        let is_full = s.cache.filed >= MAX_FILED / 8
+        if is_full { s.cache.filed = 0 }
+        (s.cache.folder.clone(), is_full)
+    })
+    if folder == "" { return }
+    write_stored(folder, x)
+    if is_full { tidy_stored(folder) }
+}
 
-fn Net.forget_stored(n: Net, owner: str, address: str) { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.drop(owner, address) }) }
+fn Net.forget_stored(n: Net, owner: str, address: str) needs { std.sys.Fs } {
+    let folder = std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.cache.drop(owner, address)
+        s.cache.folder.clone()
+    })
+    if folder != "" { std.sys.Fs.remove("$folder/${file_of(owner, address)}") ?? () }
+}
 
 fn Net.known_consent(n: Net, q: Quest, now: i64) -> Option<Consent> {
     let who = q.origin()
