@@ -199,7 +199,7 @@ static int child(int argc, WCHAR **argv) {
     setvbuf(stdout, 0, _IOFBF, 65536);
     if (!wcscmp(argv[2], L"nothing")) return 7;
     if (!wcscmp(argv[2], L"deeds")) { deeds(_wtoi(argv[3]), (HANDLE)_wcstoui64(argv[4], 0, 10), (HANDLE)_wcstoui64(argv[5], 0, 10)); return 7; }
-    if (!wcscmp(argv[2], L"eat")) { SIZE_T all = 0; for (;;) { void *p = VirtualAlloc(0, 64 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); if (!p) break; all += 64; if (all > 16384) break; } printf("  committed %zu MB, then error %lu\n", all, GetLastError()); SIZE_T small = 0; for (;;) { void *p = malloc(1000); if (!p) break; small++; if (small > 40000000) break; } printf("  and %zu small pieces\n", small); fflush(stdout); return 7; }
+    if (!wcscmp(argv[2], L"eat")) { SIZE_T all = 0; for (;;) { void *p = VirtualAlloc(0, 64 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); if (!p) break; all += 64; if (all > 16384) break; } printf("  committed %zu MB, then error %lu\n", all, GetLastError()); SIZE_T pieces = 0; for (;;) { void *p = malloc(1000); if (!p) break; pieces++; if (pieces > 40000000) break; } printf("  and %zu small pieces\n", pieces); fflush(stdout); return 7; }
     if (!wcscmp(argv[2], L"crash")) { *(volatile int *)0 = 1; }
     if (!wcscmp(argv[2], L"forever")) { for (volatile unsigned i = 0;; i++); }
     if (!wcscmp(argv[2], L"middle")) {
