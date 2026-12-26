@@ -126,7 +126,7 @@ pub fn Dom.parse_xml(mut d: Dom, doc: NodeId, text: str) fails { BadXml } {
             names = d.knows_names(doc)
         } else if text.matches_at(i, "</") {
             let end = text.find_from(">", i) ?? fail BadXml { message: "a tag doesn't end", at: i }
-            if top == doc || text[i + 2..end].trim() != d.full_name(top) { fail BadXml { message: "an end tag doesn't fit the element it closes", at: i } }
+            if top == doc || text[i + 2..end].trim_end() != d.full_name(top) { fail BadXml { message: "an end tag doesn't fit the element it closes", at: i } }
             top = d.holder(top)
             i = end + 1
         } else {
@@ -247,7 +247,9 @@ priv fn read_xml_name(text: str, mut i: u64) -> str fails { BadXml } {
     while i < b.len() && !std.text.is_ascii_space(b[i]) && !("/>=<\"'&".contains(std.text.from_scalar(b[i].to_u32()))) { i += 1 }
     let first: u8 = if i > from { b[from] } else { 0 }
     if !std.text.is_ascii_alpha(first) && first != '_' && first != ':' && first < 0x80 { fail BadXml { message: "a name is missing or not valid", at: from } }
-    text[from..i].clone()
+    let name = text[from..i].clone()
+    if name.starts_with(":") || name.ends_with(":") || name.split(":").len() > 2 || name == "xmlns:xmlns" { fail BadXml { message: "the name $name has no valid prefix", at: from } }
+    name
 }
 
 /// Text with its entities resolved and its line ends made plain. `names`: those of HTML are known.
@@ -379,32 +381,31 @@ pub fn Tag.is_void(t: Tag) -> bool {
     t is .Area | .Base | .Br | .Col | .Embed | .Hr | .Img | .Input | .Link | .Meta | .Param | .Source | .Track | .Wbr
 }
 
-/// `n` and everything inside as XML. Namespaces are declared where they are needed.
+/// `n` and what is in it as XML: https://w3c.github.io/DOM-Parsing/#xml-serialization
 pub fn Dom.to_xml(d: Dom, n: NodeId) -> str {
     let out = std.text.Builder.new()
-    // The elements that are open, each with the namespace that names without a prefix have inside.
-    let open: Vec<(NodeId, str)> = []
-    // Prefixes in use, and the number of open elements when each was declared.
-    let known: Vec<(str, u64)> = []
+    // The elements that are open: each with its name here, the namespace of names without a prefix inside of it, and how many of `known` come from
+    // around it.
+    let open: Vec<(NodeId, str, str, u64)> = []
+    // Namespaces and their prefixes, the nearest last. Those that we make up have numbers.
+    let known: Vec<(str, str)> = [(XML_SPACE, "xml")]
+    let made: u64 = 0
     let at = n
     while at.is_some() {
-        let inherited = if open.is_empty() { "" } else { open[open.len() - 1].1.clone() }
         let enter = false
         let first = d.nodes[at.i].first
         match d.kind(at) {
             .Element => {
-                let inside = d.start_tag(at, inherited, open.len(), mut known, mut out)
+                let before = known.len()
+                let (name, inside) = d.start_tag(at, if open.is_empty() { "" } else { open[open.len() - 1].2.clone() }, mut known, mut made, mut out)
                 if d.nodes[at.i].content.is_some() { first = d.nodes[d.nodes[at.i].content.i].first }
                 enter = first.is_some()
                 if enter {
                     out.push_str(">")
-                    open.push((at, move inside))
-                } else if d.nodes[at.i].space != .Html {
-                    out.push_str("/>")
-                } else if d.nodes[at.i].tag.is_void() {
-                    out.push_str(" />")
+                    open.push((at, move name, move inside, before))
                 } else {
-                    out.push_str("></${d.full_name(at)}>")
+                    out.push_str(if d.nodes[at.i].space != .Html { "/>" } else if d.nodes[at.i].tag.is_void() { " />" } else { "></$name>" })
+                    known.truncate(before)
                 }
             }
             .Text => out.push_str(if d.is_cdata(at) { "<![CDATA[${d.nodes[at.i].text}]]>" } else { escape_xml(d.nodes[at.i].text, false) })
@@ -425,11 +426,10 @@ pub fn Dom.to_xml(d: Dom, n: NodeId) -> str {
         }
         // On to what comes next, closing what ends here.
         while at.is_some() {
-            if !open.is_empty() && open[open.len() - 1].0 == at {
-                out.push_str("</${d.full_name(at)}>")
-                open.truncate(open.len() - 1)
+            if !open.is_empty() && open[open.len() - 1].0 == at && open.try_pop() is .Some(x) {
+                out.push_str("</${x.1}>")
+                known.truncate(x.3)
             }
-            while !known.is_empty() && known[known.len() - 1].1 >= open.len() + 1 { known.truncate(known.len() - 1) }
             if at == n { return out.finish() }
             let next = d.nodes[at.i].next
             at = if next.is_some() { next } else if d.nodes[at.i].parent == n { n } else { d.holder(at) }
@@ -439,30 +439,81 @@ pub fn Dom.to_xml(d: Dom, n: NodeId) -> str {
     out.finish()
 }
 
-/// Writes a start tag up to where it closes. Answers with the namespace that names without a prefix
-/// have inside.
-priv fn Dom.start_tag(d: Dom, n: NodeId, inherited: str, depth: u64, mut known: Vec<(str, u64)>, mut out: std.text.Builder) -> str {
-    let name = d.full_name(n)
+/// Writes a start tag up to where it closes. `inherited` is the namespace that names without a prefix have here. Answers with the name in the tag,
+/// and with that namespace inside.
+priv fn Dom.start_tag(d: Dom, n: NodeId, inherited: str, mut known: Vec<(str, str)>, mut made: u64, mut out: std.text.Builder) -> (str, str) {
+    let (prefix, local) = if d.nodes[n.i].flags & PREFIXED != 0 { split_prefix(d.full_name(n)) } else { ("", d.full_name(n)) }
     let space = d.space_text(n)
-    let prefix = if d.nodes[n.i].flags & PREFIXED != 0 { split_prefix(name).0.clone() } else { "" }
-    let inside = inherited.clone()
-    out.push_str("<$name")
-    if prefix == "" && space != inherited {
-        out.push_str(" xmlns=\"${escape_xml(space, true)}\"")
-        inside = space.clone()
-    }
-    let used: Vec<(str, str)> = if prefix == "" { [] } else { [(prefix.clone(), space.clone())] }
+    // What it declares itself.
+    let default: Option<str> = .None
+    let own: Vec<(str, str)> = []
     for a in d.nodes[n.i].attrs {
-        if a.space != NO_WORD && a.name.contains(":") { used.push((split_prefix(a.name).0.clone(), d.words.text(a.space).to_owned())) }
+        if d.words.text(a.space) != XMLNS_SPACE { continue }
+        let p = split_prefix(a.name).1.clone()
+        if a.name == "xmlns" { default = .Some(a.value.clone()) } else if a.value != XML_SPACE && !known.any({ k => k.0 == a.value && k.1 == p }) {
+            known.push((a.value.clone(), p.clone()))
+            own.push((move p, a.value.clone()))
+        }
     }
-    for a in d.nodes[n.i].attrs { if a.name.starts_with("xmlns:") { known.push((a.name[6..].clone(), depth + 1)) } }
-    for (p, of) in used {
-        if p == "xml" || p == "xmlns" || known.any({ k => k.0 == p }) { continue }
-        out.push_str(" xmlns:$p=\"${escape_xml(of, true)}\"")
-        known.push((p.clone(), depth + 1))
+    let (name, inside, declares) = (local.clone(), inherited.clone(), "")
+    let drops = false
+    if space == inherited {
+        drops = default.is_some()
+        if space == XML_SPACE { name = "xml:$local" }
+    } else if prefix_for(known, space, prefix) is .Some(p) {
+        name = "$p:$local"
+        if default is .Some(x) && x != XML_SPACE { inside = x.clone() }
+    } else if prefix != "" {
+        let p = if own.any({ x => x.0 == prefix }) { new_prefix(mut made) } else { prefix.clone() }
+        name = "$p:$local"
+        declares = " xmlns:$p=\"${escape_xml(space, true)}\""
+        known.push((space.clone(), move p))
+        if default is .Some(x) { inside = x.clone() }
+    } else {
+        inside = space.clone()
+        if !(default is .Some(x) && x == space) {
+            drops = true
+            declares = " xmlns=\"${escape_xml(space, true)}\""
+        }
     }
-    for a in d.nodes[n.i].attrs { if a.name != "xmlns" { out.push_str(" ${a.name}=\"${escape_xml(a.value, true)}\"") } }
-    inside
+    out.push_str("<$name$declares")
+    for a in d.nodes[n.i].attrs {
+        let of = d.words.text(a.space).to_owned()
+        // One without a namespace that is called so means nothing.
+        if a.name == "xmlns" && (drops || of == "") { continue }
+        let title = a.name.clone()
+        if of == XMLNS_SPACE && a.name != "xmlns" {
+            let p = split_prefix(a.name).1.clone()
+            if a.value == XML_SPACE || !own.any({ x => x.0 == p && x.1 == a.value }) && known.any({ k => k.0 == a.value && k.1 == p }) { continue }
+        } else if of != "" && of != XMLNS_SPACE {
+            let (mine, rest) = split_prefix(a.name)
+            let known_as = prefix_for(known, of, mine)
+            let p = if known_as is .Some(x) { x.clone() } else if mine != "" && !known.any({ k => k.1 == mine }) { mine.clone() } else { new_prefix(mut made) }
+            if known_as.is_none() {
+                out.push_str(" xmlns:$p=\"${escape_xml(of, true)}\"")
+                known.push((move of, p.clone()))
+            }
+            title = "$p:$rest"
+        }
+        out.push_str(" $title=\"${escape_xml(a.value, true)}\"")
+    }
+    (name, inside)
+}
+
+/// The prefix that stands for a namespace: the one that is wanted, or the nearest.
+priv fn prefix_for(known: Vec<(str, str)>, space: str, wanted: str) -> Option<str> {
+    let last: Option<str> = .None
+    for (of, prefix) in known {
+        if of != space || space == "" { continue }
+        last = .Some(prefix.clone())
+        if prefix == wanted { break }
+    }
+    last
+}
+
+priv fn new_prefix(mut made: u64) -> str {
+    made += 1
+    "ns$made"
 }
 
 priv fn escape_xml(text: str, attribute: bool) -> str {
