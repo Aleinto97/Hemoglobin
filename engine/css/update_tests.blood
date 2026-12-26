@@ -578,6 +578,87 @@ test "after any change styles are those of a fresh start" {
     }
 }
 
+test "sheets that come, change and go leave the styles of a fresh start" {
+    let (quick, all_changes) = (0u32, 0u32)
+    for round in 0..120u64 {
+        let seed = round * 104_729 + 3
+        let p = paper("html\n body")
+        let all: Vec<dom.NodeId> = [p.d.body()]
+        for i in 0..24 {
+            let n = p.d.new_element(["p", "i"][chance(mut seed, 2)])
+            p.d.set_attr(n, "class", ["a", "b", "c", "a b", ""][chance(mut seed, 5)].clone())
+            if i % 5 == 4 { p.d.set_attr(n, "part", "x") }
+            p.d.append(all[chance(mut seed, all.len())], n)
+            all.push(n)
+        }
+        // Mostly plain ones. The others say something about elements in other trees, or have more than rules in them.
+        let texts = [some_sheet(mut seed, 3) for _ in 0..4]
+        for more in [":host { width: 61px } ::slotted(.a) { height: 62px }", "::part(x) { width: 63px }", "@media print { .a { width: 64px } } @media (width > 1px) { .b { height: 65px } }",
+            "@layer z { .a { width: 66px !important } .b { width: 67px } }", "@keyframes k { to { width: 1px } } .c { height: 68px }"] { texts.push("$more ${some_sheet(mut seed, 1)}") }
+        // The elements of sheets, and which text each has.
+        let owners: Vec<(dom.NodeId, u64)> = []
+        for _ in 0..16 {
+            let before = (p.c.cascade.whole, p.c.cascade.blocks.len())
+            p.update()
+            if before.1 > 0 {
+                all_changes += 1
+                if p.c.cascade.whole == before.0 { quick += 1 }
+            }
+            let c = std.mem.replace(mut p.c, Css.new())
+            let same = [c.style(n).to_owned() for n in all]
+            for (n, i) in owners { p.c.add_sheet(mut p.d, n, texts[i], "") }
+            p.update()
+            for i in 0..all.len() {
+                let (a, b) = (same[i], p.c.style(all[i]).to_owned())
+                assert a.width == b.width && a.height == b.height && a.margin == b.margin && a.inset == b.inset
+            }
+            p.c = move c
+            let (i, k) = (if chance(mut seed, 3) == 0 { 4 + chance(mut seed, 5) } else { chance(mut seed, 4) }, if owners.is_empty() { 0 } else { chance(mut seed, owners.len()) })
+            match chance(mut seed, 8) {
+                // Another one in the document, somewhere among the others.
+                0 | 1 | 2 => {
+                    let made = p.d.new_element("style")
+                    let place = p.d.nodes[p.d.html().i].first
+                    for _ in 0..chance(mut seed, 4) { if place.is_some() { place = p.d.nodes[place.i].next } }
+                    p.d.insert(p.d.html(), made, place)
+                    p.c.add_sheet(mut p.d, made, texts[i], "")
+                    owners.push((made, i))
+                }
+                3 => if !owners.is_empty() {
+                    p.c.remove_sheet(owners[k].0)
+                    p.d.remove(owners[k].0)
+                    let _ = owners.try_remove(k)
+                }
+                4 => if !owners.is_empty() {
+                    p.c.add_sheet(mut p.d, owners[k].0, texts[i], "")
+                    owners[k] = (owners[k].0, i)
+                }
+                // One in the tree of an element, which may be new.
+                5 | 6 => {
+                    let host = all[1 + chance(mut seed, 24)]
+                    if p.d.nodes[host.i].shadow.is_none() {
+                        let root = p.d.attach_shadow(host, 0)
+                        for x in ["p", "slot"] {
+                            let n = p.d.new_element(x)
+                            p.d.set_attr(n, "class", ["a", "b", "c"][chance(mut seed, 3)].clone())
+                            p.d.set_attr(n, "part", "x")
+                            p.d.append(root, n)
+                            all.push(n)
+                        }
+                    }
+                    let made = p.d.new_element("style")
+                    p.d.append(p.d.nodes[host.i].shadow, made)
+                    p.c.add_sheet(mut p.d, made, texts[i], "")
+                    owners.push((made, i))
+                }
+                _ => p.d.set_attr(all[chance(mut seed, all.len())], "class", ["a", "b", "c", "a b", ""][chance(mut seed, 5)].clone())
+            }
+        }
+    }
+    // Most of the time only what is new is sorted in.
+    assert quick * 2 > all_changes
+}
+
 test "each pseudo-element has a style of its own among those that are known already" {
     let seen: Vec<u64> = []
     for list in 0..3u32 { for i in 0..=LISTS {
