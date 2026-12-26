@@ -45,7 +45,7 @@ pub const COMMANDS: [Spec; 43] = [
     Spec { name: "downloads", params: "", help: "The files that were saved, and where: \"open /path/of.csv\" shows one" },
     Spec { name: "dialog", params: "do text?", help: "What the next alert, confirm or prompt gets: accept, with a text for it, or dismiss, as without this. \"dialog dismiss\" also keeps a page that asks before it is left" },
     Spec { name: "tabs", params: "", help: "The open tabs" },
-    Spec { name: "new", params: "url", help: "Opens an address in a new tab" },
+    Spec { name: "new", params: "url user?", help: "Opens an address in a new tab. \"new /inbox ada\" does so for another user, whose cookies and storage nobody else has: to see what two people do at the same time" },
     Spec { name: "select", params: "tab", help: "Shows another tab" },
     Spec { name: "move", params: "tab to", help: "Moves a tab to another place" },
     Spec { name: "close", params: "tab?", help: "Closes a tab" },
@@ -88,6 +88,8 @@ struct Run {
     text: str = ""
     /// The answer starts with the title and the address of the page.
     is_arrival: bool = false
+    /// The address that it was told to open.
+    asked_for: str = ""
     /// It tells only what is new since the last answer: of the same page, or of the next one without what both have.
     is_brief: bool = true
     /// It waits for something, and then looks what came.
@@ -379,13 +381,16 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
         "open" | "new" => {
             let address = address_of(p.need("url")?, "")
             let is_new = name == "new" || p.flag("new_tab") || b.tab(tab).is_none()
+            let who = if name == "new" { p.text("user") ?? "" } else { "" }
+            let user = b.user_called(who)?
             // As when a person types it, another place behind the # needs no new page.
-            if is_new { tab = b.open_tab(address, true) } else if is_joined { b.open_joined(tab, address) } else if b.tab(tab) is .Some(t) && b.tabs[t].url == address { b.load(tab, .None, typed(address), .Push) } else { b.visit(tab, address) }
+            if is_new { tab = b.open_tab(address, true, user) } else if is_joined { b.open_joined(tab, address) } else if b.tab(tab) is .Some(t) && b.tabs[t].url == address { b.load(tab, .None, typed(address), .Push) } else { b.visit(tab, address) }
             b.wait_load(id, tab, false)
             if b.run_at(id) is .Some(r) {
-                if is_new && b.tabs.len() > 1 { b.runs[r].text = "Tab $tab:" }
+                if is_new && b.tabs.len() > 1 { b.runs[r].text = "Tab $tab${if who == "" { "" } else { ", ${one_line(who)}" }}:" }
                 // Whoever was told of the page hears what is different.
                 b.runs[r].is_brief = true
+                b.runs[r].asked_for = p.need("url")?.clone()
             }
             return
         }
@@ -533,16 +538,33 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
     }
 }
 
-priv fn Browser.list_of_tabs(b: Browser) -> str { std.text.join([("${if t.id == b.active() { "*" } else { " " }} ${t.id}  ${t.name()}  ${start_of(t.url)}") for t in b.tabs], "\n") }
+priv fn Browser.list_of_tabs(b: Browser) -> str {
+    let out: Vec<str> = []
+    for t in b.tabs { out.push("${if t.id == b.active() { "*" } else { " " }} ${t.id}  ${t.name()}  ${start_of(t.url)}${if b.people.find_index({ x => x.1 == t.user }) is .Some(i) { "  (${one_line(b.people[i].0)})" } else { "" }}") }
+    std.text.join(out, "\n")
+}
+
+/// The number of a user that commands call so.
+priv fn Browser.user_called(mut b: Browser, name: str) -> u32 fails { Wrong } {
+    if name == "" { return 0 }
+    if b.people.find_index({ x => x.0 == name }) is .Some(i) { return b.people[i].1 }
+    // Nobody would find what they leave on the disk again.
+    if b.options.window || b.profile.folder != "" { fail Wrong { why: "Other users are only for a browser without a window and without --profile" } }
+    let user = b.take_number()
+    b.users.push((user, Guise {}))
+    b.people.push((name.clone(), user))
+    user
+}
 
 priv fn Browser.run_cookies(mut b: Browser, id: u32, p: Params) needs { Machine } fails { Wrong } {
+    let user = if b.tab(b.active()) is .Some(t) { b.tabs[t].user } else { 0 }
     match p.text("do") ?? "" {
         "" | "get" => {
-            let lines = [("${c.name}=${cut(c.value, 200)}  ${c.domain}${c.path}") for c in b.net.cookies()]
+            let lines = [("${c.name}=${cut(c.value, 200)}  ${c.domain}${c.path}") for c in b.net.cookies(user)]
             b.finish(id, 0, if lines.is_empty() { "No cookies" } else { std.text.join(lines, "\n") }, [], false)
         }
         "clear" => {
-            b.net.clear_cookies(p.text("domain") ?? "")
+            b.net.clear_cookies(p.text("domain") ?? "", 0, user)
             b.finish(id, 0, "Cookies cleared", [], false)
         }
         "set" => {
@@ -552,7 +574,7 @@ priv fn Browser.run_cookies(mut b: Browser, id: u32, p: Params) needs { Machine 
                 name: p.need("name")?, value: p.text("value") ?? "", domain: p.text("domain") ?? u.host ?? "", host_only: p.text("domain").is_none(),
                 path: "/", secure: u.scheme == "https", http_only: false, same_site: .Lax, expires: .None,
             }
-            if !b.net.set_cookie(made) { fail Wrong { why: "Cookies can't have such a name or value" } }
+            if !b.net.set_cookie(made, user) { fail Wrong { why: "Cookies can't have such a name or value" } }
             b.finish(id, 0, "Cookie set", [], false)
         }
         x => fail Wrong { why: "\"cookies\" lists them, \"cookies set NAME VALUE\" adds one, \"cookies clear\" removes them; not \"$x\"" }
@@ -565,6 +587,13 @@ fn Browser.title_line(b: Browser, tab: u32) -> str {
     let status = if b.tabs[t].status != 0 && b.tabs[t].status != 200 { " (${b.tabs[t].status})" } else { "" }
     let title = if b.tabs[t].title == "" { "(no title)" } else { b.tabs[t].title.clone() }
     "$title  ${start_of(b.tabs[t].url)}$status"
+}
+
+/// Where a run came to. Whoever gave the very address knows it, but a title with one in it could pass for that of another website.
+fn Browser.arrived_at(b: Browser, r: u64) -> str {
+    let (all, end) = (b.title_line(b.runs[r].tab), "  ${b.runs[r].asked_for}")
+    let title = if all.ends_with(end) { all[..all.len() - end.len()].clone() } else { "" }
+    if b.runs[r].asked_for == "" || title == "" || title.contains("://") { all } else { title }
 }
 
 /// What other tools call what ours does.
@@ -709,11 +738,14 @@ priv fn network_text(all: Vec<net.Entry>, find: str, full: bool = false) -> str 
     if older > MOST_OLDER { lines.push("(${older - MOST_OLDER} more before these: \"network all\" lists them)") }
     for e in found[older.saturating_sub(MOST_OLDER)..older] { lines.push(request_line(e)) }
     if older > 0 { lines.push("(only the last $MOST_IN_FULL with what was in them)") }
+    let last: Map<str, str> = Map.new()
     for e in found[older..] {
         lines.push(request_line(e))
         for (what, text) in [("sent", e.sent.clone()), ("got", e.got.clone())] {
             if text == "" { continue }
-            lines.push(if full || text.len() <= MOST_OF_BODY { "  $what: ${one_line(text)}" } else { "  $what: ${one_line(cut(text, MOST_OF_BODY))}… (${text.len()} characters: \"network ${one_line(find)} full\" has more)" })
+            let is_same = text.len() > MAX_BRIEF && last.get_cloned("$what ${e.url}") is .Some(x) && x == text
+            last.insert("$what ${e.url}", text.clone())
+            lines.push(if is_same { "  $what: the same as the time before" } else if full || text.len() <= MOST_OF_BODY { "  $what: ${one_line(text)}" } else { "  $what: ${one_line(cut(text, MOST_OF_BODY))}… (${text.len()} characters: \"network ${one_line(find)} full\" has more)" })
         }
         for m in e.messages { lines.push("  ${one_line(m)}") }
     }
@@ -810,7 +842,7 @@ priv fn Browser.start_run(mut b: Browser, id: u32, move command: page.Command) n
     b.runs[r].is_wait = command is .Wait { .. }
     if command is .Screenshot { target, full, .. } && target == "" && !full && b.page(number) is .Some(i) && b.pages[i].view.scale != 1.0 {
         let scale = b.pages[i].view.scale
-        b.runs[r].text = "It has ${css.number_text(scale)} pixels for each one of the page: what is at ${(400.0 * scale).to_u32()},${(600.0 * scale).to_u32()} in it is at 400,600 for commands."
+        if b.tab(b.runs[r].tab) is .Some(t) && b.tabs[t].told.insert("scale $scale") { b.runs[r].text = "It has ${css.number_text(scale)} pixels for each one of the page: what is at ${(400.0 * scale).to_u32()},${(600.0 * scale).to_u32()} in it is at 400,600 for commands." }
     }
     if command is .Screenshot { .. } && !b.options.window {
         b.runs[r].unpainted = b.frames_in(number)
@@ -943,7 +975,7 @@ priv fn Browser.end_look(mut b: Browser, id: u32) needs { Machine } {
     for (n, sight) in b.in_order(number, move seen) { parts.push((n, if is_news { b.tell_news(n, sight, if keys && n != told { focused_in(sight.lines) } else { "" }) } else { b.tell_all(n, sight, is_brief && n == number) })) }
     if is_news {
         let (text, title) = (b.runs[r].text.clone(), b.title_line(tab))
-        if comes { text = lines_of(text, title) }
+        if comes { text = lines_of(text, b.arrived_at(r)) }
         let is_same = comes && parts.all({ x => x.1 == "" || x.1 == title })
         for (n, new) in parts {
             // That comes first here.
@@ -961,7 +993,7 @@ priv fn Browser.end_look(mut b: Browser, id: u32) needs { Machine } {
     if !b.runs[r].is_arrival { return b.finish(id, tab, "${if is_other { "${b.title_line(tab)}\n\n" } else { "" }}$shown$meant", [], false) }
     let t = b.tab(tab) ?? return
     let failed = b.tabs[t].status == 0 && b.tabs[t].origin_failed
-    b.finish(id, tab, "${lines_of(b.runs[r].text, b.title_line(tab))}\n\n$shown", [], failed)
+    b.finish(id, tab, "${lines_of(b.runs[r].text, b.arrived_at(r))}\n\n$shown", [], failed)
 }
 
 /// What was seen, the way somebody reads it: each frame where the page around it has it, however fast the frames answered. Those that
@@ -1102,7 +1134,10 @@ fn Browser.hear_reply(mut b: Browser, number: u32, id: u32, move reply: page.Rep
                 if text == "" { return b.finish(id, tab, "It is empty", [], false) }
                 b.finish(id, tab, b.with_frames(number, mut [(number, readable(text.split("\n")))]), [], false)
             }
-            .Text(text) => b.finish(id, tab, text, [], false)
+            .Text(text) => {
+                let end = if text.ends_with(page.LOOKS_FOR) && !b.tabs[t].told.insert("audit") { text.len() - page.LOOKS_FOR.len() } else { text.len() }
+                b.finish(id, tab, text[..end].clone(), [], false)
+            }
             .Waited { still, meanwhile } => {
                 if b.tabs[t].going.is_some() || b.is_setting_out(t) {
                     b.runs[r].command = .None
@@ -1405,6 +1440,9 @@ test "requests are told by what matters of them" {
     assert network_text(all, "api") == "POST http://a/api/people  500 application/json 20 B 3 ms\n  sent: {\"name\":\"Ada\"}\n  got: {\"error\":   \"no\"}"
     let long: Vec<net.Entry> = [net.Entry { got: "x".repeat(3000), ..own.clone() }]
     assert network_text(long, "api").ends_with("x… (3000 characters: \"network api full\" has more)") && network_text(long, "api", true).ends_with("xxx")
+    // What came twice is told once.
+    let twice = network_text([long[0].clone(), long[0].clone(), own.clone()], "api").lines()
+    assert twice.len() == 9 && twice[5] == "  got: the same as the time before" && twice[8] == "  got: {\"error\":   \"no\"}"
     assert left_open(all, [net.Hurdle { part: "/api", late: .None }]) == ". Still open: ws://a/live" && left_open(all, [net.Hurdle { part: "", late: .None }]) == "" && left_open(all, [net.Hurdle { part: "/api", late: .Some(9) }]) == ""
     assert network_text(all, "live") == "ws://a/live  open, 1 messages\n  < hi ! no" && network_text(all, "1") == "ws://a/live  open, 1 messages" && network_text(all, "nope").starts_with("No request has")
     assert trouble_of(own) == "500: {\"error\": \"no\"}" && trouble_of(net.Entry { kind: "text/html", got: "<h1>x</h1><title>No such thing</title>", status: 404, ..file.clone() }) == "404: No such thing"

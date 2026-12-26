@@ -63,9 +63,17 @@ fn Step.title(s: Step) -> str {
 
 const MOST_OF_STEP: u64 = 60
 
-/// Its answer when so many steps come after it: without the middle of long lists, unless somebody asked for just that, and without the
-/// reminder that the last one has, too.
-fn Step.answer(s: Step, text: str, failed: bool, left: u64) -> str {
+/// Its answer when so many steps come after it. `said`: how the steps before it are called, and what they answered. This is added.
+fn Step.answer(s: Step, text: str, failed: bool, left: u64, mut said: Vec<(str, str)>) -> str {
+    let out = s.brief(text, failed, left)
+    // Nobody knows beforehand whether a click tells all of a page, so many ask for that in the next step.
+    if s.name == "snapshot" && stands_in(said, out) is .Some(k) { out = if k + 1 == said.len() { "As above." } else { "As above, after \"${said[k].0}\"." } }
+    said.push((s.title(), out.clone()))
+    out
+}
+
+/// Without the middle of long lists, unless somebody asked for just that, and without the reminder that the last one has, too.
+priv fn Step.brief(s: Step, text: str, failed: bool, left: u64) -> str {
     if left == 0 { return text.clone() }
     if failed { return "$text\n(${if left == 1 { "1 more step was" } else { "$left more steps were" }} not run)" }
     let end = text.rfind("! $ON_PURPOSE") ?? text.len()
@@ -74,6 +82,20 @@ fn Step.answer(s: Step, text: str, failed: bool, left: u64) -> str {
     let said = text[..end].trim_end().clone()
     if s.name is "snapshot" | "text" | "html" | "eval" | "audit" | "console" | "network" | "help" { said } else { on_the_way(said) }
 }
+
+/// In which answer these lines stand already, word by word: the last one that has them all in a row.
+priv fn stands_in(said: Vec<(str, str)>, text: str) -> Option<u64> {
+    let want = unsigned(text)
+    if want.len() < 3 { return .None }
+    for back in 1..said.len() + 1 {
+        let have = unsigned(said[said.len() - back].1)
+        for i in 0..(have.len() + 1).saturating_sub(want.len()) { if have[i..i + want.len()] == want[..] { return .Some(said.len() - back) } }
+    }
+    .None
+}
+
+/// The lines of an answer without the signs of what is new, and without the spaces in front.
+priv fn unsigned(text: str) -> Vec<str> { [(if l.starts_with("+ ") || l.starts_with("~ ") { l[2..].trim_start().clone() } else { l.trim_start().clone() }) for l in text.split("\n")] }
 
 fn spec_of(name: str) -> Option<u64> { COMMANDS.find_index({ s => s.name == name }) }
 
@@ -224,10 +246,22 @@ test "a line of commands becomes steps" {
     assert steps.map({ s => s.title() }) == ["fill button \"A long name for so little\"", "press Tab 3", "back", "eval 1"]
     assert parse_steps(["click", "Pay", "left", "2", "then", "resize", "390x844", "--touch", "then", "drag", "1,2", "3,4", "then", "type", "secret"])?.map({ s => s.title() }) == ["click Pay left 2", "resize 390 844 touch", "drag 1,2 3,4", "type"]
     let long = std.text.join([("+ row: $i") for i in 0..100u32], "\n")
-    assert steps[0].answer(long, false, 3) == on_the_way(long) && steps[0].answer(long, false, 0) == long && steps[3].answer(long, false, 1) == long
+    assert steps[0].brief(long, false, 3) == on_the_way(long) && steps[0].brief(long, false, 0) == long && steps[3].brief(long, false, 1) == long
     // What is so for all steps is told once, and what was left out as well.
     let slow = "! ${ON_PURPOSE}all requests fail"
-    assert steps[0].answer("a\n\n$slow", false, 1) == "a" && steps[0].answer("a\n$slow", false, 0) == "a\n$slow" && steps[0].answer(slow, false, 1) == "" && steps[3].answer("$slow\nb", false, 1) == "$slow\nb"
-    assert steps[0].answer("No.", true, 2) == "No.\n(2 more steps were not run)" && steps[0].answer("No.", true, 1).ends_with("(1 more step was not run)")
+    assert steps[0].brief("a\n\n$slow", false, 1) == "a" && steps[0].brief("a\n$slow", false, 0) == "a\n$slow" && steps[0].brief(slow, false, 1) == "" && steps[3].brief("$slow\nb", false, 1) == "$slow\nb"
+    assert steps[0].brief("No.", true, 2) == "No.\n(2 more steps were not run)" && steps[0].brief("No.", true, 1).ends_with("(1 more step was not run)")
     for bad in ["click", "fill e1", "press", "then", "choose e1", "click e1 --button", "wait --text Done"] { assert (try parse_steps(bad.split(" "))).is_err() }
+}
+
+test "a snapshot of what stands above says so" {
+    let (open, look, said): (Step, Step, Vec<(str, str)>) = (Step { name: "open", params: "{\"url\":\"/a\"}" }, Step { name: "snapshot", params: "{\"target\":\"main\"}" }, [])
+    let main = "main:\n  Tea\n  textbox \"Name\" e1"
+    for (step, text, want) in [
+        (open.clone(), "A  /a\n\nbanner\n$main\nfooter", "A  /a\n\nbanner\n$main\nfooter"), (look.clone(), main.clone(), "As above."),
+        // What went is not there, and what is different is told.
+        (open.clone(), "+ dialog \"Sure?\":\n+   Really\n+   button \"Yes\" e2\n- Tea", "+ dialog \"Sure?\":\n+   Really\n+   button \"Yes\" e2\n- Tea"),
+        (look.clone(), "dialog \"Sure?\":\n  Really\n  button \"Yes\" e2", "As above."), (look.clone(), main.clone(), "As above, after \"open /a\"."),
+        (look.clone(), "$main = \"Ada\"", "$main = \"Ada\""), (look.clone(), "Tea", "Tea"), (look, "Really\nbutton \"Yes\" e2\nTea", "Really\nbutton \"Yes\" e2\nTea"),
+    ] { assert step.answer(text, false, 1, mut said) == want }
 }
