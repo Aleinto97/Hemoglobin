@@ -27,7 +27,7 @@
 
 static double now(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return c.QuadPart * 1e3 / f.QuadPart; }
 
-enum { AC = 1, LPAC = 2, JOB = 4, CHILDREN = 8, TOKEN = 16, HANDLES = 32, CONSOLE = 64, STRICTTOKEN = 128, PROFILE = 256, ENV_LITTLE = 512, ENV_ROOT = 1024, ENV_LOCAL = 2048, LOWBOX = 4096, KEEP_PROFILE = 8192, OF_PROFILE = 16384, ENV_NONE = 32768 };
+enum { AC = 1, LPAC = 2, JOB = 4, CHILDREN = 8, TOKEN = 16, HANDLES = 32, CONSOLE = 64, STRICTTOKEN = 128, PROFILE = 256, ENV_LITTLE = 512, ENV_ROOT = 1024, ENV_LOCAL = 2048, LOWBOX = 4096, KEEP_PROFILE = 8192, TOKEN3 = 65536, TOKEN4 = 131072, OF_PROFILE = 16384, ENV_NONE = 32768 };
 static WCHAR moniker[60];
 typedef NTSTATUS(NTAPI *CreateLowBox)(HANDLE *, HANDLE, ACCESS_MASK, void *, PSID, ULONG, void *, ULONG, HANDLE *);
 typedef HRESULT(WINAPI *DeriveChild)(PSID, PCWSTR, PSID *);
@@ -43,17 +43,20 @@ static PSID new_sid(void) {
     return out;
 }
 
-static HANDLE less_token(int strict) {
+static HANDLE less_token(int kind) {
     HANDLE t, out = 0; OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t);
-    BYTE buf[8192]; DWORD n = 0; GetTokenInformation(t, TokenGroups, buf, sizeof buf, &n);
-    TOKEN_GROUPS *g = (void *)buf; SID_AND_ATTRIBUTES off[256], only[8]; DWORD k = 0, m = 0;
-    for (DWORD i = 0; i < g->GroupCount; i++) if (!(g->Groups[i].Attributes & (SE_GROUP_INTEGRITY | SE_GROUP_LOGON_ID))) { off[k] = g->Groups[i]; off[k++].Attributes = 0; }
-    BYTE ub[256]; GetTokenInformation(t, TokenUser, ub, sizeof ub, &n); TOKEN_USER *u = (void *)ub;
+    static BYTE buf[8192], ub[256]; DWORD n = 0; GetTokenInformation(t, TokenGroups, buf, sizeof buf, &n); GetTokenInformation(t, TokenUser, ub, sizeof ub, &n);
+    TOKEN_GROUPS *g = (void *)buf; TOKEN_USER *u = (void *)ub; SID_AND_ATTRIBUTES off[256], only[8]; DWORD k = 0, m = 0; PSID logon = 0;
     PSID everyone, users, restricted; ConvertStringSidToSidW(L"S-1-1-0", &everyone); ConvertStringSidToSidW(L"S-1-5-32-545", &users); ConvertStringSidToSidW(L"S-1-5-12", &restricted);
-    if (strict) { only[m].Sid = everyone; only[m++].Attributes = 0; only[m].Sid = users; only[m++].Attributes = 0; only[m].Sid = restricted; only[m++].Attributes = 0; }
-    BOOL ok = strict == 2 ? CreateRestrictedToken(t, DISABLE_MAX_PRIVILEGE, k, off, 0, 0, m, only, &out) : strict ? CreateRestrictedToken(t, DISABLE_MAX_PRIVILEGE, 0, 0, 0, 0, m, only, &out) : CreateRestrictedToken(t, DISABLE_MAX_PRIVILEGE | LUA_TOKEN, 0, 0, 0, 0, 0, 0, &out);
+    for (DWORD i = 0; i < g->GroupCount; i++) {
+        DWORD at = g->Groups[i].Attributes; if ((at & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID) { logon = g->Groups[i].Sid; continue; }
+        if (at & SE_GROUP_INTEGRITY || kind == 3 && (EqualSid(g->Groups[i].Sid, everyone) || EqualSid(g->Groups[i].Sid, users))) continue; off[k].Sid = g->Groups[i].Sid; off[k++].Attributes = 0;
+    }
+    if (kind == 3) { off[k].Sid = u->User.Sid; off[k++].Attributes = 0; }
+    PSID as[] = { everyone, users, restricted, logon, u->User.Sid }; int count = kind == 2 ? 3 : kind == 4 ? 5 : 0; for (int i = 0; i < count; i++) if (as[i]) { only[m].Sid = as[i]; only[m++].Attributes = 0; }
+    BOOL ok = kind == 0 ? CreateRestrictedToken(t, DISABLE_MAX_PRIVILEGE | LUA_TOKEN, 0, 0, 0, 0, 0, 0, &out) : CreateRestrictedToken(t, DISABLE_MAX_PRIVILEGE | (kind == 4 ? LUA_TOKEN : 0), kind == 4 ? 0 : k, off, 0, 0, m, only, &out);
     if (!ok) printf("  CreateRestrictedToken: %lu\n", GetLastError());
-    (void)u; CloseHandle(t); return out;
+    CloseHandle(t); return out;
 }
 
 // Starts `self child WHAT`, and prints what it says. Answers its exit code.
@@ -87,7 +90,7 @@ static DWORD go(const char *name, int how, DWORD64 mit1, DWORD64 mit2, const WCH
     WCHAR line[600]; swprintf(line, 600, L"probe child %ls %lu %llu %llu", what, GetCurrentProcessId(), (DWORD64)sheet, (DWORD64)secret);
     static WCHAR little[] = L"BLOOD_THREADS=5\0", none[] = L"\0", root[] = L"SystemRoot=C:\\Windows\0", local[] = L"LOCALAPPDATA=C:\\Users\\Public\0";
     WCHAR *env = how & ENV_LITTLE ? little : how & ENV_ROOT ? root : how & ENV_LOCAL ? local : how & ENV_NONE ? none : 0; DWORD flags = EXTENDED_STARTUPINFO_PRESENT | (how & CONSOLE ? CREATE_NO_WINDOW : DETACHED_PROCESS) | (env ? CREATE_UNICODE_ENVIRONMENT : 0);
-    HANDLE token = how & STRICTTOKEN ? less_token(2) : how & TOKEN ? less_token(0) : 0; double t = now(); SetLastError(0);
+    HANDLE token = how & STRICTTOKEN ? less_token(2) : how & TOKEN3 ? less_token(3) : how & TOKEN4 ? less_token(4) : how & TOKEN ? less_token(0) : 0; double t = now(); SetLastError(0);
     if (how & LOWBOX) { CreateLowBox cl = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "NtCreateLowBoxToken"); HANDLE base = token, lb = 0; if (!base) OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &base); NTSTATUS st = cl(&lb, base, TOKEN_ALL_ACCESS, 0, caps.AppContainerSid, 0, 0, 0, 0); if (st) printf("  NtCreateLowBoxToken: %08lx\n", st); token = lb; }
     BOOL ok = token ? CreateProcessAsUserW(token, self, line, 0, 0, TRUE, flags, env, L"C:\\", &si.StartupInfo, &pi) : CreateProcessW(self, line, 0, 0, TRUE, flags, env, L"C:\\", &si.StartupInfo, &pi);
     DWORD e = GetLastError(); double took = now() - t;
@@ -258,7 +261,8 @@ int wmain(int argc, WCHAR **argv) {
     go("LPAC with a profile", LPAC | PROFILE, 0, 0, L"nothing", 0, 0); go("LPAC with a profile, little", LPAC | PROFILE | ENV_LITTLE, 0, 0, L"nothing", 0, 0);
     go("LPAC, a child of a profile", LPAC | PROFILE | KEEP_PROFILE | OF_PROFILE | ENV_LITTLE, 0, 0, L"nothing", 0, 0); go("LPAC, another child of it", LPAC | PROFILE | KEEP_PROFILE | OF_PROFILE | ENV_LITTLE, 0, 0, L"nothing", 0, 0); { HRESULT hr = DeleteAppContainerProfile(moniker); printf("  the profile goes: %08lx\n", hr); moniker[0] = 0; }
     // From here on with what works in any case.
-    int all = LPAC | JOB | CHILDREN | HANDLES | PROFILE | ENV_LITTLE;
+    int all = LPAC | JOB | CHILDREN | HANDLES | PROFILE | ENV_LOCAL;
+    go("only as everyone ..", TOKEN4, 0, 0, L"nothing", 0, 1); go("without user and groups", TOKEN3, 0, 0, L"nothing", 0, 1); go("all, only as everyone ..", all | TOKEN4, 0, 0, L"nothing", 0, 1); go("all, without user and groups", all | TOKEN3, 0, 0, L"nothing", 0, 1);
     go("all of these", all, 0, 0, L"nothing", 0, 1); go("  and the less token", all | TOKEN, 0, 0, L"nothing", 0, 1); go("  and the strict token", all | STRICTTOKEN, 0, 0, L"nothing", 0, 1);
     struct { const char *name; int bit, second; } m[] = { { "DEP", 0, 0 }, { "SEHOP", 2, 0 }, { "force relocate", 8, 0 }, { "heap terminate", 12, 0 }, { "bottom-up ASLR", 16, 0 }, { "high entropy ASLR", 20, 0 }, { "strict handles", 24, 0 }, { "no win32k", 28, 0 }, { "no extension points", 32, 0 }, { "no dynamic code", 36, 0 }, { "CFG", 40, 0 }, { "only Microsoft's DLLs", 44, 0 }, { "no fonts", 48, 0 }, { "no remote images", 52, 0 }, { "no low images", 56, 0 }, { "System32 first", 60, 0 },
         { "loader integrity", 4, 1 }, { "strict CFG", 8, 1 }, { "module tampering", 12, 1 }, { "indirect branches", 16, 1 }, { "speculative store bypass", 24, 1 }, { "shadow stacks", 28, 1 }, { "context IP", 32, 1 }, { "no CET APIs in process", 48, 1 }, { "redirection trust", 52, 1 }, { "no FSCTL", 56, 1 } };
@@ -267,8 +271,9 @@ int wmain(int argc, WCHAR **argv) {
     go("LPAC, job, no children, handles", all, 0, 0, L"deeds", 0, 0);
     go("and all policies", all, a1, a2, L"deeds", 0, 0);
     go("and the less token", all | TOKEN, a1, a2, L"deeds", 0, 0);
-    go("and the strict token", all | STRICTTOKEN, a1, a2, L"deeds", 0, 0);
-    go("AppContainer, all policies", AC | JOB | CHILDREN | HANDLES | PROFILE | ENV_LITTLE, a1, a2, L"deeds", 0, 0);
+    go("and only as everyone ..", all | TOKEN4, a1, a2, L"deeds", 0, 0);
+    go("and without user and groups", all | TOKEN3, a1, a2, L"deeds", 0, 0);
+    go("AppContainer, all policies", AC | JOB | CHILDREN | HANDLES | PROFILE | ENV_LOCAL, a1, a2, L"deeds", 0, 0);
     go("memory, 512 MB at most", all, a1, a2, L"eat", 512ull << 20, 0); go("a crash", all, a1, a2, L"crash", 0, 0);
     double t = now(); for (int i = 0; i < 20; i++) go("speed", all | TOKEN, a1, a2, L"nothing", 0, 1); printf("  %.1f ms each\n", (now() - t) / 20);
     return 0;
