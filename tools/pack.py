@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Builds the browser and packs it for others: as an archive for ~/.local or /usr/local, and as an AppImage, one file that runs as it is.
-Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64.
+Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
+an archive with the program, for that version of macOS and later.
 
     tools/pack.py [FOLDER]
 
-Needs blood, clang, and mksquashfs from the package squashfs-tools. The part of the AppImage that mounts the file and starts what is in
-it is the runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
+Needs blood, clang, and on Linux mksquashfs from the package squashfs-tools. The part of the AppImage that mounts the file and starts what
+is in it is the runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
 """
 import argparse
 import base64
@@ -21,12 +22,14 @@ import tempfile
 import urllib.request
 
 CPU = platform.machine()
+MAC = platform.system() == 'Darwin'
 RUNTIME = f'https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-{CPU}'
-SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d', 'aarch64': '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444'}[CPU]
+SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d', 'aarch64': '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444'}.get(CPU)
 # The first version of glibc for it, and what the loader looks for in its place.
-OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}[CPU]
+OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
+LICENCES = [('doc/hemoglobin/LICENSE', 'LICENSE'), ('doc/hemoglobin/UNICODE-LICENSE.txt', 'UNICODE-LICENSE.txt'), ('doc/hemoglobin/HYPHENS-LICENSE.txt', 'HYPHENS-LICENSE.txt')]
 
 
 def runtime():
@@ -37,8 +40,16 @@ def runtime():
 
 
 def built(folder):
-    """A release build whose relocations aren't packed, as only glibc 2.36 and later can read that, and that has in it what it needs of libgcc,
-    as that is from GCC 12."""
+    """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
+    it needs of libgcc, as that is from GCC 12."""
+    hemo, options = folder / 'hemo', {}
+    if not MAC:
+        options['BLOOD_CC'] = str(clang_for_all(folder))
+    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
+    return hemo
+
+
+def clang_for_all(folder):
     clang = folder / 'clang'
     # Of two such options the linker follows the last.
     clang.write_text('''#!/bin/sh
@@ -46,9 +57,7 @@ case " $* " in *" -c "*) exec clang "$@";; esac
 exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs
 ''')
     clang.chmod(0o755)
-    hemo = folder / 'hemo'
-    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '-o', hemo], check=True, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
-    return hemo
+    return clang
 
 
 def loosened(elf):
@@ -92,15 +101,17 @@ def fill(app, hemo):
         (app / path).parent.mkdir(parents=True, exist_ok=True)
         (app / path).write_bytes(data)
 
-    put('usr/bin/hemo', loosened(hemo.read_bytes()))
+    put('usr/bin/hemo', hemo.read_bytes() if MAC else loosened(hemo.read_bytes()))
     (app / 'usr/bin/hemo').chmod(0o755)
+    for path, name in LICENCES:
+        put(SHARE / path, (HERE / name).read_bytes())
+    if MAC:
+        return
     for size in 16, 24, 32, 48, 64, 128, 256, 512:
         put(SHARE / f'icons/hicolor/{size}x{size}/apps/hemoglobin.png', drawn(hemo, size))
     for path, name in [
         ('icons/hicolor/scalable/apps/hemoglobin.svg', 'brand/icon.svg'), ('applications/hemoglobin.desktop', 'packaging/hemoglobin.desktop'),
         ('metainfo/io.hemoglobin.hemo.metainfo.xml', 'packaging/io.hemoglobin.hemo.metainfo.xml'),
-        ('doc/hemoglobin/LICENSE', 'LICENSE'), ('doc/hemoglobin/UNICODE-LICENSE.txt', 'UNICODE-LICENSE.txt'),
-        ('doc/hemoglobin/HYPHENS-LICENSE.txt', 'HYPHENS-LICENSE.txt'),
     ]:
         put(SHARE / path, (HERE / name).read_bytes())
     # What the runtime starts, and what file managers and launchers look for.
@@ -115,12 +126,16 @@ def main():
     options.add_argument('folder', nargs='?', default='.')
     out = pathlib.Path(options.parse_args().folder).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    archive, image = out / f'hemoglobin-linux-{CPU}.tar.gz', out / f'Hemoglobin-{CPU}.AppImage'
-    head = runtime()
+    archive, image = out / f'hemoglobin-{"macos" if MAC else "linux"}-{CPU}.tar.gz', out / f'Hemoglobin-{CPU}.AppImage'
+    head = None if MAC else runtime()
     with tempfile.TemporaryDirectory() as folder:
         folder = pathlib.Path(folder)
         app, packed = folder / 'app', folder / 'packed'
         fill(app, built(folder))
+        if MAC:
+            subprocess.run(['tar', '--uid', '0', '--gid', '0', '-C', app / 'usr', '-czf', archive, 'bin', 'share'], check=True)
+            print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
+            return
         subprocess.run(['tar', '--sort=name', '--owner=0', '--group=0', '--numeric-owner', '--mtime=@0', '-I', 'gzip -9n', '-C', app / 'usr', '-cf', archive, 'bin', 'share'], check=True)
         subprocess.run(['mksquashfs', app, packed, '-root-owned', '-noappend', '-comp', 'zstd', '-Xcompression-level', '19', '-all-time', '0', '-mkfs-time', '0', '-quiet', '-no-progress'], check=True)
         image.write_bytes(head + packed.read_bytes())

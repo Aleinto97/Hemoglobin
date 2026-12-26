@@ -3,7 +3,12 @@
 namespace hemo
 
 shareable extern service Paper {
+    @target(os: "linux")
     fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    @target(os: "macos")
+    fn shm_open(name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "shm_open"
+    @target(os: "macos")
+    fn shm_unlink(name: std.ffi.CStr) -> i32 = "shm_unlink"
     fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate"
     fn mmap(at: u64, size: u64, access: i32, how: i32, fd: i32, from: i64) -> u64 = "mmap"
     fn munmap(address: u64, size: u64) -> i32 = "munmap"
@@ -53,10 +58,26 @@ const LIES: u64 = 20
 
 fn Lies.read(from: [u8]) -> Lies { Lies { across: std.bytes.load_u32_le(from, 0), high: std.bytes.load_u32_le(from, 4), from: std.bytes.load_u64_le(from, 8), first: std.bytes.load_u32_le(from, 16) } }
 
+/// How large it is on macOS from the start, in bytes: enough for three pictures of the largest size. What nobody wrote to takes no memory.
+const WHOLE_SHEET: u64 = 3 * 4 * MAX_SIDE.to_u64() * MAX_SIDE.to_u64()
+
+/// Memory that has a descriptor, which closes when a program starts.
+priv fn new_memory() -> i32 needs { Paper, std.os.Libc } fails { std.os.Errno } {
+    let (close_on_exec, can_seal) = (1u32, 2u32)
+    if !(std.os.target() is .MacOs) { return Paper.memfd_create(c"hemo", close_on_exec | can_seal)? }
+    // There it needs a name to begin with. Whoever has the same one has their descriptor already, or died before that.
+    let made = try Paper.shm_open(c"/hemo", std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)
+    let _ = Paper.shm_unlink(c"/hemo")
+    let fd = if made is .Ok(fd) { fd } else { Paper.shm_open(c"/hemo", std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)? }
+    let _ = Paper.shm_unlink(c"/hemo")
+    std.sys.close_on_exec(fd)?
+    fd
+}
+
 /// A new one, without room yet. It can't get smaller again, whatever a page may find to do: reading behind its end would end the browser.
 fn Sheet.new() -> Sheet needs { Paper, std.os.Libc } {
-    let (close_on_exec, can_seal, add_seals, no_shrinking, dup_cloexec) = (1u32, 2u32, 1033i32, 2i32, 1030i32)
-    let made = Paper.memfd_create(c"hemo", close_on_exec | can_seal) catch { std.os.Errno { .. } => return Sheet {} }
+    let (add_seals, no_shrinking, dup_cloexec) = (1033i32, 2i32, if std.os.macos() { 67i32 } else { 1030 })
+    let made = new_memory() catch { std.os.Errno { .. } => return Sheet {} }
     // The page gets the sheet as descriptor 3; if the browser's is 3 too, dup2(3, 3) keeps close-on-exec and the page
     // never sees it. Move it out of the way.
     let fd = if made == SHEET {
@@ -67,16 +88,18 @@ fn Sheet.new() -> Sheet needs { Paper, std.os.Libc } {
         std.sys.close_raw(made)
         moved
     } else { made }
-    let _ = std.os.Libc.fcntl(fd, add_seals, no_shrinking) catch { std.os.Errno { .. } => {
+    // macOS lets nobody change a size that was set once.
+    let set = if std.os.macos() { try Paper.ftruncate(fd, WHOLE_SHEET.to_i64()) } else { try std.os.Libc.fcntl(fd, add_seals, no_shrinking) }
+    if set is .Err(_) {
         std.sys.close_raw(fd)
         return Sheet {}
-    } }
+    }
     Sheet { fd }
 }
 
 /// Makes room for so many pixels. Answers whether there is.
 fn Sheet.grow(mut s: Sheet, pixels: u64) -> bool needs { Paper } {
-    if s.fd < 0 || (try Paper.ftruncate(s.fd, (pixels * 4).to_i64())) is .Err(_) { return false }
+    if s.fd < 0 || pixels * 4 > WHOLE_SHEET || !std.os.macos() && (try Paper.ftruncate(s.fd, (pixels * 4).to_i64())) is .Err(_) { return false }
     s.map(pixels)
 }
 
@@ -152,7 +175,8 @@ fn Sheet.slide(mut s: Sheet, right: i32, down: i32, but: [page.Patch]) -> bool n
 /// The browser took the last picture: what the one before had is free again, all that is whole pages of memory.
 fn Sheet.forget_old(mut s: Sheet) needs { Paper } {
     let l = std.mem.replace(mut s.old, .None) ?? return
-    let (in_page, remove) = (1024u64, 9i32)
+    // `MADV_FREE_REUSABLE` where there is no `MADV_REMOVE`.
+    let (in_page, remove) = (PAGE_SIZE / 4, if std.os.macos() { 7i32 } else { 9 })
     let (from, end) = ((l.from + in_page - 1) / in_page * in_page, (l.from + l.size()) / in_page * in_page)
     if from < end { let _ = Paper.madvise(s.address + from * 4, (end - from) * 4, remove) }
 }
