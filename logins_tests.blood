@@ -1,0 +1,116 @@
+namespace hemo
+
+/// Whether the window heard that these names are saved for a page, and nothing else since the last time.
+priv fn Browser.names_offered(mut b: Browser) -> str {
+    let out = ""
+    for n in std.mem.take(mut b.news) { if n is .Logins { names, .. } { out.push("${std.text.join(names, " ")};") } }
+    out
+}
+
+/// The user clicked into the field for a password of this page.
+priv fn Browser.click_login(mut b: Browser, number: u32) -> str needs { Machine } {
+    b.pages[b.page(number) ?? 0].touched = std.sys.Clock.now()
+    b.say(number, .Login { x: 10.0, y: 20.0, width: 100.0, height: 30.0 })
+    b.names_offered()
+}
+
+/// They signed in, and the page asks for a password once more or not. Answers what the window asks then.
+priv fn Browser.sign_in(mut b: Browser, id: u32, number: u32, password: str, again: bool) -> str needs { Machine } {
+    b.pages[b.page(number) ?? 0].touched = std.sys.Clock.now()
+    b.say(number, .SignedIn { name: "ada", password: password.clone() })
+    b.tend_offers(std.sys.Clock.now() + 2 * SECOND)
+    if b.sent(number).any({ m => m is .HasLogin }) { b.say(number, .HasLogin(again)) }
+    if b.tabs[b.tab(id) ?? 0].offer is .Some(o) && o.is_shown { "${o.name()} at ${o.host()}${if o.is_other { ", another one" } else { "" }}" } else { "" }
+}
+
+test "a password is saved once it worked, and offered for its origin alone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (other, elsewhere) = b.pretend_tab("https://b.example/")
+            let (id, top) = b.pretend_tab("https://a.example/")
+            assert b.sign_in(id, top, "wrong", true) == "" && b.sign_in(id, top, "pw", false) == "ada at a.example"
+            b.keep_login(id, "")
+            assert b.click_login(top) == "" && b.sign_in(id, top, "pw", false) == "ada at a.example"
+            b.keep_login(id, "save")
+            assert b.news.any({ n => n is .WantsKey })
+            // This desktop has no keyring.
+            b.give_key([])
+            let file = std.sys.Fs.read("${b.profile.own}/logins") ?? []
+            assert file.len() > 30 && std.bytes.find(file, 0, file.len(), "a.example") == file.len()
+
+            assert b.click_login(top) == "ada;"
+            // One click opens one list, whatever the page says.
+            b.say(top, .Login { x: 0.0, y: 0.0, width: 1.0, height: 1.0 })
+            assert b.names_offered() == ""
+            b.pages[b.page(top) ?? 0].touched = 0
+            b.say(top, .Login { x: 0.0, y: 0.0, width: 1.0, height: 1.0 })
+            assert b.names_offered() == ""
+            b.pick_login(top, "eve")
+            assert !b.sent(top).any({ m => m is .Login { .. } })
+            b.pick_login(top, "ada")
+            assert b.sent(top).any({ m => m is .Login { name: "ada", password: "pw" } })
+
+            // The same again is no news, and another one is.
+            assert b.sign_in(id, top, "pw", false) == "" && b.sign_in(id, top, "new", false) == "ada at a.example, another one"
+            b.keep_login(id, "save")
+            b.pick_login(top, "ada")
+            assert b.sent(top).any({ m => m is .Login { name: "ada", password: "new" } }) && b.vault.list.len() == 1
+
+            let frame = b.pretend(.Child(top), 5, "https://b.example/")
+            assert b.click_login(frame) == ""
+            b.active = other
+            assert b.click_login(elsewhere) == "" && b.sign_in(other, elsewhere, "x", false) != ""
+            b.keep_login(other, "never")
+            assert b.sign_in(other, elsewhere, "x", false) == "" && !WISHES.any({ w => w == PASSWORD })
+            let (plain, near) = b.pretend_tab("http://a.example/")
+            assert b.active == plain && b.click_login(near) == "" && b.sign_in(plain, near, "x", false) == ""
+        }
+    } }
+}
+
+test "an agent in the tab gets no passwords" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            assert b.sign_in(id, top, "pw", false) != ""
+            b.keep_login(id, "save")
+            b.give_key([])
+            assert b.click_login(top) == "ada;"
+            b.pick_login(top, "ada")
+            let _ = b.sent(top)
+            b.let_in(id, "https://a.example", true)
+            assert b.sent(top).any({ m => m is .Login { name: "", password: "" } })
+            assert b.click_login(top) == "" && b.sign_in(id, top, "x", false) == ""
+            b.pick_login(top, "ada")
+            assert !b.sent(top).any({ m => m is .Login { .. } })
+        }
+        // Nor does one that has the browser to itself.
+        with_lab(false) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            assert b.sign_in(id, top, "pw", false) == "" && b.click_login(top) == "" && !b.vault.is_open
+        }
+    } }
+}
+
+test "saved passwords open with their key, and nobody writes over them without it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            assert b.sign_in(id, top, "pw", false) != ""
+            b.keep_login(id, "save")
+            b.give_key([7u8; 32])
+            let file = std.sys.Fs.read("${b.profile.own}/logins") ?? []
+            for (key, want) in [([8u8; 32], ""), ([7; 32], "ada;")] {
+                b.vault = Vault {}
+                assert b.click_login(top) == "" && b.vault.is_waiting
+                b.give_key(key)
+                assert b.names_offered() == want
+            }
+            // The user keeps the keyring closed.
+            b.vault = Vault {}
+            let _ = b.click_login(top)
+            b.give_key([])
+            assert b.sign_in(id, top, "other", false) == "" && std.bytes.eq(std.sys.Fs.read("${b.profile.own}/logins") ?? [], file)
+        }
+    } }
+}

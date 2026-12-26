@@ -134,6 +134,9 @@ priv struct Shell {
     /// notice.
     choosing: u32 = 0
     is_choosing: bool = false
+    /// It is a name to sign in with, and whoever types on doesn't want one.
+    picks_name: bool = false
+    keyring: hemo.window.Keyring = hemo.window.Keyring {}
     folder: str = "~"
     /// What screen readers and the like know of all this.
     access: hemo.access.Access
@@ -213,6 +216,7 @@ pub fn open(move options: hemo.Options, addresses: [str])
             watches.append_move(s.access.watches())
             if s.method.fd >= 0 { watches.push(hemo.Watch { fd: s.method.fd, write: s.method.flush() }) }
             if s.wishes.fd() >= 0 { watches.push(hemo.Watch { fd: s.wishes.fd(), write: s.wishes.flush() }) }
+            if s.keyring.fd() >= 0 { watches.push(hemo.Watch { fd: s.keyring.fd(), write: s.keyring.flush() }) }
             if s.notices.bus.fd >= 0 { watches.push(hemo.Watch { fd: s.notices.bus.fd, write: s.notices.bus.flush() }) }
             if ends >= 0 { watches.push(hemo.Watch { fd: ends }) }
             let answer_due = if s.offered.is_empty() { std.u64.MAX } else { s.offered_at + THINKING }
@@ -254,6 +258,13 @@ priv fn Shell.hear(mut s: Shell, mut b: hemo.Browser, move n: hemo.News) needs {
                 s.wishes.close()
             }
             s.look_again(mut b)
+        } else if fd == s.keyring.fd() {
+            if s.keyring.read() is .Some(key) {
+                b.unwatch(fd)
+                s.keyring.close()
+                b.give_key(key)
+                tell(mut b, "vault", "null")
+            }
         } else if !s.access.takes(fd) { s.read(mut b) }
         .Caret { page, left } => if page == s.face || page == s.shown {
             if left && page == s.typed_into() { s.leave_draft() }
@@ -313,6 +324,17 @@ priv fn Shell.hear(mut s: Shell, mut b: hemo.Browser, move n: hemo.News) needs {
             let kind = page.ChooseKind.name(page.ChooseKind.index(c.kind))
             tell(mut b, "choose", "{\"kind\":${quote(kind)},\"x\":$x,\"y\":$y,\"width\":$width,\"height\":$height,\"value\":${quote(c.value)},\"min\":${quote(c.min)},\"max\":${quote(c.max)},\"step\":${c.step},\"suggested\":[${std.text.join(suggested, ",")}]}")
         }
+        .Logins { page: asker, top, place, names } => if top == s.shown {
+            s.choosing = asker
+            s.is_choosing = true
+            s.picks_name = true
+            let (zoom, size) = (s.zoom(b), s.view())
+            // Cut to what shows of the page, so that it never lies over our own bar.
+            let (x, y) = (within(place.x * zoom, size.width), within(place.y * zoom, size.height))
+            let (width, height) = (within(place.w * zoom, size.width - x), within(place.h * zoom, size.height - y))
+            tell(mut b, "logins", "{\"x\":$x,\"y\":${s.top + y},\"width\":$width,\"height\":$height,\"names\":[${std.text.join([quote(n) for n in names], ",")}]}")
+        }
+        .WantsKey => s.keyring.ask(std.sys.Random.bytes(32) ?? [])
         .TakeMouse { page: asker, on } => if on { s.lock(mut b, asker) } else if asker == s.locked { s.unlock(mut b) }
         .Found { page, count, at } => if page == s.shown { tell(mut b, "found", "{\"count\":$count,\"at\":$at}") }
         .Copy(clip) => s.d.offer(clip, .Clipboard)
@@ -453,9 +475,10 @@ priv fn describe(tabs: [hemo.Tab], starred: [u32], active: u32, full_screen: boo
         } else if t.outside != "" {
             dialog = "{\"kind\":\"outside\",\"message\":${quote(t.outside)}}"
         }
+        let offer = if t.offer is .Some(o) && o.is_shown { "{\"host\":${quote(o.host())},\"name\":${quote(o.name())},\"other\":${o.is_other}}" } else { "null" }
         let print = "null"
         if t.print is .Some(p) { print = "{\"sheets\":${quote(p.sheets)},\"wide\":${p.is_wide},\"ground\":${p.has_ground},\"fixed\":${p.is_fixed}}" }
-        let what = "\"id\":${t.id},\"title\":${quote(if t.print.is_some() { "Print: ${t.name()}" } else if t.url.starts_with("file:") { t.name() } else { t.title.clone() })},\"url\":${quote(if t.print.is_some() { "" } else { t.url.clone() })},\"to\":${quote(if t.visits.is_empty() && t.print.is_none() { t.goal.clone() } else { "" })},\"print\":$print,\"link\":${quote(t.link)},\"dialog\":$dialog"
+        let what = "\"id\":${t.id},\"title\":${quote(if t.print.is_some() { "Print: ${t.name()}" } else if t.url.starts_with("file:") { t.name() } else { t.title.clone() })},\"url\":${quote(if t.print.is_some() { "" } else { t.url.clone() })},\"to\":${quote(if t.visits.is_empty() && t.print.is_none() { t.goal.clone() } else { "" })},\"print\":$print,\"offer\":$offer,\"link\":${quote(t.link)},\"dialog\":$dialog"
         let how = "\"fresh\":${!is_driven && t.is_fresh()},\"crashed\":${quote(t.crashed)},\"stuck\":${t.is_stuck},\"failed\":${t.is_failed()},\"heard\":${t.is_heard},\"silent\":${t.is_silent},\"starred\":${starred.any({ id => id == t.id })},\"agent\":${if all.len() < agents.len() { agents[all.len()].clone() } else { "null" }}"
         all.push("{$what,$how,\"loading\":${t.loading},\"can_back\":${t.can_back()},\"can_forward\":${t.can_forward()},\"safety\":\"$safety\",\"zoom\":${t.zoom}}")
     }
@@ -656,6 +679,23 @@ priv fn Shell.serve(mut s: Shell, mut b: hemo.Browser, name: str, p: std.json.Va
             let text: Option<str> = if p.get_view("text") is .Some(v) { v.as_str() } else { .None }
             b.answer(b.active, text, word(p, "password"))
         }
+        "ui.login" => b.pick_login(s.choosing, word(p, "name"))
+        "ui.logins" => {
+            let found = b.saved_logins(word(p, "text"))
+            let all = ["[${quote(origin)},${quote(name)}]" for (origin, name) in found ?? []]
+            return "{\"result\":{\"is_open\":${found.is_some()},\"about\":${quote(b.key_place())},\"all\":[${std.text.join(all, ",")}]}}"
+        }
+        "ui.password" => {
+            let (origin, name) = (word(p, "origin"), word(p, "name"))
+            match word(p, "do") {
+                "show" => return "{\"result\":${quote(b.password_of(origin, name))}}"
+                "copy" => s.d.offer(page.Clip { text: b.password_of(origin, name) }, .Clipboard)
+                _ => b.forget_login(origin, name)
+            }
+        }
+        "ui.import" => s.show_files(mut b, IMPORT, false, ".csv")
+        "ui.export" => b.save_file(b.active, 0, "passwords.csv", std.bytes.of_str(b.export_logins()), "")
+        "ui.keep_login" => b.keep_login(number(p.get_view("tab")).to_u32(), word(p, "said"))
         "ui.choose" => b.send(s.choosing, .Chosen { value: word(p, "value"), done: is_on(p, "done") })
         "ui.copy" => s.d.offer(page.Clip { text: word(p, "text") }, .Clipboard)
         "ui.folder" => return try {
@@ -786,6 +826,9 @@ priv fn is_wanted(name: str, accept: str) -> bool {
     })
 }
 
+/// The number of no page: the file has passwords.
+priv const IMPORT: u32 = std.u32.MAX
+
 /// Lets the user pick files for a page, or with 0 one to look at.
 priv fn Shell.show_files(mut s: Shell, mut b: hemo.Browser, asker: u32, many: bool, accept: str) needs { Desk } {
     s.picking = asker
@@ -803,9 +846,13 @@ priv fn Shell.give_files(mut s: Shell, mut b: hemo.Browser, paths: [str]) needs 
         }
         return
     }
-    let files = s.read_files(mut b, paths)
-    b.send(s.picking, .Picked(files))
-    s.picking = 0
+    let asker = std.mem.replace(mut s.picking, 0)
+    if asker != IMPORT { return b.send(asker, .Picked(s.read_files(mut b, paths))) }
+    if paths.is_empty() { return }
+    s.folder = std.path.parent(paths[0]) ?? "~"
+    let count = b.import_logins(std.sys.Fs.read_text(paths[0]) ?? "")
+    tell(mut b, "notice", quote(if count is .Some(n) { "$n new passwords are saved. The file has them, too: delete it when you don't need it any more." } else { "This file has no columns for the url, the username and the password." }))
+    tell(mut b, "vault", "null")
 }
 
 /// Reads files for a page: all of them, or none when that fails, which the user hears.
@@ -1210,6 +1257,10 @@ priv fn Shell.take_key(mut s: Shell, mut b: hemo.Browser, k: page.KeyPress, raw:
 
 /// Hands a key to whatever has the keyboard.
 priv fn Shell.deliver(mut s: Shell, mut b: hemo.Browser, k: page.KeyPress) needs { Desk } {
+    if s.picks_name && k.down && !(k.key is "ArrowDown" | "ArrowUp" | "Enter" | "Escape" | "Shift" | "Control" | "Alt" | "Meta") {
+        tell(mut b, "leave", "null")
+        s.focus(mut b, false)
+    }
     s.type_key(mut b, s.typed_into(), k)
     if k.down && k.key == "Escape" && !s.is_typing && b.tabs.any({ t => t.id == b.active && t.loading }) { b.stop(b.active) }
 }
@@ -1316,7 +1367,10 @@ priv fn Shell.focus(mut s: Shell, mut b: hemo.Browser, face: bool) needs { Desk 
     if s.is_typing == face { return }
     s.leave_draft()
     s.is_typing = face
-    if !face { s.is_choosing = false }
+    if !face {
+        s.is_choosing = false
+        s.picks_name = false
+    }
     s.tell_focus(mut b)
 }
 
