@@ -1,8 +1,14 @@
 // The hands of somebody at a Mac, for mac-window.sh: osascript -l JavaScript .github/mac-hands.js STEP...
 //   move X Y   click X Y [TIMES]   press X Y [cmd] [shift] [alt] [ctrl]   down X Y   drag X Y   up X Y   right X Y   wheel DX DY
-//   key CODE [cmd] [shift] [alt] [ctrl]   hold CODE MS   type TEXT   wait MS
-// Places count from the top left of the screen, in points. CODE is the number of a key on Apple's keyboards.
+//   fingers DX DY TIMES   off   pinch BY TIMES   key CODE [cmd] [shift] [alt] [ctrl]   hold CODE MS   type TEXT   writes SOURCE   wait MS
+// Places count from the top left of the screen, in points. CODE is the number of a key on Apple's keyboards. `fingers` scroll on a touchpad until
+// they are `off`. SOURCE is the beginning of what the system calls an input method.
 ObjC.import('Cocoa')
+ObjC.import('Carbon')
+ObjC.bindFunction('TISCreateInputSourceList', ['id', ['id', 'bool']])
+ObjC.bindFunction('TISGetInputSourceProperty', ['id', ['id', 'id']])
+ObjC.bindFunction('TISEnableInputSource', ['int', ['id']])
+ObjC.bindFunction('TISSelectInputSource', ['int', ['id']])
 const FLAGS = { shift: 1 << 17, ctrl: 1 << 18, alt: 1 << 19, cmd: 1 << 20 }
 const [DOWN, UP, RIGHT_DOWN, RIGHT_UP, MOVE, DRAG] = [1, 2, 3, 4, 5, 6]
 // The keys of an American keyboard, and which of them need shift for that.
@@ -26,6 +32,26 @@ const key = (code, names, text, times = 1) => {
     post(e)
   }
 }
+const scroll = (dx, dy, phase = 0) => {
+  const e = $.CGEventCreateScrollWheelEvent2($(), 0, 2, dy, dx, 0)
+  if (phase) $.CGEventSetIntegerValueField(e, 99, phase)
+  $.CGEventSetFlags(e, 0)
+  post(e)
+}
+const pinch = (by, phase) => {
+  const e = $.CGEventCreate($()), gesture = 29, magnify = 8
+  $.CGEventSetType(e, gesture)
+  $.CGEventSetIntegerValueField(e, 110, magnify)
+  $.CGEventSetDoubleValueField(e, 113, by)
+  $.CGEventSetIntegerValueField(e, 132, phase)
+  post(e)
+}
+const writes = source => {
+  const all = $.TISCreateInputSourceList($(), true), name = s => ObjC.unwrap($.TISGetInputSourceProperty(s, $('TISPropertyInputSourceID'))) ?? ''
+  const found = []
+  for (let i = 0; i < all.count; i++) { const s = all.objectAtIndex(i); if (name(s).startsWith(source)) found.push(s), $.TISEnableInputSource(s) }
+  console.log(`${source}: ${found.map(name).join(' ') || 'there is none'}: ${found.map(s => $.TISSelectInputSource(s)).join(' ')}`)
+}
 function run(words) {
   // Where the mouse is.
   const now = $.NSEvent.mouseLocation
@@ -48,7 +74,11 @@ function run(words) {
       for (let i = 1; i <= 20; i++) mouse(DRAG, from_x + (x - from_x) * i / 20, from_y + (y - from_y) * i / 20)
     } else if (step === 'up') place(), mouse(UP, x, y)
     else if (step === 'right') place(), mouse(MOVE, x, y), mouse(RIGHT_DOWN, x, y), mouse(RIGHT_UP, x, y)
-    else if (step === 'wheel') { const dx = number(), dy = number(); const e = $.CGEventCreateScrollWheelEvent2($(), 0, 2, dy, dx, 0); $.CGEventSetFlags(e, 0); post(e) }
+    else if (step === 'wheel') scroll(number(), number())
+    else if (step === 'fingers') { const dx = number(), dy = number(); scroll(0, 0, 1); for (let i = number(); i > 0; i--) scroll(dx, dy, 2) }
+    else if (step === 'off') scroll(0, 0, 4)
+    else if (step === 'pinch') { const by = number(); pinch(0, 1); for (let i = number(); i > 0; i--) pinch(by, 2); pinch(0, 4) }
+    else if (step === 'writes') writes(words.shift())
     else if (step === 'press') { place(); const held = names(); mouse(MOVE, x, y, 1, held); mouse(DOWN, x, y, 1, held); mouse(UP, x, y, 1, held) }
     else if (step === 'key') { const code = number(); key(code, names()) }
     else if (step === 'hold') { const code = number(); key(code, [], undefined, number() / 80) }

@@ -3,7 +3,7 @@
 ObjC.import('Cocoa')
 function run([seconds]) {
   const about = $.CGVirtualDisplayDescriptor.alloc.init
-  about.setValueForKey($.dispatch_get_global_queue(0, 0), 'queue')
+  about.queue = $.NSOperationQueue.mainQueue.underlyingQueue
   about.name = 'Sharp'
   about.maxPixelsWide = 3024
   about.maxPixelsHigh = 1964
