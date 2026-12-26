@@ -16,6 +16,8 @@ priv struct Desktop {
     keyring: hemo.window.Keyring = hemo.window.Keyring {}
     /// Windows that the browser has and nobody sees yet.
     wanted: Vec<u32> = []
+    /// How the window is that the user had last, for the next one.
+    last: Option<hemo.Shape> = .None
     /// The tab that the user carries to another window, and where on the screen they let go of it, in device pixels, where the display doesn't
     /// tell the window there.
     carried: u32 = 0
@@ -208,6 +210,7 @@ pub fn open(move options: hemo.Options, addresses: [str]) -> bool
     fails { hemo.window.NoDisplay, std.sys.IoError } {
     let d = Desktop { display: hemo.window.Display.open()?, wishes: hemo.window.Wishes.none() }
     d.display.is_private = options.private_of != ""
+    if options.only_opens { d.last = hemo.last_shape(options) }
     let shells: Vec<Shell> = [open_shell(mut d, !options.only_opens, .None)]
     // Whoever started us may have given us the right to be in front.
     let token = hemo.start_token()
@@ -245,7 +248,7 @@ pub fn open(move options: hemo.Options, addresses: [str]) -> bool
             for s in mut shells { s.work(mut d, mut b) }
             if std.mem.take(mut d.let_go) is .Some((x, y)) { drop_tab(mut shells, mut d, mut b, x, y) }
             for id in std.mem.take(mut d.wanted) {
-                let s = open_shell(mut d, shells[0].has_agents, b.size_of(id))
+                let s = open_shell(mut d, shells[0].has_agents, b.size_of(id), b.is_apart(id))
                 // The user did something for that, so it may come to the front.
                 d.display.raise(s.w, std.mem.take(mut d.token))
                 s.find_method(d)
@@ -259,6 +262,7 @@ pub fn open(move options: hemo.Options, addresses: [str]) -> bool
             while !b.is_ending() && shells.find_index({ s => s.done }) is .Some(i) { if shells.try_remove(i) is .Some(s) { s.close(mut d, mut b) } }
         }
         goes_on = d.done && b.newer.again
+        if d.last is .Some(x) { b.save_shape(x) }
     }? }
     std.sys.Signals.close(move signals) ?? ()
     ended?
@@ -266,14 +270,16 @@ pub fn open(move options: hemo.Options, addresses: [str]) -> bool
     goes_on
 }
 
-/// Opens a window, where `size` is for its page. It has nothing in it yet.
-priv fn open_shell(mut d: Desktop, has_agents: bool, size: Option<(f32, f32)>) -> Shell needs { Desk } {
-    // With room for the frame and the bars of the desktop on a small screen.
+/// Opens a window, where `size` is for its page. Without one it is as the last one was, but not over all of the screen if it `is_apart`. It has
+/// nothing in it yet.
+priv fn open_shell(mut d: Desktop, has_agents: bool, size: Option<(f32, f32)>, is_apart: bool = false) -> Shell needs { Desk } {
     let ((most_width, most_height), scale) = (d.display.screen_size(hemo.window.Window { id: 0 }), d.display.scale)
-    let (wide, high) = if size is .Some((width, height)) { (width.max(MIN_WIDTH), (height + BAR).max(MIN_HEIGHT)) } else { (1280.0f32, 860.0f32) }
-    let width = (wide * scale).min(most_width.to_f32() * 0.95).round().to_u32()
-    let height = (high * scale).min(most_height.to_f32() * 0.85).round().to_u32()
-    let w = d.display.new_window("Hemoglobin", width, height)
+    let (wide, high) = if size is .Some((width, height)) { (width, height + BAR) } else if d.last is .Some(x) { (x.width, x.height) } else { (1280.0f32, 860.0f32) }
+    // With room for the frame and the bars of the desktop on a small screen, unless the user had it like that.
+    let (across, down) = if size.is_none() && d.last.is_some() { (1.0f32, 1.0f32) } else { (0.95f32, 0.85f32) }
+    let width = (wide.max(MIN_WIDTH) * scale).min(most_width.to_f32() * across).round().to_u32()
+    let height = (high.max(MIN_HEIGHT) * scale).min(most_height.to_f32() * down).round().to_u32()
+    let w = d.display.new_window("Hemoglobin", width, height, size.is_none() && !is_apart && d.last is .Some(x) && x.is_large)
     d.display.set_min_size(w, (MIN_WIDTH * scale).to_u32(), (MIN_HEIGHT * scale).to_u32())
     d.display.set_icon(w, icon())
     let process = std.num.parse_u64(std.sys.Fs.read_link("/proc/self") ?? "") ?? 0
@@ -1069,7 +1075,6 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
             s.tell(mut b, what, "null")
         }
         "close" => b.ask_to_close(tab)
-        "close window" => s.leave(mut b)
         "move out" => b.move_out(tab)
         "website" => { let _ = b.open_tab("https://hemoglobin.io/", true) }
         "report" => { let _ = b.open_tab("https://github.com/G-man3207/Hemoglobin/issues", true) }
@@ -1102,6 +1107,7 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
         "save" => b.save_address(tab, b.tabs[i].url)
         "open file" => s.show_files(mut b, 0, false, "")
         "print" => if b.tabs[i].print.is_none() && b.print_of(tab) is .Some(p) { s.print(mut b, p) }
+        "close window" => s.leave(mut b)
         "quit" => s.quit(mut b)
         "cut" => s.press(mut d, mut b, "x", "KeyX")
         "copy" => s.press(mut d, mut b, "c", "KeyC")
@@ -1170,6 +1176,7 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
             s.width = width
             s.height = height
             s.take_size(d, mut b)
+            s.note_shape(mut d, b)
         }
         .Rescaled => {
             d.display.set_min_size(s.w, (MIN_WIDTH * s.scale(d)).to_u32(), (MIN_HEIGHT * s.scale(d)).to_u32())
@@ -1182,7 +1189,10 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
         .Refused(why) => s.tell(mut b, "notice", quote("The display refused something: $why"))
         .Focused(on) => {
             s.is_focused = on
-            if on { b.use_front(s.id) }
+            if on {
+                b.use_front(s.id)
+                s.note_shape(mut d, b)
+            }
             if !on { s.unlock(mut d, mut b) }
             if on { s.find_method(d) }
             s.leave_draft(mut d)
@@ -1210,6 +1220,7 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
             s.obey_method(mut d, mut b, n)
         }
         .Framed => {
+            s.note_shape(mut d, b)
             s.tell_frame(d, mut b)
             s.soil_all()
         }
@@ -1230,6 +1241,13 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
         }
         .Pasted(clip) => if s.is_read { b.give_clipboard(s.paste_to, clip.text) } else if clip.text != "" || !clip.image.is_empty() { b.send(s.paste_to, .Paste(page.Clip { is_plain: s.is_plain, ..clip.clone() })) }
     }
+}
+
+/// The next window shall be like this one, but not like a small one that a page opened. Agents and test suites get the same size every time.
+priv fn Shell.note_shape(s: Shell, mut d: Desktop, b: hemo.Browser) {
+    if s.has_agents || s.full_screen || s.page_full || b.size_of(s.id).is_some() { return }
+    let (width, height, is_large) = d.display.shape_of(s.w)
+    d.last = .Some(hemo.Shape { width, height, is_large })
 }
 
 /// Goes by how the user wants programs to look now.
