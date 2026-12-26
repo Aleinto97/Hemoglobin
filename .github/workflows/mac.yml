@@ -1,0 +1,95 @@
+# Checks, tests and builds hemo on macOS, for the branch that works on it.
+name: mac
+
+on:
+  push:
+    branches: [mac]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  facts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The machine
+        run: |
+          sw_vers; uname -a; sysctl hw.memsize hw.ncpu hw.pagesize machdep.cpu.brand_string kern.ipc.maxsockbuf net.local.stream.sendspace net.local.stream.recvspace kern.maxprocperuid
+          df -h / | tail -1; csrutil status || true; clang --version; ulimit -a; env | grep -E '^(LANG|LC_|TMPDIR|HOME|SHELL|USER)=' || true
+      - name: What a locked-in process may do
+        working-directory: .github/probe
+        run: |
+          cc -O1 -w -o probe probe.c
+          ./probe 2>&1 | tee "$RUNNER_TEMP/probe.txt"
+      - name: Fonts and the screen
+        if: always()
+        run: |
+          mkdir -p out && cp "$RUNNER_TEMP/probe.txt" out/ || true
+          python3 -I .github/probe/fonts.py > out/fonts.txt 2>&1 || true
+          screencapture -x out/screen.png; ls -la out; sips -g pixelWidth -g pixelHeight out/screen.png || true
+          ls /usr/share/sandbox /System/Library/Sandbox/Profiles 2>/dev/null | head -20 || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: facts-${{ matrix.os }}
+          path: out
+
+  build:
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      BLOOD_CACHE_DIR: /Users/runner/blood-cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Blood
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz
+          echo "$SUM  blood-0.0.23-macos-arm64.tar.gz" | shasum -a 256 -c -
+          mkdir -p ~/.blood/toolchains/v0.0.23
+          tar -xzf blood-0.0.23-macos-arm64.tar.gz -C ~/.blood/toolchains/v0.0.23
+          echo "$HOME/.blood/toolchains/v0.0.23" >> "$GITHUB_PATH"
+          ~/.blood/toolchains/v0.0.23/blood --version
+        env:
+          SUM: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BLOOD_CACHE_DIR }}
+          key: blood-0.0.23-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: blood-0.0.23-
+      - run: blood pkg fetch
+      - name: Check
+        run: /usr/bin/time -l blood check
+      - name: Build
+        run: /usr/bin/time -l blood build hemo.main -o hemo && ls -la hemo && ./hemo --version
+      - name: Try it
+        run: |
+          ./hemo --once open "data:text/html,<title>Hi</title><h1>Hello</h1><button onclick='this.textContent=1'>Press</button>" then click Press
+          ./hemo open https://example.com/ then screenshot shot.png then quit
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always()
+        with:
+          path: ${{ env.BLOOD_CACHE_DIR }}
+          key: blood-0.0.23-${{ github.sha }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: hemo
+          path: |
+            hemo
+            shot.png
