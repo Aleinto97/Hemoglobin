@@ -208,23 +208,33 @@ priv fn size_tracks(mut tracks: Vec<GridTrack>, mut needs: Vec<GridNeed>, room: 
             // `min-height` or `max-height` decides: now the room is known, and it all starts over.
             if held != wanted { return size_tracks(mut tracks, mut needs, GridRoom { size: .Some(held), ..room }) }
         }
-        for t in mut tracks { if t.max is .Fr(f) { t.base = t.base.max(fr * f) } }
+        // As in Chrome each gets whole 64ths, and one more where what that leaves makes up another one: as far as these numbers know.
+        let over = 0.0f32
+        for t in mut tracks { if t.max is .Fr(f) {
+            let aim = fr * f * 64.0
+            let whole = aim.floor()
+            over += aim - whole
+            if over >= 1.0 && room.size.is_some() {
+                whole += 1.0
+                over -= 1.0
+            }
+            t.base = t.base.max(whole / 64.0)
+        } }
     }
 
     // 12.8
     if room.stretch {
         let free = (room.size ?? room.bounds.least) - tracks_size(tracks, 0, all)
-        let autos: u32 = 0
-        for t in tracks { if t.max is .Auto { autos += 1 } }
-        if free > 0.0 && autos > 0 {
-            for t in mut tracks { if t.max is .Auto { t.base += free / autos.to_f32() } }
+        let autos = 0.0f32
+        for t in tracks { if t.max is .Auto { autos += 1.0 } }
+        if free > 0.0 {
+            for t in mut tracks { if t.max is .Auto {
+                let part = cut_share(free, 1.0, autos)
+                t.base += part
+                free -= part
+                autos -= 1.0
+            } }
         }
-    }
-    let (sum, done) = (0.0f32, 0.0f32)
-    for t in mut tracks {
-        sum += t.base
-        t.base = end_64ths(sum) - done
-        done += t.base
     }
 }
 
@@ -248,10 +258,13 @@ priv fn grow_tracks(mut tracks: Vec<GridTrack>, needs: Vec<GridNeed>, from: u64,
             // They share by their factors. What factors below 1 in all leave over goes to each alike.
             let factors = 0.0f32
             for i in some { if tracks[i].max is .Fr(f) { factors += f } }
-            for i in some {
-                if tracks[i].max is .Fr(f) {
-                    tracks[i].share = if factors >= 1.0 { space * f / factors } else { space * f + space * (1.0 - factors) / some.len().to_f32() }
-                }
+            let (each, all) = ((1.0 - factors).max(0.0) / some.len().to_f32(), factors.max(1.0))
+            for k in 0..some.len() {
+                let .Fr(f) = tracks[some[k]].max else { continue }
+                let part = if k + 1 == some.len() { space } else { cut_share(space, f + each, all) }
+                tracks[some[k]].share = part
+                space -= part
+                all -= f + each
             }
         } else {
             space = fill_tracks(mut tracks, some, space, step, false)
@@ -265,7 +278,11 @@ priv fn grow_tracks(mut tracks: Vec<GridTrack>, needs: Vec<GridNeed>, from: u64,
             if space > 0.0 {
                 let more = [i for i in some if by_content(tracks[i].max) && (step is .Least | .Min || limits || !(tracks[i].max is .MinContent))]
                 space = fill_tracks(mut tracks, more, space, step, true)
-                for i in some { tracks[i].share += space / some.len().to_f32() }
+                for k in 0..some.len() {
+                    let part = cut_share(space, 1.0, (some.len() - k).to_f32())
+                    tracks[some[k]].share += part
+                    space -= part
+                }
             }
         }
         for i in some {
@@ -322,7 +339,7 @@ priv fn fill_tracks(mut tracks: Vec<GridTrack>, some: Vec<u64>, space: f32, step
     let left = space
     for n in 0..rooms.len() {
         let (bits, i) = rooms[n]
-        let part = (left / (rooms.len() - n).to_f32()).min(std.f32.from_bits(bits))
+        let part = cut_share(left, 1.0, (rooms.len() - n).to_f32()).min(std.f32.from_bits(bits))
         tracks[i].share += part
         left -= part
     }
@@ -354,14 +371,16 @@ priv fn fr_size(tracks: Vec<GridTrack>, from: u64, to: u64, space: f32) -> f32 {
 priv fn align_tracks(mut tracks: Vec<GridTrack>, align: css.Align, size: f32) {
     let parts: u64 = 0
     for t in tracks { if !t.gone { parts += 1 } }
-    let (at, between) = share_out(align, size - tracks_size(tracks, 0, tracks.len()), parts, false)
+    let free = size - tracks_size(tracks, 0, tracks.len())
+    let (at, shares) = share_out(align, free, parts, false)
+    let between = if shares > 0 { cut_share(free, 1.0, shares.to_f32()) } else { 0.0 }
     let first = true
     for t in mut tracks {
         if !t.gone {
             if !first { at += t.gap + between }
             first = false
         }
-        t.at = end_64ths(at)
+        t.at = at
         at += t.base
     }
 }

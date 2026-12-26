@@ -233,21 +233,20 @@ priv struct Side {
     priv width: f32
     priv style: css.BorderStyle
     priv color: css.Color
-    /// Of the box that it is of: those of cells come first, in the order of the page.
-    priv rank: u32
+    /// Whose it is.
+    priv box: BoxId
 }
 
-priv const NO_SIDE: Side = Side { width: 0.0, style: .None, color: css.Color { rgba: 0 }, rank: std.u32.MAX }
+priv const NO_SIDE: Side = Side { width: 0.0, style: .None, color: css.Color { rgba: 0 }, box: NO_BOX }
 
 /// Which side of a box, as the lines of its table see it that run that way: 0 top, 1 right, 2 bottom, 3 left.
 priv fn Work.side(w: Work, b: BoxId, side: u8, way: css.WritingMode) -> Side {
     let s: view css.Style = w.c.styles[w.t.boxes[b.i].style]
-    let rank = if w.info[b.i].role == .TableCell { b.i } else { b.i | 0x8000_0000 }
     match if way == .HorizontalTb { side } else { side_on_page(side, way) } {
-        0 => Side { width: s.border.top, style: s.border_style.top, color: s.border_color.top, rank }
-        1 => Side { width: s.border.right, style: s.border_style.right, color: s.border_color.right, rank }
-        2 => Side { width: s.border.bottom, style: s.border_style.bottom, color: s.border_color.bottom, rank }
-        _ => Side { width: s.border.left, style: s.border_style.left, color: s.border_color.left, rank }
+        0 => Side { width: s.border.top, style: s.border_style.top, color: s.border_color.top, box: b }
+        1 => Side { width: s.border.right, style: s.border_style.right, color: s.border_color.right, box: b }
+        2 => Side { width: s.border.bottom, style: s.border_style.bottom, color: s.border_color.bottom, box: b }
+        _ => Side { width: s.border.left, style: s.border_style.left, color: s.border_color.left, box: b }
     }
 }
 
@@ -296,11 +295,11 @@ priv fn Work.collapse_borders(mut w: Work, b: BoxId, t: Table) {
     let way = w.info[b.i].mode
     let lined = t.columns.any({ x => x.box.is_some() })
     // Whose line is around each cell, from the first of `Tree.rules` that is made here on.
-    let (ranks, base): (Vec<[u32; 4]>, u64) = ([], w.t.rules.len())
+    let (owners, base): (Vec<[BoxId; 4]>, u64) = ([], w.t.rules.len())
     for c in t.cells {
         let (row, column) = (c.row.to_u64(), c.column.to_u64())
         let (below, right) = (row + c.down.to_u64(), column + c.across.to_u64())
-        let (rules, halves, rank) = ([NO_RULE; 4], [0.0f32; 4], [std.u32.MAX; 4])
+        let (rules, halves, owner) = ([NO_RULE; 4], [0.0f32; 4], [NO_BOX; 4])
         for side in 0..4u8 {
             let (level, ahead) = (side == 0 || side == 2, side == on || side == 2)
             let edge = match side { 0 => row == 0, 2 => below == rows, _ => if ahead { right == columns } else { column == 0 } }
@@ -347,24 +346,24 @@ priv fn Work.collapse_borders(mut w: Work, b: BoxId, t: Table) {
             }
             met.clear()
             rules[side] = Rule { width: if best.style == .None { 0.0 } else { best.width }, style: best.style, color: best.color, alone }
-            rank[side] = best.rank
+            owner[side] = best.box
             halves[side] = best.width / 2.0
             if edge { around[side] = around[side].max(halves[side]) }
         }
         w.info[c.box.i].borders = .Some(edges_of(halves))
         w.t.boxes[c.box.i].rules = .Some(w.t.rules.len().to_u32())
         w.t.rules.push(Rules { sides: rules, joints: [NO_JOINT; 4] })
-        ranks.push(rank)
+        owners.push(owner)
     }
     for (c, side) in mixed { if w.t.boxes[c.i].rules is .Some(i) { w.t.rules[i].sides[side].alone = true } }
-    w.join_rules(t, at, on == 3, ranks, base)
+    w.join_rules(t, at, on == 3, owners, base)
     w.info[b.i].borders = .Some(edges_of(around))
     w.t.boxes[b.i].rules = .Some(0)
 }
 
 /// Finds out whose line goes through where several meet, for the corners of cells that don't show that anyhow: the widest, the strongest style, or that of the first
 /// cell. One without borders has a part of what is between those of its neighbours. `at`: the cell in each row and column. `back`: the columns begin at the right.
-priv fn Work.join_rules(mut w: Work, t: Table, at: Vec<BoxId>, back: bool, ranks: Vec<[u32; 4]>, base: u64) {
+priv fn Work.join_rules(mut w: Work, t: Table, at: Vec<BoxId>, back: bool, owners: Vec<[BoxId; 4]>, base: u64) {
     let (rows, columns) = (t.rows.len(), t.columns.len())
     let (first, last) = if back { (1u8, 3u8) } else { (3u8, 1u8) }
     for c in t.cells {
@@ -382,10 +381,10 @@ priv fn Work.join_rules(mut w: Work, t: Table, at: Vec<BoxId>, back: bool, ranks
             }
             let (high, wide, won) = (0.0f32, 0.0f32, NO_SIDE)
             for i in 0..2u64 {
-                let (a, b) = (w.line_between(around[i], around[i + 2], 2, 0, ranks, base), w.line_between(around[i * 2], around[i * 2 + 1], last, first, ranks, base))
+                let (a, b) = (w.line_between(around[i], around[i + 2], 2, 0, owners, base), w.line_between(around[i * 2], around[i * 2 + 1], last, first, owners, base))
                 high = high.max(a.width)
                 wide = wide.max(b.width)
-                for x in [a, b] { if x.beats(won) || !won.beats(x) && x.rank < won.rank { won = x } }
+                for x in [a, b] { if x.beats(won) || !won.beats(x) && w.order_of(x.box) < w.order_of(won.box) { won = x } }
             }
             let (h, v) = (sides[lies], sides[stands])
             let is_open = v.width < wide && (h.width < high || v.alone && high > 0.0) || h.alone && h.width < high && wide > 0.0
@@ -396,17 +395,27 @@ priv fn Work.join_rules(mut w: Work, t: Table, at: Vec<BoxId>, back: bool, ranks
 }
 
 /// The line between two cells beside each other, which is on this side of the one before it and on that side of the one after it. One cell has none in it.
-priv fn Work.line_between(w: Work, a: BoxId, b: BoxId, before: u8, after: u8, ranks: Vec<[u32; 4]>, base: u64) -> Side {
+priv fn Work.line_between(w: Work, a: BoxId, b: BoxId, before: u8, after: u8, owners: Vec<[BoxId; 4]>, base: u64) -> Side {
     if a == b { return NO_SIDE }
-    let (x, y) = (w.line_of(a, before, ranks, base), w.line_of(b, after, ranks, base))
+    let (x, y) = (w.line_of(a, before, owners, base), w.line_of(b, after, owners, base))
     if x.width >= y.width { x } else { y }
 }
 
-priv fn Work.line_of(w: Work, b: BoxId, side: u8, ranks: Vec<[u32; 4]>, base: u64) -> Side {
+priv fn Work.line_of(w: Work, b: BoxId, side: u8, owners: Vec<[BoxId; 4]>, base: u64) -> Side {
     if b.is_none() { return NO_SIDE }
     let .Some(i) = w.t.boxes[b.i].rules else { return NO_SIDE }
     let x = w.t.rules[i].sides[side]
-    Side { width: x.width, style: x.style, color: x.color, rank: ranks[i.to_u64() - base][side] }
+    Side { width: x.width, style: x.style, color: x.color, box: owners[i.to_u64() - base][side] }
+}
+
+/// Where the lines of a box come among others that are as strong: those of cells first, then rows, groups, columns and the table, each as they are shown.
+priv fn Work.order_of(w: Work, b: BoxId) -> u64 {
+    if b.is_none() { return std.u64.MAX }
+    let (level, first) = (match w.info[b.i].role { .TableCell => 0u64, .TableRow => 1, .TableColumn => 3, .TableColumnGroup => 4, .Table | .InlineTable => 5, _ => 2 }, b)
+    // Headers may be written after what they are shown above.
+    while level is 1 | 2 && first.is_some() && w.info[first.i].role != .TableCell { first = w.t.boxes[first.i].first }
+    let at: Option<u32> = if first.is_some() { w.t.boxes[first.i].rules } else { .None }
+    (level << 32) | (at ?? b.i).to_u64()
 }
 
 priv fn edges_of(x: [f32; 4]) -> css.Edges<f32> { css.Edges { top: x[0], right: x[1], bottom: x[2], left: x[3] } }
@@ -433,7 +442,7 @@ priv fn Work.meet(w: Work, mut rivals: Vec<Side>, own: BoxId, other: BoxId, side
 /// The room between columns and around them, and between rows.
 fn Work.spacing(w: Work, b: BoxId) -> (f32, f32) {
     let s: view css.Style = w.c.styles[w.info[b.i].text_style]
-    if s.border_collapse { (0.0, 0.0) } else { (bounded(s.border_spacing_x), bounded(s.border_spacing_y)) }
+    if s.border_collapse { (0.0, 0.0) } else { (in_64ths(bounded(s.border_spacing_x)), in_64ths(bounded(s.border_spacing_y))) }
 }
 
 /// The min-content and max-content widths of the inside of a table.
@@ -589,24 +598,37 @@ priv fn spread_columns(mut columns: Vec<Column>, from: u32, to: u32, room: f32, 
     }
     for i in from..to { columns[i].width = guess(columns[i], 0, room) }
     if room <= sums[0] { return }
-    for k in 0..3u32 {
-        if room > sums[k + 1] { continue }
-        let part = (room - sums[k]) / (sums[k + 1] - sums[k])
-        for i in from..to { columns[i].width = guess(columns[i], k, room) + (guess(columns[i], k + 1, room) - guess(columns[i], k, room)) * part }
-        return
-    }
+    // The widest of them that fit, and what the next ones add to that, or whatever there is.
+    let k: u32 = 0
+    while k < 3 && room > sums[k + 1] { k += 1 }
     let grows: u32 = if counts[0] > 0 { 0 } else if firm && counts[1] > 0 || counts[2] == 0 { 1 } else { 2 }
+    let parts: Vec<f32> = []
     for i in from..to {
-        columns[i].width = guess(columns[i], 3, room)
-        if columns[i].kind() != grows { continue }
-        columns[i].width += (room - sums[3]) * if weights[grows] > 0.0 { columns[i].weight() / weights[grows] } else { 1.0 / counts[grows].to_f32() }
+        let c = columns[i]
+        columns[i].width = guess(c, k, room)
+        parts.push(if k < 3 { guess(c, k + 1, room) - guess(c, k, room) } else if c.kind() != grows { 0.0 } else if weights[grows] > 0.0 { c.weight() } else { 1.0 })
     }
+    let more = in_parts(room - sums[k], parts)
+    for i in from..to { columns[i].width += more[i - from] }
+}
+
+/// Shares out `whole` as these numbers say, as Chrome does in tables: each part loses what is less than a 64th, and the last one gets that.
+priv fn in_parts(whole: f32, parts: Vec<f32>) -> Vec<f32> {
+    let (all, left, last) = (parts.fold(0.0f32, { sum, x => sum + x }), whole, 0u64)
+    let out: Vec<f32> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        out.push(if parts[i] > 0.0 { cut_share(whole, parts[i], all) } else { 0.0 })
+        left -= out[i]
+        if parts[i] > 0.0 { last = i }
+    }
+    if !out.is_empty() { out[last] += left }
+    out
 }
 
 /// The width of a column when everybody gets at least (0) the narrowest width, (1) their share of the
 /// table, (2) the width they set, (3) the widest useful width.
 priv fn guess(c: Column, step: u32, room: f32) -> f32 {
-    if c.percent is .Some(p) { return if step == 0 { c.min } else { c.min.max(room * p / 100.0) } }
+    if c.percent is .Some(p) { return if step == 0 { c.min } else { c.min.max(cut_share(room, p, 100.0)) } }
     if step == 3 || step == 2 && c.fixed { c.max } else { c.min }
 }
 
@@ -644,7 +666,7 @@ priv fn Work.set_widths(mut w: Work, t: Table, room: f32, gap: f32) -> Vec<Optio
         w.frame(cell.box, s, room)
         let .Some((px, share)) = w.asked_width(s, w.around(cell.box).0) else { continue }
         let count = cell.across.to_f32()
-        let part = ((px - if share > 0.0 { 0.0 } else { gap * (count - 1.0) }).max(0.0) / count, share / count)
+        let part = (cut_share((px - if share > 0.0 { 0.0 } else { gap * (count - 1.0) }).max(0.0), 1.0, count), share / count)
         for k in cell.column..cell.column + cell.across { if out[k] is .None { out[k] = .Some(part) } }
     }
     out
@@ -657,17 +679,24 @@ priv fn Work.fix_columns(mut w: Work, mut t: Table, room: f32, gap: f32) {
     let (firm, shares, open) = (0.0f32, 0.0f32, 0u32)
     for x in set { if x is .Some((px, share)) { if share > 0.0 { shares += share } else { firm += px } } else { open += 1 } }
     // Nobody can share more than all of it.
-    let each = room / shares.max(100.0)
-    let wanted = set.fold(0.0f32, { sum, x => if x is .Some((px, share)) && share > 0.0 { sum + px + share * each } else { sum } })
+    let own: Vec<f32> = [if x is .Some((px, share)) { px + if share > 0.0 { cut_share(room, share, shares.max(100.0)) } else { 0.0 } } else { 0.0 } for x in set]
+    let wanted = own.fold(0.0f32, { sum, x => sum + x }) - firm
     let rest = room - firm - wanted
-    // How much of what they want shares get, and what columns with pixels get for each of them.
-    let part = if wanted == 0.0 { 1.0 } else if rest < 0.0 { (room - firm).max(0.0) / wanted } else if open == 0 && firm == 0.0 { room / wanted } else { 1.0 }
-    let grown = if open == 0 && firm > 0.0 && rest > 0.0 { 1.0 + rest / firm } else { 1.0 }
-    for i in 0..t.columns.len() {
-        t.columns[i].width = if set[i] is .Some((px, share)) {
-            if share > 0.0 { (px + share * each) * part } else if firm + wanted > 0.0 || open > 0 { px * grown } else { room / t.columns.len().to_f32() }
-        } else { rest.max(0.0) / open.to_f32() }
+    let count = t.columns.len()
+    let (left, last) = (room, count)
+    for i in 0..count {
+        t.columns[i].width = if set[i] is .Some((_, share)) {
+            if share > 0.0 {
+                if rest < 0.0 { cut_share((room - firm).max(0.0), own[i], wanted) } else if open == 0 && firm == 0.0 { cut_share(room, own[i], wanted) } else { own[i] }
+            } else if open == 0 && firm > 0.0 && rest > 0.0 { cut_share(firm + rest, own[i], firm) } else if firm + wanted > 0.0 || open > 0 { own[i] } else { cut_share(room, 1.0, count.to_f32()) }
+        } else {
+            last = i
+            cut_share(rest.max(0.0), 1.0, open.to_f32())
+        }
+        left -= t.columns[i].width
     }
+    // What the parts lost goes to the last one that has no width, or else to the last one.
+    if left > 0.0 && count > 0 { t.columns[std.num.min(last, count - 1)].width += left }
 }
 
 // --- Placing ------------------------------------------------------------------------------------
@@ -682,13 +711,6 @@ pub fn Work.place_table(mut w: Work, b: BoxId, inner: Inner) -> f32 {
     if w.is_fixed_table(b) { w.fix_columns(mut t, room, gap) } else {
         w.measure_columns(b, mut t)
         spread_columns(mut t.columns, 0, count.to_u32(), room, true)
-    }
-    // What is left of the shares goes to the last one.
-    let (sum, done) = (0.0f32, 0.0f32)
-    for k in 0..count {
-        sum += t.columns[k].width
-        t.columns[k].width = if k + 1 == count { end_64ths(sum) - done } else { end_64ths(t.columns[k].width) }
-        done += t.columns[k].width
     }
     let x = gap
     let back = w.is_rtl(b)
@@ -789,41 +811,40 @@ priv fn Work.row_heights(mut w: Work, t: Table, inner: Inner, line_gap: f32) -> 
         let hollow: u32 = 0
         for r in from + 1..to { if begins[r] && !own[r] { hollow += 1 } }
         if hollow == 0 { stretch(mut heights, set, from, to, more, false) } else if more > 0.0 {
-            for r in from + 1..to { if begins[r] && !own[r] { heights[r] += more / hollow.to_f32() } }
+            let parts = in_parts(more, [if r > from && begins[r] && !own[r] { 1.0f32 } else { 0.0 } for r in from..to])
+            for r in from + 1..to { heights[r] += parts[r - from] }
         }
     }
-    // The groups that grow when the table has to: the bodies, or all without one.
-    let (bodies, body) = (0.0f32, false)
+    // Which groups grow when the table has to: bodies without a height, or else all bodies, or else all.
+    let (open, bodies) = (Vec.filled<bool>(t.groups.len(), false), Vec.filled<bool>(t.groups.len(), false))
     let total = line_gap * (t.groups.len() + 1).to_f32()
-    for g in t.groups {
+    for i in 0..t.groups.len() {
+        let g = t.groups[i]
         if g.len == 0 { continue }
         let group = w.t.boxes[t.rows[g.from].i].parent
-        let (from, to) = (g.from, g.from + g.len)
-        if is_group(w.info[group.i].role) { stretch(mut heights, set, from, to, w.height_of(w.heights_set(group).0, inner.height) - sum(heights, from, to, line_gap), true) }
-        let height = sum(heights, from, to, line_gap)
-        total += height
-        if !(w.info[group.i].role is .TableHeaderGroup | .TableFooterGroup) {
-            body = true
-            bodies += height
-        }
+        let (from, to, role) = (g.from, g.from + g.len, w.info[group.i].role)
+        let wish = if is_group(role) { w.height_of(w.heights_set(group).0, inner.height) } else { 0.0 }
+        stretch(mut heights, set, from, to, wish - sum(heights, from, to, line_gap), true)
+        total += sum(heights, from, to, line_gap)
+        bodies[i] = !(role is .TableHeaderGroup | .TableFooterGroup)
+        open[i] = bodies[i] && wish == 0.0
     }
     let .Some(room) = inner.height else { return heights }
     // Shares of it come first.
     for r in 0..count {
-        let more = ((room - line_gap * 2.0) * shares[r] / 100.0 - heights[r]).min(room - total)
+        let more = (cut_share(room - line_gap * 2.0, shares[r], 100.0) - heights[r]).min(room - total)
         if more <= 0.0 { continue }
         heights[r] += more
         total += more
-        bodies += more
     }
     let lack = room - total
     if lack <= 0.0 { return heights }
-    for g in t.groups {
-        if g.len == 0 || body && w.info[w.t.boxes[t.rows[g.from].i].parent.i].role is .TableHeaderGroup | .TableFooterGroup { continue }
-        let height = sum(heights, g.from, g.from + g.len, line_gap)
-        let all = if body { bodies } else { total }
-        stretch(mut heights, set, g.from, g.from + g.len, if all > 0.0 { lack * height / all } else { lack / t.groups.len().to_f32() }, true)
-    }
+    let grows = if open.contains(true) { open } else if bodies.contains(true) { bodies } else { [g.len > 0 for g in t.groups] }
+    // The higher ones more, or in equal parts if all are empty.
+    let high = [if grows[i] { sum(heights, t.groups[i].from, t.groups[i].from + t.groups[i].len, line_gap) } else { 0.0 } for i in 0..grows.len()]
+    if !high.any({ x => x > 0.0 }) { high = [if x { 1.0f32 } else { 0.0 } for x in grows] }
+    let parts = in_parts(lack, high)
+    for i in 0..parts.len() { stretch(mut heights, set, t.groups[i].from, t.groups[i].from + t.groups[i].len, parts[i], true) }
     heights
 }
 
@@ -851,13 +872,15 @@ priv fn stretch(mut heights: Vec<f32>, set: Vec<bool>, from: u32, to: u32, by: f
         free += heights[r]
         open += 1
     }
-    for r in from..to {
-        heights[r] += by * if free > 0.0 { if set[r] { 0.0 } else { heights[r] / free } }
-            else if fill && open > 0 { if set[r] { 0.0 } else { 1.0 / open.to_f32() } }
-            else if all > 0.0 { heights[r] / all }
+    let more = in_parts(by, [
+        if free > 0.0 { if set[r] { 0.0 } else { heights[r] } }
+            else if fill && open > 0 { if set[r] { 0.0 } else { 1.0 } }
+            else if all > 0.0 { heights[r] }
             // Where there is nothing at all, the last row takes it.
             else if r + 1 == to { 1.0 } else { 0.0 }
-    }
+        for r in from..to
+    ])
+    for r in from..to { heights[r] += more[r - from] }
 }
 
 /// The height a cell needs with the width of its columns. Its content is laid out then.

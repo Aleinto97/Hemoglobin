@@ -401,6 +401,52 @@ test "a line is whole 64ths of a pixel high, which adds up" {
     assert down("<div id=a style='font-size: 13.3333px; line-height: 1.4'>$lines</div><div id=b style='line-height: 19.99px'>$lines</div>") == "a 0 1865.6, b 1865.6 1998.4"
 }
 
+/// What `n` boxes have over 1000 64ths of a pixel each, where there is room for that and `more`: how wide they are, or how high for `down`.
+priv fn over(n: u32, more: u32, before: str, each: str, down: bool = false) -> str {
+    let boxes = std.text.join([each.replace("ID", "id=x$i") for i in 0..n], "")
+    let (d, c, t) = styled_page("${before.replace("ROOM", "${(n * 1000 + more).to_f32() / 64.0}px")}$boxes", css.Viewport { width: 1000.0, ..PAGE_VIEW })
+    std.text.join([shown((if down { r.h } else { r.w }) * 64.0 - 1000.0) for (_, r) in named_boxes(d, c, t)], "")
+}
+
+test "room is shared out in whole 64ths of a pixel, and the rest goes where it does in Chrome" {
+    // In a flex box each gets its part of what is still there, from the last one on. Lines end at the closest 64th.
+    let flex = "<div style='display: flex; width: ROOM'>"
+    assert [over(5, k, flex, "<b ID style='flex: 1'></b>") for k in 1..5u32] == ["01000", "01010", "01011", "01111"]
+    assert [over(5, k, flex, "<b ID style='flex: 0 1 50px; min-width: 0'></b>") for k in 1..5u32] == ["10000", "10100", "10101", "10111"]
+    let lines = "<div style='display: flex; flex-wrap: wrap; width: 10px; height: ROOM'>"
+    assert [over(5, k, lines, "<b ID style='flex: 0 0 10px'></b>", true) for k in 1..5u32] == ["00100", "01010", "10101", "11011"]
+    // In a grid each gets one more once what the ones before lost makes up that, or its part of what is still there.
+    let grid = "<div style='display: grid; width: ROOM; grid-template-columns: repeat(5, "
+    assert [over(5, k, "${grid}1fr)'>", "<b ID></b>") for k in 1..5u32] == ["00001", "00101", "01010", "01110"]
+    assert [over(5, k, "${grid}auto)'>", "<b ID></b>") for k in 1..5u32] == ["00001", "00011", "00111", "01111"]
+    // Tables give it to the last one that grows.
+    assert over(5, 3, "<table style='border-spacing: 0; width: ROOM'><tr>", "<td ID style='padding: 0'>") == "00003"
+    assert over(5, 3, "<table style='border-spacing: 0; height: ROOM'>", "<tr ID><td style='padding: 0'>", true) == "00003"
+    assert across("<table style='border-spacing: 0; width: 62.515625px'><tr><td id=a style='padding: 0'><td id=b style='padding: 0'><td style='padding: 0; width: 10px'></table>") == "a 0 26.3, b 26.3 26.3"
+}
+
+test "gaps between boxes that share out what is left are whole 64ths, too" {
+    // Four boxes with room for five gaps of 1000 64ths, and one or three more: how far each is from where it would be without these.
+    for (display, more, places) in [("flex", 1u32, [0.0f32, 0.0, 0.0, 1.0]), ("flex", 3, [0.0, 1.0, 1.0, 2.0]), ("grid", 3, [0.0; 4])] {
+        let boxes = std.text.join(["<b id=x$i style='width: 10px'></b>" for i in 0..4u32], "")
+        let look = "display: $display; grid-template-columns: repeat(4, 10px); justify-content: space-evenly; width: ${(5000 + more).to_f32() / 64.0 + 40.0}px"
+        let (d, c, t) = styled_page("<div style='$look'>$boxes</div>", PAGE_VIEW)
+        let found = [r.x * 64.0 for (_, r) in named_boxes(d, c, t)]
+        assert [found[i] - 1000.0 - i.to_f32() * 1640.0 for i in 0..4u64] == places
+    }
+}
+
+test "a piece of text takes whole 64ths of a pixel" {
+    // Letters are half of 851 of them wide here.
+    let (d, c, t) = styled_page("<p style='font-size: 13.3px'><b id=a>a</b><b id=b>aa</b><b id=c>a</b></p>", PAGE_VIEW)
+    assert [r.w * 64.0 for (_, r) in named_boxes(d, c, t)] == [426.0, 851.0, 426.0]
+}
+
+test "a body of a table that has a height leaves what is left over to the others" {
+    let row = "<tr><td style='padding: 0; height: 7px'>"
+    assert down("<table style='border-spacing: 0; height: 60px'><tbody id=a style='height: 20px'>$row<tbody id=b>$row<tbody id=c>$row</table>") == "a 0 20, b 20 20, c 40 20"
+}
+
 test "fields that are as wide as a row of boxes make room for the others in it" {
     for (field, wide) in [
         ("<input", "63.7"), ("<select", "62.8"), ("<input type=range", "62.5"), ("<progress", "62.5"), ("<textarea", "63.4"), ("<canvas width=80 height=9", "80"),
