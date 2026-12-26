@@ -45,6 +45,10 @@ hemo --once open http://127.0.0.1:8765/ then fill '#n' 'Buy bread' then press En
 grep -q '+ Buy bread' out/once.txt
 for i in 1 2 3; do time hemo --once open http://127.0.0.1:8765/ > /dev/null; done
 for i in 1 2 3; do time hemo --once open "$(cygpath -w "$PWD/site/index.html")" > /dev/null; done
+# The zone of the user, by the name that the web has for it.
+tzutil //s 'W. Europe Standard Time'
+hemo --once open data:text/html,x then eval 'Intl.DateTimeFormat().resolvedOptions().timeZone + new Date(2026, 6, 1).getTimezoneOffset()' | grep 'Europe/.*-120'
+tzutil //s UTC
 hemo --once open './site/Grüße å 日本/ü 1.html' | tee out/file.txt
 grep -q 'Schöne Grüße' out/file.txt
 hemo --once open http://127.0.0.1:8765/deep.html | head -c 300 | tee out/deep.txt
