@@ -2,7 +2,7 @@
 
 **A browser that you can share with your agent**, written from scratch in [Blood](https://blood-lang.org). The command is `hemo`.
 
-<img src="docs/assets/readers.png" alt="A to-do list in the Hemoglobin window, next to the same page as the text that hemo snapshot prints and the changes that a click answers with.">
+<img src="docs/assets/joined.png" alt="A shopping cart in the Hemoglobin window whose total says NaN. The toolbar says that an agent clicks Pay now, and a red ring shows where. Beside it is what the agent reads: the page as text, that the user has selected NaN, the error in the console, and the answer of the server to the click.">
 
 You are on a page, and something about it is wrong. Tell Claude Code or Codex to look at it. Usually the agent then starts a browser of its own, which isn't signed in and isn't where you are. Here it comes into the tab that you have open, once you said yes. It sees what you see and clicks along, while you watch and go on using the page.
 
@@ -16,7 +16,7 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
     curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 
-This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux on x86-64 with glibc 2.34, from 2021, or later, and a processor with AVX2. The AppImage there runs as it is. A version for macOS is in the works.
+This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is. A version for macOS is in the works.
 
 ## Next to Chrome
 
