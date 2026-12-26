@@ -150,7 +150,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once.
+Needs [Blood](https://blood-lang.org) 0.0.24; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once.
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo
