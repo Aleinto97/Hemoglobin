@@ -56,11 +56,19 @@ pub struct Tree {
     priv text: dom.NodeId
     /// An open option that may have to show in its select.
     priv option: dom.NodeId
-    /// Each open `<template for>` whose place is there.
+    /// Each open `<template for>` whose place is there, and elements that only leave their children, without `start`.
     pub patches: Vec<Patch> = []
+    /// What goes because a script doesn't want it: `cleaner.blood`.
+    pub rules: Set<str> = Set.new()
+    /// What everything goes before: a child of the root, or `NONE`.
+    pub next: dom.NodeId = dom.NONE
+    /// Scripts run although this isn't a document.
+    pub runs: bool = false
+    /// Something should have gone before `next`, but that was elsewhere.
+    pub is_lost: bool = false
 }
 
-/// What comes in `template` goes into `parent` instead, before `end` as long as that is there. The marks go once it ends.
+/// What comes in `template` goes into `parent` instead, before `end` as long as that is there. The marks around that place go once it ends.
 @derive(Copy)
 pub struct Patch {
     pub template: dom.NodeId
@@ -182,16 +190,18 @@ pub fn Tree.end_tag(mut t: Tree, mut d: dom.Dom, mut k: Tokens) {
     t.show_option(mut d)
 }
 
-/// Handles a comment or processing instruction.
-pub fn Tree.add_comment(mut t: Tree, mut d: dom.Dom, n: dom.NodeId) {
+/// Handles a comment, or a processing instruction for `target`.
+pub fn Tree.add_comment(mut t: Tree, mut d: dom.Dom, target: Option<str>, move text: str) {
     t.end_text(mut d)
+    if !(if target is .Some(x) { keeps_instruction(t.rules, x) } else { keeps_comments(t.rules) }) { return }
+    let n = if target is .Some(x) { d.new_instruction(x, move text) } else { d.new_comment(move text) }
     let foreign = d.nodes[t.adjusted().i].space != .Html
     let place = match t.mode {
         .Initial | .BeforeHtml | .AfterAfterBody | .AfterAfterFrameset if !foreign => Place { parent: t.root, next: dom.NONE }
         .AfterBody if !foreign => t.place_in(d, t.open[0])
         _ => t.place_in(d, t.current())
     }
-    d.insert(place.parent, n, place.next)
+    if t.has_place(d, place) { d.insert(place.parent, n, place.next) }
 }
 
 pub fn Tree.add_doctype(mut t: Tree, mut d: dom.Dom, doctype: Doctype) {
@@ -360,7 +370,7 @@ priv fn Tree.text_in_body(mut t: Tree, mut d: dom.Dom, run: str) {
 /// Puts characters where the next node would go. They join the text that is there.
 priv fn Tree.put_text(mut t: Tree, mut d: dom.Dom, run: str) {
     let place = t.place_in(d, t.current())
-    if d.kind(place.parent) == .Document { return }
+    if d.kind(place.parent) == .Document || !t.has_place(d, place) { return }
     if d.guards_sinks && d.is_script(place.parent) {
         let known = d.vouched.remove(place.parent.i) ?? ""
         known.push(run)
@@ -578,14 +588,14 @@ priv fn Tree.start_in(mut t: Tree, mut d: dom.Dom, mut k: Tokens, mode: Mode) {
 priv fn Tree.start_in_body(mut t: Tree, mut d: dom.Dom, mut k: Tokens) {
     let tag = k.tag
     match tag {
-        .Html => if t.templates.is_empty() { add_missing(mut d, t.open[0], k.attrs) }
+        .Html => if t.templates.is_empty() { t.add_missing(mut d, t.open[0], k.attrs) }
         .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => {
             t.start_in(mut d, mut k, .InHead)
         }
         .Body => {
             if t.open.len() < 2 || !d.is_tag(t.open[1], .Body) || !t.templates.is_empty() { return }
             t.frameset_ok = false
-            add_missing(mut d, t.open[1], k.attrs)
+            t.add_missing(mut d, t.open[1], k.attrs)
         }
         .Frameset => {
             if t.open.len() < 2 || !d.is_tag(t.open[1], .Body) || !t.frameset_ok { return }
@@ -1013,7 +1023,7 @@ priv fn Tree.insert_foreign(mut t: Tree, mut d: dom.Dom, mut k: Tokens, space: d
         })
     }
     let n = d.new_element_in(name, space)
-    set_attrs(mut d, n, move attrs)
+    t.set_attrs(mut d, n, move attrs)
     t.push_new(mut d, n)
     let is_script = is_named(d, n, .Svg, "script")
     if is_script { t.mark_script(mut d, n) }
@@ -1024,7 +1034,7 @@ priv fn Tree.insert_foreign(mut t: Tree, mut d: dom.Dom, mut k: Tokens, space: d
 
 /// A script that this parser won't answer never runs, wherever it goes later.
 priv fn Tree.mark_script(t: Tree, mut d: dom.Dom, n: dom.NodeId) {
-    if !t.scripts || t.context.is_some() { d.nodes[n.i].flags |= dom.STARTED }
+    if !t.scripts || t.context.is_some() && !t.runs { d.nodes[n.i].flags |= dom.STARTED }
     if d.guards_sinks { d.vouched.insert(n.i, "") }
 }
 
@@ -1242,22 +1252,67 @@ priv fn Tree.place_in(t: Tree, d: dom.Dom, target: dom.NodeId) -> Place {
         }
     }
     if t.patches.find({ x => x.template == place.parent }) is .Some(x) {
+        if x.start.is_none() { return Place { parent: x.parent, next: x.end } }
         return Place { parent: x.parent, next: if x.end.is_some() && d.nodes[x.end.i].parent == x.parent { x.end } else { dom.NONE } }
     }
     if d.is_tag(place.parent, .Template) { return Place { parent: d.nodes[place.parent.i].content, next: dom.NONE } }
     // `innerHTML` has an `<html>` of its own that nobody sees.
-    if t.context.is_some() && place.parent == t.open[0] { place.parent = t.root }
+    if t.context.is_some() && place.parent == t.open[0] { return Place { parent: t.root, next: t.next } }
     place
 }
 
-priv fn insert_at(mut d: dom.Dom, place: Place, n: dom.NodeId) {
+/// Whether an element only leaves its children, which then have another place.
+priv fn Tree.is_opened(t: Tree, n: dom.NodeId) -> bool { t.patches.any { x => x.template == n && x.start.is_none() } }
+
+/// Sends what belongs into `n` to another place.
+priv fn Tree.open_into(mut t: Tree, n: dom.NodeId, place: Place) {
+    if t.patches.len() > 2 * MAX_OPEN { t.patches.retain { x => t.open.contains(x.template) } }
+    t.patches.retain { x => x.template != n }
+    t.patches.push(Patch { template: n, parent: place.parent, start: dom.NONE, end: place.next })
+}
+
+/// What the rules make of an element.
+priv fn Tree.fate(t: Tree, d: dom.Dom, n: dom.NodeId) -> Fate { if t.rules.is_empty() { .Stays } else { fate_by(t.rules, cleaned_name(d, n)) } }
+
+/// Whether what a place goes before is still there. A script can have moved what it streams to.
+priv fn Tree.has_place(mut t: Tree, d: dom.Dom, place: Place) -> bool {
+    if place.next.is_none() || d.nodes[place.next.i].parent == place.parent { return true }
+    if place.next == t.next { t.is_lost = true }
+    false
+}
+
+/// Puts an element there, unless the rules say otherwise.
+priv fn Tree.insert_at(mut t: Tree, mut d: dom.Dom, place: Place, n: dom.NodeId) {
+    if !t.rules.is_empty() {
+        // Its number may be that of an element from before.
+        t.patches.retain { x => x.template != n }
+        let fate = t.fate(d, n)
+        // What is in a template isn't its children.
+        if fate == .Opens && !d.is_tag(n, .Template) { t.open_into(n, place) }
+        if fate != .Stays { return }
+    }
     // A script can make a table the only element that its document may have.
-    if d.kind(place.parent) == .Document && d.first_element(place.parent).is_some() { return }
+    if d.kind(place.parent) == .Document && d.first_element(place.parent).is_some() || !t.has_place(d, place) { return }
     d.insert(place.parent, n, place.next)
 }
 
+/// How the rules call an element.
+priv fn cleaned_name(d: dom.Dom, n: dom.NodeId) -> str {
+    match d.nodes[n.i].space {
+        .Svg => "svg ${d.tag_name(n)}"
+        .Math => "math ${d.tag_name(n)}"
+        _ => d.tag_name(n).clone()
+    }
+}
+
 /// Gives a new element its attributes.
-priv fn set_attrs(mut d: dom.Dom, n: dom.NodeId, move attrs: Vec<dom.Attr>) {
+priv fn Tree.set_attrs(t: Tree, mut d: dom.Dom, n: dom.NodeId, move attrs: Vec<dom.Attr>) {
+    if !t.rules.is_empty() {
+        let name = cleaned_name(d, n)
+        // Nobody ever sees one that goes. What decides how its content is read stays, and nothing that makes it load something.
+        let stays = fate_by(t.rules, name) == .Stays
+        attrs.retain { a => if stays { keeps_attr(t.rules, name, a) } else { a.name == "encoding" } }
+    }
     // Nobody can have an eye on it yet.
     let watching = std.mem.replace(mut d.watching, false)
     for a in move attrs {
@@ -1267,15 +1322,16 @@ priv fn set_attrs(mut d: dom.Dom, n: dom.NodeId, move attrs: Vec<dom.Attr>) {
     d.watching = watching
 }
 
-priv fn add_missing(mut d: dom.Dom, n: dom.NodeId, attrs: Vec<dom.Attr>) {
-    for a in attrs { if !d.has_attr(n, a.name) { d.set_attr(n, a.name, a.value.clone()) } }
+priv fn Tree.add_missing(t: Tree, mut d: dom.Dom, n: dom.NodeId, attrs: Vec<dom.Attr>) {
+    let name = cleaned_name(d, n)
+    for a in attrs { if !d.has_attr(n, a.name) && keeps_attr(t.rules, name, a) { d.set_attr(n, a.name, a.value.clone()) } }
     if d.hides_nonces { d.hide_nonce(n) }
 }
 
 /// Inserts and opens the element of a start tag.
 priv fn Tree.insert(mut t: Tree, mut d: dom.Dom, mut k: Tokens) -> dom.NodeId {
     let n = d.new_element(k.name)
-    set_attrs(mut d, n, std.mem.take(mut k.attrs))
+    t.set_attrs(mut d, n, std.mem.take(mut k.attrs))
     t.push_new(mut d, n)
     t.give_to_form(mut d, n)
     n
@@ -1290,15 +1346,15 @@ priv fn Tree.insert_tag(mut t: Tree, mut d: dom.Dom, tag: dom.Tag) -> dom.NodeId
 
 priv fn Tree.push_new(mut t: Tree, mut d: dom.Dom, n: dom.NodeId) {
     if t.open.len() >= MAX_OPEN { t.pop() }
-    insert_at(mut d, t.place_in(d, t.current()), n)
+    t.insert_at(mut d, t.place_in(d, t.current()), n)
     t.open.push(n)
 }
 
 /// Inserts an element that can't have anything inside.
 priv fn Tree.insert_void(mut t: Tree, mut d: dom.Dom, mut k: Tokens) -> dom.NodeId {
     let n = d.new_element(k.name)
-    set_attrs(mut d, n, std.mem.take(mut k.attrs))
-    insert_at(mut d, t.place_in(d, t.current()), n)
+    t.set_attrs(mut d, n, std.mem.take(mut k.attrs))
+    t.insert_at(mut d, t.place_in(d, t.current()), n)
     t.give_to_form(mut d, n)
     n
 }
@@ -1315,8 +1371,8 @@ priv fn Tree.insert_raw(mut t: Tree, mut d: dom.Dom, mut k: Tokens, state: State
 
 priv fn Tree.open_html(mut t: Tree, mut d: dom.Dom, move attrs: Vec<dom.Attr>) {
     let n = d.new_element("html")
-    set_attrs(mut d, n, move attrs)
-    insert_at(mut d, Place { parent: t.root, next: dom.NONE }, n)
+    t.set_attrs(mut d, n, move attrs)
+    t.insert_at(mut d, Place { parent: t.root, next: dom.NONE }, n)
     t.open.push(n)
 }
 
@@ -1326,7 +1382,7 @@ priv fn Tree.open_html(mut t: Tree, mut d: dom.Dom, move attrs: Vec<dom.Attr>) {
 priv fn Tree.give_to_form(t: Tree, mut d: dom.Dom, n: dom.NodeId) {
     if t.form.is_none() || t.context.is_some() || !t.templates.is_empty() { return }
     if !(d.nodes[n.i].tag is .Button | .Fieldset | .Img | .Input | .Object | .Output | .Select | .Textarea) { return }
-    if !d.has_attr(n, "form") && !d.is_inside(n, t.form) { d.owners.insert(n.i, t.form) }
+    if !d.has_attr(n, "form") && !d.is_inside(n, t.form) && d.root(n) == d.root(t.form) { d.owners.insert(n.i, t.form) }
 }
 
 /// Shows an option in its select once it is complete, if it is the chosen one.
@@ -1354,10 +1410,12 @@ priv fn Tree.insert_template(mut t: Tree, mut d: dom.Dom, mut k: Tokens) {
     t.frameset_ok = false
     t.mode = .InTemplate
     t.templates.push(.InTemplate)
+    k.attrs.retain { a => keeps_attr(t.rules, "template", a) }
+    if fate_by(t.rules, "template") != .Stays { k.attrs.clear() }
     let host = t.current()
     // The template of a shadow root stays out of the tree, and its content becomes the shadow root.
     let shadow = (t.shadows || t.context.is_none() && t.root == dom.DOCUMENT) && t.open.len() > 1 && d.nodes[host.i].shadow.is_none()
-        && can_have_shadow(d, host) && (k.attrs.any { a =>
+        && !t.is_opened(host) && can_have_shadow(d, host) && (k.attrs.any { a =>
             a.name == "shadowrootmode"
                 && (std.text.eq_ignore_ascii_case(a.value, "open") || std.text.eq_ignore_ascii_case(a.value, "closed"))
         })
@@ -1502,7 +1560,7 @@ priv fn same_attrs(a: Vec<dom.Attr>, b: Vec<dom.Attr>) -> bool {
 /// A new element like the one of the entry at `i`, which it replaces there.
 priv fn Tree.renew_format(mut t: Tree, mut d: dom.Dom, i: u64) -> dom.NodeId {
     let n = d.new_element(t.formats[i].tag.text())
-    set_attrs(mut d, n, t.formats[i].attrs.clone())
+    t.set_attrs(mut d, n, t.formats[i].attrs.clone())
     t.formats[i].node = n
     n
 }
@@ -1548,9 +1606,12 @@ priv fn Tree.adopt(mut t: Tree, mut d: dom.Dom, k: Tokens) {
         }
         let furthest = t.open[block]
         let above = t.open[at - 1]
-        let last = furthest
+        // What the next copy goes around, if that is in the tree, and elements that only leave their children, for which there is no place yet.
+        let last = if t.fate(d, furthest) == .Stays && t.has_place(d, t.place_in(d, above)) { furthest } else { dom.NONE }
+        let opened: Vec<dom.NodeId> = if t.fate(d, furthest) == .Opens { [furthest] } else { [] }
         // Before which entry of the list the copy goes.
         let bookmark = f
+        let is_first = true
         let steps: u32 = 0
         let i = block
         while i > at + 1 {
@@ -1569,23 +1630,40 @@ priv fn Tree.adopt(mut t: Tree, mut d: dom.Dom, k: Tokens) {
             }
             let copy = t.renew_format(mut d, e)
             t.open[i] = copy
-            if last == furthest { bookmark = e + 1 }
-            d.append(copy, last)
-            last = copy
+            if is_first { bookmark = e + 1 }
+            is_first = false
+            let fate = t.fate(d, copy)
+            if fate == .Opens {
+                opened.push(copy)
+                continue
+            }
+            for x in opened { t.open_into(x, Place { parent: copy, next: dom.NONE }) }
+            opened.clear()
+            if last.is_some() { if fate == .Stays { d.append(copy, last) } else { d.remove(last) } }
+            last = if fate == .Stays { copy } else { dom.NONE }
         }
         let place = t.place_in(d, above)
-        d.remove(last)
-        // A script can have moved things so that they would end up inside of themselves.
-        if !d.is_around(last, place.parent) { insert_at(mut d, place, last) }
+        for x in opened { t.open_into(x, place) }
+        if last.is_some() && t.has_place(d, place) {
+            d.remove(last)
+            // A script can have moved things so that they would end up inside of themselves.
+            if !d.is_around(last, place.parent) { t.insert_at(mut d, place, last) }
+        }
         let .Some(from) = t.format_of(node) else { return }
         let copy = t.renew_format(mut d, from)
-        while d.nodes[furthest.i].first.is_some() { d.append(copy, d.nodes[furthest.i].first) }
-        d.append(furthest, copy)
+        let into = t.place_in(d, furthest)
+        if t.fate(d, copy) != .Opens && t.has_place(d, into) { while d.nodes[furthest.i].first.is_some() { d.append(copy, d.nodes[furthest.i].first) } }
+        t.insert_at(mut d, into, copy)
         for x in from + 1..bookmark { t.formats.swap(x - 1, x) }
         for x in bookmark..from { t.formats.swap(x, from) }
         // The copy is open inside of the block.
         t.open[at] = copy
-        for x in at..t.open_index(furthest) ?? at { t.open.swap(x, x + 1) }
+        let end = t.open_index(furthest) ?? at
+        for x in at..end { t.open.swap(x, x + 1) }
+        for x in end + 1..t.open.len() {
+            if !t.is_opened(t.open[x]) { break }
+            t.open_into(t.open[x], t.place_in(d, copy))
+        }
     }
 }
 

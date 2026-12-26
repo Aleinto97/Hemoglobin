@@ -783,6 +783,61 @@ test "streams" {
     "##) == "[2, 4, 6, 'end'] [2, 4, 6]"
 }
 
+test "streams go along with messages" {
+    assert says(r##"
+        const failure = f => { try { f() } catch (e) { return e.name } }
+        const words = new ReadableStream({ start(c) { c.enqueue('a'); c.enqueue('b'); c.close() } }), got = []
+        const louder = new TransformStream({ transform(x, c) { c.enqueue(x.toUpperCase()) } })
+        const end = new WritableStream({ write(x) { got.push(x) }, close() { console.log(got) } })
+        addEventListener('message', ({ data, ports }) => {
+            console.log(ports.length, words.locked, data.words !== words)
+            data.words.pipeThrough(data.louder).pipeTo(data.end)
+        })
+        postMessage({ words, louder, end }, '*', [end, louder, words])
+        console.log(failure(() => structuredClone(words, { transfer: [words] })), failure(() => structuredClone(new ReadableStream)))
+        let source
+        const original = new ReadableStream({ start(c) { source = c } }), copy = structuredClone(original, { transfer: [original] })
+        source.enqueue(() => 1)
+        copy.getReader().read().catch(e => console.log(e.name, failure(() => source.enqueue(1))))
+    "##) == "DataCloneError DataCloneError\n0 true true\nDataCloneError TypeError\n['A', 'B']"
+}
+
+test "setHTML takes out what a Sanitizer says" {
+    assert says(r##"
+        const div = document.createElement('div')
+        const show = (html, sanitizer, how = 'setHTML') => { div[how](html, { sanitizer }); console.log(div.innerHTML) }
+        show('<p onclick="x" title=a class=b>a<!-- --><script>1</' + 'script>b<a href="java&Tab;script:1">c</a><img src=x><svg><use/><g/></svg>')
+        show('<b><i><div>Text</b></div>', { replaceWithChildrenElements: ['i'] })
+        show('<p>a<em>b</em>c<table>d</table>', { elements: ['p', 'table'], replaceWithChildrenElements: ['em'] })
+        show('<p onclick=1 onTouchStart=1 onfoo=1 data-x=1><script></' + 'script><iframe></iframe>', {})
+        show('<p onclick=1><b id=x title=y>', { attributes: [], elements: ['p', { name: 'b', attributes: ['id'] }] }, 'setHTMLUnsafe')
+        const s = new Sanitizer({ elements: ['p'], attributes: ['id'] })
+        console.log(s.allowElement('b'), s.allowElement('b'), s.removeAttribute('id'), s.setComments(false), JSON.stringify(s.get()))
+        show('<p id=a><b>b</b><i>c', s)
+        const failure = f => { try { f() } catch (e) { return e.name } }
+        console.log(failure(() => new Sanitizer({ elements: [], removeElements: [] })), failure(() => new Sanitizer('x')), failure(() => document.documentElement.beforeHTML('')))
+        div.firstChild.firstChild.beforeHTML('<i>1</i><script></' + 'script>')
+        div.firstChild.afterHTML('2')
+        div.lastChild.replaceWithHTML('4')
+        div.prependHTML('3')
+        console.log(div.innerHTML, Document.parseHTML('<title>a</title><body onload=1><p>b<script></' + 'script>').documentElement.outerHTML)
+        globalThis.ran = 0
+        document.body.appendHTMLUnsafe('<script>ran++</' + 'script>')
+        document.body.appendHTMLUnsafe('<script>ran++</' + 'script>', { runScripts: true })
+        console.log(ran)
+        const writer = div.streamHTML().getWriter()
+        writer.write('<p onclick=1>a<b')
+        writer.write('>b</b><script>ran++</' + 'script>').then(() => console.log(div.innerHTML))
+        writer.close().then(async () => {
+            const more = div.firstChild.streamAppendHTMLUnsafe({ runScripts: true }).getWriter()
+            document.body.append(div)
+            more.write('<i>c<script>ran++; document.querySelector("i").id = ran</' + 'script>')
+            await more.close()
+            console.log(div.innerHTML)
+        })
+    "##) == "<p title=\"a\">ab<a>c</a><svg><g></g></svg></p>\n<b></b><div><b>Text</b></div>\n<p>abc</p>d<table></table>\n<p onfoo=\"1\" data-x=\"1\"></p>\n<p><b id=\"x\"></b></p>\ntrue false true true {\"attributes\":[],\"comments\":false,\"dataAttributes\":true,\"elements\":[{\"name\":\"b\",\"namespace\":\"http://www.w3.org/1999/xhtml\",\"removeAttributes\":[]},{\"name\":\"p\",\"namespace\":\"http://www.w3.org/1999/xhtml\",\"removeAttributes\":[]}],\"javascriptURLs\":true,\"removeProcessingInstructions\":[]}\n<p><b>b</b></p>\nTypeError TypeError HierarchyRequestError\n3<p><i>1</i><b>b</b></p>4 <html><head><title>a</title></head><body><p>b</p></body></html>\n1\n<p>a<b>b</b></p>\n<p>a<b>b</b><i id=\"2\">c<script>ran++; document.querySelector(\"i\").id = ran</script></i></p>"
+}
+
 test "observers and forms" {
     let page_text = "<body><form id=f><input name=a value=1><select name=s><option>x<option selected>y</select></form><div id=d></div>"
     assert says_in(page_text, r##"

@@ -403,34 +403,46 @@ pub fn text_arg(mut p: page.Page, a: js.Args, i: u32) -> str fails { js.Throw } 
 /// Throws a DOMException, such as `NotFoundError`.
 @cold
 pub fn dom_error(mut p: page.Page, name: str, message: str) -> js.Throw {
+    if name == "QuotaExceededError" { return js.Throw { value: new_quota_error(mut p, message, js.NULL, js.NULL).value() } }
     js.Throw { value: new_exception(mut p, p.web.proto(.DOMException), name, message).value() }
 }
 
+/// `items` has `stack`, in the first two places as other errors do, `name` and `message`. The class has getters for them.
 priv fn new_exception(mut p: page.Page, proto: js.Object, name: str, message: str) -> js.Object {
     let o = p.vm.add_obj(proto, .Error, js.EXTENSIBLE)
-    let trace = js.stack_trace(mut p, "$name: $message")
-    // The console finds the place there.
-    p.vm.objs[o.id].items = [p.vm.new_str(trace.clone()).value()]
-    let code: u64 = 0
-    for i in 0..EXCEPTIONS.len() { if EXCEPTIONS[i].0 == name { code = i + 1 } }
-    for (k, text) in [(js.Name.Name, name.clone()), (.Message, message.clone()), (.Stack, move trace)] {
-        let v = p.vm.new_str(text.clone())
-        p.vm.define(o, k.key(), v.value(), js.HIDDEN)
-    }
-    p.vm.define(o, js.Name.Code.key(), js.Value.int(code), js.HIDDEN)
+    let trace = text_value(mut p, js.stack_trace(mut p, js.join_error(name, message)))
+    p.vm.objs[o.id].items = [trace, trace, text_value(mut p, name.clone()), text_value(mut p, message.clone())]
     o
 }
 
-/// The names of DOMExceptions that have a number, from 1, and what scripts call it.
+/// One that says how much room there is and how much somebody wanted, if that is known. Then come these two in `items`.
+priv fn new_quota_error(mut p: page.Page, message: str, quota: js.Value, requested: js.Value) -> js.Object {
+    let o = new_exception(mut p, p.web.proto(.QuotaExceededError), "QuotaExceededError", message)
+    p.vm.objs[o.id].items.push(quota)
+    p.vm.objs[o.id].items.push(requested)
+    o
+}
+
+priv fn is_exception(p: page.Page, v: js.Value) -> bool { v.is_obj() && p.vm.objs[v.index()].kind is .Error && p.vm.objs[v.index()].items.len() > 2 }
+
+/// `e.name` and so on, by its place in `items`, or with 0 `e.code`.
+priv fn exception_get(mut p: page.Page, at: u64, this: js.Value) -> js.Value fails { js.Throw } {
+    if !is_exception(p, this) || at >= p.vm.objs[this.index()].items.len() { fail illegal(mut p) }
+    if at > 0 { return p.vm.element(this.as_obj(), at) }
+    let name = p.vm.text(p.vm.element(this.as_obj(), 2).as_str())
+    js.Value.int(if EXCEPTIONS.find_index({ e => e.0 == name && name != "" }) is .Some(i) { i + 1 } else { 0 })
+}
+
+/// The names of DOMExceptions that have a number, from 1, and what scripts call it. Some have no name any more.
 priv const EXCEPTIONS: [(str, str); 25] = [
-    ("IndexSizeError", "INDEX_SIZE_ERR"), ("DOMStringSizeError", "DOMSTRING_SIZE_ERR"),
+    ("IndexSizeError", "INDEX_SIZE_ERR"), ("", "DOMSTRING_SIZE_ERR"),
     ("HierarchyRequestError", "HIERARCHY_REQUEST_ERR"), ("WrongDocumentError", "WRONG_DOCUMENT_ERR"),
-    ("InvalidCharacterError", "INVALID_CHARACTER_ERR"), ("NoDataAllowedError", "NO_DATA_ALLOWED_ERR"),
+    ("InvalidCharacterError", "INVALID_CHARACTER_ERR"), ("", "NO_DATA_ALLOWED_ERR"),
     ("NoModificationAllowedError", "NO_MODIFICATION_ALLOWED_ERR"), ("NotFoundError", "NOT_FOUND_ERR"),
     ("NotSupportedError", "NOT_SUPPORTED_ERR"), ("InUseAttributeError", "INUSE_ATTRIBUTE_ERR"),
     ("InvalidStateError", "INVALID_STATE_ERR"), ("SyntaxError", "SYNTAX_ERR"),
     ("InvalidModificationError", "INVALID_MODIFICATION_ERR"), ("NamespaceError", "NAMESPACE_ERR"),
-    ("InvalidAccessError", "INVALID_ACCESS_ERR"), ("ValidationError", "VALIDATION_ERR"),
+    ("InvalidAccessError", "INVALID_ACCESS_ERR"), ("", "VALIDATION_ERR"),
     ("TypeMismatchError", "TYPE_MISMATCH_ERR"), ("SecurityError", "SECURITY_ERR"), ("NetworkError", "NETWORK_ERR"),
     ("AbortError", "ABORT_ERR"), ("URLMismatchError", "URL_MISMATCH_ERR"), ("QuotaExceededError", "QUOTA_EXCEEDED_ERR"),
     ("TimeoutError", "TIMEOUT_ERR"), ("InvalidNodeTypeError", "INVALID_NODE_TYPE_ERR"),

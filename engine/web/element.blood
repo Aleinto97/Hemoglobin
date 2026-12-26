@@ -61,15 +61,15 @@ priv fn element_set(mut p: page.Page, x: ElementProp, n: dom.NodeId, v: js.Value
             p.dom.set_attr(n, if x is .Part { "part" } else { "class" }, js.to_text(mut p, v)?)
             changed(mut p)?
         }
-        .InnerHtml => set_inner_html(mut p, n, v, false, "Element innerHTML")?
+        .InnerHtml => set_inner_html(mut p, n, v, "Element innerHTML")?
         .OuterHtml => {
-            let text = sink_text_or_empty(mut p, v, .Html, "Element outerHTML")?
+            let (text, how) = old_html_arg(mut p, n, if v == js.NULL { p.vm.empty.value() } else { v }, "Element outerHTML")?
             let parent = p.dom.nodes[n.i].parent
             if parent.is_none() { return }
             if p.dom.kind(parent) == .Document {
                 fail dom_error(mut p, "NoModificationAllowedError", "This element's parent is a document.")
             }
-            let made = parse_html(mut p, parent, text, false)?
+            let made = parse_html(mut p, parent, text, how)?
             leave_focus(mut p, n)
             if p.dom.nodes[n.i].parent != parent { return }
             p.dom.replace(parent, n, made)
@@ -173,14 +173,14 @@ priv fn element_do(mut p: page.Page, x: ElementDo, n: dom.NodeId, a: js.Args) ->
             if x is .InsertAdjacentElement { p.vm.arg(a, 1) } else { js.UNDEFINED }
         }
         .InsertAdjacentHtml => {
-            let text = sink_text(mut p, p.vm.arg(a, 1), .Html, "Element insertAdjacentHTML")?
+            let (text, how) = old_html_arg(mut p, n, p.vm.arg(a, 1), "Element insertAdjacentHTML")?
             let place = place_arg(mut p, a)?
             let outside = place is .Before | .After
             let around = if outside { p.dom.nodes[n.i].parent } else { n }
             if around.is_none() || p.dom.kind(around) == .Document {
                 fail dom_error(mut p, "NoModificationAllowedError", "The element has no parent.")
             }
-            let made = parse_html(mut p, around, text, false)?
+            let made = parse_html(mut p, around, text, how)?
             let _ = insert_at(mut p, n, place, made)?
             js.UNDEFINED
         }
@@ -384,16 +384,45 @@ priv fn insert_at(mut p: page.Page, n: dom.NodeId, place: Side, added: dom.NodeI
     true
 }
 
-/// Puts what the first argument means as HTML next to or into `n`, templates with shadow roots included. Answers `false` when there is no place for
-/// it.
-priv fn add_html(mut p: page.Page, n: dom.NodeId, place: Side, a: js.Args, sink: str) -> bool fails { js.Throw } {
-    let v = if p.vm.arg(a, 0) == js.NULL { text_value(mut p, "null") } else { p.vm.arg(a, 0) }
-    let text = sink_text(mut p, v, .Html, sink)?
-    let around = if place is .Before | .After { p.dom.nodes[n.i].parent } else { n }
-    if around.is_none() { return false }
-    let made = parse_html(mut p, around, text, true)?
-    insert_at(mut p, n, place, made)?
+/// Whether scripts run in a document: not in those without a window. That decides what `<noscript>` means.
+priv fn scripts_run_in(p: page.Page, doc: dom.NodeId) -> bool { doc == dom.DOCUMENT && !is_forbidden(p, "allow-scripts") }
+
+/// Where `setHTML` and its kin put what they read.
+@derive(Copy, Eq)
+priv enum HtmlSpot { Set, Prepend, Append, Before, After, Replace }
+
+/// `n.setHTML(text, options)` and its kin, of elements and shadow roots, and with `Before`, `After` and `Replace` of texts and comments, too.
+priv fn put_html(mut p: page.Page, n: dom.NodeId, spot: HtmlSpot, is_safe: bool, name: str, a: js.Args) fails { js.Throw } {
+    // What is wrong with the place comes before what is wrong with the options, but after what a policy says.
+    if is_safe || !p.dom.guards_sinks { let _ = spot_for_html(mut p, n, spot, name)? }
+    let (text, how) = html_arg(mut p, p.vm.arg(a, 0), p.vm.arg(a, 1), is_safe, "${owner_of_html(p.dom, n, spot)} $name")?
+    let around = spot_for_html(mut p, n, spot, name)?
+    if around.is_none() || is_safe && p.dom.is_script(html_context(p.dom, around)) { return }
+    let made = parse_html(mut p, around, text, how, true, spot == .Set)?
+    if spot is .Set | .Replace {
+        leave_focus(mut p, n, spot == .Set)
+        if spot == .Replace && p.dom.nodes[n.i].parent != around { return }
+        p.dom.replace(around, if spot == .Set { dom.NONE } else { n }, made)
+    } else { insert(mut p, around, made, match spot { .Prepend => p.dom.nodes[around.i].first, .Before => n, .After => p.dom.nodes[n.i].next, _ => dom.NONE })? }
+    changed(mut p)?
 }
+
+/// The interface that has such a method, for `html_arg`.
+priv fn owner_of_html(d: dom.Dom, n: dom.NodeId, spot: HtmlSpot) -> str { if spot is .Before | .After | .Replace { "Node" } else if d.is_shadow(n) { "ShadowRoot" } else { "Element" } }
+
+/// What gets the HTML, or `NONE` if `n` has nothing around it.
+priv fn spot_for_html(mut p: page.Page, n: dom.NodeId, spot: HtmlSpot, name: str) -> dom.NodeId fails { js.Throw } {
+    let is_beside = spot is .Before | .After | .Replace
+    let around = if is_beside { p.dom.nodes[n.i].parent } else if p.dom.nodes[n.i].content.is_some() { p.dom.nodes[n.i].content } else { n }
+    if around.is_none() { return around }
+    if is_beside && (p.dom.is_tag(around, .Template) || !p.dom.is_element(html_context(p.dom, around))) || spot != .Set && p.dom.is_tag(around, .Html) {
+        fail dom_error(mut p, "HierarchyRequestError", "Failed to execute '$name': there can be no HTML at this place.")
+    }
+    around
+}
+
+/// The element whose rules count for HTML that comes into `n`: that itself, or the one it is the content or shadow root of.
+priv fn html_context(d: dom.Dom, n: dom.NodeId) -> dom.NodeId { if d.is_element(n) || d.nodes[n.i].host.is_none() { n } else { d.nodes[n.i].host } }
 
 /// Whether `n` is in a document of XML, where other rules count for text that becomes nodes and back.
 priv fn is_xml(d: dom.Dom, n: dom.NodeId) -> bool { !d.nodes[d.nodes[n.i].doc.i].text.is_empty() }
@@ -406,12 +435,12 @@ priv fn markup(d: dom.Dom, n: dom.NodeId) -> str {
     out
 }
 
-/// A fragment with what `text` means inside `around`. Its scripts never run. With `shadows`, templates can become
-/// shadow roots. `whole`: it is all that will be in there.
-priv fn parse_html(mut p: page.Page, around: dom.NodeId, text: str, shadows: bool, whole: bool = false) -> dom.NodeId fails { js.Throw } {
+/// A fragment with what `text` means inside `around`. `is_new`: for `setHTML` and its kin, where templates can become shadow roots and everything is
+/// HTML. `whole`: it is all that will be in there.
+priv fn parse_html(mut p: page.Page, around: dom.NodeId, text: str, how: Reading, is_new: bool = false, whole: bool = false) -> dom.NodeId fails { js.Throw } {
     let doc = p.dom.nodes[around.i].doc
-    let context = if p.dom.is_shadow(around) { p.dom.nodes[around.i].host } else { around }
-    let made = if is_xml(p.dom, around) && p.dom.is_element(context) {
+    let context = if is_new || p.dom.is_shadow(around) { html_context(p.dom, around) } else { around }
+    let made = if !is_new && is_xml(p.dom, around) && p.dom.is_element(context) {
         p.dom.parse_xml_inside(context, text) catch {
             dom.BadXml { message, .. } => fail dom_error(mut p, "SyntaxError", "The provided markup is invalid XML, and therefore cannot be inserted into an XML document: $message")
         }
@@ -419,12 +448,16 @@ priv fn parse_html(mut p: page.Page, around: dom.NodeId, text: str, shadows: boo
         // Pieces of `<html>` and of a plain fragment read as if in a body.
         let borrowed = !p.dom.is_element(context) || !whole && p.dom.is_tag(context, .Html)
         if borrowed { context = p.dom.new_element("body") }
-        htm.parse_inside(mut p.dom, context, text, shadows, !is_forbidden(p, "allow-scripts"))
+        let rules: Set<str> = Set.new()
+        if how.cleans { std.mem.swap(mut rules, mut p.web.api.rules) }
+        let made = htm.parse_inside(mut p.dom, context, text, is_new, scripts_run_in(p, doc), mut rules, how.runs)
+        if how.cleans { std.mem.swap(mut rules, mut p.web.api.rules) }
+        made
     }
     p.dom.adopt(made, doc)
     let n = p.dom.following(made, made)
     while n.is_some() {
-        if p.dom.nodes[n.i].tag == .Script || p.dom.nodes[n.i].space == .Svg && p.dom.tag_name(n) == "script" { p.dom.nodes[n.i].flags |= dom.STARTED }
+        if p.dom.is_script(n) && !how.runs { p.dom.nodes[n.i].flags |= dom.STARTED }
         if p.dom.is_custom(n) { p.dom.lives.push(dom.Life { node: n, what: .Found }) }
         if doc == dom.DOCUMENT && p.dom.loads_apart(n) { p.dom.news.push(n) }
         n = p.dom.following(n, made)
@@ -432,12 +465,12 @@ priv fn parse_html(mut p: page.Page, around: dom.NodeId, text: str, shadows: boo
     made
 }
 
-/// `n.innerHTML = v`, for elements and shadow roots, and with `shadows` also `n.setHTMLUnsafe(v)`. `sink` says which, for `sink_text`.
-priv fn set_inner_html(mut p: page.Page, n: dom.NodeId, v: js.Value, shadows: bool, sink: str) fails { js.Throw } {
-    let text = sink_text_or_empty(mut p, v, .Html, sink)?
+/// `n.innerHTML = v`, for elements and shadow roots. `sink` says which, for `html_arg`.
+priv fn set_inner_html(mut p: page.Page, n: dom.NodeId, v: js.Value, sink: str) fails { js.Throw } {
+    let (text, how) = old_html_arg(mut p, n, if v == js.NULL { p.vm.empty.value() } else { v }, sink)?
     let into = if p.dom.nodes[n.i].content.is_some() { p.dom.nodes[n.i].content } else { n }
     // `<html>` always has a head and a body.
-    let made = if text == "" && !p.dom.is_tag(n, .Html) { dom.NONE } else { parse_html(mut p, n, text, shadows, true)? }
+    let made = if text == "" && !p.dom.is_tag(n, .Html) { dom.NONE } else { parse_html(mut p, n, text, how, false, true)? }
     leave_focus(mut p, n, true)
     p.dom.replace(into, dom.NONE, made)
     changed(mut p)?
