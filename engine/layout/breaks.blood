@@ -96,26 +96,16 @@ struct Section {
     stop: f32 = 0.0
 }
 
-/// How much has to be on the same pane as the end of a box: what of the edges around it comes right after it, and what a style keeps with it. Lines and boxes that
-/// went on in another pane don't come along for the latter any more. `least`: how much of that there has to be if nothing else a style says counts.
+/// How much has to be on the same pane as the end of a box: what of the edges around it comes right after it, and what a style keeps with it. Nothing of that counts
+/// any more once the box goes on in another pane. `least`: how much of the latter there has to be if nothing else a style says counts.
 @derive(Copy)
 struct Tail {
     edge: f32 = 0.0
     kept: f32 = 0.0
     least: f32 = 0.0
-    /// From where to where in `edge` a pane can end all the same: that is the last margin in an item of a flex box or a grid.
-    free: (f32, f32) = NOT_FREE
 }
 
-const NOT_FREE: (f32, f32) = (0.0, 0.0)
-
 fn Tail.sum(t: Tail) -> f32 { t.edge + t.kept }
-
-/// The same `free` seen from something that ends `own` further up.
-fn Tail.free_after(t: Tail, own: f32) -> (f32, f32) { if t.free.1 > 0.0 { (t.free.0 + own, t.free.1 + own) } else { NOT_FREE } }
-
-/// Whether a pane can end there that has room for `left` more.
-priv fn can_end(free: (f32, f32), left: f32) -> bool { left > free.0 - SLACK && left < free.1 - SLACK }
 
 /// A float that has its place: from where on what is cleared can stand.
 @derive(Copy)
@@ -431,10 +421,14 @@ fn Work.wish(w: Work, b: BoxId, after: bool) -> (bool, bool) {
 /// Whether the items of `b` are in lines that run down, each of which goes on by itself.
 priv fn Work.has_lines_down(w: Work, b: BoxId) -> bool { w.goes_down(b) && w.c.styles[w.t.boxes[b.i].style].flex_wrap != .Nowrap }
 
-/// Whether `b` is an item of a flex box or a grid.
-priv fn Work.is_item(w: Work, b: BoxId) -> bool {
+/// Whether the box around `b` says how high that is: a flex box that runs down, or a line or a grid that it is stretched in.
+priv fn Work.is_sized(w: Work, b: BoxId) -> bool {
     let up = w.t.boxes[b.i].parent
-    up.is_some() && w.info[up.i].role is .Flex | .InlineFlex | .Grid | .InlineGrid && w.is_in_flow(b, up)
+    if up.is_none() || !(w.info[up.i].role is .Flex | .InlineFlex | .Grid | .InlineGrid) || !w.is_in_flow(b, up) { return false }
+    if w.goes_down(up) { return true }
+    let s = w.block_style(b)
+    let align = if s.align_self == .Auto { w.block_style(up).align_items } else { s.align_self }
+    align is .Normal | .Stretch && !(s.margin.top is .Auto || s.margin.bottom is .Auto)
 }
 
 /// Whether `b` is a flex box with items that stand below each other.
@@ -578,7 +572,7 @@ priv fn Work.trimmed(w: Work, b: BoxId, line: Line) -> (f32, f32) {
 priv fn Work.glued(w: Work, b: BoxId, end: f32, tail: f32, limit: f32) -> f32 {
     let x: view Box = w.t.boxes[b.i]
     let lower = x.border.bottom + x.padding.bottom
-    if w.lets_go(b) { return 0.0 }
+    if w.strip.lax || w.lets_go(b) { return 0.0 }
     if w.info[b.i].role == .TableCell { return if tail > w.strip.most { 0.0 } else { tail } }
     let out = if (x.height - lower - end).abs() < SLACK { lower + tail } else if tail > 0.0 && x.height <= limit + SLACK { (x.height - end).max(0.0) + tail } else { 0.0 }
     if out > w.strip.most { 0.0 } else { out }
@@ -672,7 +666,7 @@ priv fn Work.need_edge(w: Work, b: BoxId, rest: f32) -> f32 {
         let margin = if role == .TableCell && !all.is_empty() && w.info[b.i].passage.is_none() { w.margin_through(all[all.len() - 1], true).max(0.0) } else { 0.0 }
         if own > rest + SLACK && own - lower - margin <= rest + SLACK { return own.min(w.strip.most - w.strip.above - w.strip.below) }
     }
-    if all.is_empty() || w.info[b.i].passage.is_some() { return 0.0 }
+    if all.is_empty() || w.info[b.i].passage.is_some() || role is .Grid | .InlineGrid && w.first_line(b, all[..1]) > SLACK { return 0.0 }
     let out = 0.0f32
     for i in 0..if w.has_rows(b) { w.row_end(all, 0) } else { 1 } {
         let y = above + w.reach_of(all[i]).0
@@ -680,7 +674,7 @@ priv fn Work.need_edge(w: Work, b: BoxId, rest: f32) -> f32 {
         let own = if w.has_rows(b) { w.need_edge(all[i], rest - y) } else { w.need_edges(all, i, rest - y) }
         if own > 0.0 { out = out.max(y + own) }
     }
-    if out <= w.strip.most - w.strip.above - w.strip.below { out } else { 0.0 }
+    out.min(w.strip.most - w.strip.above - w.strip.below)
 }
 
 /// The same for number `i` of these blocks, with those after it that have to stay together with it.
@@ -689,7 +683,7 @@ priv fn Work.need_edges(w: Work, all: Vec<BoxId>, i: u64, rest: f32) -> f32 {
     for k in i..all.len() {
         let y = w.reach_of(all[k]).0 - from
         let own = w.need_edge(all[k], rest - y)
-        if own > 0.0 { return if y + own <= w.strip.most - w.strip.above - w.strip.below { y + own } else { 0.0 } }
+        if own > 0.0 { return (y + own).min(w.strip.most - w.strip.above - w.strip.below) }
         if y > rest || k + 1 == all.len() || !w.are_kept(all[k], all[k + 1]) { return 0.0 }
     }
     0.0
@@ -745,12 +739,12 @@ priv fn Work.need_body(w: Work, b: BoxId, tail: f32, mut n: Needs) -> f32 {
             // they do so with their row.
             let (grid, line) = (w.info[b.i].role is .Grid | .InlineGrid, w.first_line(b, all[..end]))
             // As in Chrome, a grid whose first row isn't right at its edge begins wherever it is, and so does a flex box that runs down if its edge fits there.
-            if line > SLACK && (grid || w.goes_down(b)) { return (if grid { 1.0 } else { w.corner(b).1.max(1.0) }).min(x.height) }
+            if line > SLACK && (grid || w.goes_down(b)) { return (if grid { 4.0 * SLACK } else { w.corner(b).1.max(1.0) }).min(x.height) }
             for c in all[..end] {
                 let (y, z) = w.reach_of(c)
                 if grid || y <= line + SLACK { out = out.max(y + w.need_below(c, y, if end == all.len() { w.glued(b, z, tail, n.rest) } else { 0.0 }, mut n)) }
             }
-            return if out > 0.0 { out } else { (line + 1.0).min(x.height) }
+            return if out > 0.0 { out } else { (line + 4.0 * SLACK).min(x.height) }
         }
         // One that begins with something that goes across the columns begins where the last of these ends.
         if !all.is_empty() && w.info[all[0].i].across && !w.strip.paper { return w.corner(b).1 }
@@ -815,7 +809,7 @@ priv fn Work.need_of(w: Work, b: BoxId, all: Vec<BoxId>, i: u64, tail: f32, mut 
     let (below, margin) = if i + 1 == all.len() { (w.tail_of(b, all, i, tail, mut n), w.margin_through(all[i], true)) } else { (0.0f32, 0.0f32) }
     let is_short = margin > 0.0 && below > margin + SLACK && end - from <= room && end - from + below > room
     // Where something else says how high `b` is, it is cut within that margin.
-    if is_short && end - from + margin > room && (w.is_high(b) || !grown && w.is_item(b)) { return (own, false) }
+    if is_short && end - from + margin > room && (w.is_high(b) || !grown && w.is_sized(b)) { return (own, false) }
     if w.strip.lax { return (own, true) }
     // The last one begins on the next pane if all of it would fit there, but not its margin with the edge below that, unless its last lines do.
     if is_short && i > 0 && end - from + below <= most && !w.has_places(all[i], true) { return (end - from + below, true) }
@@ -840,10 +834,10 @@ priv fn Work.need_of(w: Work, b: BoxId, all: Vec<BoxId>, i: u64, tail: f32, mut 
     (at_most(need, own, most), true)
 }
 
-/// What has to stay with the end of number `i` of the blocks in `b`, if `tail` has to with that of `b`. `moved`: `b` began in another pane. `grown` as above.
-priv fn Work.tail_in(mut w: Work, b: BoxId, all: Vec<BoxId>, i: u64, tail: Tail, moved: bool, grown: bool) -> Tail {
+/// What has to stay with the end of number `i` of the blocks in `b`, if `tail` has to with that of `b`.
+priv fn Work.tail_in(mut w: Work, b: BoxId, all: Vec<BoxId>, i: u64, tail: Tail) -> Tail {
     let n = w.needs()
-    let sum = w.tail_of(b, all, i, if moved { tail.edge } else { tail.sum() }, mut n)
+    let sum = w.tail_of(b, all, i, tail.sum(), mut n)
     if i + 1 < all.len() {
         if sum == 0.0 { return Tail {} }
         let lax = w.needs()
@@ -853,9 +847,7 @@ priv fn Work.tail_in(mut w: Work, b: BoxId, all: Vec<BoxId>, i: u64, tail: Tail,
         return Tail { kept: sum, least }
     }
     let edge = w.tail_of(b, all, i, tail.edge, mut n)
-    let margin = w.margin_through(all[i], true)
-    let free = if margin > 0.0 && (w.is_high(b) || !grown && w.is_item(b)) { (0.0f32, margin) } else { tail.free_after(edge - tail.edge) }
-    Tail { edge, kept: sum - edge, least: if moved { 0.0 } else { tail.least }, free }
+    Tail { edge, kept: sum - edge, least: tail.least }
 }
 
 /// What asks for more than a pane has begins with one at least.
@@ -897,7 +889,7 @@ priv fn Work.rows_kept(w: Work, all: Vec<BoxId>, i: u64, next: u64) -> bool {
 
 /// Whether no pane should end between two blocks.
 priv fn Work.are_kept(w: Work, a: BoxId, c: BoxId) -> bool {
-    if w.info[a.i].role == .TableHeaderGroup { return true }
+    if w.info[a.i].role == .TableHeaderGroup && w.is_repeated(a) { return true }
     let (before, after) = (w.wish(a, true), w.wish(c, false))
     !before.0 && !after.0 && (before.1 || after.1)
 }
@@ -956,7 +948,7 @@ priv fn Work.lay_captioned(mut w: Work, b: BoxId, at: At, from: f32, tail: Tail)
     let last = if x.height <= 0.0 && all[all.len() - 1] == b { all.len() - 2 } else { all.len() - 1 }
     let (old, spot, top) = (-w.captions(b).0, at, at)
     for i in 0..all.len() {
-        let (c, own) = (all[i], if i == last { if spot.pane == at.pane { tail } else { Tail { edge: tail.edge, free: tail.free } } } else { Tail {} })
+        let (c, own) = (all[i], if i == last { if spot.pane == at.pane { tail } else { Tail {} } } else { Tail {} })
         w.strip.kept = own.kept > 0.0
         w.strip.rest = w.strip.left(spot)
         if c != b {
@@ -990,7 +982,7 @@ priv fn Work.lay_captioned(mut w: Work, b: BoxId, at: At, from: f32, tail: Tail)
 fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
     let (s, late) = (w.block_style(b), std.mem.replace(mut w.strip.late, 0.0))
     // To end a pane in one that asks for none is no better than right after it.
-    let tail = if w.lets_go(b) { Tail {} } else if w.avoids(s.break_inside) { Tail { edge: tail.edge, free: tail.free } } else { tail }
+    let tail = if w.lets_go(b) { Tail {} } else if w.avoids(s.break_inside) { Tail { edge: tail.edge } } else { tail }
     if w.in_columns(b) {
         let end = w.break_columns(b, top)
         w.info[b.i].last_pane = end.pane
@@ -1038,9 +1030,9 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
         for f in w.floated { if f.old <= room + SLACK || f.within != b { end = later(end, f.end) } }
         w.floated = move floated
     }
-    // What is higher than its content still is, and what has a height keeps it, as does what something made lower. Items get no lower where a margin in them
-    // ends with a pane.
-    let (keeps, grows) = (w.is_high(b) || x.height < old + lower - SLACK, x.height > old + lower + SLACK || w.is_item(b))
+    // What is higher than its content still is, and what has a height keeps it, as does what something made lower. An item gets no lower where a margin in it
+    // ends with a pane, if its height is up to the box around it.
+    let (keeps, grows) = (w.is_high(b) || x.height < old + lower - SLACK, x.height > old + lower + SLACK || w.is_sized(b))
     // The edges that show again on each piece aren't part of that, unless the style counts them in.
     let adds = clones && !(s.box_sizing == .Border && w.is_high(b))
     if adds && (keeps || grows) {
@@ -1149,6 +1141,15 @@ priv fn Work.break_blocks(mut w: Work, b: BoxId, top: At, start: At, room: f32, 
         }
         let (from, gap) = (at, y - old)
         let clear: css.Clear = w.block_style(c).clear
+        // One that stood right below a float still does, however far down that ends now.
+        let own = if last.is_some() { w.margin_through(last, true).max(w.margin_through(c, false)).max(0.0) } else { gap }
+        if gap > own + SLACK && w.floated.any({ f => f.within == b && (f.old - y).abs() < SLACK }) && w.floats_end(if clear == .None { .Both } else { clear }) is .Some(end) {
+            gap = own
+            if is_later(end, At { y: at.y + gap, ..at }) {
+                from = end
+                gap = 0.0
+            }
+        }
         if clear != .None && w.floats_end(clear) is .Some(end) && is_later(end, At { y: at.y + gap, ..at }) {
             from = end
             gap = 0.0
@@ -1158,24 +1159,19 @@ priv fn Work.break_blocks(mut w: Work, b: BoxId, top: At, start: At, room: f32, 
         // What comes first in a box has nothing before it that a pane could end after, unless floats hold it off, and what has to stay with the one before
         // it is there whatever else it asks for.
         let kept = i > 0 && w.are_kept(flow[i - 1], c)
-        // Where a pane can end below it, nothing of that has to stay with it.
-        let own = if i + 1 == flow.len() && tail.free.1 > 0.0 {
-            let n = w.needs()
-            w.tail_of(b, flow, i, 0.0, mut n)
-        } else { 0.0f32 }
-        let tail = if i + 1 == flow.len() && can_end(tail.free_after(own), w.strip.rest - z + y) { Tail {} } else { tail }
-        let below = if at.pane > top.pane { tail.edge } else { tail.sum() }
+        let below = if at.pane > top.pane { 0.0 } else { tail.sum() }
         w.strip.kept = tail.kept > 0.0 && at.pane == top.pane
         w.strip.lax = kept || i == 0 && clear != .None && gap <= w.margin_through(c, false).max(0.0) + SLACK
         let (n, grown) = (w.needs(), from.y + gap - top.y > y + SLACK)
         let (need, counts) = w.need_of(b, flow, i, below, mut n, grown)
-        need = need.max(w.need_edges(flow, i, w.strip.rest))
+        let edge = w.need_edges(flow, i, w.strip.rest)
+        if !w.strip.lax { need = need.max(edge) }
         // Columns get higher for that.
         if w.strip.lax && !w.strip.paper {
             w.strip.lax = false
             let strict = w.needs()
-            let wish = w.need_of(b, flow, i, below, mut strict, grown).0
-            w.strip.want(At { y: from.y + gap, ..from }, if wish > w.strip.rest + SLACK { w.need_in_full(b, flow, i, below, grown) } else { wish })
+            let wish = w.need_of(b, flow, i, below, mut strict, grown).0.max(edge)
+            w.strip.want(At { y: from.y + gap, ..from }, if wish > w.strip.rest + SLACK { w.need_in_full(b, flow, i, below, grown).max(edge) } else { wish })
         }
         w.strip.lax = false
         w.strip.more = if need > w.strip.rest + SLACK { (w.need_in_full(b, flow, i, below, grown) - need).max(0.0) } else { 0.0 }
@@ -1190,7 +1186,7 @@ priv fn Work.break_blocks(mut w: Work, b: BoxId, top: At, start: At, room: f32, 
             if by >= w.strip.left(next) - SLACK { w.strip.next(next) } else { At { y: next.y + by, ..next } }
         } else { w.strip.seat(from, gap, need, if w.begins_across(c) { 0.0 } else { z - y }) }
         w.strip.more = 0.0
-        let own = if counts { w.tail_in(b, flow, i, tail, spot.pane > top.pane, grown) } else { Tail {} }
+        let own = if counts { w.tail_in(b, flow, i, if spot.pane > top.pane { Tail {} } else { tail }) } else { Tail {} }
         let known = w.tall.len()
         let end = w.lay(c, spot, top.y, own)
         if w.info[c.i].role == .TableRow {
@@ -1243,11 +1239,11 @@ priv fn Work.need_in_full(mut w: Work, b: BoxId, all: Vec<BoxId>, i: u64, tail: 
     out
 }
 
-/// The part of a table that shows on every pane where the table goes on, if it isn't too high for that.
-priv fn Work.repeated(w: Work, all: Vec<BoxId>, role: css.Display) -> BoxId {
-    let c = all.find({ x => w.info[x.i].role == role }) ?? return NO_BOX
-    if w.t.boxes[c.i].height <= w.strip.most / 4.0 && (w.strip.paper || w.avoids(w.block_style(c).break_inside)) { c } else { NO_BOX }
-}
+/// The part of a table that shows on every pane where the table goes on.
+priv fn Work.repeated(w: Work, all: Vec<BoxId>, role: css.Display) -> BoxId { all.find({ x => w.info[x.i].role == role && w.is_repeated(x) }) ?? NO_BOX }
+
+/// The head or the foot of a table does that if it isn't to be cut and isn't too high.
+priv fn Work.is_repeated(w: Work, c: BoxId) -> bool { w.t.boxes[c.i].height <= w.strip.most / 4.0 && w.avoids(w.block_style(c).break_inside) }
 
 /// Makes a box that is broken already end at `end`, where it is `high`.
 priv fn Work.end_at(mut w: Work, b: BoxId, end: At, high: f32) {
@@ -1316,7 +1312,7 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
         // Which row has to stay with the one before it, or has the next one with it.
         let kept = !bare && i > 0 && w.rows_kept(all, before, i)
         let holds = !bare && next < all.len() && w.rows_kept(all, i, next)
-        let below = if !ends { 0.0f32 } else if at.pane == top.pane { tail.sum() } else { tail.edge }
+        let below = if ends && at.pane == top.pane { tail.sum() } else { 0.0 }
         w.strip.kept = ends && tail.kept > 0.0 && at.pane == top.pane
         // What comes first has nothing before it that a pane could end after, unless something keeps it from the edge.
         let lax = kept || i + r == 0 && (bare || from <= if role is .Grid | .InlineGrid || w.goes_down(b) { SLACK } else { w.first_line(b, all[..next]) + SLACK })
@@ -1373,10 +1369,9 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
                 late = own.y - place
             }
             let after = if !ends { Tail { kept: (hold - z).max(0.0), least: (least - z).max(0.0) } } else {
-                let limit = y + w.strip.left(own)
+                let (limit, tail) = (y + w.strip.left(own), if own.pane > top.pane { Tail {} } else { tail })
                 let edge = w.glued(b, z, tail.edge, limit)
-                let free = if edge > 0.0 { tail.free_after(edge - tail.edge) } else { NOT_FREE }
-                if spot.pane > top.pane { Tail { edge, free } } else { Tail { edge, kept: w.glued(b, z, tail.sum(), limit) - edge, least: tail.least, free } }
+                Tail { edge, kept: w.glued(b, z, tail.sum(), limit) - edge, least: tail.least }
             }
             if (z + margin[k] - line).abs() < SLACK && !w.is_high(c) { w.strip.late = late }
             let end = w.lay(c, own, top.y, after)
@@ -1437,7 +1432,9 @@ priv fn Work.need_row(mut w: Work, b: BoxId, all: Vec<BoxId>, i: u64, from: f32,
         let (y, z) = w.reach_of(c)
         w.strip.rest = room - (y - old)
         // One that begins further down needs nothing here, since it goes on by itself. In a grid the whole row does.
-        if grid || y - from <= SLACK && w.strip.rest > SLACK { out = out.max(y - from + w.need(c, if next == all.len() { w.glued(b, z, tail, room + old) } else { 0.0 }).max(w.need_edge(c, w.strip.rest))) }
+        if grid || y - from <= SLACK && w.strip.rest > SLACK {
+            out = out.max(y - from + w.need(c, if next == all.len() { w.glued(b, z, tail, room + old) } else { 0.0 }).max(if lax { 0.0 } else { w.need_edge(c, w.strip.rest) }))
+        }
     }
     w.strip.lax = false
     if !holds { return out }
@@ -1502,7 +1499,8 @@ priv fn Work.break_passage(mut w: Work, b: BoxId, top: At, start: At, tail: Tail
     let far = if solid.is_empty() { 0.0 } else { was[solid[solid.len() - 1]] + w.t.lines[r.from + solid[solid.len() - 1].to_u32()].height }
     // A paragraph with too few lines for both panes is only cut if what comes after it has no room at all.
     let kept = if solid.len() < first + last { tail.least } else { tail.kept }
-    let (edge, sum) = if solid.is_empty() { (0.0f32, 0.0f32) } else { (w.glued(b, far, tail.edge, old + w.strip.left(start)), w.glued(b, far, tail.edge + kept, old + w.strip.left(start))) }
+    let limit = old + w.strip.left(start)
+    let (own, sum) = if solid.is_empty() { (0.0f32, 0.0f32) } else { (w.glued(b, far, 0.0, limit), w.glued(b, far, tail.edge + kept, limit)) }
     if !w.strip.paper && !solid.is_empty() {
         // Columns have room for the lines that belong together at its start, and for those at its end. As in Chrome, the former don't count for both where
         // nothing comes before them, and then fewer may be left. Nothing makes columns higher for that later on.
@@ -1521,14 +1519,15 @@ priv fn Work.break_passage(mut w: Work, b: BoxId, top: At, start: At, tail: Tail
         let (upper, lower) = w.trimmed(b, w.t.lines[l])
         // The very first line lost that already, if it should.
         if k == 0 && spot.pane > 0 && gap > -SLACK && w.strip.is_first(spot) { spot.y -= upper }
-        let after = if k + 1 < solid.len() || k == begun { 0.0 } else if begun == 0 { sum } else { edge }
+        let after = if k + 1 < solid.len() || k == begun { 0.0 } else if spot.pane == top.pane { sum } else { own }
         // There has to be room for the whole line, too, where no pane ends with it. The last one of all has lost that already.
         if k + 1 < solid.len() || w.trims(b) & 2 == 0 { w.strip.hold(spot, high - (w.strip.edges[spot.pane] - spot.y).max(0.0)) }
-        let ends = after > 0.0 && tail.kept == 0.0 && can_end(tail.free_after(edge - tail.edge), w.strip.left(spot) - high)
-        if !ends && !w.strip.fits(spot, high + if after > 0.0 { after } else { -lower }) {
+        if !w.strip.fits(spot, high + if after > 0.0 { after } else { -lower }) {
             // Some of those before it may have to go along, but not from a pane that it has left already, below a float.
             let is_past = spot.pane > at.pane
-            let cut = if is_past || solid.len() < first + last { k } else { std.num.min(k, std.num.max(std.num.max(solid.len(), last) - last, begun + first)) }
+            // Only the last one goes with an edge that has no room, if there are too few for both panes.
+            let edge_only = solid.len() < first + last && k + 1 == solid.len() && tail.kept == 0.0 && high <= w.strip.left(spot) + SLACK
+            let cut = if is_past || edge_only { k } else { std.num.min(k, std.num.max(std.num.max(solid.len(), last) - last, begun + first)) }
             at = w.strip.next(if is_past { spot } else if cut < k { At { y: top.y + w.t.lines[r.from + solid[cut].to_u32()].y, ..spot } } else { at })
             k = cut
             begun = cut
@@ -1581,10 +1580,11 @@ priv fn Work.break_float(mut w: Work, f: BoxId, b: BoxId, top: At, old: f32, at:
     let by = y - margin.top - old - (w.pushed.get_cloned(f.i) ?? 0.0)
     let spot = if by > SLACK { w.strip.over(at, by) } else { At { y: at.y + by, ..at } }
     for o in w.floated { spot = later(spot, if o.within == b && o.old <= y - margin.top + SLACK { o.end } else { o.from }) }
-    // Its margins go along with it. They are only cut where it is.
+    // Its margins go along with it. They are only cut where it is, and it isn't if all of it but the margin below fits.
     w.strip.rest = w.strip.left(spot)
-    let need = w.need(f, 0.0)
-    if need >= z - y - SLACK { need += margin.bottom }
+    let (need, whole) = (w.need(f, 0.0), margin.top + z - y)
+    let but_margin = margin.bottom > SLACK && whole <= w.strip.rest + SLACK && whole + margin.bottom > w.strip.rest + SLACK
+    if but_margin || need >= z - y - SLACK { need = need.max(z - y) + margin.bottom }
     if !w.strip.fits(spot, need + margin.top + (spot.y - w.strip.edges[spot.pane]).min(0.0)) {
         let next = w.strip.next(spot)
         w.pushes.insert(f.i, (next.y - spot.y, spot.pane))

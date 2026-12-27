@@ -340,8 +340,10 @@ test "the lower edge of a box isn't cut, and takes the margin above it along" {
     for display in ["grid", "flex"] { assert in_columns(TWO, "$some<div style='display: $display; $edge'><p id=b style='height: 35px; width: 100px'></p></div>") == "b 100,0 100x35" }
     let cell = "<td style='padding: 0 0 9px'><p id=b style='height: 35px; width: 10px'></p></td>"
     assert in_columns(TWO, "$some<table id=t style='border-spacing: 2px'><tr id=r>$cell</tr></table>") == "t 100,0 14x48, r 102,2 10x44, b 102,2 10x35"
-    // The head of a table goes along, and only the row if others are before it.
-    assert in_columns(TWO, "$some<table id=t style='border-spacing: 0'><thead><tr><td style='padding: 0; height: 5px'></td></tr></thead><tr id=r>$cell</tr></table>") == "t 100,0 10x49, r 100,5 10x44, b 100,5 10x35"
+    // The head of a table goes along where it shows again, and only the row otherwise.
+    for (avoid, want) in [("", "r 100,0 10x44, b 100,0 10x35"), ("break-inside: avoid", "r 100,5 10x44, b 100,5 10x35")] {
+        assert in_columns(TWO, "$some<table style='border-spacing: 0'><thead style='$avoid'><tr><td style='padding: 0; height: 5px'></td></tr></thead><tr id=r>$cell</tr></table>") == want
+    }
     assert in_columns(TWO, "<table id=t style='border-spacing: 0'><tr><td style='padding: 0; height: 60px'></td></tr><tr id=r>$cell</tr></table>") == "t 0,0 110x100, r 100,0 10x44, b 100,0 10x35"
     assert in_columns(TWO, "$some<table style='border-spacing: 0'><tr id=r><td style='padding: 0 0 2px'><p style='height: 35px; width: 10px; margin-bottom: 9px'></p></td></tr></table>") == "r 100,0 10x46"
     assert in_columns(TWO, "<div id=a style='padding-bottom: 20px'><p style='height: 90px'></p></div><p id=b style='height: 5px'></p>") == "a 0,0 200x100, b 100,20 100x5"
@@ -481,6 +483,15 @@ test "what sticks out of a box takes it along into the next columns without any 
     assert pieces_of("<div id=x style='height: 150px'><div id=y style='height: 250px'></div></div>") == "x 0,0 100 | 100,0 50 | 200,0 0; y 0,0 100 | 100,0 100 | 200,0 50"
 }
 
+test "a float goes on in the next column if it fits but for its margin, and what stood right below one still does" {
+    for (high, want) in [(35u32, "f 0,65 35 | 100,0 5"), (45, "f 100,0 40"), (52, "f 0,48 40")] {
+        assert "$high ${pieces_of("${block_of(100 - high)}<div id=f style='float: left; width: 30px; height: 40px; margin-bottom: 12px'></div><p>a<br>b</p>")}" == "$high $want"
+    }
+    // The line lost some of the first column, but not the float.
+    let float = "<div style='float: left; width: 90px; height: 55px; margin-bottom: 7px'></div><p style='margin-bottom: 5px; orphans: 1; widows: 1'>a<br>b</p>"
+    for how in ["width: 50px; overflow: hidden", "clear: left"] { assert pieces_of("${block_of(70)}$float<div id=t style='$how'>x</div>") == "t 100,32 20" }
+}
+
 test "text and boxes go around a float where that is, once it had to go on in the next column" {
     let float = "<div style='height: 70px'></div><div id=f style='float: left; break-inside: avoid; width: 100px; height: 100px'></div>"
     // The first line has room above it, and the others go below it, in a column further on.
@@ -572,9 +583,30 @@ test "the last line goes along with an edge below it, but a pane can end in the 
         let item = "<div id=x style='padding-bottom: 8px'><p id=p style='margin-bottom: 14px'>a<br>b</p></div>"
         assert "$way $high: ${pieces_of("${block_of(high)}<div style='display: flex; flex-direction: $way'>$item</div>")}" == "$way $high: $want"
     } }
+    // An item that isn't stretched is as high as its content, like any other box.
+    assert pieces_of("${block_of(55)}<div style='display: flex; align-items: center'><p id=p style='padding-bottom: 8px'>a<br>b</p></div>") == "p 0,55 45 | 100,0 28"
+    // Once the last thing in a box goes on in another column the edge below goes alone.
+    assert pieces_of("${block_of(50)}<div style='padding-bottom: 45px'><p id=p>a<br>b<br>c<br>d<br>e</p></div>") == "p 0,50 50 | 100,0 60"
     // Also in what goes on in a further column before it ends there.
     let long = "<div style='margin-bottom: 20px; padding-bottom: 5px'>${block_of(100)}<p id=p>a<br>b<br>c<br>d</p></div>"
     assert pieces_of("<div style='display: flex'><div id=x style='padding-bottom: 5px'>$long</div></div>") == "x 0,0 100 | 100,0 100 | 200,0 10; p 100,0 80"
+}
+
+test "what comes first in a box isn't sent on for an edge below it" {
+    for kind in ["grid", "flex", "table", "block"] {
+        let page = "<div style='padding-top: 10px'><div style='display: $kind; padding-bottom: 20px; width: 50px'>${block_of(80, "", "z")}</div></div>"
+        assert "$kind ${pieces_of(page)}" == "$kind z 0,10 80"
+        // All of it goes on, if something is before it.
+        assert "$kind ${pieces_of("${block_of(5)}$page")}" == "$kind z 100,10 80"
+    }
+}
+
+test "the head of a table shows again only if nothing may cut it" {
+    let table = "<table><thead style='break-inside: auto'><tr><td>a</thead>${std.text.join(["<tr><td>b" for _ in 0..30], "")}</table>"
+    for (page, count) in [(table.clone(), 0u64), (table.replace(" style='break-inside: auto'", ""), 2)] {
+        let (_, _, t) = styled_page(page, css.Viewport { height: 300.0, print: true, ..PAGE_VIEW })
+        assert t.repeats.len() == count
+    }
 }
 
 test "an item that stands lower begins wherever it is once its line goes on from another column" {
