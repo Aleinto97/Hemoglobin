@@ -72,6 +72,7 @@ priv struct Shell {
     face: u32 = 0
     shown: u32 = 0
     live: u32 = 0
+    tab: u32 = 0
     /// That is an empty tab, which the interface draws alone.
     is_empty: bool = false
     /// Where the page begins, in CSS pixels: beside the tabs, if they are at its side, and below what is above it. And how much of the window is free at the right
@@ -80,7 +81,8 @@ priv struct Shell {
     top: f32 = BAR
     right: f32 = 0.0
     edge: f32 = 0.0
-    /// The pages that stand beside it, and which of them has the mouse, or 0. The first of all begins at `start_at`, and `edge` is free at the right of the last.
+    /// The pages that stand beside it, and the tab of the one that has the mouse, or 0. The first of all begins at `start_at`, and `edge` is free at the right of
+    /// the last.
     beside: Vec<Pane> = []
     over: u32 = 0
     start_at: f32 = 0.0
@@ -581,7 +583,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             if !s.ahead.contains(page) { s.ahead.push(page) }
         }
         .Cursor { page, cursor } => {
-            if page == s.face { s.face_cursor = cursor } else if page == (if s.over == 0 { s.shown } else { s.over }) { s.page_cursor = cursor }
+            if page == s.face { s.face_cursor = cursor } else if page == s.page_of(s.over) { s.page_cursor = cursor }
             s.point(mut d)
         }
         .Hint { page, text } => if page == s.under() { s.note_hint(mut b, text) }
@@ -646,7 +648,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
         }
         .Zooms { by, .. } => if std.sys.Clock.now() < s.turned_at + THINKING { s.turn_zoom(mut d, mut b, by * s.zoom(b)) }
         .Swipes { page, by } => if s.is_swiping {
-            s.turn_to(mut d, mut b, page)
+            s.turn_to(mut d, mut b, b.tab_with(page))
             s.swiped += by * s.zoom(b)
             s.tell(mut b, "swipe", "{\"far\":${s.swiped},\"enough\":${s.swiped.abs() >= SWIPE_FAR}}")
         }
@@ -702,7 +704,7 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
         s.live = b.tabs[i].live
         s.tell_focus(mut d, mut b)
     }
-    let (is_empty, under) = (!b.is_driven && b.tabs[i].is_fresh(), if s.over == 0 { s.shown } else { s.over })
+    let is_empty = !b.is_driven && b.tabs[i].is_fresh()
     if b.tabs[i].page != s.shown || is_empty != s.is_empty {
         s.leave_draft(mut d)
         // What shows now stays until there is something of the other tab, or a white page would flash.
@@ -737,7 +739,9 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
         s.soil_all()
     }
     // The mouse stays over the page that it was over, whichever has the keyboard now.
-    s.over = if s.beside.any({ p => p.page == under }) { under } else { 0 }
+    let under = if s.over == 0 { std.mem.replace(mut s.tab, active) } else { s.over }
+    s.tab = active
+    s.over = if s.beside.any({ p => p.tab == under }) { under } else { 0 }
     let agents: Vec<str> = []
     for t in 0..b.tabs.len() { if b.tabs[t].window == s.id { agents.push(if b.agent_in(t) is .Some(x) { "{\"is\":\"${x.is}\",\"site\":${quote(x.site)},\"doing\":${quote(x.doing)},\"who\":${quote(x.who)},\"you\":${x.is_you},\"blind\":${x.is_blind},\"wants\":${quote(x.wants)}}" } else { "null" }) } }
     // The window that the user had last tells them what an agent wants.
@@ -1011,7 +1015,11 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             if beside != 0 {
                 if !strip.contains(tab) { b.move_over(tab, s.id, strip.len()) }
                 let _ = b.put_beside(tab, beside, is_on(p, "left"))
-            } else if to < 0.0 { b.move_out(tab) } else if strip.find_index({ id => id == tab }) is .Some(at) { b.move_tab(tab, to.to_u64() - if at < to.to_u64() { 1 } else { 0 }) } else { b.move_over(tab, s.id, to.to_u64()) }
+            } else if to < 0.0 { b.move_out(tab) } else if strip.find_index({ id => id == tab }) is .Some(at) {
+                b.move_tab(tab, to.to_u64() - if at < to.to_u64() { 1 } else { 0 })
+                // While it was over the page, the one before showed there.
+                b.select(tab)
+            } else { b.move_over(tab, s.id, to.to_u64()) }
         }
         "ui.duplicate" => b.duplicate(number(p.get_view("tab")).to_u32())
         "ui.pin" => b.pin(number(p.get_view("tab")).to_u32(), word(p, "what"), word(p, "into"), word(p, "before"), word(p, "from"))
@@ -1602,7 +1610,7 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
         }
         // shortcut: half as large again, wherever that is; make the column below the fingers as wide as the window once a page can be moved like that
         .Taps { x, y } => if !s.covers(x, y) {
-            s.turn_to(mut d, mut b, s.page_at(x))
+            s.turn_to(mut d, mut b, s.tab_at(x))
             b.zoom(b.active_in(s.id), if s.zoom(b) == 1.0 { 1.5 } else { 1.0 })
         }
         .Carried { x, y, dropped } => s.carry_over(mut b, x, y, dropped)
@@ -1665,29 +1673,32 @@ priv fn Shell.look_again(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) need
 }
 
 /// The page that has the mouse.
-priv fn Shell.under(s: Shell) -> u32 { if s.over_face { s.face } else if s.over != 0 { s.over } else { s.shown } }
+priv fn Shell.under(s: Shell) -> u32 { if s.over_face { s.face } else { s.page_of(s.over) } }
 
-/// The page that shows at a place in the window, wherever the interface is.
-priv fn Shell.page_at(s: Shell, x: f32) -> u32 { if s.beside.find_index({ p => x >= p.side && x < p.end }) is .Some(i) { s.beside[i].page } else { s.shown } }
+/// Which of the pages beside the one with the keyboard is at this place, by its tab, wherever the interface is. 0: none.
+priv fn Shell.tab_at(s: Shell, x: f32) -> u32 { if s.beside.find_index({ p => x >= p.side && x < p.end }) is .Some(i) { s.beside[i].tab } else { 0 } }
 
-/// A page that stands beside the one with the keyboard gets that.
-priv fn Shell.turn_to(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, page: u32) needs { Desk } {
-    let i = s.beside.find_index({ p => p.page == page }) ?? return
-    b.select(s.beside[i].tab)
+/// The page of one of them, which is 0 until it has a picture, or with 0 that with the keyboard.
+priv fn Shell.page_of(s: Shell, tab: u32) -> u32 { if s.beside.find_index({ p => p.tab == tab }) is .Some(i) { s.beside[i].page } else { s.shown } }
+
+/// One of them gets the keyboard.
+priv fn Shell.turn_to(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, tab: u32) needs { Desk } {
+    if !s.beside.any({ p => p.tab == tab }) { return }
+    b.select(tab)
     s.follow(mut d, mut b)
 }
 
 /// Gives the mouse to the interface or to the page, by where it is.
 priv fn Shell.follow_mouse(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, x: f32, y: f32) needs { Desk } {
     if s.is_held { return }
-    let (over, page) = (s.covers(x, y), s.page_at(x))
-    if over == s.over_face && (over || page == s.under()) { return }
+    let (over, tab) = (s.covers(x, y), s.tab_at(x))
+    if over == s.over_face && (over || tab == s.over) { return }
     b.send(s.under(), .MouseLeft)
     s.note_hint(mut b, "")
     s.over_face = over
     if !over {
-        s.over = if page == s.shown { 0 } else { page }
-        if b.tabs.find_index({ t => t.id == b.tab_with(page) }) is .Some(i) { s.page_cursor = css.Cursor.at(b.tabs[i].cursor.to_u64()) }
+        s.over = tab
+        if b.tabs.find_index({ t => t.id == (if tab == 0 { s.tab } else { tab }) }) is .Some(i) { s.page_cursor = css.Cursor.at(b.tabs[i].cursor.to_u64()) }
     }
     s.point(mut d)
 }
@@ -1712,20 +1723,21 @@ priv fn places(p: std.json.Value, name: str) -> Vec<paint.Rect> {
 }
 
 /// A place in the window as the page that has the mouse sees it.
-priv fn Shell.place(s: Shell, b: hemo.Browser, x: f32, y: f32) -> (f32, f32) { if s.over_face { (x, y) } else { s.in_page(b, s.under(), x, y) } }
+priv fn Shell.place(s: Shell, b: hemo.Browser, x: f32, y: f32) -> (f32, f32) { if s.over_face { (x, y) } else { s.in_page(b, s.over, x, y) } }
 
-priv fn Shell.in_page(s: Shell, b: hemo.Browser, page: u32, x: f32, y: f32) -> (f32, f32) {
-    let (zoom, side) = (s.zoom_of(b, page), if s.beside.find_index({ p => p.page == page }) is .Some(i) { s.beside[i].side } else { s.side })
+/// The same for the page of a tab beside the one with the keyboard, or with 0 for that.
+priv fn Shell.in_page(s: Shell, b: hemo.Browser, tab: u32, x: f32, y: f32) -> (f32, f32) {
+    let (zoom, side) = (s.zoom_of(b, tab), if s.beside.find_index({ p => p.tab == tab }) is .Some(i) { s.beside[i].side } else { s.side })
     ((x - side) / zoom, (y - s.top) / zoom)
 }
 
 /// Files from another program are over the window, or dropped on it, or without `paths` a text. Files that the page doesn't take
 /// open in a tab.
 priv fn Shell.take_files(mut s: Shell, mut b: hemo.Browser, x: f32, y: f32, paths: [str], text: str, dropped: bool) needs { Desk } {
-    let (is_ours, to) = (s.covers(x, y), s.page_at(x))
-    let (x, y) = s.in_page(b, to, x, y)
-    if to != (if s.over == 0 { s.shown } else { s.over }) { s.leave_files(mut b) }
-    s.over = if to == s.shown { 0 } else { to }
+    let (is_ours, tab) = (s.covers(x, y), s.tab_at(x))
+    let ((x, y), to) = (s.in_page(b, tab, x, y), s.page_of(tab))
+    if tab != s.over { s.leave_files(mut b) }
+    s.over = tab
     if !is_ours && !dropped {
         s.carries = true
         return b.send(to, .Files { x, y, files: if paths.is_empty() { [hemo.upload("", [])] } else { [hemo.upload(p, []) for p in paths] }, dropped })
@@ -1800,7 +1812,7 @@ priv fn faded(c: u32) -> u32 {
 }
 
 /// The files are elsewhere now.
-priv fn Shell.leave_files(mut s: Shell, mut b: hemo.Browser) needs { Desk } { if std.mem.replace(mut s.carries, false) { b.send(if s.over == 0 { s.shown } else { s.over }, .MouseLeft) } }
+priv fn Shell.leave_files(mut s: Shell, mut b: hemo.Browser) needs { Desk } { if std.mem.replace(mut s.carries, false) { b.send(s.page_of(s.over), .MouseLeft) } }
 
 /// Gives the mouse to a page alone: a game that looks around with it.
 priv fn Shell.lock(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, asker: u32) needs { Desk } {
@@ -1853,7 +1865,7 @@ priv fn Shell.move_locked(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: 
 priv fn Shell.move_finger(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: page.Mouse) needs { Desk } {
     if m.kind == .Down {
         let is_face = s.covers(m.x, m.y)
-        if !is_face { s.turn_to(mut d, mut b, s.page_at(m.x)) }
+        if !is_face { s.turn_to(mut d, mut b, s.tab_at(m.x)) }
         s.fingers.retain({ f => f.0 != m.finger })
         s.fingers.push((m.finger, if is_face { s.face } else { s.shown }, m.x, m.y))
         s.note_hint(mut b, "")
@@ -1865,7 +1877,7 @@ priv fn Shell.move_finger(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: 
     s.pinched = if m.kind == .Move { s.pinched + (was / spread(s.fingers, s.face)).ln() * 100.0 } else { 0.0 }
     let is_gone = m.kind is .Up | .Gone
     if is_gone { let _ = s.fingers.try_remove(k) }
-    let (x, y) = if to == s.face { (m.x, m.y) } else { s.in_page(b, to, m.x, m.y) }
+    let (x, y) = if to == s.face { (m.x, m.y) } else { s.in_page(b, b.tab_with(to), m.x, m.y) }
     b.send(to, .Mouse(page.Mouse { x, y, ..m }))
     // No button looks as if the mouse were still there.
     if is_gone && to == s.face { b.send(to, .MouseLeft) }
@@ -1891,7 +1903,10 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: p
     s.leave_files(mut b)
     if m.button > 2 && m.kind != .Move {
         // The buttons at the side.
-        if m.kind == .Down { b.go(b.active_in(s.id), if m.button == 3 { -1 } else { 1 }) }
+        if m.kind == .Down {
+            if !s.covers(m.x, m.y) { s.turn_to(mut d, mut b, s.tab_at(m.x)) }
+            b.go(b.active_in(s.id), if m.button == 3 { -1 } else { 1 })
+        }
         return
     }
     s.follow_mouse(mut d, mut b, m.x, m.y)
@@ -1913,9 +1928,9 @@ priv fn Shell.turn_wheel(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, x: f
     s.follow_mouse(mut d, mut b, x, y)
     // They can scroll to it.
     if are_at(s.glass, x, y) && mods & page.CONTROL == 0 {
-        let to = s.page_at(x)
-        let (zoom, at) = (s.zoom_of(b, to), s.in_page(b, to, x, y))
-        return b.send(to, .Wheel { x: at.0, y: at.1, dx: dx / zoom, dy: dy / zoom, mods })
+        let tab = s.tab_at(x)
+        let (zoom, at) = (s.zoom_of(b, tab), s.in_page(b, tab, x, y))
+        return b.send(s.page_of(tab), .Wheel { x: at.0, y: at.1, dx: dx / zoom, dy: dy / zoom, mods })
     }
     if mods & page.SWIPE != 0 { s.is_swiping = true }
     // On a Mac Control and the wheel are for the system.
@@ -1926,7 +1941,7 @@ priv fn Shell.turn_wheel(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, x: f
         // Maps and the like have a zoom of their own.
         s.turned_at = std.sys.Clock.now()
     }
-    let zoom = if s.over_face { 1.0 } else { s.zoom_of(b, s.under()) }
+    let zoom = if s.over_face { 1.0 } else { s.zoom_of(b, s.over) }
     let (x, y) = s.place(b, x, y)
     b.send(s.under(), .Wheel { x, y, dx: dx / zoom, dy: dy / zoom, mods })
 }
@@ -2179,7 +2194,7 @@ priv fn Shell.move_page(mut s: Shell, d: Desktop, b: hemo.Browser, side: f32, to
     s.start_at = side
     s.top = top
     s.edge = edge
-    let _ = s.line_up(d, b)
+    if s.line_up(d, b) { s.soil_all() }
     is_new
 }
 
@@ -2229,12 +2244,12 @@ priv fn Shell.columns(s: Shell, d: Desktop) -> Vec<(u32, Part, Part)> {
     [(all[i].0, all[i].1, Part { x0: if i == 0 { 0 } else { all[i].1.x0 }, y0: 0, x1: if i + 1 == all.len() { s.width } else { all[i + 1].1.x0 }, y1: s.height }) for i in 0..all.len()]
 }
 
-priv fn Shell.zoom(s: Shell, b: hemo.Browser) -> f32 { s.zoom_of(b, s.shown) }
+priv fn Shell.zoom(s: Shell, b: hemo.Browser) -> f32 { s.zoom_of(b, 0) }
 
-/// The zoom of a page that shows.
-priv fn Shell.zoom_of(s: Shell, b: hemo.Browser, page: u32) -> f32 {
-    let tab = if s.beside.find_index({ p => p.page == page }) is .Some(i) { s.beside[i].tab } else { b.active_in(s.id) }
-    if b.tabs.find_index({ t => t.id == tab }) is .Some(i) { b.tabs[i].zoom } else { 1.0 }
+/// That of a tab, or with 0 of the one with the keyboard.
+priv fn Shell.zoom_of(s: Shell, b: hemo.Browser, tab: u32) -> f32 {
+    let id = if tab == 0 { b.active_in(s.id) } else { tab }
+    if b.tabs.find_index({ t => t.id == id }) is .Some(i) { b.tabs[i].zoom } else { 1.0 }
 }
 
 /// Gives everything the size of the window.
