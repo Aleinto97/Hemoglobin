@@ -66,6 +66,7 @@ pub struct Browser {
     trim_at: u64 = std.u64.MAX
     spelling: Spelling = Spelling {}
     guessed: Guesses = Guesses {}
+    captures: Captures = Captures {}
     fonts: SystemFonts = SystemFonts {}
     /// Where the list of fonts comes from.
     installed: view std.sync.Channel<Vec<FontFile>>
@@ -633,6 +634,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     for s in b.peers.sockets { all.push(Watch { fd: s.fd }) }
     if b.finder.fd >= 0 { all.push(Watch { fd: b.finder.fd }) }
     if b.driver is .Some(d) { all.push(Watch { fd: d.input }) }
+    for w in b.captures.watches() { all.push(w) }
     b.watch(all)
     b.flush()
     let now = std.sys.Clock.now()
@@ -647,6 +649,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
             b.hear_network()
         } else if e.token.raw >= WATCHED {
             let fd = (e.token.raw - WATCHED).to_i32()
+            if b.hear_device(fd) { continue }
             if fd == b.speaker.fd { b.feed_speaker() } else if b.hears_peer(fd) { b.hear_peer(fd) } else if fd == b.finder.fd { b.hear_names() } else if b.hears_guest(fd) { b.hear_guest(fd) } else if b.driver is .Some(d) && fd == d.input { driver.hear(mut b) } else { b.news.push(.Ready(fd)) }
         } else {
             b.hear_page((e.token.raw - PAGES).to_u32(), e)
@@ -974,6 +977,7 @@ priv fn Browser.end_process(mut b: Browser, i: u64) needs { Machine } {
     if b.pages[i].fd() >= 0 { std.sys.Poll.deregister(mut b.poll, b.pages[i].fd()) ?? () }
     b.net.forget(b.pages[i].number)
     b.speaker.hush(b.pages[i].number, .None)
+    b.end_captures(b.pages[i].number)
     b.end_calls(b.pages[i].number, .None)
     b.leave_process(i)
     b.pages[i].stop()
@@ -1909,7 +1913,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
         // Menus would open by themselves if a new page knew of a mouse that nobody moved.
         if b.pages[o].has_mouse { b.rest_mouse(i, b.pages[o].mouse_x, b.pages[o].mouse_y, false) }
         let keeps = b.tabs[t].page == old && b.pages[o].has_picture()
-        if b.pages[o].may_rest { b.put_to_rest(id, old, words) } else if keeps { b.end_process(o) } else { b.drop_page(old) }
+        if b.does_rest(old) { b.put_to_rest(id, old, words) } else if keeps { b.end_process(o) } else { b.drop_page(old) }
     }
     if b.page(b.tabs[t].page).is_none() { b.tabs[t].page = number }
     if b.tabs[t].is_a_visit() { b.profile.visited(address, "") }
@@ -1945,7 +1949,7 @@ fn Browser.costume(b: Browser, t: u64, i: u64) -> page.Costume {
     page.Costume {
         user_agent: g.agent ?? b.net.agent_at(origin, path), languages: if g.language is .Some(x) { [x.clone()] } else { b.languages.clone() }, zone_name: g.zone ?? b.zone_name,
         touches: g.touches, turn: g.turn.clone(), features: g.features ?? [], is_offline: g.offline ?? false, is_mute: g.mute ?? false,
-        grants: if b.options.window && !b.is_driven { [(x.clone(), b.grant(t, origin, x)) for x in WISHES] } else { [(x.2.clone(), x.3.clone()) for x in b.grants if x.0 == b.tabs[t].user && x.1 == origin] },
+        grants: if b.options.window && !b.is_driven { [(x.clone(), if is_capture(x) && !b.lets_use(b.pages[i].number, x) { "denied" } else { b.grant(t, origin, x) }) for x in WISHES] } else { [(x.2.clone(), x.3.clone()) for x in b.grants if x.0 == b.tabs[t].user && x.1 == origin] },
     }
 }
 
