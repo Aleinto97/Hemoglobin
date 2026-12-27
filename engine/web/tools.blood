@@ -1,0 +1,113 @@
+/// For those who type scripts into a page from outside and look at what comes of them: the console of the developer tools, and agents. Nothing here
+/// runs a script of the page: a getter shows as one.
+namespace web
+
+/// So many members come at once when somebody looks into something, and so many properties that aren't elements of a list.
+const MOST_ROWS: u64 = 100
+const MOST_PROPS: u64 = 1000
+/// The bytes of a text, of an exception, and of an object on one line.
+const MOST_TEXT: u64 = 20_000
+const MOST_LINE: u64 = 300
+
+/// What such scripts see and the page doesn't: `$0` is the element that the user picked, `$(selector)` finds the first element, and `$$(selector)` an
+/// array of all. A page that calls something so keeps its own.
+pub fn typed_scope(mut p: page.Page) -> js.Object {
+    let names: Vec<(str, js.Value)> = []
+    for name in [r"$0", r"$", r"$$"] {
+        let key = p.vm.key(name)
+        if p.vm.exec.lexical.contains(key.bits) || p.vm.own_slot(p.vm.global, key).is_some() { continue }
+        let n = p.picked()
+        let v = if name != r"$0" { p.vm.new_native(name, 1, .Web(.Api(.Picks(name == r"$$")))).value() } else if n.is_none() { js.UNDEFINED } else { wrap(mut p, n) }
+        names.push((name.clone(), v))
+    }
+    js.scope_of(mut p, names)
+}
+
+priv fn typed_select(mut p: page.Page, all: bool, a: js.Args) -> js.Value fails { js.Throw } {
+    let root = node_of(p, p.vm.arg(a, 1))
+    let found = select(mut p, if root.is_some() { root } else { dom.DOCUMENT }, a, !all)?
+    if !all { return wrap(mut p, found.get_cloned(0) ?? dom.NONE) }
+    let out: Vec<js.Value> = []
+    for n in found { out.push(wrap(mut p, n)) }
+    p.vm.new_array(move out).value()
+}
+
+priv fn json(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+/// A value as JSON: what `kind` it is, for its colour; its `text`, for an object on one line; the number of the `object` if one can look into it; and
+/// what the page calls it if it is a `node`.
+pub fn value_told(mut p: page.Page, v: js.Value) -> str {
+    if v.is_str() {
+        let text = p.vm.text(v.as_str())
+        let more = if text.len() > MOST_TEXT { ",\"size\":${text.len()}" } else { "" }
+        return "{\"kind\":\"text\",\"text\":${json(shortened(text, MOST_TEXT))}$more}"
+    }
+    let n = node_of(p, v)
+    let kind = match v.type() {
+        .Undefined | .Null | .Boolean => "word"
+        .Number | .BigInt => "number"
+        _ => if n.is_some() { "node" } else if error_in(p, v) { "error" } else if !v.is_obj() { "symbol" } else if p.vm.is_callable(v) { "function" } else { "object" }
+    }
+    let text = if kind == "error" { shortened(inspect(mut p, v), MOST_TEXT) } else { on_one_line(mut p, v) }
+    let more = if v.is_obj() { ",\"object\":${p.tools.keep(v)}" } else { "" }
+    if n.is_some() && p.dom.is_connected(n) { more.push(",\"node\":${json(reference(p, n))}") }
+    "{\"kind\":\"$kind\",\"text\":${json(text)}$more}"
+}
+
+/// A value on one line, with what is in its members only named.
+priv fn on_one_line(mut p: page.Page, v: js.Value) -> str {
+    let s = Showing { depth: 0, most: 6 }
+    let lines = [x.trim() for x in show_value(mut p, v, mut s).split("\n")]
+    let last = lines.len() - 1
+    shortened(if last < 2 { std.text.join(lines, " ") } else { "${lines[0]}${std.text.join(lines[1..last].to_vec(), " ")}${lines[last]}" }, MOST_LINE)
+}
+
+/// What is in an object, from one place on, as JSON: `rows` of a name, a value, or null for what a getter would give, and whether `for..in` leaves it
+/// out; and `more`, the next place, or 0.
+pub fn insides_told(mut p: page.Page, o: js.Object, from: u64) -> str {
+    let rows: Vec<str> = []
+    let (count, pairs) = (shown_length(mut p, o) ?? 0, table_entries(p, o))
+    let is_map = p.vm.objs[o.id].kind is .Map(_)
+    let i = from
+    // Lists may have millions of holes.
+    while i < count + pairs.len() && rows.len() < MOST_ROWS && i < from + MOST_ROWS * 100 {
+        if i < count {
+            if (try js.get_own(mut p, o, js.Key.from_index(i.to_u32()))) is .Ok(.Some(d)) { rows.push(row_told(mut p, "$i", if d.flags & js.ACCESSOR != 0 { .None } else { .Some(d.value) }, false)) }
+        } else {
+            let (k, v) = pairs[i - count]
+            let name = if is_map { on_one_line(mut p, k) } else { "${i - count}" }
+            rows.push(row_told(mut p, name, .Some(if is_map { v } else { k }), false))
+        }
+        i += 1
+    }
+    if i < count + pairs.len() { return "{\"rows\":[${std.text.join(rows, ",")}],\"more\":$i}" }
+    match p.vm.objs[o.id].kind {
+        .Promise(id) => {
+            let (status, result) = (p.vm.promises.cells[id].status, p.vm.promises.cells[id].result)
+            let state = text_value(mut p, match status { .Pending => "pending", .Fulfilled => "fulfilled", .Rejected => "rejected" })
+            rows.push(row_told(mut p, "[[State]]", .Some(state), true))
+            if status != .Pending { rows.push(row_told(mut p, "[[Result]]", .Some(result), true)) }
+        }
+        .Proxy { target, handler } => for (name, x) in [("[[Target]]", target), ("[[Handler]]", handler)] { if x.is_some() { rows.push(row_told(mut p, name, .Some(x.value()), true)) } }
+        _ => {}
+    }
+    let known: Set<u32> = Set.new()
+    for (k, v) in listed_props(mut p, o) {
+        // Those of a list came already.
+        if !known.insert(k.bits) || rows.len() > MOST_PROPS || k.is_index() && count > 0 { continue }
+        rows.push(row_told(mut p, prop_name(mut p, k), v, false))
+    }
+    let shape = p.vm.objs[o.id].shape
+    for k in 0..p.vm.shapes[shape].props.len() {
+        let x = p.vm.shapes[shape].props[k]
+        if x.key == js.NO_KEY || rows.len() > MOST_PROPS || !known.insert(x.key.bits) { continue }
+        let d = p.vm.own_slot(o, x.key) ?? continue
+        let name = if p.vm.is_private_key(x.key) { p.vm.key_text(x.key) } else { prop_name(mut p, x.key) }
+        rows.push(row_told(mut p, name, if d.flags & js.ACCESSOR != 0 { .None } else { .Some(d.value) }, true))
+    }
+    let proto = p.vm.proto_of(o)
+    if proto.is_some() { rows.push(row_told(mut p, "[[Prototype]]", .Some(proto.value()), true)) }
+    "{\"rows\":[${std.text.join(rows, ",")}],\"more\":0}"
+}
+
+priv fn row_told(mut p: page.Page, name: str, v: Option<js.Value>, is_dim: bool) -> str { "[${json(shortened(name, MOST_LINE))},${if v is .Some(x) { value_told(mut p, x) } else { "null" }},$is_dim]" }

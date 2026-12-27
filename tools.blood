@@ -1,0 +1,118 @@
+/// The developer tools of the window, as the browser has them: their panel is `ui/tools.blood`. It shows what `console`, `network` and the others tell
+/// agents, and asks for that by the same names, with `data`: then it gets JSON where they get lines. All of that was said by pages, so it is only ever
+/// text there. A tab keeps nothing for them before somebody opens them there.
+namespace hemo
+
+/// What the panel can hear of. It hears once that there is something new, and then no more of that before it asked what: so a page that writes to its
+/// console without end can't fill it.
+const NEW_CONSOLE: u8 = 1
+
+/// What somebody looks for in a tab, as text for the panel, is no longer than that.
+const MOST_TOOLS_TEXT: u64 = 16 * 1024 * 1024
+
+/// A question of the panel that a page has to answer: its number, that of the page, and that of the interface with the panel.
+struct ToolsQuestion { id: u32, page: u32 }
+
+/// The user opens the tools in a tab, or closes them.
+pub fn Browser.open_tools(mut b: Browser, id: u32, on: bool) {
+    let t = b.tab(id) ?? return
+    if b.tabs[t].has_tools == on { return }
+    b.tabs[t].has_tools = on
+    b.tabs[t].awaits = 0
+    if !on { for n in b.all_in(b.tabs[t].live) { if b.page(n) is .Some(i) { b.pages[i].send(.Tools { id: 0, ask: .Leave }) } } }
+}
+
+/// They take so much of the view of a tab, at the right and below.
+pub fn Browser.leave_room(mut b: Browser, id: u32, right: f32, below: f32) {
+    let t = b.tab(id) ?? return
+    if b.tabs[t].right == right && b.tabs[t].below == below { return }
+    b.tabs[t].right = right
+    b.tabs[t].below = below
+    if b.page(b.tabs[t].live) is .Some(i) { b.fit(i) }
+    if b.page(b.tabs[t].page) is .Some(i) { b.fit(i) }
+}
+
+/// Where the panel is and how large, as it says itself.
+pub fn Browser.tools_place(b: Browser) -> str needs { std.sys.Fs } { if b.profile.own == "" { "" } else { cut((std.sys.Fs.read_text("${b.profile.own}/tools") ?? "").trim(), 100) } }
+
+pub fn Browser.keep_tools_place(b: Browser, text: str) needs { std.sys.Fs } { if b.profile.own != "" { std.sys.Fs.write_atomic("${b.profile.own}/tools", std.bytes.of_str(one_line(cut(text, 100)))) ?? () } }
+
+/// Something of this kind is new in a tab.
+fn Browser.stir(mut b: Browser, t: u64, what: u8) {
+    if b.tabs[t].awaits & what == 0 { return }
+    b.tabs[t].awaits &= ~what
+    b.tell_tools(t, match what { NEW_CONSOLE => "console", _ => "" })
+}
+
+/// Another document is in the tab, which the panel hears in any case.
+fn Browser.stir_page(mut b: Browser, t: u64) {
+    b.tabs[t].log_since = b.tabs[t].log_gone + b.tabs[t].log.len()
+    if b.tabs[t].has_tools { b.tell_tools(t, "page") }
+}
+
+priv fn Browser.tell_tools(mut b: Browser, t: u64, what: str) { b.tell(b.tabs[t].window, "{\"name\":\"tools\",\"data\":{\"tab\":${b.tabs[t].id},\"new\":\"$what\",\"url\":${in_quotes(start_of(b.tabs[t].url))}}}") }
+
+/// Answers a command that the panel wants data from.
+fn Browser.run_tools(mut b: Browser, run: u32, name: str, p: Params) needs { std.sys.Clock } {
+    let r = try b.ask_tools(run, name, p)
+    if r is .Err(e) { b.told(run, "{\"error\":${in_quotes(e.why)}}") }
+}
+
+priv fn in_quotes(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+priv fn Browser.ask_tools(mut b: Browser, run: u32, name: str, p: Params) needs { std.sys.Clock } fails { Wrong } {
+    let t = b.tab(p.count("tab")) ?? fail Wrong { why: "This tab is gone" }
+    if !b.tabs[t].has_tools { fail Wrong { why: "The tools are closed" } }
+    match name {
+        "console" => {
+            b.tabs[t].awaits |= NEW_CONSOLE
+            return b.told(run, "{\"result\":${b.tabs[t].console_data(p.count("from").to_u64())}}")
+        }
+        "eval" => {
+            let number = b.page_in(b.tabs[t].live, p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let ask: page.ToolsAsk = if p.text("script") is .Some(script) { .Run(script) } else { .Inside { object: p.count("object"), from: p.count("from") } }
+            // What somebody types there they do themselves.
+            if ask is .Run(_) { b.pages[i].touched = std.sys.Clock.now() }
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask })
+        }
+        _ => fail Wrong { why: unknown(name) }
+    }
+}
+
+/// A whole number, or 0.
+priv fn Params.count(p: Params, name: str) -> u32 { if p.all.get_view(name) is .Some(v) { (v.as_u64() ?? 0).to_u32() } else { 0 } }
+
+/// A frame in a page, by the numbers that the pages around it have for each on the way there: `3.1`.
+priv fn Browser.page_in(b: Browser, number: u32, way: str) -> u32 {
+    let n = number
+    if way == "" { return n }
+    for x in way.split(".") { n = b.pages[b.child(n, (std.num.parse_u64(x) ?? 0).to_u32()) ?? return 0].number }
+    n
+}
+
+/// A page answers the panel.
+fn Browser.hear_tools(mut b: Browser, number: u32, id: u32, text: str) {
+    let k = b.tools_asked.find_index({ q => q.id == id && q.page == number }) ?? return
+    let _ = b.tools_asked.try_remove(k)
+    b.told(id, if text.len() > MOST_TOOLS_TEXT { "{\"error\":\"This is too much to show\"}" } else { "{\"result\":${in_quotes(text)}}" })
+}
+
+/// A page is gone, and gives no more answers.
+fn Browser.end_questions(mut b: Browser, number: u32) {
+    for q in std.mem.take(mut b.tools_asked) { if q.page == number { b.told(q.id, "{\"error\":\"This page is gone\"}") } else { b.tools_asked.push(ToolsQuestion { id: q.id, page: q.page }) } }
+}
+
+/// What the page wrote to its console from message `from` on: `first` is the number of the first of these, `since` that of the first of this document.
+fn Tab.console_data(t: Tab, from: u64) -> str {
+    let at = from.saturating_sub(t.log_gone)
+    let out: Vec<str> = []
+    if at < t.log.len() {
+        for m in t.log[at..] {
+            let level = match m.level { .Debug => "debug", .Log => "log", .Info => "info", .Warning => "warning", .Error => "error" }
+            out.push("{\"level\":\"$level\",\"text\":${in_quotes(if m.calls == "" { m.text.clone() } else { "${m.text}\n${m.calls}" })},\"url\":${in_quotes(m.url)},\"line\":${m.line},\"column\":${m.column}}")
+        }
+    }
+    "{\"first\":${t.log_gone + at},\"since\":${t.log_since},\"all\":[${std.text.join(out, ",")}]}"
+}
