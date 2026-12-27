@@ -26,6 +26,10 @@ priv struct Desktop {
     let_go: Option<(f32, f32)> = .None
     /// The right of the next window to come to the front.
     token: str = ""
+    /// The app goes on without any window, as they do on a Mac.
+    stays: bool = false
+    /// What the user picked in the menu bar without one, for the next.
+    first: str = ""
     /// The browser ends, and why, if the display went away.
     done: bool = false
     lost: str = ""
@@ -53,6 +57,9 @@ priv struct Shell {
     left: f32 = 0.0
     above: f32 = 0.0
     done: bool = false
+    /// `Desktop.first`, and whether the interface can hear of it.
+    first: str = ""
+    is_ready: bool = false
     /// The page of the interface, the one whose picture shows below it, and the one with the active
     /// tab's document, which may not have painted yet.
     face: u32 = 0
@@ -124,6 +131,8 @@ priv struct Shell {
     told: str = ""
     /// The newer version that it knows of, and how an update to that goes.
     newer: str = ""
+    /// The tabs of agents that it lists.
+    behind: str = ""
     framed: str = ""
     icons: Map<u32, Vec<u8>>
     /// How many downloads it knows of, how many of them run, and since when.
@@ -206,18 +215,19 @@ const FOR_SIZE: u64 = 100_000_000
 /// For so long the mouse stays the user's.
 const FREE: u64 = 1_250_000_000
 
-/// Shows the browser in windows until the user closes the last one.
-pub fn open(move options: hemo.Options, addresses: [str]) -> bool
+/// Shows the browser in windows until the user closes the last one, or on a Mac until they quit. `wishes`: how the user wants it to look.
+pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.window.Wishes) -> bool
     needs { Desk, std.tasks.Tasks }
     fails { hemo.window.NoDisplay, std.sys.IoError } {
-    let d = Desktop { display: hemo.window.Display.open()?, wishes: hemo.window.Wishes.none() }
-    d.display.is_private = options.private_of != ""
-    if options.only_opens { d.last = hemo.last_shape(options) }
-    let shells: Vec<Shell> = [open_shell(mut d, !options.only_opens, .None)]
+    let (has_agents, is_private) = (!options.only_opens, options.private_of != "")
+    let d = Desktop { display: hemo.window.Display.open()?, wishes: move wishes, stays: std.os.macos() && !has_agents && !is_private }
+    d.display.enlarge(d.wishes.larger())
+    d.display.is_private = is_private
+    if !has_agents { d.last = hemo.last_shape(options) }
+    let shells: Vec<Shell> = [open_shell(mut d, has_agents, .None)]
     // Whoever started us may have given us the right to be in front.
     let token = hemo.start_token()
     if token != "" { d.display.raise(shells[0].w, token) }
-    d.wishes = hemo.window.Wishes.open()
     shells[0].find_method(d)
     options.view = shells[0].page_view(d)
     let (again, goes_on) = (options.again, false)
@@ -255,7 +265,8 @@ pub fn open(move options: hemo.Options, addresses: [str]) -> bool
             if !d.display.stay_awake(if awake is .Some(i) { .Some(shells[i].w) } else { .None }) { d.wishes.stay_awake(awake.is_some()) }
             if std.mem.take(mut d.let_go) is .Some((x, y)) { drop_tab(mut shells, mut d, mut b, x, y) }
             for id in std.mem.take(mut d.wanted) {
-                let s = open_shell(mut d, shells[0].has_agents, b.size_of(id), b.is_apart(id))
+                let s = open_shell(mut d, has_agents, b.size_of(id), b.is_apart(id))
+                s.first = std.mem.take(mut d.first)
                 // The user did something for that, so it may come to the front.
                 d.display.raise(s.w, std.mem.take(mut d.token))
                 s.find_method(d)
@@ -265,7 +276,7 @@ pub fn open(move options: hemo.Options, addresses: [str]) -> bool
                 shells.push(move s)
             }
             // When all go at once, as docks do it, what was open there comes back the next time. Some pages take a moment to agree.
-            if shells.all({ s => s.done }) { break }
+            if !d.stays && shells.all({ s => s.done }) { break }
             while !b.is_ending() && shells.find_index({ s => s.done }) is .Some(i) { if shells.try_remove(i) is .Some(s) { s.close(mut d, mut b) } }
         }
         goes_on = d.done && b.newer.again
@@ -280,7 +291,9 @@ pub fn open(move options: hemo.Options, addresses: [str]) -> bool
 /// Opens a window, where `size` is for its page. Without one it is as the last one was, but not over all of the screen if it `is_apart`. It has
 /// nothing in it yet.
 priv fn open_shell(mut d: Desktop, has_agents: bool, size: Option<(f32, f32)>, is_apart: bool = false) -> Shell needs { Desk } {
-    let ((most_width, most_height), scale) = (d.display.screen_size(hemo.window.Window { id: 0 }), d.display.scale)
+    let next = hemo.window.Window { id: 0 }
+    // The last size is one that the desktop gave, whatever the user says about text.
+    let ((most_width, most_height), scale) = (d.display.screen_size(next), if size.is_some() { d.display.scale_of(next) } else { d.display.scale })
     let (wide, high) = if size is .Some((width, height)) { (width, height + BAR) } else if d.last is .Some(x) { (x.width, x.height) } else { (1280.0f32, 860.0f32) }
     // With room for the frame and the bars of the desktop on a small screen, unless the user had it like that.
     let (across, down) = if size.is_none() && d.last.is_some() { (1.0f32, 1.0f32) } else { (0.95f32, 0.85f32) }
@@ -364,6 +377,7 @@ priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
     if s.asked_at != 0 && now >= s.asked_at + NO_BEAT { s.beat(mut b, 0) }
     s.access.work(mut b, if s.access.is_on() { s.sight(d, b) } else { hemo.access.Sight {} })
     s.draw(mut d, mut b)
+    if s.first != "" && s.is_ready && !d.display.is_unseen(s.w) { s.act(mut d, mut b, std.mem.take(mut s.first)) }
     if b.wants_beat(s.id) && s.asked_at == 0 { if d.display.next_beat(s.w) { s.asked_at = now } else { b.beat(s.id, 0) } }
 }
 
@@ -376,11 +390,17 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
             if fd == d.notices.bus.fd { return hear_notices(mut shells, mut d, mut b) }
             if fd == d.remote.bus.fd { return hear_remote(shells, mut d, mut b) }
             if fd == d.wishes.fd() {
+                let was = (d.wishes.larger(), d.wishes.is_sharp())
                 if !d.wishes.read() {
                     b.unwatch(fd)
                     d.wishes.close()
                 }
-                for s in mut shells { s.look_again(d, mut b) }
+                d.display.enlarge(d.wishes.larger())
+                let looks_other = was != (d.wishes.larger(), d.wishes.is_sharp())
+                for s in mut shells {
+                    s.look_again(d, mut b)
+                    if looks_other { s.take(mut d, mut b, .Rescaled) }
+                }
                 return
             }
             if d.choosers.fds().contains(fd) {
@@ -536,7 +556,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
         }
         .Notice(text) => s.tell(mut b, "notice", quote(text))
         .Start(x) => s.start(mut d, x)
-        .Popup { address, .. } => s.tell(mut b, "popup", quote(address))
+        .Popup { page: number, address } => s.tell(mut b, "popup", "{\"url\":${quote(address)},\"tab\":${b.tab_with(number)}}")
         .Raise(token) => d.display.raise(s.w, token)
         .Place { pose, view } => {
             d.display.set_large(s.w, pose == .Large)
@@ -557,8 +577,8 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
 priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
     let active = b.active_in(s.id)
     let .Some(i) = b.tabs.find_index({ t => t.id == active }) else {
-        // The last one was closed. With files on their way an empty one takes its place, unless there is another window.
-        s.done = b.windows() > 1 || s.may_quit(mut b)
+        // The last one was closed. With files on their way an empty one takes its place, unless the browser goes on anyway.
+        s.done = d.stays || b.windows() > 1 || s.may_quit(mut b)
         if !s.done { let _ = b.open_tab("about:blank", true, 0, 0, s.id) }
         return
     }
@@ -570,6 +590,7 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
     let is_empty = !b.is_driven && b.tabs[i].is_fresh()
     if b.tabs[i].page != s.shown || is_empty != s.is_empty {
         s.leave_draft(mut d)
+        if is_empty { b.asked_quiet() }
         // What shows now stays until there is something of the other tab, or a white page would flash.
         if s.shown != 0 { s.whole_by = std.sys.Clock.now() + FOR_SIZE }
         // What the last page said about the place under the mouse goes with it.
@@ -599,9 +620,12 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
     }
     let agents: Vec<str> = []
     for t in 0..b.tabs.len() { if b.tabs[t].window == s.id { agents.push(if b.agent_in(t) is .Some((is, site, doing)) { "{\"is\":\"$is\",\"site\":${quote(site)},\"doing\":${quote(doing)}}" } else { "null" }) } }
+    let behind = ["{\"id\":$id,\"title\":${quote(title)},\"url\":${quote(url)},\"doing\":${quote(doing)}}" for (id, title, url, doing) in b.tabs_behind()]
+    let behind = "[${std.text.join(behind, ",")}]"
+    if std.mem.replace(mut s.behind, behind.clone()) != behind { s.tell(mut b, "behind", behind) }
     let newer = "[${quote(b.newer())},\"${b.update_goes()}\"]"
     if std.mem.replace(mut s.newer, newer.clone()) != newer { s.tell(mut b, "newer", newer) }
-    let state = describe(s.id, b.tabs, [t.id for t in b.tabs if b.is_starred(t.url)], active, s.lacks_place() || full, b.can_reopen(), b.is_driven, agents)
+    let state = describe(s.id, b.tabs, [t.id for t in b.tabs if b.is_starred(t.url)], active, s.lacks_place() || full, b.can_reopen(), b.is_driven, agents, b.quiet())
     if state != s.told {
         s.tell(mut b, "state", state)
         s.told = state
@@ -629,8 +653,8 @@ priv fn Shell.tell_frame(mut s: Shell, d: Desktop, mut b: hemo.Browser) needs { 
 }
 
 /// The state of the tabs of a window, for its interface. `starred`: those with a bookmark. `is_driven`: by a test suite, which may write into
-/// empty tabs. `agents`: what `agent_in` says of each, as JSON.
-priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, full_screen: bool, can_reopen: bool, is_driven: bool, agents: [str]) -> str {
+/// empty tabs. `agents`: what `agent_in` says of each, as JSON. `quiet`: `Browser.quiet`.
+priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, full_screen: bool, can_reopen: bool, is_driven: bool, agents: [str], quiet: str = "") -> str {
     let all: Vec<str> = []
     for t in tabs {
         if t.window != window { continue }
@@ -650,10 +674,10 @@ priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, ful
         let print = "null"
         if t.print is .Some(p) { print = "{\"sheets\":${quote(p.sheets)},\"wide\":${p.is_wide},\"ground\":${p.has_ground},\"fixed\":${p.is_fixed}}" }
         let what = "\"id\":${t.id},\"title\":${quote(if t.print.is_some() { "Print: ${t.name()}" } else if t.url.starts_with("file:") { t.name() } else { t.title.clone() })},\"url\":${quote(if t.print.is_some() { "" } else { t.url.clone() })},\"to\":${quote(if t.visits.is_empty() && t.print.is_none() { t.goal.clone() } else { "" })},\"print\":$print,\"offer\":$offer,\"link\":${quote(t.link)},\"dialog\":$dialog"
-        let how = "\"fresh\":${!is_driven && t.is_fresh()},\"crashed\":${quote(t.crashed)},\"stuck\":${t.is_stuck},\"failed\":${t.is_failed()},\"heard\":${t.is_heard},\"silent\":${t.is_silent},\"starred\":${starred.any({ id => id == t.id })},\"agent\":${if all.len() < agents.len() { agents[all.len()].clone() } else { "null" }}"
+        let how = "\"fresh\":${!is_driven && t.is_fresh()},\"crashed\":${quote(t.crashed)},\"stuck\":${t.is_stuck},\"failed\":${t.is_failed()},\"heard\":${t.is_heard},\"silent\":${t.is_silent},\"starred\":${starred.any({ id => id == t.id })},\"apart\":${t.user != 0},\"agent\":${if all.len() < agents.len() { agents[all.len()].clone() } else { "null" }}"
         all.push("{$what,$how,\"loading\":${t.loading},\"can_back\":${t.can_back()},\"can_forward\":${t.can_forward()},\"safety\":\"$safety\",\"zoom\":${t.zoom}}")
     }
-    "{\"tabs\":[${std.text.join(all, ",")}],\"active\":$active,\"full_screen\":$full_screen,\"can_reopen\":$can_reopen}"
+    "{\"tabs\":[${std.text.join(all, ",")}],\"active\":$active,\"full_screen\":$full_screen,\"can_reopen\":$can_reopen,\"quiet\":\"$quiet\"}"
 }
 
 priv fn describe_place(x: hemo.Suggestion) -> str {
@@ -716,6 +740,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
     match name {
         "ui.ready" => {
             // What it was told before its script ran is lost.
+            s.is_ready = true
             s.told = ""
             s.framed = ""
             s.newer = ""
@@ -753,7 +778,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             "minimize" => d.display.put_away(s.w)
             "maximize" => d.display.set_large(s.w, !d.display.frame(s.w).1)
             "press" => d.display.press_bar(s.w)
-            _ => s.leave(mut b)
+            _ => s.leave(d, mut b)
         }
         "ui.close" => b.ask_to_close(number(p.get_view("tab")).to_u32())
         "ui.move_out" => b.move_out(number(p.get_view("tab")).to_u32())
@@ -796,7 +821,10 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         "ui.key" => s.act(mut d, mut b, word(p, "do"))
         "ui.open" => {
             let (address, _) = lead(word(p, "url"), b.search())
-            if is_on(p, "new_tab") { let _ = b.open_tab(address, !is_on(p, "behind"), 0, b.active_in(s.id)) } else { b.visit(b.active_in(s.id), address) }
+            // What a page leads to has the cookies of that page. `kin`: its tab.
+            let from = number(p.get_view("kin")).to_u32()
+            let user = if b.tabs.find_index({ t => t.id == from }) is .Some(i) { b.tabs[i].user } else { 0 }
+            if is_on(p, "new_tab") { let _ = b.open_tab(address, !is_on(p, "behind"), user, if from != 0 { from } else { b.active_in(s.id) }) } else { b.visit(b.active_in(s.id), address) }
             return "{\"result\":${quote(address)}}"
         }
         "ui.suggest" => {
@@ -809,7 +837,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
                 go = "{\"url\":${quote(address)},\"search\":$search,\"more\":${quote(more)},\"to\":${quote(to)}}"
             }
             // Only until the user goes anywhere: after that they know what they want.
-            let last = if b.tabs.all({ t => t.is_fresh() }) { [quote(x) for x in b.last_tabs()] } else { [] }
+            let last = if b.tabs.all({ t => !t.is_own() || t.is_fresh() }) { [quote(x) for x in b.last_tabs()] } else { [] }
             return "{\"result\":{\"go\":$go,\"found\":[${std.text.join(found, ",")}],\"last\":[${std.text.join(last, ",")}]}}"
         }
         "ui.history" => {
@@ -831,7 +859,8 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         "ui.site" => {
             let (cookies, bytes) = b.kept_for(s.site(b))
             let grants = ["[${quote(what)},${said == "granted"}]" for (what, said) in b.grants_of(s.site(b))]
-            return "{\"result\":{\"cookies\":$cookies,\"data\":${quote(if bytes == 0 { "" } else { hemo.bytes_text(bytes) })},\"grants\":[${std.text.join(grants, ",")}]}}"
+            let quiet = if b.quiet_here(b.active_in(s.id)) is .Some((on, count)) { "{\"on\":$on,\"count\":$count}" } else { "null" }
+            return "{\"result\":{\"cookies\":$cookies,\"data\":${quote(if bytes == 0 { "" } else { hemo.bytes_text(bytes) })},\"grants\":[${std.text.join(grants, ",")}],\"quiet\":$quiet}}"
         }
         "ui.forget_site" => {
             let site = s.site(b)
@@ -840,8 +869,14 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             b.reload(b.active_in(s.id))
         }
         "ui.ask_again" => b.forget_grants(s.site(b))
+        "ui.quiet" => b.set_quiet(is_on(p, "on"))
+        "ui.quiet_here" => b.set_quiet_here(b.active_in(s.id), is_on(p, "on"))
         "ui.let_in" => b.let_in(number(p.get_view("tab")).to_u32(), word(p, "site"), is_on(p, "may"))
         "ui.send_away" => b.send_away()
+        "ui.show_tab" => b.show_tab(number(p.get_view("tab")).to_u32(), s.id)
+        "ui.put_behind" => b.put_behind(number(p.get_view("tab")).to_u32())
+        "ui.keep_tab" => b.keep_tab(number(p.get_view("tab")).to_u32())
+        "ui.end_tab" => b.closed(number(p.get_view("tab")).to_u32())
         "ui.clear" => {
             let seconds = number(p.get_view("seconds")).to_i64()
             let since = std.time.wall_ns() / 1_000_000_000 - seconds
@@ -850,6 +885,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             if is_on(p, "data") && seconds == 0 {
                 b.forget_grants("")
                 b.forget_zooms()
+                b.forget_quiet()
             }
         }
         "ui.search" => {
@@ -968,7 +1004,7 @@ priv fn Shell.do_file(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, id: u32
 /// Tells the interface how the downloads are, but not more often than somebody could read it.
 priv fn Shell.tell_files(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
     let now = std.sys.Clock.now()
-    let (files, running) = (b.downloads.len(), b.downloads.count({ x => x.is_running() }))
+    let (files, running) = (b.downloads.count({ x => x.is_users() }), b.downloads.count({ x => x.is_users() && x.is_running() }))
     if files == s.files && running == s.running && running > 0 && now < s.files_at + FILES_PAUSE { return }
     s.files = files
     s.running = running
@@ -990,6 +1026,7 @@ priv fn time_left(d: hemo.Download) -> str needs { std.sys.Clock } {
 priv fn describe_files(all: [hemo.Download]) -> str needs { std.sys.Clock } {
     let out: Vec<str> = []
     for d in all {
+        if !d.is_users() { continue }
         let state = if d.is_running() { "running" } else if d.done { "done" } else { "failed" }
         let of = if d.size is .Some(n) { " of ${hemo.bytes_text(n)}" } else { "" }
         let text = match state { "running" => "${hemo.bytes_text(d.got)}$of${time_left(d)}", "done" => hemo.bytes_text(d.got), _ => sentence(d.error) }
@@ -1127,8 +1164,7 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
         "tools" | "tools console" | "tools pick" => s.tell(mut b, "open tools", quote(what[5..].trim()))
         "close" => b.ask_to_close(tab)
         "move out" => b.move_out(tab)
-        "website" => { let _ = b.open_tab("https://hemoglobin.io/", true) }
-        "report" => { let _ = b.open_tab("https://github.com/G-man3207/Hemoglobin/issues", true) }
+        "website" | "report" => { let _ = b.open_tab(place_of(what), true) }
         "next" => b.select(strip[(at + 1) % n])
         "previous" => b.select(strip[(at + n - 1) % n])
         "last tab" => b.select(strip[n - 1])
@@ -1158,7 +1194,7 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
         "save" => b.save_address(tab, b.tabs[i].url)
         "open file" => s.show_files(mut d, mut b, 0, false, "")
         "print" => if b.tabs[i].print.is_none() && b.print_of(tab) is .Some(p) { s.print(mut b, p) }
-        "close window" => s.leave(mut b)
+        "close window" => s.leave(d, mut b)
         "quit" => s.quit(mut b)
         "cut" => s.press(mut d, mut b, "x", "KeyX")
         "copy" => s.press(mut d, mut b, "c", "KeyC")
@@ -1182,8 +1218,11 @@ priv fn Shell.reopen(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
     if is_fresh && b.active_in(s.id) != empty { b.close_tab(empty) }
 }
 
-/// Closes the window, once no page objects or the user agrees to leave those that do. The last one ends the browser.
-priv fn Shell.leave(mut s: Shell, mut b: hemo.Browser) needs { Desk } { if b.windows() > 1 { b.ask_to_end(s.id) } else { s.quit(mut b) } }
+/// Where an entry of the menus leads, or nowhere.
+priv fn place_of(what: str) -> str { match what { "website" => "https://hemoglobin.io/", "report" => "https://github.com/G-man3207/Hemoglobin/issues", _ => "about:blank" } }
+
+/// Closes the window, once no page objects or the user agrees to leave those that do. The last one ends the browser, but for a Mac.
+priv fn Shell.leave(mut s: Shell, d: Desktop, mut b: hemo.Browser) needs { Desk } { if d.stays || b.windows() > 1 { b.ask_to_end(s.id) } else { s.quit(mut b) } }
 
 /// Ends the browser, unless something speaks against it that the user has to know of.
 priv fn Shell.quit(mut s: Shell, mut b: hemo.Browser) needs { Desk } { if s.may_quit(mut b) { b.ask_to_end() } }
@@ -1191,7 +1230,7 @@ priv fn Shell.quit(mut s: Shell, mut b: hemo.Browser) needs { Desk } { if s.may_
 /// With files on their way only when the user says so again.
 priv fn Shell.may_quit(mut s: Shell, mut b: hemo.Browser) -> bool needs { Desk } {
     let now = std.sys.Clock.now()
-    let running = b.downloads.count({ x => x.is_running() })
+    let running = b.downloads.count({ x => x.is_users() && x.is_running() })
     if running == 0 || s.warned_at != 0 && now < s.warned_at + WARNING { return true }
     s.warned_at = now
     s.tell(mut b, "notice", quote("${if running == 1 { "A file is" } else { "$running files are" }} still on the way. Quit again to stop that."))
@@ -1218,8 +1257,26 @@ priv fn read(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser) needs 
         }
         if e.kind is .Noticed { page: number, id, what } { hear_notice(shells, mut d, mut b, number, id, what); continue }
         if e.kind is .Secret(key) { take_key(mut shells, mut b, key); continue }
+        if shells.is_empty() { act_alone(mut d, mut b, e.kind); continue }
         let i = shells.find_index({ s => s.w == e.window }) ?? shells.find_index({ s => s.id == b.front() }) ?? 0
         shells[i].take(mut d, mut b, e.kind)
+    }
+}
+
+/// The user wants something of the app while it has no window. Whatever needs one gets one.
+priv fn act_alone(mut d: Desktop, mut b: hemo.Browser, e: hemo.window.EventKind) needs { Desk } {
+    if e is .Opens(addresses) { for a in addresses { let _ = b.open_tab(a, true) } }
+    let .Picked(what) = e else { return }
+    let is_loading = b.downloads.any({ x => x.is_running() })
+    match what {
+        "private window" => b.open_private()
+        "reopen" if b.can_reopen() => b.reopen()
+        // With files on their way the next window says so.
+        "quit" if !is_loading => b.ask_to_end()
+        _ => {
+            if !(what is "new window" | "new tab" | "address" | "website" | "report") { d.first = what.clone() }
+            let _ = b.open_tab(place_of(what), true)
+        }
     }
 }
 
@@ -1237,7 +1294,7 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
             s.point(mut d)
         }
         .Exposed { x, y, width, height } => s.soil(Part.of(x, y, width, height))
-        .Close => s.leave(mut b)
+        .Close => s.leave(d, mut b)
         .Gone(_) | .Noticed { .. } | .Secret(_) => {}
         .Refused(why) => s.tell(mut b, "notice", quote("The display refused something: $why"))
         .Focused(on) => {
@@ -1723,7 +1780,7 @@ priv fn Shell.view(s: Shell, d: Desktop) -> page.View {
     let (width, height) = d.display.screen_size(s.w)
     page.View {
         width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, scale, rate: d.display.rate_of(s.w), dark: s.look.dark, reduced_motion: s.look.still, touch: false, fingers: d.display.has_touch(),
-        left: s.left, top: s.above, screen_width: width.to_f32() / scale, screen_height: height.to_f32() / scale, sharp: std.os.target() is .Linux && scale < 1.5,
+        left: s.left, top: s.above, screen_width: width.to_f32() / scale, screen_height: height.to_f32() / scale, sharp: std.os.target() is .Linux && scale < 1.5 && d.wishes.is_sharp(),
     }
 }
 
