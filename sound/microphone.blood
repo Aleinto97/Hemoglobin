@@ -19,6 +19,7 @@ priv const EAR_KILLED: u64 = 65
 pub struct Microphone {
     /// Its connection. It has nothing to say.
     line: Speaker
+    source: str = ""
     /// What the server calls our stream, once it made one.
     stream: Option<u32> = .None
     heard: Vec<u8> = []
@@ -28,9 +29,8 @@ pub struct Microphone {
 pub fn Microphone.open(source: str) -> Option<Microphone> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     if !(std.os.target() is .Linux) { return .None }
     let line = call_server()?
-    line.say(ear_wanted(source))
     line.flush()
-    .Some(Microphone { line })
+    .Some(Microphone { line, source: source.clone() })
 }
 
 pub fn Microphone.fd(m: Microphone) -> i32 { m.line.fd }
@@ -77,6 +77,8 @@ priv fn Microphone.listen(mut m: Microphone) -> bool {
             let said = numbers_in(m.line.inbox.view_range(20, 20 + size))
             match (said.get_cloned(0) ?? REPLY, said.get_cloned(1) ?? 0) {
                 (ERROR, _) | (EAR_KILLED, _) => return false
+                // Before that PipeWire knows of no microphone.
+                (REPLY, 1) => m.line.say(ear_wanted(m.source))
                 (REPLY, 2) if said.len() >= 3 => { m.stream = .Some(said[2].to_u32()) }
                 _ => {}
             }
@@ -117,8 +119,6 @@ pub struct Sources {
 pub fn Sources.ask() -> Option<Sources> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     if !(std.os.target() is .Linux) { return .None }
     let line = call_server()?
-    line.say(Tags.new(SERVER_INFO, 2))
-    line.say(Tags.new(SOURCE_LIST, 3))
     line.flush()
     .Some(Sources { line })
 }
@@ -142,6 +142,8 @@ priv fn Sources.listen(mut s: Sources) -> bool {
         s.line.inbox.consume(20 + size)
         if said.len() < 2 { continue }
         if said[0] is .Number(ERROR) { return false }
+        // Before that PipeWire knows of no microphone.
+        if said[1] is .Number(1) { for (what, number) in [(SERVER_INFO, 2u32), (SOURCE_LIST, 3)] { s.line.say(Tags.new(what, number)) } }
         if said[1] is .Number(2) && said.len() > 8 && said[8] is .Text(name) { s.usual = name.clone() }
         if said[1] is .Number(3) { s.all = .Some(sources_in(said, s.usual)) }
     }
@@ -177,6 +179,10 @@ priv fn packet(channel: u32, data: [u8]) -> Vec<u8> {
 
 test "a microphone gives what the server sends for its stream, in pieces of 10 ms, and is gone when that says so" {
     let m = Microphone { line: Speaker { fd: 0, ..Speaker.new() } }
+    let named = Tags.new(REPLY.to_u32(), 1)
+    named.number(7)
+    m.line.inbox.push_bytes(packet(NONE, named.out.view_of()))
+    assert m.listen() && m.line.outbox.len() > 100
     let made = Tags.new(REPLY.to_u32(), 2)
     for n in [5u32, 9, 4194304, 960] { made.number(n) }
     m.line.inbox.push_bytes(packet(NONE, made.out.view_of()))
@@ -230,11 +236,14 @@ test "the microphones that there are, the usual one first" (seed: u64) {
     add_source(mut list, "built-in", "Built-in Audio", NONE)
     add_source(mut list, "usb", "Headset", NONE)
     let s = Sources { line: Speaker { fd: 0, ..Speaker.new() } }
-    // First it says who it is, and for that nobody waits.
-    let hello = Tags.new(REPLY.to_u32(), 0)
-    hello.number(35)
-    for m in [hello.out.view_of().to_vec(), info.out.view_of().to_vec()] { s.line.inbox.push_bytes(packet(NONE, m)) }
-    assert s.listen() && s.all.is_none()
+    // Nobody asks before it knows who we are.
+    for (of, asks) in [(0u32, false), (1, true)] {
+        let hello = Tags.new(REPLY.to_u32(), of)
+        hello.number(35)
+        s.line.inbox.push_bytes(packet(NONE, hello.out.view_of()))
+        assert s.listen() && s.all.is_none() && (s.line.outbox.len() > 0) == asks
+    }
+    s.line.inbox.push_bytes(packet(NONE, info.out.view_of()))
     s.line.inbox.push_bytes(packet(NONE, list.out.view_of()))
     assert s.listen() && s.all == .Some([Source { name: "usb", label: "Headset" }, Source { name: "built-in", label: "Built-in Audio" }])
     let r = std.rand.seeded(seed)
