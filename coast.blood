@@ -11,7 +11,7 @@ struct Coasting {
     /// What the page said with its last picture, or nothing, and when that came, in milliseconds of `std.sys.Clock.now`.
     said: Option<page.Coast> = .None
     came: f64 = 0.0
-    /// The next picture has this with it.
+    /// The next picture has this with it, as the page says.
     coming: Option<page.Coast> = .None
     /// Turns of the wheel that no picture shows so far.
     turns: Vec<Turned> = []
@@ -44,12 +44,10 @@ const MOST_COASTS: f64 = 3000.0
 const MOST_STAYING: u64 = 12
 const MOST_TURNS: u64 = 500
 
-/// The page said how its next picture would go on. `l` is how that lies in its memory.
-fn Coasting.hear(mut c: Coasting, move said: page.Coast, l: Lies, now: f64) {
-    let is_sound = said.above.to_u64() + said.below.to_u64() <= l.spare.to_u64() && said.stays.len() <= MOST_STAYING && said.left.is_finite() && said.left.abs() < 1.0e6 && said.speed.is_finite() && said.speed.abs() < 1.0e4
-        && said.at.is_finite() && said.heard.is_finite()
-        && said.stays.all({ a => a.x < l.across && a.y < l.high && a.width > 0 && a.height > 0 && a.width <= l.across - a.x && a.height <= l.high - a.y })
-    c.coming = if is_sound { .Some(page.Coast { at: said.at.clamp(now - 1000.0, now), ..move said }) } else { .None }
+/// Whether that makes sense for a picture that lies like this in the memory of the page.
+priv fn is_sound(x: page.Coast, l: Lies) -> bool {
+    x.above.to_u64() + x.below.to_u64() <= l.spare.to_u64() && x.stays.len() <= MOST_STAYING && x.left.is_finite() && x.left.abs() < 1.0e6 && x.speed.is_finite() && x.speed.abs() < 1.0e4 && x.up >= 0.0 && x.down >= 0.0 && x.at.is_finite() && x.heard.is_finite()
+        && x.stays.all({ a => a.x < l.across && a.y < l.high && a.width > 0 && a.height > 0 && a.width <= l.across - a.x && a.height <= l.high - a.y })
 }
 
 /// So many rows are painted beyond the view now.
@@ -62,7 +60,9 @@ fn Coasting.hear_rows(mut c: Coasting, above: u32, below: u32, l: Lies) {
 fn Coasting.take(mut c: Coasting, l: Lies, now: f64, moved: i32 = 0) {
     // Those that this picture knows of are no way of ours any more.
     c.learn()
-    c.said = std.mem.replace(mut c.coming, .None)
+    let coming = std.mem.replace(mut c.coming, .None)
+    // Not before: until now the page could still put another picture there.
+    c.said = if coming is .Some(x) && is_sound(x, l) { .Some(page.Coast { at: x.at.clamp(now - 1000.0, now), ..x.clone() }) } else { .None }
     c.came = now
     // The two clocks lose a little when they are added to each other.
     let heard = if c.said is .Some(x) { x.heard + 0.01 } else { std.f64.INFINITY }
@@ -71,14 +71,15 @@ fn Coasting.take(mut c: Coasting, l: Lies, now: f64, moved: i32 = 0) {
         c.way = .None
     }
     c.turns.retain({ t => t.at > heard })
-    let still = c.by - moved
+    c.by -= moved
     c.by = c.place(l)
-    // At its end a page doesn't go as far as the wheel turned. If it only came nearer to where we are, that is no reason to go back.
-    let w = c.way ?? return
-    if w.at < 0.0 && moved >= 0 && still >= 0 && still > c.by || w.at > 0.0 && moved <= 0 && still <= 0 && still < c.by {
-        c.way = .Some(web.Way { at: w.at + (still - c.by).to_f32(), ..w })
-        c.by = c.place(l)
-    }
+}
+
+/// Whatever it did by itself is over.
+fn Coasting.stop(mut c: Coasting) {
+    c.said = .None
+    c.way = .None
+    c.by = 0
 }
 
 /// The wheel turned over it.
@@ -95,9 +96,15 @@ fn Coasting.turn(mut c: Coasting, at: f64, by: f32, spot: (f32, f32), is_direct:
 /// Our own way goes on with the turns that it doesn't know of.
 priv fn Coasting.learn(mut c: Coasting) {
     let w = c.way ?? return
+    let said: view page.Coast = c.said ?? return
+    let (to, up, down) = (said.left, said.up, said.down)
+    for t in c.turns { if t.is_known { to += t.by } }
     for t in mut c.turns {
         if t.is_known { continue }
         t.is_known = true
+        // The page ends there. What it gets longer until it hears of this is for the next turn: so it does, too.
+        t.by = (to + t.by).max(-up).min(down) - to
+        to += t.by
         if t.is_direct { continue }
         w = w.after(0.0, (t.at - c.since).max(0.0).to_f32(), web.QUICK)
         c.since = c.since.max(t.at)
@@ -106,17 +113,18 @@ priv fn Coasting.learn(mut c: Coasting) {
     c.way = .Some(w)
 }
 
+/// Since when the page could have had another picture. One that stood still has had nothing to do before the wheel turned.
+priv fn Coasting.due_since(c: Coasting) -> f64 { if c.said is .Some(x) && x.left.abs() < 1.0 && !c.turns.is_empty() { c.came.max(c.turns[0].at) } else { c.came } }
+
 /// Whether the page may be late with a picture for which somebody waits.
-fn Coasting.wants(c: Coasting, now: f64) -> bool { c.said is .Some(x) && now < c.came + MOST_COASTS && (c.way.is_some() || !c.turns.is_empty() || x.left.abs() >= 1.0) }
+fn Coasting.wants(c: Coasting, now: f64) -> bool { c.said is .Some(x) && now < c.due_since() + MOST_COASTS && (c.way.is_some() || !c.turns.is_empty() || x.left.abs() >= 1.0) }
 
 /// Goes on to where the picture is now, if the page doesn't, or if we have been on our own way since it didn't. Answers whether it is elsewhere than before.
 fn Coasting.go(mut c: Coasting, l: Lies, now: f64) -> bool {
     let said = c.said ?? return false
     if !c.wants(now) { return false }
     if c.way.is_none() {
-        // One that stood still has had nothing to do before the wheel turned.
-        let from = if said.left.abs() < 1.0 && !c.turns.is_empty() { c.came.max(c.turns[0].at) } else { c.came }
-        if now < from + LATE { return false }
+        if now < c.due_since() + LATE { return false }
         c.way = .Some(web.Way { at: -said.left, speed: said.speed })
         c.since = said.at
         for t in mut c.turns { t.is_known = false }
@@ -215,13 +223,11 @@ fn Page.note_turn(mut p: Page, m: page.In) -> f64 needs { std.sys.Clock } {
     now
 }
 
-fn Page.hear_coast(mut p: Page, move c: page.Coast) needs { std.sys.Clock } { p.coast.hear(move c, p.sheet.lies, milliseconds_now()) }
-
 /// The page painted rows beyond the view, or let them go.
 fn Page.hear_beyond(mut p: Page, y: i32, rows: u32, above: u32, below: u32) {
-    let l = p.sheet.lies
+    let l = p.shows
+    if p.sheet.lies != l || rows > l.spare { return }
     p.coast.hear_rows(above, below, l)
-    if rows == 0 || rows > l.spare || p.shows != l { return }
     if p.spots.len() > MANY_PARTS { p.spots = [(0, 0, l.across, l.high + l.spare)] } else { p.spots.append_move(l.moved(y).spots(0, 0, l.across, rows)) }
 }
 
@@ -231,7 +237,7 @@ pub fn Browser.may_coast(b: Browser, number: u32) -> bool needs { std.sys.Clock 
 /// The screen began with another picture: the one of this page goes on, if it has no newer one. Not with a film in sight, which the page has below it.
 pub fn Browser.coast(mut b: Browser, number: u32) needs { std.sys.Clock } {
     let i = b.page(number) ?? return
-    let (l, by) = (b.pages[i].sheet.lies, b.pages[i].coast.by)
+    let (l, by) = (b.pages[i].shows, b.pages[i].coast.by)
     if l.size() == 0 || b.pages[i].below.shine is .Through(_) || !b.pages[i].coast.go(l, milliseconds_now()) { return }
     let down = b.pages[i].coast.by - by
     let n = std.num.min(down.abs().to_u32(), l.high)
@@ -270,8 +276,10 @@ priv fn Long.paint(mut p: Long, mut s: Sheet, mut c: Coasting, now: f64) needs {
     if moved.abs() < 100 { let _ = s.slide(0, -moved, []) }
     p.base = base
     let below = std.num.min(80, p.most.to_i32() - base).to_u32()
-    assert s.put(Long.part(base, 0, 100), 0, 0, 8, 100, 100) && (below == 0 || s.put_beyond(Long.part(base, 100, below), 100))
-    c.hear(page.Coast { above: 0, below, stays: [page.Patch { x: 0, y: 0, width: 8, height: 10 }, page.Patch { x: 7, y: 0, width: 1, height: 100 }], left: p.way.to - base.to_f32(), speed: p.way.speed, at: now, heard: p.heard }, s.lies, now)
+    assert s.put(Long.part(base, 0, 100), 0, 0, 8, 100)
+    s.make_spare(100)
+    assert below == 0 || s.put_beyond(Long.part(base, 100, below), 100)
+    c.coming = .Some(page.Coast { above: 0, below, stays: [page.Patch { x: 0, y: 0, width: 8, height: 10 }, page.Patch { x: 7, y: 0, width: 1, height: 100 }], left: p.way.to - base.to_f32(), speed: p.way.speed, at: now, up: base.to_f32(), down: p.most - base.to_f32(), heard: p.heard })
     c.take(s.lies, now, moved)
 }
 
@@ -339,21 +347,26 @@ test "a picture goes on as its page would have it, and is where the page is when
 
 test "what a page says of how it goes on is checked, and lasts for some seconds" {
     let l = Lies { across: 8, high: 100, spare: 100 }
-    let good = page.Coast { above: 20, below: 80, stays: [page.Patch { x: 0, y: 0, width: 8, height: 10 }], left: 60.0, speed: 0.0, at: 1000.0, heard: 0.0 }
+    let good = page.Coast { above: 20, below: 80, stays: [page.Patch { x: 0, y: 0, width: 8, height: 10 }], left: 60.0, speed: 0.0, at: 1000.0, up: 1.0e5, down: 1.0e9, heard: 0.0 }
     let bad = [
+        page.Coast { up: -1.0, ..good.clone() }, page.Coast { down: 0.0f32 / 0.0, ..good.clone() },
         page.Coast { below: 81, ..good.clone() }, page.Coast { above: std.u32.MAX, below: std.u32.MAX, ..good.clone() }, page.Coast { left: 0.0f32 / 0.0, ..good.clone() }, page.Coast { left: 1.0e30, ..good.clone() }, page.Coast { speed: std.f32.INFINITY, ..good.clone() },
         page.Coast { at: 0.0 / 0.0, ..good.clone() }, page.Coast { heard: std.f64.INFINITY, ..good.clone() }, page.Coast { stays: [page.Patch { x: 0, y: 91, width: 8, height: 10 }], ..good.clone() }, page.Coast { stays: [page.Patch { x: std.u32.MAX, y: 0, width: std.u32.MAX, height: 1 }], ..good.clone() },
         page.Coast { stays: Vec.filled(20, page.Patch { x: 0, y: 0, width: 1, height: 1 }), ..good.clone() },
     ]
     for x in bad {
         let c = Coasting {}
-        c.hear(x.clone(), l, 1000.0)
+        c.coming = .Some(x.clone())
         c.take(l, 1000.0)
         c.turn(1001.0, 50.0, (0.0, 0.0), false)
         assert c.said.is_none() && !c.go(l, 1100.0) && c.by == 0
     }
+    // It is about the picture that comes with it, which may be smaller than the one before.
+    let s = Coasting { coming: .Some(good.clone()) }
+    s.take(Lies { high: 9, ..l }, 1000.0)
+    assert s.said.is_none()
     let c = Coasting {}
-    c.hear(good.clone(), l, 1000.0)
+    c.coming = .Some(good.clone())
     c.take(l, 1000.0)
     // Not as long as the page may be in time, then to its end, and no longer than a moment on the word of the page.
     assert !c.go(l, 1020.0) && c.go(l, 1040.0) && c.by > 0 && c.by < 60 && c.go(l, 1900.0) && c.by == 60 && !c.go(l, 1950.0) && c.wants(3900.0) && !c.wants(4100.0)
@@ -362,28 +375,53 @@ test "what a page says of how it goes on is checked, and lasts for some seconds"
     // The page let go of its rows, or has a film there: the picture is where the page has it.
     c.hear_rows(200, 7, l)
     assert c.said is .Some(x) && (x.above, x.below) == (0, 0)
+    // One that stood still for long is late from the first turn on.
+    let h = Coasting {}
+    h.coming = .Some(page.Coast { left: 0.0, ..good.clone() })
+    h.take(l, 1000.0)
+    h.turn(9000.0, 40.0, (0.0, 0.0), false)
+    assert !h.go(l, 9020.0) && h.go(l, 9100.0) && h.by > 0 && h.wants(11_900.0) && !h.wants(12_100.0)
+    // Where the page ends the wheel leads no further, also if there is more of it once it hears of that.
+    let g = Coasting {}
+    g.coming = .Some(page.Coast { left: 0.0, down: 25.0, ..good.clone() })
+    g.take(l, 1000.0)
+    for k in 0..3u32 { g.turn(1001.0 + k.to_f64(), 40.0, (0.0, 0.0), k == 1) }
+    assert g.go(l, 1900.0) && g.by == 25
+    g.coming = .Some(page.Coast { left: 0.0, ..good.clone() })
+    g.take(l, 2000.0)
+    assert !g.go(l, 2020.0) && g.by == 25
+    g.turn(2030.0, 40.0, (0.0, 0.0), true)
+    assert g.go(l, 2040.0) && g.by == 65
+    g.coming = .Some(page.Coast { left: 0.0, heard: 2030.0, ..good.clone() })
+    g.take(l, 2050.0, 65)
+    assert g.by == 0
     // Something at the lower edge would leave a trace.
     let d = Coasting {}
-    d.hear(page.Coast { stays: [page.Patch { x: 0, y: 90, width: 8, height: 10 }], ..good.clone() }, l, 1000.0)
+    d.coming = .Some(page.Coast { stays: [page.Patch { x: 0, y: 90, width: 8, height: 10 }], ..good.clone() })
     d.take(l, 1000.0)
     assert !d.go(l, 1200.0) && d.by == 0 && d.staying(l).is_empty()
     // Upwards the head at the top does, too.
     let e = Coasting {}
-    e.hear(page.Coast { left: -15.0, ..good.clone() }, l, 1000.0)
+    e.coming = .Some(page.Coast { left: -15.0, ..good.clone() })
     e.take(l, 1000.0)
     assert !e.go(l, 1200.0) && e.by == 0
-    e.hear(page.Coast { left: -15.0, stays: [], ..good.clone() }, l, 1300.0)
+    e.coming = .Some(page.Coast { left: -15.0, stays: [], ..good.clone() })
     e.take(l, 1300.0)
     assert e.go(l, 1500.0) && e.by == -15
+    // The page comes back a row further than we are: it shows as the page has it, and not as far beyond that as before.
+    let f = Coasting { by: 10, way: .Some(web.Way { at: -1.0 }) }
+    f.coming = .Some(page.Coast { left: 0.0, ..good.clone() })
+    f.take(l, 1000.0, 11)
+    assert f.by == 0
     // Somewhere else the wheel may be for something else, so what it does there waits for the page.
     c = Coasting {}
     c.turn(950.0, 9.0, (5.0, 5.0), false)
-    c.hear(page.Coast { left: 0.0, heard: 950.0, ..good.clone() }, l, 1000.0)
+    c.coming = .Some(page.Coast { left: 0.0, heard: 950.0, ..good.clone() })
     c.take(l, 1000.0)
     c.turn(1010.0, 30.0, (5.0, 5.0), false)
     c.turn(1900.0, 7.0, (60.0, 5.0), false)
     assert c.go(l, 1950.0) && c.by == 30
-    c.hear(page.Coast { left: 7.0, heard: 1900.0, ..good.clone() }, l, 2000.0)
+    c.coming = .Some(page.Coast { left: 7.0, heard: 1900.0, ..good.clone() })
     c.take(l, 2000.0)
     assert c.by == 0 && c.way.is_none() && c.astray == 0.0
 }
