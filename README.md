@@ -99,6 +99,8 @@ Work, home and a journey can each have a space: a name, a colour, pinned tabs an
 
 `Ctrl+T` doesn't open an empty tab there. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and what the browser can do, by its name: "Downloads", "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, and `Escape` leaves everything as it was.
 
+Your spaces, favourites, pinned tabs and folders from Arc can come along. An empty tab offers that where Arc has them, and so does "Import" in the list of bookmarks. On another computer take "From a file" there, and give it `StorableSidebar.json` from the folder `~/Library/Application Support/Arc` of your Mac. A space with a profile of its own keeps its sign-ins to itself here, too, but you sign in anew.
+
 A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that.
 
 On Linux a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it.
