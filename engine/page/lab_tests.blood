@@ -55,6 +55,8 @@ struct Lab {
     numbers: Vec<(u32, u32, u32)> = []
     /// The same of the Workers that come into this process.
     workers: Vec<(u32, u32, u32)> = []
+    /// `Out.Credential`
+    wishes: Vec<(u32, CredentialAsk)> = []
     /// Where they said that they went without another document.
     moves: Vec<str> = []
     /// What assistive programs hear.
@@ -274,6 +276,10 @@ fn Lab.hear(mut l: Lab) {
                 l.p.hear(unpacked(input), l.now)
             }
             .Fetch(r) => if l.holds { l.waiting.push(r) } else { l.answer(r) }
+            // Each connection has one socket, whose port goes by its number.
+            .Call { id, wish: .Open } => l.p.hear(.Call { id, news: .Sockets([(false, "x$id.local", (1000 + id).to_u16())]) }, l.now)
+            .Call { id, wish: .Find { ask, host, port, .. } } => l.p.hear(.Call { id, news: .Found { ask, all: if host.ends_with(".local") { [rtc.Place.four(0x7F00_0001, port)] } else { [] } } }, l.now)
+            .Call { id, wish: .Packet { line, to, data } } => l.p.hear(.Call { id: to.port.to_u32() - 1000, news: .Packet { line, from: rtc.Place.four(0x7F00_0001, (1000 + id).to_u16()), data } }, l.now)
             .Font { id, name } => {
                 if name is .Exact(own) { l.said.push("font $own") }
                 if !l.keeps_fonts { l.p.hear(.Font { id, data: [], like: .None }, l.now) }
@@ -436,6 +442,7 @@ fn Lab.hear(mut l: Lab) {
                 l.locks.retain { x => x.0 != id }
                 l.pass_locks()
             }
+            .Credential { id, ask } => l.wishes.push((id, ask))
             .ListLocks(id) => l.p.hear(.Locks { id, all: [KnownLock { name: x.1.clone(), shared: x.2, held: x.3, client: "me" } for x in l.locks] }, l.now)
             _ => {}
         }
@@ -1795,6 +1802,16 @@ test "a document that a script writes is at rest although nobody closes it" {
     let l = played("<script>onload = () => { document.open(); document.write('<p>text') }</script>")
     let began = l.now
     assert l.ask(.Wait { condition: .Settled, timeout: 20_000 }) == "" && l.now - began < 1000.0 && l.eval("document.body.textContent") == "\"text\""
+}
+
+test "a document that a script begins anew is read ahead from its own start" {
+    // The old one waited for a script, too, and was longer.
+    let l = lab_with([
+        ("https://a.example/", "<script src=/a.js></script>${"text ".repeat(200)}<script>onload = () => { document.open(); document.write('<script src=/b.js><\\/script><script src=/c.js><\\/script>') }</script>"),
+        ("https://a.example/a.js", ""), ("https://a.example/b.js", "var b = 1"), ("https://a.example/c.js", "var c = b + 1"),
+    ])
+    l.run(5000.0)
+    assert l.eval("c") == "2"
 }
 
 test "a page that writes itself anew when it has loaded does that once" {
@@ -3420,7 +3437,7 @@ test "a snapshot says what is there" {
     for word in text.split(" ") { if !(word.starts_with("e") && (std.num.parse_u64(word[1..]) ?? 0) > 0) { plain.push("$word ") } }
     for line in [
         "link \"Home\" -> /x", "heading 1 \"Sign in\"", "Use your work account.", "textbox \"Email\" = \"a@b.c\" (required)",
-        "textbox \"Password\" = \"***\"", "combobox = \"Two\"", "checkbox \"Remember\" (checked)", "button \"Sign in\" (disabled)", "First\n", "row: Ada | 36",
+        "textbox \"Password\" = \"***\" (password)", "combobox = \"Two\"", "checkbox \"Remember\" (checked)", "button \"Sign in\" (disabled)", "First\n", "row: Ada | 36",
     ] {
         if !plain.contains(line) { std.test.assert_eq(plain, line, "a line is missing") }
     }
@@ -3634,9 +3651,24 @@ test "a snapshot says which step it is, what moves without words, and what there
         <select id=s aria-label=Sort><option>Name<option selected>Price</select><textarea id=t>one
 two</textarea><p id=p></p><div inert><button>In</button></div><button aria-disabled=true>Off</button>"##)
     let lines = [without_numbers(x) for x in l.ask(.Snapshot { target: "" }).split("\n")]
-    assert lines == ["Address", "Delivery (current)", "navigation:", "  link \"X\" e -> /x (current)", "animated .wait", "animated .wait.x", "Soon", "combobox \"Sort\" e = \"Price\"", "textbox e #t = \"one\\ntwo\"", "button \"In\" e (inert)", "button \"Off\" e (aria-disabled)"]
+    assert lines == ["Address", "Delivery (current)", "navigation:", "  link \"X\" e -> /x (current)", "animated .wait", "animated .wait.x", "Soon", "combobox \"Sort\" e = \"Price\"", "  choices: \"Name\", \"Price\"", "textbox e #t = \"one\\ntwo\"", "button \"In\" e (inert)", "button \"Off\" e (aria-disabled)"]
     assert without_numbers(l.ask(.Snapshot { target: "#s" }).replace("\n", " ")) == "combobox \"Sort\" e = \"Price\"   option \"Name\" e   option \"Price\" e (selected)"
     assert l.ask(.Text { target: "#t" }) == "one\ntwo" && l.ask(.Text { target: "#p" }) == "It is empty" && l.ask(.Fill { target: "In", text: "x" }).contains("something around it is inert")
+}
+
+test "a field says how it wants its text and a short list what is in it, and the beginning of a choice is enough" {
+    let l = played("<label>Born <input id=b placeholder='DD.MM.YYYY'></label><input placeholder=City><label>Size <select id=s><option>100 g, 8,90 €<option>500 g, 44,50 €<option>1000 g</select></label><select aria-label=Land id=n></select>")
+    let _ = l.eval("for (let i = 0; i < 99; i++) n.add(new Option('Land ' + i))")
+    let lines = [without_numbers(x) for x in l.ask(.Snapshot { target: "" }).split("\n")]
+    assert std.text.join(lines, "\n") == std.text.join(["textbox \"Born\" e placeholder \"DD.MM.YYYY\"", "textbox \"City\" e", "combobox \"Size\" e = \"100 g, 8,90 €\"", "  choices: \"100 g, 8,90 €\", \"500 g, 44,50 €\", \"1000 g\"", "combobox \"Land\" e = \"Land 0\""], "\n")
+    // Once there is something in it nobody sees that any more.
+    let filled = without_numbers(l.ask(.Fill { target: "#b", text: "1.2.2000" }))
+    assert filled.contains("textbox \"Born\" e = \"1.2.2000\" (focused)\n") && !filled.contains("placeholder")
+    for (words, value) in [("500 G", "500 g, 44,50 €"), ("100", "100 g, 8,90 €"), ("1000 g", "1000 g")] {
+        let _ = l.ask(.Select { target: "#s", values: [words.clone()] })
+        assert l.eval("s.value") == "\"$value\""
+    }
+    for (words, why) in [("10", "has no option \"10\". It has \"100 g, 8,90 €\""), ("Land", "has no option \"Land\"")] { assert l.ask(.Select { target: if words == "Land" { "#n" } else { "#s" }, values: [words.clone()] }).contains(why) }
 }
 
 test "of two things with one name an agent hears, and what is only a part of a name, or out of reach, is said to be so" {
@@ -4618,7 +4650,8 @@ test "a frame shows its picture and gets the mouse and the keys" {
     l.said.clear()
     l.p.hear(.ChildPicture { id, x: 3, y: 4, width: 1, height: 1, pixels: [0, 255, 0, 255] }, l.now)
     l.run(100.0)
-    assert l.wrong_pixels() == 0 && l.painted() == 81 * 61
+    // One more on each side, as edges are drawn between pixels.
+    assert l.wrong_pixels() == 0 && l.painted() == 3 * 3
     l.said.clear()
     let mouse = Mouse { kind: .Down, x: 15.0, y: 17.0, button: 0, buttons: 1, clicks: 1, mods: 0 }
     l.p.hear(.Mouse(mouse), l.now)

@@ -26,30 +26,20 @@ fn is_capture(what: str) -> bool { what.contains(CAMERA) || what.contains(MICROP
 
 // --- Who may ------------------------------------------------------------------------------------
 
-/// `Out.Capture`. In a frame of another website it is the one in the bar that the user is asked about, if the pages around it give it that.
+/// `Out.Capture`. The user is asked about the website of the page that wants it, also in a frame, if the pages around it give it that. Behind the window, where
+/// nobody sees that it goes on, there is neither a question nor a yes from before.
 fn Browser.hear_capture(mut b: Browser, id: u32, number: u32, move c: page.Capture) needs { Machine } {
-    let (t, (top, _)) = (b.tab(id) ?? return, b.top_of(number) ?? return)
+    let (t, i, (top, _)) = (b.tab(id) ?? return, b.page(number) ?? return, b.top_of(number) ?? return)
     let wants = [x.1.clone() for x in [(c.eye, CAMERA), (c.ear, MICROPHONE)] if x.0 != 0]
-    let origin = if b.page(top) is .Some(i) { b.pages[i].origin.clone() } else { "" }
-    if wants.is_empty() || !wants.all({ w => b.lets_use(number, w) }) { return b.refuse_capture(number, c.id, "NotAllowedError") }
+    if wants.is_empty() || b.is_driven || !b.has_window(t) || !wants.all({ w => b.lets_use(number, w) }) { return b.refuse_capture(number, c.id, "NotAllowedError") }
+    let origin = b.pages[i].origin.clone()
     let said = [b.grant(t, origin, w) for w in wants]
     if said.all({ x => x == "granted" }) { return b.find_devices(number, move c) }
-    if said.any({ x => x == "denied" }) || b.tabs[t].wish.is_some() || !b.has_window(t) || b.captures.asks.any({ x => x.0 == number }) { return b.refuse_capture(number, c.id, "NotAllowedError") }
+    if said.any({ x => x == "denied" }) || b.tabs[t].wish.is_some() || b.captures.asks.any({ x => x.0 == number }) { return b.refuse_capture(number, c.id, "NotAllowedError") }
     b.captures.asks.push((number, c))
-    b.tabs[t].wish = .Some(Wish { page: number, origin, what: std.text.join(wants, " ") })
+    let around = if b.page(top) is .Some(k) && b.pages[k].origin != origin { b.pages[k].origin.clone() } else { "" }
+    b.tabs[t].wish = .Some(Wish { page: number, origin, what: std.text.join(wants, " "), around })
     b.news.push(.Tabs)
-}
-
-/// Whether the pages around this one let it have the camera or the microphone.
-fn Browser.lets_use(b: Browser, number: u32, what: str) -> bool {
-    let n = number
-    while b.page(n) is .Some(i) {
-        let .Child(around) = b.pages[i].role else { return b.pages[i].role is .Tab(_) }
-        let p = b.page(around) ?? return false
-        if b.pages[i].origin == "null" || b.pages[i].origin != b.pages[p].origin { return false }
-        n = around
-    }
-    false
 }
 
 /// The user answered. With `prompt` a page may ask again.
@@ -101,11 +91,11 @@ fn Browser.know_ears(mut b: Browser, ears: Vec<sound.Source>) needs { Machine } 
     }
 }
 
-/// Whether the user let a page have devices of a kind. Then it may know what they are called, too.
+/// Whether the user let a page have devices of a kind, and can see when it does. Then it may know what they are called, too.
 priv fn Browser.may_capture(b: Browser, number: u32, what: str) -> bool {
-    let (top, tab) = b.top_of(number) ?? return false
-    let (i, t) = (b.page(top) ?? return false, b.tab(tab) ?? return false)
-    b.lets_use(number, what) && b.grant(t, b.pages[i].origin, what) == "granted"
+    let (_, tab) = b.top_of(number) ?? return false
+    let (i, t) = (b.page(number) ?? return false, b.tab(tab) ?? return false)
+    !b.is_driven && b.has_window(t) && b.lets_use(number, what) && b.grant(t, b.pages[i].origin, what) == "granted"
 }
 
 /// What a website calls a device: always the same, but something else for each website, once somebody cleared what websites keep, and in private.
@@ -137,6 +127,8 @@ priv fn choose_device(all: Vec<str>, wish: str) -> Result<u64, str> {
 /// Opens what a page may have, and tells it.
 priv fn Browser.open_devices(mut b: Browser, number: u32, c: page.Capture, ears: Vec<sound.Source>) needs { Machine } {
     let i = b.page(number) ?? return
+    // The user may have said something else since it asked, or it is asleep or behind the window by now.
+    if c.ear != 0 && !b.may_capture(number, MICROPHONE) || c.eye != 0 && !b.may_capture(number, CAMERA) { return b.refuse_capture(number, c.id, "NotAllowedError") }
     let (ear, eye, why): (page.Device, page.Device, str) = (page.Device {}, page.Device {}, "")
     if c.ear != 0 {
         let names = [b.device_name(i, e.name) for e in ears]
@@ -220,13 +212,14 @@ fn Browser.end_captures(mut b: Browser, number: u32) needs { Machine } {
 /// The user wants that nobody in this tab hears or sees them any more. Its website has to ask again.
 pub fn Browser.stop_captures(mut b: Browser, id: u32) needs { Machine } {
     let t = b.tab(id) ?? return
-    let (i, user) = (b.page(b.tabs[t].live) ?? return, b.tabs[t].user)
-    let origin = b.pages[i].origin.clone()
-    b.grants.retain({ g => g.0 != user || g.1 != origin || !is_capture(g.2) })
+    let (user, all) = (b.tabs[t].user, b.all_in(b.tabs[t].live))
+    let mine: Vec<str> = []
+    for x in b.captures.takers { if all.contains(x.page) && b.page(x.page) is .Some(i) { mine.push(b.pages[i].origin.clone()) } }
+    b.grants.retain({ g => g.0 != user || !mine.contains(g.1) || !is_capture(g.2) })
     b.save_grants()
 }
 
-/// The user took back what they said about some websites.
+/// The user took back what they said about some websites, or a tab went behind the window.
 fn Browser.check_captures(mut b: Browser) needs { Machine } { b.end_takers([b.may_capture(x.page, if x.is_ear { MICROPHONE } else { CAMERA }) for x in b.captures.takers]) }
 
 /// Nothing comes any more to those that don't stay, and their pages hear of it.
@@ -241,9 +234,12 @@ priv fn Browser.end_takers(mut b: Browser, stay: Vec<bool>) needs { Machine } {
 }
 
 /// What pages in a tab have of the user now: `camera`, `microphone`, both with a space between, or nothing.
-pub fn Browser.captures_in(b: Browser, t: u64) -> str {
+fn Browser.captures_in(b: Browser, t: u64) -> str { b.captured_by(b.tabs[t].live) }
+
+/// The same for a page and all in it.
+fn Browser.captured_by(b: Browser, number: u32) -> str {
     if b.captures.takers.is_empty() { return "" }
-    let all = b.all_in(b.tabs[t].live)
+    let all = b.all_in(number)
     let (hears, sees) = (b.captures.takers.any({ x => x.is_ear && all.contains(x.page) }), b.captures.takers.any({ x => !x.is_ear && all.contains(x.page) }))
     if hears && sees { "$CAMERA $MICROPHONE" } else if hears { MICROPHONE } else if sees { CAMERA } else { "" }
 }

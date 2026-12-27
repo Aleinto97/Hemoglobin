@@ -58,12 +58,12 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 30 MB | 481 MB |
-| Start, read a page, end | 89 ms | 424 ms |
-| Memory with one page open | 37 MB | 333 MB |
-| Read a website of 597 pages in 4 tabs | 15.0 s | 37.8 s |
-| Most memory for that | 593 MB | 1,744 MB |
-| Speedometer 3.1, more is better | 10.2 | 17.6 |
+| The program on the disk | 29 MB | 481 MB |
+| Start, read a page, end | 53 ms | 277 ms |
+| Memory with one page open | 35 MB | 334 MB |
+| Read a website of 597 pages in 4 tabs | 11.3 s | 22.6 s |
+| Most memory for that | 755 MB | 1,787 MB |
+| Speedometer 3.1, more is better | 16.6 | 26.8 |
 
 Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT, and with many large websites at once: twelve news sites in tabs took 2.0 GB here and 1.5 GB there.
 
@@ -91,7 +91,11 @@ An empty tab lists your bookmarks and where you often go, and after a start it c
 
 If you like your tabs at the side, one below the other, `Ctrl+Shift+S` puts them there, and so does "Tabs at the side" in the menu. The page is a sheet beside them then and has the whole height of the window. The same keys put the side away: it comes back over the page while the mouse is at the left edge. Its edge can be pulled to make it wider. Below your tabs it lists the agents that work in this browser, each with what it does right now, and one that needs you says so there. "Tabs on top" in the menu leads back.
 
-A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system: for Swedish that is the package `hunspell-sv`, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that.
+What you go back to every day can stay at the side. Drag a tab up there, or take "Pin" from its menu: favourites are icons in a row, and pinned tabs a list below them, with folders and with the names that you give them. `Ctrl+W` puts such a tab to rest. Its row stays and costs nothing, a click opens it again, and when it went elsewhere the arrow on the row leads back to its address. Below a thin line are the tabs of today, and "Clear" closes all of those; "Undo" brings them back. Favourites and pinned tabs are bookmarks, in two folders of these names, so "Bookmarks" in the menu has them, too.
+
+`Ctrl+T` doesn't open an empty tab there. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and what the browser can do, by its name: "Downloads", "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, and `Escape` leaves everything as it was.
+
+A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that.
 
 On Linux a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it.
 
@@ -166,7 +170,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 
 - Extensions of other browsers.
 - A graphics card: WebGL is drawn by the processor, in the process of the page.
-- Calls (WebRTC), the camera and the microphone on a Mac or on Windows, and films with copy protection.
+- Sound and pictures in calls (WebRTC has its data channels), the camera and the microphone on a Mac or on Windows, and films with copy protection.
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
 - Dates before the time zones of today: `Temporal` and `Intl` know only the rules that hold now, and `Temporal` no calendars but `iso8601`, `gregory`, `buddhist` and `persian`.
 - In PDF files: filling in forms.

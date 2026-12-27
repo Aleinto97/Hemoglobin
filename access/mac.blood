@@ -120,11 +120,17 @@ fn Access.parts(a: Access, b: hemo.Browser, p: desk.Place) -> Vec<desk.Place> {
     if x.role == "combobox" && x.states & page.EXPANDED == 0 { return [] }
     if x.frame.is_some() { return [y.place() for y in a.inside(b, .Item(p.page, p.item)) if y != .Nothing] }
     if holds_text(x) { return [] }
-    let (out, k): (Vec<desk.Place>, u64) = ([], 0)
-    for (from, to) in pieces(x.text) {
-        if !is_one(x) && letters(x.text, from, to).trim() != "" { out.push(desk.Place { piece: k.to_u32() + 1, ..p }) }
-        let c = a.trees[i].child(p.item, k)
-        if c != 0 { out.push(beside(p, c)) }
+    // In one go, since a page can have thousands of things side by side. `speaks`: there was a letter since the last one. The end is like one more.
+    let (out, k, speaks, all): (Vec<desk.Place>, u64, bool, Vec<u32>) = ([], 0, false, characters(x.text))
+    all.push(page.HOLE)
+    for c in all {
+        if c != page.HOLE {
+            speaks = speaks || !is_blank(c)
+            continue
+        }
+        if std.mem.replace(mut speaks, false) && !is_one(x) { out.push(desk.Place { piece: k.to_u32() + 1, ..p }) }
+        let within = a.trees[i].child(p.item, k)
+        if within != 0 { out.push(beside(p, within)) }
         k += 1
     }
     out
@@ -146,7 +152,8 @@ fn Access.facts(a: Access, b: hemo.Browser, p: desk.Place) -> Vec<(str, desk.Fac
     let i = a.tree(p.page) ?? return out
     let t: view Tree = a.trees[i]
     let x = t.at(p.item) ?? return out
-    let (sets, does, asks): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    // VoiceOver looks for the next heading in what is around the one that it is at.
+    let (sets, does, asks): (Vec<str>, Vec<str>, Vec<str>) = ([], [], ["AXUIElementsForSearchPredicate", "AXUIElementCountForSearchPredicate"])
     out.push(("AXParent", .Thing(a.around_place(b, p))))
     let text = a.text_at(p)
     if text is .Some((said, first)) {
@@ -163,7 +170,7 @@ fn Access.facts(a: Access, b: hemo.Browser, p: desk.Place) -> Vec<(str, desk.Fac
         out.push(("AXSelectedText", .Text(letters(said, from, to))))
         out.push(("AXVisibleCharacterRange", span(said, 0, count)))
         out.push(("AXInsertionPointLineNumber", .Int(line_of(lines_in(x, first, count), to).to_i64())))
-        asks = ["AXStringForRange", "AXAttributedStringForRange", "AXLineForIndex", "AXRangeForLine", "AXRangeForIndex", "AXBoundsForRange", "AXRangeForPosition"]
+        asks.append_move(["AXStringForRange", "AXAttributedStringForRange", "AXLineForIndex", "AXRangeForLine", "AXRangeForIndex", "AXBoundsForRange", "AXRangeForPosition"])
         sets.push("AXSelectedTextRange")
     }
     if p.piece != 0 {
@@ -233,7 +240,6 @@ fn Access.facts(a: Access, b: hemo.Browser, p: desk.Place) -> Vec<(str, desk.Fac
         out.push(("AXURL", .Url(address)))
         out.push(("AXLoaded", .Yes(t.is_loaded)))
         out.push(("AXLoadingProgress", .Real(if t.is_loaded { 1.0 } else { 0.5 })))
-        asks.append_move(["AXUIElementsForSearchPredicate", "AXUIElementCountForSearchPredicate"])
     }
     if t.flow is .Some(f) && (x.role == "page" || text.is_some()) {
         out.append_move([("AXStartTextMarker", desk.Fact.Mark(f.mark(p.page, 0))), ("AXEndTextMarker", .Mark(f.mark(p.page, f.letters.len().to_u32())))])
@@ -373,12 +379,13 @@ priv fn Access.all_parts(a: Access, b: hemo.Browser, p: desk.Place, deep: bool) 
     out
 }
 
-/// What `AXUIElementsForSearchPredicate` finds. `rule`: the name of each part, and behind it what it says.
+/// What `AXUIElementsForSearchPredicate` finds. `rule`: nothing, and then the name of a part and what it says, for each.
 fn Access.search(a: Access, b: hemo.Browser, p: desk.Place, rule: [desk.Fact]) -> Vec<desk.Place> {
     let (back, start, most, keys, text, deep, name): (bool, Option<desk.Place>, u64, Vec<str>, str, bool, str) = (false, .None, std.u64.MAX, [], "", true, "")
     for r in rule {
         match (name, r) {
-            (_, .Text(x)) if x is "AXDirection" | "AXImmediateDescendantsOnly" | "AXResultsLimit" | "AXSearchKey" | "AXSearchText" | "AXStartElement" | "AXVisibleOnly" => name = x.clone()
+            (_, .Nothing) => name = ""
+            ("", .Text(x)) => name = x.clone()
             ("AXDirection", .Text(x)) => back = x == "AXDirectionPrevious"
             ("AXSearchText", .Text(x)) => text = x.lower()
             ("AXSearchKey", .Text(x)) => keys.push(x.clone())
@@ -421,7 +428,7 @@ fn Access.quiet_at(a: Access) -> u64 { if a.window == 0 || !a.is_known || a.sigh
 
 /// What the process with the windows knows of the things in this one isn't so any more.
 fn Access.is_other(mut a: Access) {
-    a.row = .None
+    a.rows = []
     if std.mem.replace(mut a.is_told, false) { a.orders.push(.Stale(a.window)) }
 }
 

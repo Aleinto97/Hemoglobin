@@ -43,17 +43,19 @@ struct Camera {
     places: Vec<(u64, u64)> = []
 }
 
-/// Asks the driver of a camera something. What it says takes the place of the question.
-priv fn ask_eye(fd: i32, what: u64, mut about: Vec<u8>) -> bool needs { Paper } {
-    if !(std.os.target() is .Linux) { return false }
+/// Asks the driver of a camera something. What it says takes the place of the question. Answers 0, or the number of the error.
+priv fn call_eye(fd: i32, what: u64, mut about: Vec<u8>) -> i32 needs { Paper } {
+    if !(std.os.target() is .Linux) { return std.os.EINVAL }
     for _ in 0..4 {
         match try Paper.ioctl(fd, what, mut about) {
-            .Ok(_) => return true
-            .Err(e) => if e.code != std.os.EINTR { return false }
+            .Ok(_) => return 0
+            .Err(e) => if e.code != std.os.EINTR { return e.code }
         }
     }
-    false
+    std.os.EINTR
 }
+
+priv fn ask_eye(fd: i32, what: u64, mut about: Vec<u8>) -> bool needs { Paper } { call_eye(fd, what, mut about) == 0 }
 
 priv fn open_eye(path: str) -> i32 needs { std.os.Libc } {
     let here = std.os.from_raw(std.os.AT_FDCWD)
@@ -210,10 +212,9 @@ fn Camera.take(mut c: Camera) -> Option<Vec<u8>> needs { Paper } fails { Wrong }
     // Whoever was late sees what is there now, and none of what was before.
     for _ in 0..c.places.len() + 1 {
         let place = place_at(0)
-        match try Paper.ioctl(c.fd, TAKE, mut place) {
-            .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { break } else { fail Wrong { why: "The camera is gone" } }
-            .Ok(_) => {}
-        }
+        let wrong = call_eye(c.fd, TAKE, mut place)
+        if wrong == std.os.EAGAIN || wrong == std.os.EINTR { break }
+        if wrong != 0 { fail Wrong { why: "The camera is gone" } }
         let (i, size, is_broken) = (std.bytes.load_u32_le(place, 0).to_u64(), std.bytes.load_u32_le(place, 8).to_u64(), std.bytes.load_u32_le(place, 12) & 0x40 != 0)
         if i < c.places.len() && size > 0 && size <= std.num.min(c.places[i].1, MOST_SEEN) && !is_broken {
             let bytes = Vec.zeroed_u8(size)

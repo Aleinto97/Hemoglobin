@@ -241,8 +241,8 @@ struct Letter {
 }
 
 /// The next complete message, if one is there. Fails when the page breaks the protocol, and then
-/// the caller stops the process. `most`: how many pixels its picture has at the most.
-fn Process.next(mut c: Process, most: u64) -> Option<Letter> fails { std.Malformed } {
+/// the caller stops the process.
+fn Process.next(mut c: Process) -> Option<Letter> fails { std.Malformed } {
     if c.inbox.len() < 4 { return .None }
     let n = std.bytes.load_u32_le(c.inbox.view_of(), 0).to_u64()
     if n > MAX_MESSAGE { fail std.Malformed { at: 0 } }
@@ -255,6 +255,8 @@ fn Process.next(mut c: Process, most: u64) -> Option<Letter> fails { std.Malform
     let pixels: Vec<u8> = []
     let lies: Option<Lies> = .None
     if message is .Frame { .. } | .Shift { .. } {
+        // Not by the views that we know of: a frame may be gone by now, or the page around it has just made it larger.
+        let most = page.MAX_PIXELS
         if c.inbox.len() < end + LIES { return .None }
         let l = Lies.read(c.inbox.view_range(end, end + LIES))
         end += LIES
@@ -314,4 +316,64 @@ fn Process.stop(move c: Process) needs { std.os.Libc, std.sys.ProcSys, Sockets }
     std.sys.close_raw(c.errors)
     let status = std.sys.SpawnStatus { value: 0 }
     let _ = try { std.sys.ProcSys.wait(c.pid, mut status, 0)? } catch { std.os.Errno { .. } => 0 }
+}
+
+test "a picture may be larger than any view that the browser knows of, but not than pictures can be" {
+    for (width, height) in [(30u32, 20u32), (1 << 16, 1 << 11)] {
+        let body = pack(page.Out.Frame { x: 0, y: 0, width, height })
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u32_le(body.len().to_u32())
+        bytes.push_bytes(body)
+        Lies {}.write(mut bytes)
+        bytes.push_bytes(Vec.filled<u8>(2400, 7))
+        let c = Process { pid: 0, fd: -1, errors: -1, inbox: bytes, outbox: std.buf.new<u8>(), sent: 0 }
+        let got = try c.next()
+        if width == 30 { assert got is .Ok(.Some(x)) && x.pixels.len() == 2400 } else { assert got.is_err() }
+    }
+}
+
+test "what a page sends for a frame with its own sheet, or a film, is read safely" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let coords: [i32; 8] = [std.i32.MIN, std.i32.MIN + 1, -3000, -1, 0, 1, 3000, std.i32.MAX]
+    let sides = [0u32, 1, 2, 100, 1279, 1280, 1281, 16383, 16384, 16385, 0x7FFF_FFFF, 0xFFFF_FFFF]
+    let finished: u64 = 0
+    for round in 0..160u64 {
+        let message: page.Out = if round == 0 {
+            .Runs(page.FilmClock { round: 1, time: 0.0, since: 0.0, rate: 1.0 })
+        } else { match r.below(8) {
+            0 | 1 => .Frame { x: sides[r.below(sides.len())], y: sides[r.below(sides.len())], width: sides[r.below(sides.len())], height: sides[r.below(sides.len())] }
+            2 => {
+                let but: Vec<page.Patch> = []
+                for _ in 0..r.below(4) { but.push(page.Patch { x: sides[r.below(sides.len())], y: sides[r.below(sides.len())], width: sides[r.below(sides.len())], height: sides[r.below(sides.len())] }) }
+                .Shift { x: coords[r.below(coords.len())], y: coords[r.below(coords.len())], but }
+            }
+            3 => .Below(if r.below(3) == 0 { .Nothing } else {
+                .Through(page.Hole {
+                    left: std.f32.from_bits(r.below(1 << 32).to_u32()), top: std.f32.from_bits(r.below(1 << 32).to_u32()),
+                    width: std.f32.from_bits(r.below(1 << 32).to_u32()), height: std.f32.from_bits(r.below(1 << 32).to_u32()),
+                    seen: page.Patch { x: r.below(1 << 32).to_u32(), y: r.below(1 << 32).to_u32(), width: r.below(1 << 32).to_u32(), height: r.below(1 << 32).to_u32() }, child: r.below(1 << 32).to_u32(),
+                })
+            }),
+            4 => .Runs(page.FilmClock { round: r.below(1 << 32).to_u32(), time: std.f64.from_bits(r.next()), since: std.f64.from_bits(r.next()), rate: std.f64.from_bits(r.next()) }),
+            _ => .Title("x"),
+        } }
+        let body = pack(message.clone())
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u32_le(body.len().to_u32())
+        bytes.push_bytes(body)
+        if message is .Frame { .. } | .Shift { .. } {
+            let l = Lies { across: sides[r.below(sides.len())], high: sides[r.below(sides.len())], from: r.next(), first: r.below(1 << 32).to_u32() }
+            l.write(mut bytes)
+            if message is .Frame { width, height, .. } && l.size() == 0 && width.to_u64() <= 64 && height.to_u64() <= 64 {
+                for _ in 0..width.to_u64() * height.to_u64() * 4 { bytes.push_byte(r.below(256).to_u8()) }
+            }
+        }
+        let c = Process { pid: 0, fd: -1, errors: -1, inbox: bytes, outbox: std.buf.new<u8>(), sent: 0 }
+        let got = try c.next()
+        if got is .Ok(.Some(letter)) {
+            finished += 1
+            if letter.lies is .Some(l) { assert l.size() > 0 && l.size() <= page.MAX_PIXELS && l.from <= MAX_MESSAGE }
+        }
+    }
+    assert finished > 0
 }

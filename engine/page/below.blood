@@ -4,6 +4,11 @@
 ///
 /// That memory has trays for pictures, and a table at its start: what lies in each tray, which the page writes, and which picture of each the
 /// browser has done with, which that writes. Both read it as if it were nonsense.
+///
+/// A film can also be in a frame of another website, as those of embedded players are. Then all pages around that need a hole there. So a frame
+/// with a film says that it could have one, `Shine.Wants`, the page around it answers with `View.below` once nothing of its own is in the way,
+/// and gives the hole of the frame as its own.
+// shortcut: not in frames that share a process with the page around them, let their realm have trays, too, once websites show large films in those
 namespace page
 
 /// So many trays there are at the most, and so many numbers of the table say what lies in one. Those of the browser come after them: one for
@@ -20,6 +25,10 @@ priv const ALL_TRAYS: u64 = 60_000_000
 priv const LEAST_TRAYS: u64 = 5
 /// Samples for so many seconds are with the thread that unpacks them, for when the page has no time.
 const BELOW_AHEAD: f64 = 1.0
+/// So many milliseconds a film is painted for somebody who wants a picture of the page.
+const HELD: f64 = 5000.0
+/// So long a page waits for a frame that has to paint its film again.
+priv const REPAINTED: f64 = 100.0
 const MOST_BELOW: u32 = 130
 /// Smaller films are little work to paint, in pixels.
 priv const LEAST_BELOW: u64 = 200_000
@@ -39,14 +48,20 @@ pub struct Tray {
     pub from: u64 = 0
     pub width: u32 = 0
     pub height: u32 = 0
+    /// It has no pixels, but the brightness of each as a byte, and then those of the two colours, with half as many across and down.
+    pub planes: bool = false
 }
 
-fn Tray.size(t: Tray) -> u64 { t.width.to_u64() * t.height.to_u64() }
+/// How much room it takes, in pixels.
+pub fn Tray.size(t: Tray) -> u64 {
+    let n = t.width.to_u64() * t.height.to_u64()
+    if t.planes { (n * 3 / 2 + 3) / 4 } else { n }
+}
 
 /// As it stands in the table.
 pub fn Tray.words(t: Tray) -> [u32; 10] {
     let (time, low) = (t.time.to_bits(), 0xFFFF_FFFFu64)
-    let out: [u32; 10] = [t.serial, t.round, (time & low).to_u32(), (time >> 32).to_u32(), (t.from & low).to_u32(), (t.from >> 32).to_u32(), t.width, t.height, 0, 0]
+    let out: [u32; 10] = [t.serial, t.round, (time & low).to_u32(), (time >> 32).to_u32(), (t.from & low).to_u32(), (t.from >> 32).to_u32(), t.width, t.height, if t.planes { 1 } else { 0 }, 0]
     out[9] = sum_of(out[..9])
     out
 }
@@ -55,8 +70,8 @@ pub fn Tray.words(t: Tray) -> [u32; 10] {
 pub fn Tray.read(words: [u32]) -> Option<Tray> {
     if words.len < TRAY_WORDS || words[0] == 0 || words[9] != sum_of(words[..9]) { return .None }
     let time = f64.from_bits(words[2].to_u64() | words[3].to_u64() << 32)
-    if !time.is_finite() { return .None }
-    .Some(Tray { serial: words[0], round: words[1], time, from: words[4].to_u64() | words[5].to_u64() << 32, width: words[6], height: words[7] })
+    let t = Tray { serial: words[0], round: words[1], time, from: words[4].to_u64() | words[5].to_u64() << 32, width: words[6], height: words[7], planes: words[8] != 0 }
+    if !time.is_finite() || t.planes && (t.width | t.height) & 1 != 0 { .None } else { .Some(t) }
 }
 
 @overflow(wrap)
@@ -76,9 +91,9 @@ pub struct Trays {
 
 /// A tray for the next picture of a film: its number, and what the table shall say once the picture is in it. `done`: which pictures the browser has
 /// done with, by tray. `None`: it still needs all of them.
-pub fn Trays.take(mut t: Trays, x: Unpacked, done: [u32]) -> Option<(u64, Tray)> {
+pub fn Trays.take(mut t: Trays, x: Unpacked, planes: bool, done: [u32]) -> Option<(u64, Tray)> {
     let (width, height) = x.wants()
-    let (size, best) = (width.to_u64() * height.to_u64(), Option<u64>.None)
+    let (size, best) = (Tray { width, height, planes }.size(), Option<u64>.None)
     if size == 0 || size + TRAYS_AT > t.room { return .None }
     for k in 0..t.all.len() {
         if t.all[k].serial != 0 && done.len > k && done[k] != t.all[k].serial { continue }
@@ -91,11 +106,11 @@ pub fn Trays.take(mut t: Trays, x: Unpacked, done: [u32]) -> Option<(u64, Tray)>
         let from = t.gap(size)?
         let k = t.all.find_index({ x => x.size() == 0 }) ?? t.all.len()
         if k == t.all.len() { t.all.push(Tray {}) }
-        t.all[k] = Tray { from, width, height }
+        t.all[k] = Tray { from, width, height, planes }
         k
     }
     t.last = if t.last == std.u32.MAX { 1 } else { t.last + 1 }
-    t.all[k] = Tray { serial: t.last, round: x.round, time: if x.made is .Shot(s) { s.picture.time } else { 0.0 }, width, height, ..t.all[k] }
+    t.all[k] = Tray { serial: t.last, round: x.round, time: if x.made is .Shot(s) { s.picture.time } else { 0.0 }, width, height, planes, ..t.all[k] }
     .Some((k, t.all[k]))
 }
 
@@ -136,14 +151,16 @@ fn FilmClock.comes_to(c: FilmClock, time: f64) -> f64 { if c.rate > 0.0 { c.sinc
 @derive(Copy, Eq)
 pub struct FilmAim {
     pub clock: FilmClock = FilmClock {}
-    /// They go into trays, or have to be painted.
+    /// They go into trays, or have to be painted. And in there they can stay as they are.
     pub trays: bool = false
+    pub planes: bool = false
     /// So large, or as they are if that is 0.
     width: u32 = 0
     height: u32 = 0
 }
 
-/// Where a film shows through the page, in pixels of the picture: all of it, and the part of that which one sees.
+/// Where a film shows through the page, in pixels of the picture: all of it, and the part of that which one sees. `child`: the frame that it is in,
+/// by the number in `Child`, or 0.
 @derive(Copy, Eq, bind.Pack)
 pub struct Hole {
     pub left: f32
@@ -151,12 +168,18 @@ pub struct Hole {
     pub width: f32
     pub height: f32
     pub seen: Patch
+    pub child: u32 = 0
 }
+
+/// What a page says about a film in it to whoever is around: the browser, or the page around a frame.
+@derive(Copy, Eq, bind.Pack)
+pub enum Shine { Nothing, Wants, Through(Hole) }
 
 /// The film that lies below the page, or could.
 struct Below {
-    /// For so many pixels there is memory: `In.Trays`. Without any no film does.
+    /// `In.Trays`: for so many pixels there is memory. Without any no film does.
     room: u64 = 0
+    planes: bool = false
     node: dom.NodeId = dom.NONE
     /// No other one plays, which would have to wait for the samples of this one.
     is_alone: bool = false
@@ -165,6 +188,14 @@ struct Below {
     /// It does lie there: the page has a hole. And what the browser knows of that, and the other thread of the film.
     shows: bool = false
     hole: Option<Hole> = .None
+    said: Shine = .Nothing
+    /// If the hole is that of a frame: its element, and the part of its picture that one sees.
+    frame: dom.NodeId = dom.NONE
+    part: paint.Rect = paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// Until then the film is painted, as somebody wants a picture of the page with it.
+    held: f64 = 0.0
+    /// Until then the last picture of the page stays, if a frame has to paint its film again.
+    waits: Option<f64> = .None
     /// Boxes over it change its pixels, as frosted glass does, and those that they have are of this time: these are painted, and only these.
     has_glass: bool = false
     glass_of: f64 = NEVER
@@ -177,27 +208,86 @@ struct Below {
 /// Whether samples of a film are sent for that.
 fn Page.is_below(p: Page, i: u64) -> bool { p.films.below.is_alone && p.films.below.node.is_some() && p.films.players[i].node == p.films.below.node }
 
-/// The element that shows through a hole of the page.
+/// The film of this page that shows through a hole in it.
 fn Page.shows_below(p: Page) -> dom.NodeId { if p.films.below.shows { p.films.below.node } else { dom.NONE } }
 
-/// Where a film would show below the page, if it can: nothing changes its pixels, and nothing mixes with them. The picture of the page has to be one
-/// that a window shows, of all of the page and not of a part that somebody enlarged with two fingers.
-fn Page.hole_for(mut p: Page, i: u64) -> Option<Hole> {
-    let (n, part) = (p.films.players[i].node, p.shows())
-    if (part.x, part.y) != (0.0, 0.0) || p.view.zoomed != 1.0 { return .None }
-    if p.films.below.room == 0 || p.screen.picture != .Frames || p.opening.kind is .Frame | .Worker || p.realm != 0 || p.web.cast.shows || p.films.players[i].is_covered || !p.is_aside(i) || !p.is_in_sight(i) || p.film_shape(i, 1, 1).0 != 0 { return .None }
+/// Has the page painted with its hole.
+fn Page.open_below(p: Page, mut state: layout.PaintState) {
+    let is_framed = p.films.below.frame.is_some()
+    state.through = if is_framed { p.films.below.frame } else { p.shows_below() }
+    state.part = if is_framed { .Some(p.films.below.part) } else { .None }
+}
+
+/// Where the film of an element, or the picture of a frame, would show if it lay below the page: all of it, and the part that one sees. Nothing may
+/// change its pixels, or mix with them. The picture of the page has to be one that a window shows, of all of the page and not of a part that somebody
+/// enlarged with two fingers.
+priv fn Page.place_below(mut p: Page, n: dom.NodeId) -> Option<(paint.Rect, paint.Area)> {
+    let part = p.shows()
+    if (part.x, part.y) != (0.0, 0.0) || p.view.zoomed != 1.0 || p.films.below.room == 0 || p.screen.picture != .Frames || p.opening.kind == .Worker || p.realm != 0 || p.web.cast.shows { return .None }
     let b = p.tree.of_node.get_cloned(n.i.to_u64()) ?? return .None
     if b.is_none() { return .None }
-    let k = p.view.scale
+    let (k, (width, height)) = (p.view.scale, pixels_of(p.phone.glass))
     let (whole, seen) = p.tree.film_hole(p.dom, p.css, p.images, b, k)?
-    let a = paint.Area { x0: (seen.left * k).round().to_i32(), y0: (seen.top * k).round().to_i32(), x1: (seen.right * k).round().to_i32(), y1: (seen.bottom * k).round().to_i32() }.meet(p.screen.prints.area())
+    let a = paint.Area { x0: (seen.left * k).round().to_i32(), y0: (seen.top * k).round().to_i32(), x1: (seen.right * k).round().to_i32(), y1: (seen.bottom * k).round().to_i32() }.meet(paint.Area { x0: 0, y0: 0, x1: width.to_i32(), y1: height.to_i32() })
     if a.is_empty() || !(whole.right > whole.left && whole.bottom > whole.top) { return .None }
-    .Some(Hole { left: whole.left * k, top: whole.top * k, width: (whole.right - whole.left) * k, height: (whole.bottom - whole.top) * k, seen: patch_of(a) })
+    .Some((paint.Rect { x: whole.left * k, y: whole.top * k, w: (whole.right - whole.left) * k, h: (whole.bottom - whole.top) * k }, a))
+}
+
+/// The hole for a film, as far as this page has a say in it.
+priv fn Page.own_hole(mut p: Page, i: u64) -> Option<Hole> {
+    if p.films.players[i].is_covered || !p.is_aside(i) || !p.is_in_sight(i) || p.film_shape(i, 1, 1).0 != 0 { return .None }
+    let (all, seen) = p.place_below(p.films.players[i].node)?
+    .Some(Hole { left: all.x, top: all.y, width: all.w, height: all.h, seen: patch_of(seen) })
+}
+
+/// Whether what lies below shows through whatever is around this page.
+priv fn Page.is_open(p: Page) -> bool { p.opening.kind != .Frame || p.view.below }
+priv fn Page.may_open(p: Page) -> bool { p.is_open() && p.now >= p.films.below.held }
+
+fn Page.hole_for(mut p: Page, i: u64) -> Option<Hole> { if p.may_open() { p.own_hole(i) } else { .None } }
+
+/// The frame whose film could lie below this page as well. There is room for one, and what looks like frosted glass here would need its pixels.
+priv fn Page.frame_below(mut p: Page) -> Option<u64> {
+    if p.films.below.fits && p.films.below.node.is_some() { return .None }
+    let i = p.children.all.find_index({ c => c.shine != .Nothing })?
+    let (_, seen) = p.place_below(p.children.all[i].node)?
+    if p.glass(patch_of(seen)).is_empty() { .Some(i) } else { .None }
+}
+
+/// The same, if it may.
+fn Page.lets_below(mut p: Page) -> Option<u64> { if p.is_open() { p.frame_below() } else { .None } }
+
+/// Where the film of a frame shows through this page. It has a hole there, or will have one again in a moment, even if that can't be any more.
+priv fn Page.hole_in(mut p: Page, i: u64) -> Option<Hole> {
+    let .Through(h) = p.children.all[i].shine else { return .None }
+    let (child, n, (width, height)) = (p.children.all[i].id, p.children.all[i].node, pixels_of(p.children.all[i].view))
+    let (all, seen) = p.place_below(n)?
+    // On a screen of another scale the last picture is as large as before until the next one comes.
+    let grown = p.view.scale / (if p.images.nodes.get_view(n.i) is .Some(b) { b.density } else { p.view.scale })
+    let (kx, ky) = (all.w / width.to_f32() * grown, all.h / height.to_f32() * grown)
+    let (x, y) = (all.x + h.seen.x.to_f32() * kx, all.y + h.seen.y.to_f32() * ky)
+    let a = paint.Area { x0: x.round().to_i32(), y0: y.round().to_i32(), x1: (x + h.seen.width.to_f32() * kx).round().to_i32(), y1: (y + h.seen.height.to_f32() * ky).round().to_i32() }.meet(seen)
+    if a.is_empty() { return .None }
+    p.films.below.frame = n
+    p.films.below.part = paint.Rect { x: h.seen.x.to_f32(), y: h.seen.y.to_f32(), w: h.seen.width.to_f32(), h: h.seen.height.to_f32() }
+    .Some(Hole { left: all.x + h.left * kx, top: all.y + h.top * ky, width: h.width * kx, height: h.height * ky, seen: patch_of(a), child })
+}
+
+/// Whether the last picture of the page better stays for a moment: something got in the way of the film in a frame, and that paints it again now.
+fn Page.awaits_film(mut p: Page) -> bool {
+    if !p.children.all.any({ c => c.shine is .Through(_) && c.in_view && !c.view.below }) {
+        p.films.below.waits = .None
+        return false
+    }
+    let until = p.films.below.waits ?? p.now + REPAINTED
+    p.films.below.waits = .Some(until)
+    p.now < until
 }
 
 /// Before a picture of the page: whether the film below it can still be there, and where.
 fn Page.settle_below(mut p: Page) -> Option<Hole> {
-    if !p.films.below.shows { return .None }
+    p.films.below.frame = dom.NONE
+    if !p.films.below.shows { return if p.children.all.find_index({ c => c.shine is .Through(_) }) is .Some(i) { p.hole_in(i) } else { .None } }
     let at = p.films.of(p.films.below.node)
     let hole = if at is .Some(i) { p.hole_for(i) } else { .None }
     p.films.below.fits = hole.is_some()
@@ -205,10 +295,10 @@ fn Page.settle_below(mut p: Page) -> Option<Hole> {
     hole
 }
 
-/// Where something lies over the hole like frosted glass, in the coordinates of the view.
-priv fn Page.glass(mut p: Page, h: Hole) -> Vec<layout.Area> {
+/// Where something lies over a part of the picture like frosted glass, in the coordinates of the view.
+priv fn Page.glass(mut p: Page, a: Patch) -> Vec<layout.Area> {
     let k = p.view.scale
-    p.tree.glass_over(p.dom, p.css, layout.Area { left: h.seen.x.to_f32() / k, top: h.seen.y.to_f32() / k, right: (h.seen.x + h.seen.width).to_f32() / k, bottom: (h.seen.y + h.seen.height).to_f32() / k })
+    p.tree.glass_over(p.dom, p.css, layout.Area { left: a.x.to_f32() / k, top: a.y.to_f32() / k, right: (a.x + a.width).to_f32() / k, bottom: (a.y + a.height).to_f32() / k })
 }
 
 /// With another picture of the film that glass looks different, and nothing else of the page does.
@@ -217,12 +307,12 @@ fn Page.note_glass(mut p: Page) {
     let i = p.films.of(p.shows_below()) ?? return
     if !p.films.below.has_glass || std.mem.replace(mut p.films.below.glass_of, p.films.players[i].shown) == p.films.players[i].shown { return }
     let (x, y) = web.page_scroll(p)
-    for a in p.glass(h) { p.screen.parts.areas.push(a.moved(x.to_f32(), y.to_f32())) }
+    for a in p.glass(h.seen) { p.screen.parts.areas.push(a.moved(x.to_f32(), y.to_f32())) }
 }
 
 /// What is seen through it, for `Canvas.beneath`: a rough copy of the film is enough, as it gets blurred.
 fn Page.glaze(mut p: Page, h: Hole) -> Option<(paint.Bitmap, paint.Rect)> {
-    let (all, k) = (p.glass(h), p.view.scale)
+    let (all, k) = (p.glass(h.seen), p.view.scale)
     p.films.below.has_glass = !all.is_empty()
     let i = p.films.of(p.shows_below())?
     if all.is_empty() || p.films.players[i].shots.is_empty() || p.films.players[i].shots[0].picture.y.is_empty() { return .None }
@@ -253,25 +343,52 @@ fn Page.choose_below(mut p: Page) {
     let (playing, last): (u64, u64) = (0, 0)
     for i in 0..p.films.players.len() { if p.films.players[i].moves && p.is_watched(i) { playing += 1; last = i } }
     let now = p.films.of(p.films.below.node)
+    // One that stands still makes room for that of a frame.
+    if now is .Some(i) && !p.films.players[i].moves && p.children.all.any({ c => c.shine != .Nothing }) {
+        p.leave_below(i)
+        now = .None
+        p.tell_below()
+    }
     p.films.below.is_alone = playing < 2
     // What somebody needed its pixels for is done.
     let n = p.shows_below()
     if n.is_some() && p.images.nodes.get_view(n.i) is .Some(b) && !b.pixels.is_empty() { p.images.nodes.insert(n.i, paint.Bitmap { width: b.width, height: b.height, pixels: [], opaque: true, secret: b.secret }) }
+    let could = false
     if now is .Some(i) && (playing != 1 || last == i) {
-        p.films.below.fits = p.films.below.shows || p.hole_for(i).is_some()
-        return p.tell_below()
-    }
-    if playing == 1 && p.films.players[last].size.0.to_u64() * p.films.players[last].size.1.to_u64() >= LEAST_BELOW && p.hole_for(last).is_some() {
-        // The one before stands still. What was made for it ahead of time nobody will see.
-        if now is .Some(i) {
-            p.raise_below()
-            p.call_back(i)
-        }
-        p.films.below.node = p.films.players[last].node
-        p.films.below.fits = true
+        could = p.films.below.shows || p.own_hole(i).is_some()
+        p.films.below.fits = could && p.may_open()
         p.tell_below()
+    } else if playing == 1 && p.films.players[last].size.0.to_u64() * p.films.players[last].size.1.to_u64() >= LEAST_BELOW && p.own_hole(last).is_some() {
+        could = true
+        if p.may_open() {
+            // The one before stands still.
+            if now is .Some(i) { p.leave_below(i) }
+            p.films.below.node = p.films.players[last].node
+            p.films.below.fits = true
+            p.tell_below()
+        }
     }
+    if p.opening.kind == .Frame && p.films.below.hole.is_none() { p.say_below(if could || p.frame_below().is_some() { .Wants } else { .Nothing }) }
 }
+
+/// Another film takes the place of this one. What was made for it ahead of time nobody will see.
+priv fn Page.leave_below(mut p: Page, i: u64) {
+    p.raise_below()
+    p.call_back(i)
+    p.films.below.node = dom.NONE
+}
+
+/// Tells whoever is around what became of a film below this page.
+fn Page.say_below(mut p: Page, now: Shine) { if std.mem.replace(mut p.films.below.said, now) != now { p.out.push(.Below(now)) } }
+
+/// What a frame says about a film in it. Its next picture has a hole there, or none any more.
+fn Page.child_below(mut p: Page, id: u32, shine: Shine) {
+    let i = p.children.place_by(id) ?? return
+    if std.mem.replace(mut p.children.all[i].shine, shine) != shine && p.children.all[i].node.is_some() { p.note_boxes(p.children.all[i].node) }
+}
+
+/// Whether the picture that this page has of a frame lacks the film in there.
+fn Page.lacks_film(p: Page) -> bool { p.children.all.any({ c => c.shine is .Through(_) }) }
 
 /// Its first picture in a tray is due. From now on it is seen through the page. Answers what `Page.film_picture` does.
 fn Page.go_below(mut p: Page, i: u64, k: u64) -> (paint.Bitmap, (u32, u32), bool) {
@@ -306,7 +423,7 @@ fn Page.tell_below(mut p: Page) {
         // The desktop makes its pictures larger by itself, but not smaller as well as we do.
         let (width, height) = if p.track_now(i) is .Some(t) { (t.width.to_u64(), t.height.to_u64()) } else { (0u64, 0u64) }
         let is_large = p.films.below.fits && x.size.0.to_u64() * x.size.1.to_u64() * 5 >= width * height * 4
-        aim = FilmAim { clock, trays: p.films.below.fits, width: if is_large { 0 } else { x.size.0 }, height: if is_large { 0 } else { x.size.1 } }
+        aim = FilmAim { clock, trays: p.films.below.fits, planes: p.films.below.planes, width: if is_large { 0 } else { x.size.0 }, height: if is_large { 0 } else { x.size.1 } }
     }
     let was = std.mem.replace(mut p.films.below.aim, aim)
     if was != aim { p.near.film_aim = .Some(aim) }
@@ -339,12 +456,17 @@ fn Page.count_below(mut p: Page, i: u64) {
 pub fn Page.hear_left_out(mut p: Page, n: u32) { p.films.below.left_out = n }
 
 /// There is memory for so many pixels in trays, or none.
-pub fn Page.take_trays(mut p: Page, room: u64) { p.films.below.room = room }
+pub fn Page.take_trays(mut p: Page, room: u64, planes: bool) {
+    p.films.below.room = room
+    p.films.below.planes = planes
+}
 
 test "the browser reads what the page wrote about a tray, and nothing else" {
     let t = Tray { serial: 7, round: 3, time: 12.0125, from: 5_000_000_000, width: 3840, height: 2160 }
     let words = t.words()
     assert Tray.read(words[..]) == .Some(t)
+    let flat = Tray { planes: true, ..t }
+    assert Tray.read(flat.words()[..]) == .Some(flat) && flat.size() == 3840 * 2160 * 3 / 8 && Tray.read(Tray { width: 3839, ..flat }.words()[..]).is_none()
     // The page is still writing it, or never did.
     words[6] = 1920
     assert Tray.read(words[..]).is_none() && Tray.read([0u32; 10]).is_none() && Tray.read(words[..4]).is_none()

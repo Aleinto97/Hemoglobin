@@ -137,6 +137,8 @@ pub enum In {
     SocketText { id: u32, text: str }
     SocketData { id: u32, data: Vec<u8> }
     SocketClosed { id: u32, code: u16, reason: str, clean: bool }
+    /// About a connection to another browser that the page calls this.
+    Call { id: u32, news: CallNews }
     /// Marks all places with this text, and with a step also selects one and scrolls there. Empty text ends the search. `Out.Found`
     /// answers.
     Find { text: str, step: FindStep }
@@ -154,6 +156,8 @@ pub enum In {
     Card(Vec<(str, str)>)
     /// More of a frame's picture: `width * height` pixels, row by row, blue first.
     ChildPicture { id: u32, x: u32, y: u32, width: u32, height: u32, pixels: Vec<u8> }
+    /// What a frame says about a film in it, before the picture that it is about: `Out.Below`.
+    ChildBelow { id: u32, shine: Shine }
     /// How large a frame is by itself: `Out.Drawn`.
     ChildDrawn { id: u32, width: f32, height: f32, ratio: f32 }
     /// The document of a frame isn't there: `Out.Missing`.
@@ -208,6 +212,8 @@ pub enum In {
     Lock { id: u32, state: LockState }
     /// The answer to `Out.ListLocks`: those that somebody has and those that somebody waits for, in order.
     Locks { id: u32, all: Vec<KnownLock> }
+    /// The answer to `Out.Credential`.
+    Credential { id: u32, answer: CredentialAnswer }
     /// Wants an `Out.Frame` with the whole view now, whatever `Start.picture` says.
     Paint
     /// So many pixels fit into the memory that the browser and the process of this page both have. From now on the page waits with its next
@@ -215,8 +221,8 @@ pub enum In {
     /// milliseconds since 1970, or 0 if nobody knows.
     Room(u64)
     Taken(f64)
-    /// So many pixels fit into other memory of that kind, for a film below the page: `below.blood`.
-    Trays(u64)
+    /// So many pixels fit into other memory of that kind, for a film below the page: `below.blood`. `planes`: it can lie there as it was unpacked.
+    Trays { room: u64, planes: bool }
     /// What `Out.Navigate` asked for doesn't come: it was a download, had nothing to show, or was refused. This
     /// page stays.
     Stay
@@ -265,6 +271,32 @@ pub struct Patch {
 /// More parts than this don't stay where they are when a picture moves.
 pub const MOST_KEPT: u64 = 60
 
+/// What the browser says about a connection to another browser: `engine/rtc`.
+@derive(bind.Pack)
+pub enum CallNews {
+    /// The answer to `Open`: a socket for IPv6 or not, with the name that others in the same network find it by, and its port. Without any, no packets go
+    /// out by themselves.
+    Sockets(Vec<(bool, str, u16)>)
+    /// The answer to `Find`: one place for each kind of address, or none.
+    Found { ask: u32, all: Vec<rtc.Place> }
+    /// A packet from there, or some bytes on a line to a server.
+    Packet { line: u32, from: rtc.Place, data: Vec<u8> }
+    /// A line to a server is there, or it is gone.
+    Line { line: u32, is_open: bool }
+}
+
+/// What a page needs for one.
+@derive(bind.Pack)
+pub enum CallWish {
+    Open
+    /// Where that is: the other browser, or a server that helps to find it.
+    Find { ask: u32, host: str, port: u16 }
+    Packet { line: u32, to: rtc.Place, data: Vec<u8> }
+    /// A connection to a server, where packets don't get through: with TLS if it `is_secure`. `line` is a number that nothing else of this page has.
+    Line { line: u32, host: str, port: u16, is_secure: bool }
+    End
+}
+
 /// From the page to the browser.
 @derive(bind.Pack)
 pub enum Out {
@@ -311,8 +343,8 @@ pub enum Out {
     /// the browser: how many pixels a row has and how many rows there are (4 bytes each), and which pixel is the first (8 bytes). If it
     /// isn't there these are 0, and `width * height * 4` bytes follow, row by row, blue first.
     Frame { x: u32, y: u32, width: u32, height: u32 }
-    /// Where a film shows through the page from the next `Painted` on, or that none does.
-    Below(Option<Hole>)
+    /// Whether a film shows through the page from the next `Painted` on, and where.
+    Below(Shine)
     /// How that film goes on, from now on. Also when one of its pictures is there that nobody else would show, as it stands still.
     Runs(FilmClock)
     /// The picture is complete, and can be shown.
@@ -466,6 +498,8 @@ pub enum Out {
     /// The page is through with that lock, or doesn't wait for it any more.
     Unlock(u32)
     ListLocks(u32)
+    /// What a script wants of passkeys and security keys, under a number of the page's own.
+    Credential { id: u32, ask: CredentialAsk }
     /// `window.close()`, and `close()` in a Worker
     Close
     /// Nobody caught this in the Worker. When it is `over`, the script can't run at all.
@@ -489,6 +523,8 @@ pub enum Out {
     SocketText { id: u32, text: str }
     SocketData { id: u32, data: Vec<u8> }
     SocketClose { id: u32, code: u16, reason: str }
+    /// A script wants to talk with another browser.
+    Call { id: u32, wish: CallWish }
     Reply { id: u32, reply: Reply }
     /// For whoever sent `In.Access`.
     Access(AccessNews)
@@ -537,6 +573,8 @@ pub struct Child {
     pub view: View
     /// Something in it may fill the screen, even if it is of another origin: `allowfullscreen`.
     pub may_fill: bool = false
+    /// The attribute `allow` of its `<iframe>`: `lets_use` in the browser.
+    pub allow: str = ""
     /// Where a frame may go, by the policies of the page around it.
     pub rules: Vec<SourceRule> = []
     /// What relative addresses in a document start from that has none of its own.
@@ -640,12 +678,15 @@ pub struct View {
     pub zoomed: f32 = 1.0
     /// How many pictures a second the screen shows.
     pub rate: f32 = 60.0
+    /// What lies below this frame shows through it, and through all that is around it: `Out.Below`.
+    pub below: bool = false
     /// The computer is a Mac, where people press other keys for the same.
     pub mac: bool = std.os.macos()
     /// Letters go to whole rows of pixels, as in other programs for a screen with few of them.
     pub sharp: bool = false
     /// They use the three colours of a pixel one by one.
     pub stripes: paint.Stripes = .None
+    pub strength: paint.Strength = paint.Strength {}
 }
 
 /// How somebody came to a page.
@@ -747,6 +788,8 @@ pub struct Opening {
     pub seen: Option<Vec<u64>> = .None
     /// Scripts may open tabs and play sound without the user doing anything.
     pub may_open: bool = false
+    /// Somebody could answer for a passkey or a security key: there is a window, or a test suite. Otherwise `navigator.credentials` isn't there.
+    pub has_keys: bool = false
     /// WebDriver gives the commands, and pages may know: `navigator.webdriver`. Over BiDi it is JSON: what suites call this
     /// place, the number of the page, and the scripts that run before its own.
     pub driven: Option<str> = .None
@@ -1078,6 +1121,109 @@ pub struct KnownLock {
     pub held: bool
     /// What scripts call the page that has it.
     pub client: str
+}
+
+/// What a script asks of passkeys and security keys: https://w3c.github.io/webauthn/. It says what the page wants. For which website that is, what gets
+/// signed, and whether the user agrees is up to the browser.
+@derive(bind.Pack)
+pub enum CredentialAsk {
+    /// `navigator.credentials.create()` if there is something `new` in it, and otherwise `get()`.
+    Want(CredentialWish)
+    /// `getClientCapabilities()` and the like of it: `CredentialAnswer.Can`.
+    Can
+    /// The website `rp` says what it knows of its keys: that it knows this one no longer; that a user has only these; or what a user is called now.
+    Unknown { rp: str, id: Vec<u8> }
+    Accepted { rp: str, user: Vec<u8>, ids: Vec<Vec<u8>> }
+    Named { rp: str, user: Vec<u8>, name: str, shown: str }
+    /// Nobody waits for the answer under this number any more.
+    Nothing
+}
+
+@derive(bind.Pack)
+pub struct CredentialWish {
+    pub new: Option<NewCredential> = .None
+    /// It gets signed as well, so that no answer is good for another time.
+    pub challenge: Vec<u8>
+    /// `rp.id` or `rpId`, if the script says one.
+    pub rp: Option<str> = .None
+    /// `excludeCredentials` or `allowCredentials`, each with its `transports`. `has_list`: there were some, even if none is of a type that we know.
+    pub list: Vec<(Vec<u8>, Vec<str>)> = []
+    pub has_list: bool = false
+    /// `userVerification`
+    pub verify: Need = .Preferred
+    pub mediation: Mediation = .Optional
+    /// `uiMode: 'immediate'`
+    pub is_immediate: bool = false
+    /// In milliseconds.
+    pub timeout: Option<u32> = .None
+    /// The first of `hints` that says something.
+    pub hint: str = ""
+    /// `appid` or `appidExclude`: the website by its address, as security keys had it before there were passkeys.
+    pub app: Option<str> = .None
+}
+
+@derive(bind.Pack)
+pub struct NewCredential {
+    /// What the website calls itself, and what it knows the user by.
+    pub site: str
+    pub user: Vec<u8>
+    pub name: str
+    pub shown: str
+    /// The kinds of keys that it takes, the best first, and whether it named any.
+    pub algs: Vec<i32>
+    pub has_algs: bool
+    /// `platform`, `cross-platform`, or nothing.
+    pub attachment: str = ""
+    /// `residentKey`: whether the key itself keeps for whom it is, so that nobody has to type a name.
+    pub stays: Need = .Discouraged
+    /// The website wants to know what makes the key: any `attestation` but `none`.
+    pub attests: bool = false
+}
+
+@derive(Copy, Eq, bind.Pack, js.Builtins)
+pub enum Need { Discouraged, Preferred, Required }
+
+@derive(Copy, Eq, bind.Pack, js.Builtins)
+pub enum Mediation { Silent, Optional, Conditional, Required }
+
+@derive(bind.Pack)
+pub enum CredentialAnswer {
+    Given(Proof)
+    /// What there is here, by the names of the standard in their order.
+    Can(Vec<(str, bool)>)
+    Done
+    /// The name of an exception, or `TypeError`, and its message.
+    Failed { name: str, why: str }
+}
+
+/// What a key signed.
+@derive(bind.Pack)
+pub struct Proof {
+    pub id: Vec<u8>
+    /// `platform` or `cross-platform`
+    pub attachment: str
+    /// `clientDataJSON` and `authenticatorData`
+    pub client: str
+    pub data: Vec<u8>
+    pub made: Option<NewKey> = .None
+    pub signature: Vec<u8> = []
+    /// `userHandle`
+    pub user: Option<Vec<u8>> = .None
+    /// It was asked by `CredentialWish.app`.
+    pub by_app: bool = false
+}
+
+/// What there is to know about a key that was just made.
+@derive(bind.Pack)
+pub struct NewKey {
+    /// `attestationObject`
+    pub attestation: Vec<u8>
+    /// The public key as `SubjectPublicKeyInfo`, if we can say it like that, and its kind.
+    pub key: Option<Vec<u8>>
+    pub alg: i32
+    pub transports: Vec<str>
+    /// Whether it keeps for whom it is, as far as anybody knows.
+    pub stays: Option<bool>
 }
 
 @derive(Copy, Eq, bind.Pack, Show, js.Builtins)
