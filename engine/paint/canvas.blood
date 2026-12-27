@@ -130,8 +130,15 @@ priv struct State {
 pub struct Mask {
     pub area: Area
     pub cover: Vec<u8>
-    /// For each row, a stretch of columns that are open entirely, so that most spans needn't look.
+    /// For each row, a stretch of columns that are open entirely, so that most spans needn't look, and one of those that let nothing through.
     pub open: Vec<(i32, i32)>
+    pub shut: Vec<(i32, i32)>
+}
+
+/// The two parts of row `y` that aren't shut, of the columns from `x0` up to `x1`.
+priv fn Mask.parts(m: Mask, y: i32, x0: i32, x1: i32) -> [(i32, i32); 2] {
+    let shut = m.shut[(y - m.area.y0).to_u64()]
+    [(x0, std.num.min(x1, shut.0)), (std.num.max(x0, shut.1), x1)]
 }
 
 /// A mask that comes again with the next picture, and where on the canvas it is for.
@@ -418,7 +425,7 @@ fn Canvas.clip_shape(mut c: Canvas, area: Area, rule: FillRule, outside: bool, l
     if width == 0 || held + width * height > MAX_MASKS { return }
     let blank: u8 = if outside { 255 } else { 0 }
     let whole_row = if outside { (area.x0, area.x1) } else { (area.x0, area.x0) }
-    let new = Mask { area, cover: Vec.filled<u8>(width * height, blank), open: Vec.filled<(i32, i32)>(height, whole_row) }
+    let new = Mask { area, cover: Vec.filled<u8>(width * height, blank), open: Vec.filled<(i32, i32)>(height, whole_row), shut: Vec.filled<(i32, i32)>(height, if outside { (area.x1, area.x1) } else { (area.x0, area.x1) }) }
     if !loaded {
         begin(mut c.raster, area)
         c.raster.add(c.path, c.now.matrix)
@@ -426,22 +433,20 @@ fn Canvas.clip_shape(mut c: Canvas, area: Area, rule: FillRule, outside: bool, l
     while c.raster.next_row(rule) {
         let y = (c.raster.row - area.y0).to_u64()
         let row = y * width
-        // The longest open stretch, between the shape's spans or in one of them.
-        let best = (area.x0, area.x0)
+        // The longest stretch between the shape's spans, and the longest that one of them covers.
+        let (between, within) = ((area.x0, area.x0), (area.x1, area.x1))
         let at = area.x0
         for s in c.raster.spans {
             let end = s.x + s.len.to_i32()
-            if outside {
-                if s.x - at > best.1 - best.0 { best = (at, s.x) }
-                at = end
-            } else if s.cover == 255 && s.len.to_i32() > best.1 - best.0 {
-                best = (s.x, end)
-            }
+            if s.x - at > between.1 - between.0 { between = (at, s.x) }
+            at = end
+            if s.cover == 255 && s.len.to_i32() > within.1 - within.0 { within = (s.x, end) }
             let k = if outside { 255 - s.cover } else { s.cover }
             fill_cover(mut new.cover.slice_mut(row + (s.x - area.x0).to_u64(), row + (end - area.x0).to_u64()), k)
         }
-        if outside && area.x1 - at > best.1 - best.0 { best = (at, area.x1) }
-        new.open[y] = best
+        if area.x1 - at > between.1 - between.0 { between = (at, area.x1) }
+        new.open[y] = if outside { between } else { within }
+        new.shut[y] = if outside { within } else { between }
     }
     add_mask(mut c, move new)
 }
@@ -457,6 +462,8 @@ priv fn add_mask(mut c: Canvas, move mask: Mask) {
             let (a, b) = (new.open[y], old.open[(area.y0 - old.area.y0).to_u64() + y])
             let x0 = std.num.max(a.0, b.0)
             new.open[y] = (x0, std.num.max(x0, std.num.min(a.1, b.1)))
+            let shut = old.shut[(area.y0 - old.area.y0).to_u64() + y]
+            if shut.1 - shut.0 > new.shut[y].1 - new.shut[y].0 { new.shut[y] = shut }
         }
         // A mask that no saved state needs makes place for the new one.
         let shared = if c.saved.is_empty() { 0 } else { c.saved[c.saved.len() - 1].masks }
@@ -645,23 +652,28 @@ priv fn put(mut to: Bitmap, mut scratch: Vec<u8>, mask: Option<view Mask>, y: i3
     for s in spans {
         let n = s.len.to_u64()
         let at = row + s.x.to_u64()
-        let pixels = to.pixels.slice_mut(at, at + n)
         if mask is .Some(m) {
             let open = m.open[(y - m.area.y0).to_u64()]
             if s.x < open.0 || s.x + s.len.to_i32() > open.1 {
-                scratch.clear()
-                scratch.push_bytes(m.row(y, s.x, n))
-                if s.cover != 255 { for i in 0..n { scratch[i] = times(scratch[i].to_u32(), s.cover.to_u32()).to_u8() } }
-                match ink {
-                    .Color(k) => put_color_masked(mut pixels, k, scratch)
-                    .Row { colors, x } => {
-                        let first = (s.x - x).to_u64()
-                        put_pixels_masked(mut pixels, colors[first..first + n], scratch)
+                for (x0, x1) in m.parts(y, s.x, s.x + s.len.to_i32()) {
+                    if x0 >= x1 { continue }
+                    let (n, at) = ((x1 - x0).to_u64(), row + x0.to_u64())
+                    let pixels = to.pixels.slice_mut(at, at + n)
+                    scratch.clear()
+                    scratch.push_bytes(m.row(y, x0, n))
+                    if s.cover != 255 { for i in 0..n { scratch[i] = times(scratch[i].to_u32(), s.cover.to_u32()).to_u8() } }
+                    match ink {
+                        .Color(k) => put_color_masked(mut pixels, k, scratch)
+                        .Row { colors, x } => {
+                            let first = (x0 - x).to_u64()
+                            put_pixels_masked(mut pixels, colors[first..first + n], scratch)
+                        }
                     }
                 }
                 continue
             }
         }
+        let pixels = to.pixels.slice_mut(at, at + n)
         match ink {
             .Color(k) => put_color(mut pixels, times(k, s.cover.to_u32()))
             .Row { colors, x } => {
@@ -674,19 +686,21 @@ priv fn put(mut to: Bitmap, mut scratch: Vec<u8>, mask: Option<view Mask>, y: i3
 
 /// Puts one colour on row `y` from column `x` on, as much as `cover` says, through the clip.
 priv fn put_covered(mut to: Bitmap, mut scratch: Vec<u8>, mask: Option<view Mask>, y: i32, x: i32, cover: [u8], color: u32) {
-    let at = y.to_u64() * to.width.to_u64() + x.to_u64()
-    let pixels = to.pixels.slice_mut(at, at + cover.len)
+    let row = y.to_u64() * to.width.to_u64()
     if mask is .Some(m) {
         let open = m.open[(y - m.area.y0).to_u64()]
         if x < open.0 || x + cover.len.to_i32() > open.1 {
-            scratch.clear()
-            scratch.push_bytes(cover)
-            mul_cover(mut scratch.view_of_mut(), m.row(y, x, cover.len))
-            put_color_masked(mut pixels, color, scratch)
+            for (x0, x1) in m.parts(y, x, x + cover.len.to_i32()) {
+                if x0 >= x1 { continue }
+                scratch.clear()
+                scratch.push_bytes(cover[(x0 - x).to_u64()..(x1 - x).to_u64()])
+                mul_cover(mut scratch.view_of_mut(), m.row(y, x0, (x1 - x0).to_u64()))
+                put_color_masked(mut to.pixels.slice_mut(row + x0.to_u64(), row + x1.to_u64()), color, scratch)
+            }
             return
         }
     }
-    put_color_masked(mut pixels, color, cover)
+    put_color_masked(mut to.pixels.slice_mut(row + x.to_u64(), row + x.to_u64() + cover.len), color, cover)
 }
 
 // --- Areas and coverage -------------------------------------------------------------------------
