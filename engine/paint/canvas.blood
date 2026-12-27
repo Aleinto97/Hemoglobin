@@ -27,6 +27,8 @@ pub enum Brush {
     Radial { x0: f32, y0: f32, r0: f32, x1: f32, y1: f32, r1: f32, squash: f32, ramp: Ramp }
     /// Clockwise around a point from `angle`, in radians, where 0 points up.
     Conic { x: f32, y: f32, angle: f32, ramp: Ramp }
+    /// Takes away what is there. Not for paper.
+    Nothing
 }
 
 /// Colours along a gradient, at positions from 0 to 1 in rising order: red, green, blue and alpha, up to 255.
@@ -254,6 +256,9 @@ pub fn Canvas.clear(mut c: Canvas, color: css.Color) {
     c.bitmap.opaque = color.rgba & 255 == 255
 }
 
+/// Where something was drawn since the last time that somebody asked.
+pub fn Canvas.take_drawn(mut c: Canvas) -> Area { std.mem.replace(mut c.drawn, NO_AREA) }
+
 /// Puts a colour behind all that was drawn.
 pub fn Canvas.lay_on(mut c: Canvas, color: css.Color) {
     let below = premultiply(color)
@@ -279,14 +284,7 @@ pub fn Canvas.hollow(mut c: Canvas, r: Rect) {
     let area = touched(c.now.matrix.bounds(r), c.now.clip)
     if area.is_empty() || c.on_paper() { return }
     c.bitmap.opaque = false
-    for y in area.y0..area.y1 {
-        let at = y.to_u64() * c.bitmap.width.to_u64() + area.x0.to_u64()
-        let row = c.bitmap.pixels.slice_mut(at, at + area.width())
-        if current(c.masks, c.now) is .Some(mask) {
-            let cover = mask.row(y, area.x0, area.width())
-            for i in 0..row.len { row[i] = times(row[i], 255 - cover[i].to_u32()) }
-        } else { fill(mut row, 0) }
-    }
+    for y in area.y0..area.y1 { take(mut c.bitmap, current(c.masks, c.now), y, [Span { x: area.x0, len: area.width().to_u32(), cover: 255 }]) }
 }
 
 // --- Transforms and clips -----------------------------------------------------------------------
@@ -615,10 +613,15 @@ priv fn fill_raster(mut c: Canvas, rule: FillRule, brush: Brush) {
 priv enum Paint {
     Color(u32)
     Gradient(Gradient)
+    Nothing
 }
 
 priv fn Canvas.paint(mut c: Canvas, brush: Brush) -> Paint {
     if brush is .Color(k) { return .Color(premultiply(k)) }
+    if brush is .Nothing {
+        c.bitmap.opaque = false
+        return .Nothing
+    }
     c.room.shaded = (0, 0)
     if prepare(brush, c.now.matrix, mut c.room.slopes) is .Some(g) { .Gradient(g) } else { .Color(0) }
 }
@@ -627,6 +630,7 @@ priv fn Canvas.paint(mut c: Canvas, brush: Brush) -> Paint {
 priv fn paint_row(mut to: Bitmap, mut room: Room, mask: Option<view Mask>, y: i32, spans: [Span], paint: Paint) {
     match paint {
         .Color(k) => if k != 0 { put(mut to, mut room.cover, mask, y, spans, .Color(k)) }
+        .Nothing => take(mut to, mask, y, spans)
         .Gradient(g) => {
             // Colours for spans that are close to each other are worked out in one go.
             let i: u64 = 0
@@ -652,6 +656,18 @@ priv fn paint_row(mut to: Bitmap, mut room: Room, mask: Option<view Mask>, y: i3
                 i = j
             }
         }
+    }
+}
+
+/// Takes away as much of what is there as the spans of row `y` cover, through the clip.
+priv fn take(mut to: Bitmap, mask: Option<view Mask>, y: i32, spans: [Span]) {
+    for s in spans {
+        let at = y.to_u64() * to.width.to_u64() + s.x.to_u64()
+        let row = to.pixels.slice_mut(at, at + s.len.to_u64())
+        if mask is .Some(m) {
+            let cover = m.row(y, s.x, row.len)
+            for i in 0..row.len { row[i] = times(row[i], 255 - times(cover[i].to_u32(), s.cover.to_u32())) }
+        } else if s.cover == 255 { fill(mut row, 0) } else { for i in 0..row.len { row[i] = times(row[i], 255 - s.cover.to_u32()) } }
     }
 }
 
