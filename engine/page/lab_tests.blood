@@ -102,12 +102,13 @@ fn Lab.answer(mut l: Lab, r: Request) {
     let headers: Vec<(str, str)> = [("content-type", type)]
     // Documents with `strict` in their address come with a policy.
     if name.contains("silent") { headers.push(("referrer-policy", "no-referrer")) }
+    if name.contains("dated") { headers.push(("last-modified", "Thu, 01 Jan 1970 01:23:45 GMT")) }
     if r.purpose == .Document && name.contains("strict") { headers.push(("content-security-policy", "script-src 'nonce-n1' 'strict-dynamic'; style-src 'none'")) }
     l.p.hear(.Head(Head {
         id: r.id, url: r.url.clone(), redirected: false, status: if name.contains("lost") { 404 } else { 200 }, status_text: "OK", headers,
         // `b.example` lets those read its pictures who ask for that.
         visibility: if r.purpose != .Image && r.mode != .NoCors || !r.url.starts_with("https://b.example/") { .Basic } else if r.mode == .Cors { .Cors } else { .Opaque },
-        timed: if r.url.starts_with("https://a.example/") { .Some(("h2", name.contains("kept"), if name.contains("timed") { "db;dur=5.5;desc=\"a \\\"b\\\"\", miss, ;x, c;DUR=no;dur=1" } else { "" })) } else { .None },
+        timed: if r.url.starts_with("https://a.example/") { .Some(Timed { protocol: "h2", from_cache: name.contains("kept"), server: if name.contains("timed") { "db;dur=5.5;desc=\"a \\\"b\\\"\", miss, ;x, c;DUR=no;dur=1" } else { "" } }) } else { .None },
     }), l.now)
     // Those with `gbk` in their address are in that encoding, and the server doesn't say so.
     let bytes = if name.contains("gbk") { htm.encode(l.files[i].1, "gbk") } else { std.bytes.of_str(l.files[i].1) }
@@ -2097,6 +2098,46 @@ test "a script that couldn't run can later, and what it throws comes before the 
         </script>"##)
     l.run(1000.0)
     assert l.log() == "c\nnot yet\na\nb\nerror\nand the next\njob"
+}
+
+test "the parser has a custom element made before it gets attributes, a place and children" {
+    let l = lab_with([("https://a.example/", r##"<body><script>
+        const log = [], tried = f => { try { f() } catch (e) { return e.name } }
+        customElements.define('x-a', class extends HTMLElement {
+          constructor() { super(); log.push(`new ${this.attributes.length} ${this.childNodes.length} ${this.parentNode} ${document.body.lastElementChild.localName} ${tried(() => document.write('x'))}`) }
+          static observedAttributes = ['a']
+          attributeChangedCallback(name, old, now) { log.push(`${name} ${old} ${now}`) }
+          connectedCallback() { log.push(`in ${this.parentNode.localName} ${this.childNodes.length}`) }
+        })
+        customElements.define('x-b', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).append(document.querySelector('p')) } })
+        customElements.define('x-c', class { constructor() { return document } })
+        Promise.resolve().then(() => log.push('job'))
+        </script><i></i><x-a a=1 b=2>text<x-a></x-a></x-a><p><x-b>lost</x-b></p><x-c d=3>kept</x-c><template><x-a></x-a></template><script>
+        log.push(document.querySelector('x-a').outerHTML, document.querySelector('p'), document.querySelector('x-c') instanceof HTMLUnknownElement, document.querySelector('x-c').outerHTML)
+        document.write('<x-a a=3>w</x-a>.')
+        </script>"##)])
+    l.run(100.0)
+    let seen = l.eval("log.join('|').replaceAll('\"', '') + ' ' + document.body.lastElementChild.previousElementSibling.localName")
+    assert seen == "\"job|new 0 0 null i InvalidStateError|a null 1|in body 0|new 0 0 null x-a InvalidStateError|in x-a 0|<x-a a=1 b=2>text<x-a></x-a></x-a>||true|<x-c d=3>kept</x-c>|new 0 0 null script InvalidStateError|a null 3|in body 0 script\""
+}
+
+test "what a file needed on its way shows step by step, and nothing before or behind it" {
+    let steps = Steps { leads: 1, led: 120.0, looked: 121.0, found: 130.0, linked: 150.0, sent: 149.0, came: 205.0 }
+    let t = Timing { id: 1, url: "", by: "", start: 100.0, head: 200.0, known: .Some(Timed { protocol: "h2", steps }) }
+    assert t.steps() == [120.0, 121.0, 130.0, 130.0, 130.0, 150.0, 150.0, 150.0, 200.0]
+    // Nobody may know of redirects, or how it came at all.
+    assert Timing { known: .Some(Timed { protocol: "h2", steps: Steps { leads: 0, ..steps } }), ..t.clone() }.steps()[0] == 100.0 && Timing { known: .None, ..t }.steps() == [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 200.0]
+}
+
+test "a page's observers hear of its own way here once it has loaded, and how many files there was no room for" {
+    let l = lab_with([("https://a.example/", r##"<script>
+        const log = [], say = (list, me, how) => log.push(list.getEntries().map(e => e.entryType + (e.loadEventEnd > 0)).join() + how.droppedEntriesCount)
+        performance.setResourceTimingBufferSize(0)
+        new PerformanceObserver(say).observe({ entryTypes: ['navigation'] })
+        fetch('x.txt').then(() => setTimeout(() => new PerformanceObserver(say).observe({ entryTypes: ['mark', 'resource'] }) || performance.mark('m'), 50))
+        </script>"##), ("https://a.example/x.txt", "x")])
+    l.run(500.0)
+    assert l.eval("log.join()") == "\"navigationtrue0,markfalse1\""
 }
 
 test "servers say what took them how long" {
@@ -4344,6 +4385,18 @@ test "the focus that a script gives shows until the mouse is used, and again aft
     assert seen == ["atrue", "tfalse", "afalse", "atrue", "tfalse"]
 }
 
+test "a document that a script loads knows where it is from, what it is written in, and when it changed" {
+    let l = lab_with([("https://a.example/dated", r##"<script>
+        const r = new XMLHttpRequest
+        r.open('GET', 'x/gbk-dated.html')
+        r.responseType = 'document'
+        r.onload = () => { const d = r.response; console.log(document.lastModified, d.lastModified, d.URL, d.characterSet, d.body.textContent, d.links[0].href, d.cloneNode().baseURI) }
+        r.send()
+        </script>"##), ("https://a.example/x/gbk-dated.html", "<meta charset=gbk><a href=y>中文</a>")])
+    l.run(100.0)
+    assert l.log() == "01/01/1970 01:23:45 01/01/1970 01:23:45 https://a.example/x/gbk-dated.html GBK 中文 https://a.example/x/y https://a.example/x/gbk-dated.html"
+}
+
 test "what WebAssembly calls in a Worker can wait for an answer from the network" {
     // It gives what `page.ask` gives, and 1 more.
     let w = lab_of([("https://a.example/w.js", """
@@ -4568,6 +4621,20 @@ test "a Worker can have a look at everything it has" {
     let w = lab_of([("https://a.example/w.js", "const names = Object.getOwnPropertyNames(self), broken = []; for (const x of names) { try { self[x] } catch (e) { broken.push(x + e) } } console.log(names.length > 100, names.includes('URLSearchParams'), names.includes('MediaSource'), names.includes('CSSStyleSheet'), broken.join()); name = 5; console.log(String(navigator), navigator instanceof WorkerNavigator, location instanceof WorkerLocation, typeof Navigator, name)")], Opening { kind: .Worker, ..Opening.blank() })
     w.run(500.0)
     assert w.log() == "true true false false \n[object WorkerNavigator] true true undefined 5"
+}
+
+test "what all Workers have in common stands in their class, and not in their global object" {
+    let w = lab_of([("https://a.example/w.js", """
+        const shared = WorkerGlobalScope.prototype, own = (o, names) => names.map(x => Number(o.hasOwnProperty(x))).join('')
+        const names = ['self', 'setTimeout', 'location', 'importScripts', 'fetch', 'structuredClone', 'isSecureContext']
+        console.log(own(shared, names), own(self, names), own(self, ['postMessage', 'close', 'onmessage']), 'connect' in self, fetch.length, structuredClone({ a: 1 }).a)
+        console.log(WorkerNavigator.name, 'vendor' in navigator, own(WorkerLocation.prototype, ['href', 'toString', 'assign']), String(location), typeof Plugin, typeof PerformanceTiming, performance.timing)
+        const tried = f => { try { return f() } catch (e) { return e.name } }
+        console.log(tried(() => postMessage.call({}, 1)), Reflect.setPrototypeOf(self, {}), tried(() => WorkerLocation.prototype.href), performance.getEntriesByType('navigation').length)
+        setTimeout(() => console.log('later'))
+    """)], Opening { kind: .Worker, ..Opening.blank() })
+    w.run(500.0)
+    assert w.log() == "1111111 0000000 111 false 1 1\nWorkerNavigator false 110 https://a.example/w.js undefined undefined undefined\nTypeError false TypeError 0\nlater"
 }
 
 test "a Worker can be a module" {

@@ -49,7 +49,7 @@ pub enum RemoteHelper {
     TendWindow
     /// `(id)`: the address of such a tab, or empty text if that is none of this page's business.
     WindowAddress
-    /// `(address, isModule, name, isShared, credentials)`: starts a Worker and answers its number.
+    /// `(address, isModule, name, isShared, credentials, outlives)`: starts a Worker and answers its number.
     StartWorker
     /// `(id)`
     EndChild
@@ -216,7 +216,7 @@ priv fn remote_help(mut p: page.Page, f: RemoteHelper, a: js.Args) -> js.Value f
             let view = page.View { width: 1.0, height: 1.0, ..p.view }
             let id = p.start_child(page.Child {
                 id: 0, kind: .Worker, url: u.text(), source, module: p.vm.to_bool(p.vm.arg(a, 1)), sandbox: .None, name: text_arg(mut p, a, 2)?, view,
-                shared: p.vm.to_bool(p.vm.arg(a, 3)), credentials: credentials_of(text_arg(mut p, a, 4)?),
+                shared: p.vm.to_bool(p.vm.arg(a, 3)), credentials: credentials_of(text_arg(mut p, a, 4)?), outlives: p.vm.to_bool(p.vm.arg(a, 5)),
             }, dom.NONE, "")
             return js.Value.int(id.to_u64())
         }
@@ -413,7 +413,11 @@ pub fn frames_of(d: dom.Dom) -> Vec<dom.NodeId> {
 }
 
 /// What a Worker doesn't have, besides the interfaces of documents and the parts about them.
-const NOT_IN_WORKERS: str = "SVGRect StylePropertyMap SharedWorker Navigator Location window document top parent frames opener frameElement length status closed localStorage sessionStorage open print scroll scrollTo scrollBy moveTo moveBy resizeTo resizeBy stop focus blur getComputedStyle getSelection requestAnimationFrame cancelAnimationFrame customElements innerWidth innerHeight outerWidth outerHeight scrollX scrollY pageXOffset pageYOffset screenX screenY screenLeft screenTop devicePixelRatio event Image Audio Option MutationObserver CanvasRenderingContext2D"
+const NOT_IN_WORKERS: str = "SVGRect webkitURL StylePropertyMap SharedWorker Navigator Location window document top parent frames opener frameElement length status closed Plugin PluginArray MimeType MimeTypeArray UserActivation Clipboard ClipboardItem Geolocation GeolocationCoordinates GeolocationPosition GeolocationPositionError clientInformation localStorage sessionStorage open print scroll scrollTo scrollBy moveTo moveBy resizeTo resizeBy stop focus blur getComputedStyle getSelection requestAnimationFrame cancelAnimationFrame customElements captureEvents releaseEvents innerWidth innerHeight outerWidth outerHeight scrollX scrollY pageXOffset pageYOffset screenX screenY screenLeft screenTop devicePixelRatio event Image Audio Option MutationObserver CanvasRenderingContext2D PerformanceNavigationTiming PerformanceTiming PerformanceTimingConfidence PerformanceNavigation PerformancePaintTiming LargestContentfulPaint"
+
+/// What stands in the class of all Workers instead of in their global objects, and what a part has of that.
+const OF_WORKERS: str = "self origin isSecureContext crossOriginIsolated location reportError btoa atob setTimeout clearTimeout setInterval clearInterval queueMicrotask importScripts"
+const LATE_OF_WORKERS: [(str, str); 3] = [("fetch", "fetch"), ("messages", "structuredClone"), ("canvas", "createImageBitmap")]
 
 /// The classes of events that Workers know, too.
 const WORKER_EVENTS: str = "Event CustomEvent MessageEvent ErrorEvent PromiseRejectionEvent ProgressEvent CloseEvent SecurityPolicyViolationEvent"
@@ -431,7 +435,21 @@ priv fn become_worker(mut p: page.Page) {
     for types in [HANDLERS, WINDOW_HANDLERS] { for type in types.split(" ") { hide_global(mut p, "on${type.ascii_lower_str()}") } }
     if p.opening.shared || p.opening.worker != 0 { for name in ["postMessage", "FileSystemSyncAccessHandle"] { hide_global(mut p, name) } }
     if p.opening.worker != 0 { for name in ["close", "Worker", "XMLHttpRequest", "XMLHttpRequestUpload", "XMLHttpRequestEventTarget", "FileReaderSync"] { hide_global(mut p, name) } }
-    if find_part(if p.opening.worker != 0 { "serviceworker" } else { "worker" }) is .Some(i) { let _ = use_part(mut p, i) }
+    let own = part_proto(mut p, if p.opening.worker != 0 { "serviceworker" } else { "worker" }, "Scope")
+    p.vm.replace_proto(p.vm.global, own)
+    let shared = part_proto(mut p, "worker", "WorkerGlobalScope")
+    for name in OF_WORKERS.split(" ") {
+        let k = p.vm.key(name)
+        let d = p.vm.own_slot(p.vm.global, k) ?? continue
+        hide_global(mut p, name)
+        let set = if name is "self" | "location" { js.UNDEFINED } else { d.set }
+        if d.flags & js.ACCESSOR != 0 { p.vm.define_accessor(shared, k, d.get, set, js.ENUMERABLE | js.CONFIGURABLE) } else { p.vm.define(shared, k, d.value, js.OPEN) }
+    }
+    for (part, name) in LATE_OF_WORKERS {
+        hide_global(mut p, name)
+        let f = late_function(mut p, js.Small.of((find_part(part) ?? 0).to_u32()), name, 1)
+        p.vm.define(shared, p.vm.key(name), f, js.OPEN)
+    }
 }
 
 /// Whoever started this Worker hears of what nobody caught here. The pages that share one don't.
