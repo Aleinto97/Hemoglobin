@@ -12,7 +12,7 @@ struct Trunk {
     /// What `Job.host` calls the server.
     host: str
     space: Space
-    /// Until its thread takes it.
+    /// Until its thread takes it. Nobody waits for an answer on it before that: those who wait hold threads, and there may be none left for it.
     conn: Option<Conn>
     /// Requests that its thread doesn't know yet.
     fresh: Vec<Lane>
@@ -92,10 +92,30 @@ fn State.trunk_to(s: State, to: str, from: Space) -> Option<u64> {
     .None
 }
 
+fn Trunk.is_carried(t: Trunk) -> bool { t.conn.is_none() }
+
+/// Waits until the trunk to `to` has a thread, but only for a moment: then it goes, and whoever wanted it goes without.
+fn Net.wait_for_carrier(n: Net, mut h: Hand, to: str, from: Space) -> bool needs { Outside } fails { Error } {
+    let (until, wait) = (std.sys.Clock.now() + SECOND / 2, SECOND / 10_000)
+    loop {
+        let (key, is_carried) = std.sync.Shared.with_mutex(n.state, { mut s => match s.trunk_to(to, from) {
+            .Some(key) => (key, s.trunks.view_linear().any({ t => t.key == key && t.is_carried() }))
+            .None => (0u64, false)
+        } })
+        if key == 0 || is_carried { return is_carried }
+        if std.sys.Clock.now() >= until {
+            n.lift_trunk(key)
+            return false
+        }
+        let _ = h.pause(n, std.sys.Clock.now() + wait)?
+        wait = std.num.min(wait * 2, SECOND / 100)
+    }
+}
+
 /// A line on the trunk to `to`, if there is one. `from` is where the page is. A `fresh` trunk has carried nothing yet.
 fn Net.join_trunk(n: Net, to: str, from: Space, fresh: bool) -> Option<Conn> {
     let found = std.sync.Shared.with_mutex(n.state, { mut s =>
-        if !s.single.contains(to) && s.trunk_to(to, from) is .Some(key) && s.trunk(key) is .Some(i) { Option<(u64, Space)>.Some((key, s.trunks[i].space)) } else { Option<(u64, Space)>.None }
+        if !s.single.contains(to) && s.trunk_to(to, from) is .Some(key) && s.trunk(key) is .Some(i) && s.trunks[i].is_carried() { Option<(u64, Space)>.Some((key, s.trunks[i].space)) } else { Option<(u64, Space)>.None }
     })
     let (key, space) = found?
     .Some(Conn { line: .Stream(std.sync.Shared.new_mutex(Stream {}), key), to: to.clone(), space, used: !fresh })
@@ -234,6 +254,7 @@ fn Net.carry(n: Net, mut h: Hand) needs { Outside } {
         if s.trunk(h.key) is .Some(i) { std.mem.replace(mut s.trunks[i].conn, .None) } else { Option<Conn>.None }
     })
     let .Some(conn) = move found else { return }
+    n.schedule()
     let t = Traffic { conn: move conn, heard: wall_now() }
     t.greet()
     let why = match try t.run(n, mut h) {
