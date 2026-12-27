@@ -86,14 +86,14 @@ test "without a window tabs behind others keep their pace, since agents work in 
 test "a frame of another website that nobody sees has no frames, and its timers come once a second" {
     let l = lab(COUNTS)
     l.run(1000.0)
-    l.p.hear(.InView(false), l.now)
+    l.p.hear(.InView(.None), l.now)
     let _ = l.eval("say('seen')", 10.0)
     l.log()
     l.run(10_000.0)
     let _ = l.eval("say('unseen')", 10.0)
     let unseen = l.log()
     assert is_between(ran(unseen, "every"), 9, 20) && ran(unseen, "frame") < 5 && l.eval("document.visibilityState", 10.0) == "\"visible\""
-    l.p.hear(.InView(true), l.now)
+    l.p.hear(.InView(.Some(Glimpse { x: 0.0, y: 0.0, width: 300.0, height: 150.0 })), l.now)
     l.run(1000.0)
     let _ = l.eval("say('seen')", 10.0)
     let seen = l.log()
@@ -104,12 +104,12 @@ test "what is in such a frame goes along with it, also what comes later" {
     let l = lab("<iframe id=f srcdoc='x'></iframe>")
     l.is_near = true
     l.run(1000.0)
-    l.p.hear(.InView(false), l.now)
+    l.p.hear(.InView(.None), l.now)
     assert l.p.near.away[0].out_of_view && l.p.near.away[0].is_unseen()
     let _ = l.eval("document.body.append(Object.assign(document.createElement('iframe'), { srcdoc: 'y' }))", 1000.0)
     assert l.p.near.away.len() == 2
     for i in 0..2 { assert l.p.near.away[i].out_of_view }
-    l.p.hear(.InView(true), l.now)
+    l.p.hear(.InView(.Some(Glimpse { x: 0.0, y: 0.0, width: 300.0, height: 150.0 })), l.now)
     for i in 0..2 { assert !l.p.near.away[i].out_of_view }
 }
 
@@ -122,10 +122,19 @@ test "a page tells the frames of other websites whether they are in view" {
         """)
     // By the numbers that the page gave them.
     let ids = [(x.split(" ")[1].clone(), x.split("/")[3].split(" ")[0].clone()) for x in l.said if x.starts_with("child ")]
-    assert views_told(l, ids) == "cut false; none false; end false"
+    assert views_told(l, ids) == "top 0,0,100x50; cut no; none no; point 0,0,0x0; clear 0,0,100x50; end no"
+    l.said.clear()
+    let _ = l.eval("scrollTo(0, 20)")
+    assert views_told(l, ids) == "top 0,20,100x30"
     l.said.clear()
     let _ = l.eval("scrollTo(0, 5000)")
-    assert views_told(l, ids) == "top false; clear false; end true"
+    assert views_told(l, ids) == "top no; clear no; end 0,0,100x50"
+    // Only who wants to know that hears whether something is over it.
+    let top = ids[ids.find_index({ x => x.1 == "end" }) ?? 0].0.clone()
+    l.p.hear(.ChildMinds((std.num.parse_u64(top) ?? 0).to_u32()), l.now)
+    l.said.clear()
+    l.run(500.0)
+    assert l.said.any({ x => x == "input $top in view 0,0,100x50 clear" })
 }
 
 /// What frames heard of the view, in the order of the document.
@@ -229,4 +238,84 @@ test "while something small moves, frames look at everything else ten times a se
     assert frames > 40 && is_between(looks, 6, 10)
     l.run(1000.0)
     assert l.eval("seen.join()", 1.0) == "\"in,out,mouseenter\"" && !l.p.screen.owes
+}
+
+test "a script that asks where something is brings nothing on that moves out of sight, unless that is in it" {
+    let l = played("""
+        <!DOCTYPE html><style>@keyframes go { to { transform: translateX(100px) } } body { margin: 0; height: 9000px }
+        #m { position: absolute; top: 5000px; width: 50px; height: 50px; animation: go 10s linear infinite }</style><p id=a>a</p><div id=m><p id=i>in it</p></div>
+        <script>scrollTo(0, 9); const at = () => document.getAnimations()[0].currentTime / 100 % 100; let what = () => a.getBoundingClientRect().y + scrollY + a.offsetTop + a.clientWidth
+        setInterval(() => what(), 50)</script>
+        """)
+    assert l.p.css.is_due()
+    for x in ["i.getBoundingClientRect().x", "new DOMMatrix(getComputedStyle(m).transform).e", "i.offsetParent.getClientRects()[0].x"] {
+        let _ = l.eval("what = () => console.log(Math.abs($x - at()) < 0.01)")
+        l.log()
+        l.run(300.0)
+        let said = l.log()
+        assert "$x ${l.p.css.is_due()} ${said.contains("false")} ${said.contains("true")}" == "$x false false true"
+    }
+}
+
+/// Says in the console what a page that nobody has seen shouldn't notice.
+const NOTICES: str = """
+    <script>
+    const say = x => console.log(x)
+    requestAnimationFrame(() => say('frame')); new IntersectionObserver(all => say('in view ' + all[0].isIntersecting)).observe(a); new ResizeObserver(() => say('sized')).observe(a)
+    new PerformanceObserver(l => l.getEntries().forEach(e => say(e.name))).observe({ type: 'paint', buffered: true })
+    b.onanimationstart = () => say('moves'); document.onvisibilitychange = () => say(document.visibilityState); onload = () => say('load')
+    </script>
+    """
+
+test "a page that loads behind another one paints one picture, with what styles and near pictures bring, and its scripts notice nothing before somebody looks" {
+    let red = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='9' height='9' fill='red'/></svg>"
+    let l = lab_with([("https://a.example/", """
+        <!doctype html><style>body { margin: 0 } #a, #b { width: 100px; height: 100px } #a { background: url(/style.svg) } #b { background: blue; animation: go 1s linear forwards } img { display: block }
+        @keyframes go { to { translate: 300px } }</style><div id=a></div><div id=b></div><img src=/near.svg loading=lazy width=100 height=100>$NOTICES
+        """), ("https://a.example/style.svg", red.clone()), ("https://a.example/near.svg", red)])
+    l.p.hear(.Shown(false), l.now)
+    l.run(3000.0)
+    let dots = [l.picture.pixels[y * 800 + 50] for y in [50u64, 150, 250]]
+    assert dots == [0xFFFF_0000u32, 0xFF00_00FF, 0xFFFF_0000]
+    let (frames, logged) = (l.said.count({ x => x.starts_with("frame ") }), l.log())
+    assert "$frames $logged" == "1 load"
+    // Only the picture stays, and nobody paints another one.
+    l.run(20_000.0)
+    assert l.painted() == 0 && l.p.tree.boxes.is_empty()
+    l.p.hear(.Shown(true), l.now)
+    l.run(20.0)
+    // Nothing looks different at first.
+    let (is_whole, seen) = (l.said.contains("frame 0 0 800 600"), l.log())
+    assert !is_whole
+    l.run(300.0)
+    // The animation begins now.
+    assert l.picture.pixels[150 * 800 + 10] == 0xFFFF_FFFF && l.picture.pixels[150 * 800 + 105] == 0xFF00_00FF
+    seen = "$seen ${l.log()}"
+    for word in ["visible", "frame", "in view true", "sized", "moves", "first-paint"] { assert "$word ${seen.contains(word)}" == "$word true" }
+}
+
+test "a page that never has all it wants paints ahead without it, and one that somebody looks at meanwhile doesn't" {
+    let source = "<body style='margin: 0; background: url(/slow.gif) green'>"
+    let l = lab(source)
+    l.holds = true
+    l.p.hear(.Shown(false), l.now)
+    l.run(1000.0)
+    assert l.painted() == 0
+    l.run(3000.0)
+    assert l.painted() == 800 * 600 && l.picture.pixels[0] == 0xFF00_8000
+    let l = lab(source)
+    l.holds = true
+    l.p.hear(.Shown(false), l.now)
+    l.run(150.0)
+    l.p.hear(.Shown(true), l.now)
+    l.run(100.0)
+    assert l.painted() == 800 * 600 && l.p.screen.ahead.is_none()
+    // One that never has loaded at all does it some seconds after its document.
+    let l = lab("<img src=/slow.gif><p>text")
+    l.holds = true
+    l.p.hear(.Shown(false), l.now)
+    l.run(2500.0)
+    assert l.painted() == 0
+    l.run(3000.0)
+    assert l.painted() == 800 * 600 && l.p.ready != .Complete
 }

@@ -98,6 +98,8 @@ pub const ITERATOR: u16 = 40
 pub const PARSER: u16 = 41
 /// A MutationObserver. `items` has its callback.
 pub const OBSERVER: u16 = 42
+/// A MutationRecord. `items` has its members in the order of `RecordProp`.
+pub const RECORD: u16 = 60
 /// Among the prototypes of `window` (0) and `document` (1): elements by their id or name.
 pub const NAMED: u16 = 43
 /// `rule.style`, by the number of the rule. `items` has the rule's object and the number of its sheet.
@@ -149,7 +151,7 @@ pub enum Hook {
     Lined
     /// `()`: `$.place()` is another. Unset as long as nobody asks for it.
     Placed
-    /// `(what, said, text)`: `In.Allows`, and `(number, what)`: `In.Notified`
+    /// `(what, said, text, html, picture)`: `In.Allows`, and `(number, what)`: `In.Notified`
     Allowed
     Notified
     /// `(text, at, isDone)`: `In.Compose`
@@ -289,7 +291,7 @@ pub fn init(mut p: page.Page) {
 }
 
 pub fn call(mut p: page.Page, f: Fn, this: js.Value, a: js.Args) -> js.Value fails { js.Throw } {
-    if this.is_obj() && p.vm.objs[this.index()].realm != p.vm.realm && p.vm.objs[this.index()].kind is .Host { .. } {
+    if is_elsewhere(p, this) {
         // A builtin of one page for something of another.
         let home = go_to(mut p, this.as_obj())
         p.web.api.hurries = true
@@ -305,6 +307,10 @@ pub fn call(mut p: page.Page, f: Fn, this: js.Value, a: js.Args) -> js.Value fai
     r?
 }
 
+/// Whether a value stands for something of another page, whose number only counts there.
+@inline(always)
+priv fn is_elsewhere(p: page.Page, v: js.Value) -> bool { v.is_obj() && !is_here(p, v.as_obj()) && p.vm.objs[v.index()].kind is .Host { .. } }
+
 /// Whether the builtin that a script calls has come too early to say how wide text is: the system will send fonts in a
 /// moment. Then what it answers doesn't count, and it is called again once they are here, unless a builtin waits for the
 /// script. So nothing but reading may have happened.
@@ -315,14 +321,17 @@ fn came_too_early(mut p: page.Page) -> bool {
 
 priv fn can_wait(p: page.Page) -> bool { p.vm.exec.nesting == 0 && !p.web.api.hurries }
 
-/// `update_layout` for builtins that only read from it. `false`: the call came too early, and what it answers doesn't count.
-fn read_layout(mut p: page.Page) -> bool {
-    if can_wait(p) && p.waits_for_fonts() {
-        p.web.api.too_early = true
-        return false
-    }
-    p.update_layout()
-    !came_too_early(mut p)
+/// `update_layout` for builtins that only read from it. `false`: the call came too early, and what it answers doesn't count. `about`: it only asks where
+/// this element is, or, with none, about the view. Nothing that moves out of sight counts for that, but what the element is in.
+fn read_layout(mut p: page.Page, about: Option<dom.NodeId> = .None) -> bool {
+    let was = p.css.overlooks
+    p.screen.asks_where = about is .Some(n) && p.tree.anchored.is_empty() && (n.is_none() || p.dom.nodes[n.i].space != .Svg && !p.css.is_in_overlooked(p.dom, n))
+    let is_early = can_wait(p) && p.waits_for_fonts()
+    if !is_early { p.update_layout() }
+    p.screen.asks_where = false
+    p.css.overlooks = was
+    if is_early { p.web.api.too_early = true }
+    !is_early && !came_too_early(mut p)
 }
 
 /// Leaves the call that came too early to the script behind `Hook.TooEarly`.
@@ -632,6 +641,8 @@ priv fn keys_here(mut p: page.Page, o: js.Object, mut indexes: Vec<js.Key>, mut 
         WINDOW => {
             let waiting = p.web.api.lazy.keys()
             for bits in waiting { names.push(js.Key { bits }) }
+            // It is made once somebody wants it, too.
+            if !p.vm.has_intl { names.push(js.Name.Intl.key()) }
         }
         NODE => { count = (if p.dom.is_tag(n, .Form) { form_controls(p.dom, n) } else { p.dom.options(n) }).len() }
         LIST => {
