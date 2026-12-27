@@ -208,7 +208,7 @@ priv fn unpack_films(packed: std.sync.Channel<page.Packed>, unpacked: std.sync.C
 }
 
 /// Reads samples in a thread of its own until none comes any more.
-priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel<page.Read>, over: std.sync.Channel<(u32, media.FilmPlan)>, hand: std.sync.Channel<page.FilmIn>, ahead: i64) needs { std.sys.Clock } {
+priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel<page.Read>, over: std.sync.Channel<(u32, media.FilmPlan)>, hand: std.sync.Channel<page.FilmIn>, ahead: i64) needs { std.sys.Clock, std.tasks.Tasks } {
     let f = hand.recv() ?? return
     loop {
         while over.try_recv() is .Ok(x) {
@@ -216,8 +216,16 @@ priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel
             f.take_back(round, move plan)
         }
         while packed.try_recv() is .Ok(x) { f.take(move x) }
-        let next = f.next(page_time(ahead))
-        if move next is .Some(x) { let _ = read.send(move x) } else if packed.recv_timeout(IDLE_FILMS) is .Ok(x) { f.take(move x) } else { break }
+        if f.open(page_time(ahead)) {
+            loop {
+                let columns = f.begin()
+                if columns.is_empty() { break }
+                let film: view page.FilmIn = f
+                std.tasks.par_for_chunks_mut(mut columns, 1, { _, one => film.read_column(mut one[0]) })
+                f.end(move columns)
+            }
+            if f.close() is .Some(x) { let _ = read.send(move x) }
+        } else if packed.recv_timeout(IDLE_FILMS) is .Ok(x) { f.take(move x) } else { break }
     }
     let _ = hand.try_send(move f)
     read.close()
@@ -227,6 +235,12 @@ priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel
 priv fn make_film(mut makers: Vec<page.Maker>, plan: media.FilmPlan, step: u64) needs { std.tasks.Tasks } {
     for m in 0..makers.len() {
         for plane in 0..3u64 {
+            let columns = makers[m].lend_columns(plan, step, plane)
+            if !columns.is_empty() {
+                let maker: view page.Maker = makers[m]
+                std.tasks.par_for_chunks_mut(mut columns, 1, { _, one => maker.make_column(plan, step, plane, mut one[0]) })
+                makers[m].take_columns(plane, move columns)
+            }
             let lent = makers[m].lend(plan, step, plane)
             let .Some(some) = move lent else { continue }
             let media.Lent { plane: all, from, to, size } = move some

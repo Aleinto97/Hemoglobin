@@ -73,10 +73,12 @@ pub struct Unpacker {
 /// Reads samples.
 pub struct FilmIn {
     /// Of each film its round, and what reads it: nothing for one that nobody can unpack.
-    films: Vec<(u32, Option<media.FilmReader>)> = []
+    films: Vec<(u32, Vec<media.FilmReader>)> = []
     waits: Vec<Packed> = []
     /// Rounds that nobody wants any more, which the others have to hear.
     over: Vec<u32> = []
+    /// What is read right now.
+    turn: Option<Read> = .None
 }
 
 /// What was read of a sample.
@@ -102,33 +104,70 @@ pub fn FilmIn.take(mut f: FilmIn, move x: Packed) {
 
 /// Reads the next sample, which can take many milliseconds when it is large. `None` when nothing waits. `now` is on the page's clock.
 pub fn FilmIn.next(mut f: FilmIn, now: f64) -> Option<Read> {
-    if f.over.try_remove(0) is .Some(round) { return .Some(Read { round, begins: .None, plan: .None, terms: .None }) }
-    let Packed { round, track, sample, terms, spare } = f.waits.try_remove(0)?
-    let s = sample?
+    if !f.open(now) { return .None }
+    loop {
+        let columns = f.begin()
+        if columns.is_empty() { return f.close() }
+        for t in mut columns { f.read_column(mut t) }
+        f.end(move columns)
+    }
+}
+
+/// The same in steps: see `media.FilmReader`. Answers whether something waits.
+pub fn FilmIn.open(mut f: FilmIn, now: f64) -> bool {
+    if f.over.try_remove(0) is .Some(round) {
+        f.turn = .Some(Read { round, begins: .None, plan: .None, terms: .None })
+        return true
+    }
+    let next = f.waits.try_remove(0)
+    let .Some(x) = move next else { return false }
+    let Packed { round, track, sample, terms, spare } = move x
     let begins: Option<u8> = .None
     if track is .Some(t) {
         f.films.retain { o => o.0 != round }
-        f.films.push((round, (try media.FilmReader.new(t)).ok()))
+        f.films.push((round, []))
+        if (try media.FilmReader.new(t)) is .Ok(r) { f.films[f.films.len() - 1].1.push(r) }
         begins = .Some(t.turn)
     }
-    let i = f.films.find_index({ o => o.0 == round })?
-    let out = Read { round, begins, plan: .None, is_strange: f.films[i].1.is_none(), terms: .Some(terms), spare: move spare }
-    let reader = std.mem.replace(mut f.films[i].1, .None)
-    if move reader is .Some(r) {
-        out.plan = (try r.read(s, terms.order != .Shows || now > terms.late)).ok()
-        f.films[i].1 = .Some(move r)
+    let is_strange = true
+    if f.films.find_index({ o => o.0 == round }) is .Some(i) && sample is .Some(s) && !f.films[i].1.is_empty() {
+        is_strange = false
+        f.films[i].1[0].open(s, terms.order != .Shows || now > terms.late)
     }
+    f.turn = .Some(Read { round, begins, plan: .None, is_strange, terms: .Some(terms), spare: move spare })
+    true
+}
+
+/// The place of the film that is read, if something of it can be read.
+priv fn FilmIn.place(f: FilmIn) -> Option<u64> {
+    let t = f.turn?
+    if t.is_strange || t.terms.is_none() { return .None }
+    f.films.find_index({ o => o.0 == t.round })
+}
+
+pub fn FilmIn.begin(mut f: FilmIn) -> Vec<media.Vp9Column> {
+    let i = f.place() ?? return []
+    f.films[i].1[0].begin()
+}
+
+pub fn FilmIn.read_column(f: FilmIn, mut t: media.Vp9Column) { if f.place() is .Some(i) { f.films[i].1[0].read_column(mut t) } }
+
+pub fn FilmIn.end(mut f: FilmIn, move columns: Vec<media.Vp9Column>) {
+    let i = f.place() ?? return
+    f.films[i].1[0].end(move columns)
+}
+
+pub fn FilmIn.close(mut f: FilmIn) -> Option<Read> {
+    let i = f.place()
+    let out = std.mem.replace(mut f.turn, .None)?
+    if i is .Some(i) { out.plan = (try f.films[i].1[0].close()).ok() }
     .Some(move out)
 }
 
 /// Takes the memory of a plan back, for the next one.
 pub fn FilmIn.take_back(mut f: FilmIn, round: u32, move plan: media.FilmPlan) {
     let i = f.films.find_index({ o => o.0 == round }) ?? return
-    let reader = std.mem.replace(mut f.films[i].1, .None)
-    if move reader is .Some(r) {
-        r.take_back(move plan)
-        f.films[i].1 = .Some(move r)
-    }
+    if !f.films[i].1.is_empty() { f.films[i].1[0].take_back(move plan) }
 }
 
 /// Makes the pictures: the films, what waits, and memory for pixels.
@@ -185,6 +224,12 @@ pub fn FilmOut.begin(mut o: FilmOut) -> Option<Job> {
 }
 
 /// See `media.FilmMaker`.
+pub fn Maker.lend_columns(mut m: Maker, plan: media.FilmPlan, step: u64, plane: u64) -> Vec<media.Strip9> { m.maker.lend_columns(plan, step, plane) }
+
+pub fn Maker.make_column(m: Maker, plan: media.FilmPlan, step: u64, plane: u64, mut t: media.Strip9) { m.maker.make_column(plan, step, plane, mut t) }
+
+pub fn Maker.take_columns(mut m: Maker, plane: u64, move all: Vec<media.Strip9>) { m.maker.take_columns(plane, move all) }
+
 pub fn Maker.lend(mut m: Maker, plan: media.FilmPlan, step: u64, plane: u64) -> Option<media.Lent> { m.maker.lend(plan, step, plane) }
 
 pub fn Maker.make_band(m: Maker, plan: media.FilmPlan, step: u64, plane: u64, band: u64, mut out: [u8]) { m.maker.make_band(plan, step, plane, band, mut out) }
