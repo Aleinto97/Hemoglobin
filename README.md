@@ -8,7 +8,7 @@ You are on a page, and something about it is wrong. Tell Claude Code or Codex to
 
 Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and every command says what it changed.
 
-Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 29 MB that needs nothing but the C library.
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 30 MB that needs nothing but the C library.
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -16,7 +16,7 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
     curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 
-This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is.
+This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is. To remove it, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`, and with them `~/.local/share/hemo` and `~/.cache/hemo`, where it keeps your bookmarks, cookies and passwords.
 
 On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. The window is new there, and VoiceOver can't read it yet.
 
@@ -51,18 +51,19 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 - `Show` brings one into your window as it is: the same page with all that stands in it, its history and its connections. `Put behind` sends it back, and the agent goes on there.
 - Where only a person can go on, with a sign-in, a payment or a decision, it runs `show "Please sign in here"`. Your window tells you once and leaves the keyboard to you. The agent waits until you give the tab back, and then hears what is on the page, but not what you typed into its fields or what the page sent.
 - These tabs have cookies and storage of their own, which end with the agent and are never written down, so nobody is signed in there just because you are. None of your other tabs is in its reach.
+- Where it needs your sign-in it asks for a tab as you, and your window says which agent wants to work at which website. Nothing loads before you allow it. Your yes is for that one tab at that one website, also when a page or a server leads it on, and the toolbar says "as you" for as long as there is such a tab. It never gets your saved passwords, and can't read out your cookies.
 - At a terminal that is `hemo --behind open localhost:3000`, with tabs of its own for each `--session NAME`.
 
 ## Next to Chrome
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 29 MB | 481 MB |
-| Start, read a page, end | 61 ms | 275 ms |
-| Memory with one page open | 39 MB | 331 MB |
-| Read a website of 597 pages in 4 tabs | 11.7 s | 22.8 s |
-| Most memory for that | 738 MB | 1,641 MB |
-| Speedometer 3.1, more is better | 14.3 | 27.4 |
+| The program on the disk | 30 MB | 481 MB |
+| Start, read a page, end | 89 ms | 424 ms |
+| Memory with one page open | 37 MB | 333 MB |
+| Read a website of 597 pages in 4 tabs | 15.0 s | 37.8 s |
+| Most memory for that | 593 MB | 1,744 MB |
+| Speedometer 3.1, more is better | 10.2 | 17.6 |
 
 Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT, and with many large websites at once: twelve news sites in tabs took 2.0 GB here and 1.5 GB there.
 
@@ -86,7 +87,7 @@ Agents that looked for bugs hidden in three web apps found as many with `hemo mc
     <img src="docs/assets/window-light.png" alt="An empty tab in the Hemoglobin window: the logo, the address bar in the middle, and below it five sites that the user often goes to.">
 </picture>
 
-An empty tab lists your bookmarks and where you often go, and after a start it can bring back the tabs of the last time. "Bookmarks" in the menu has all of them, and imports those of Chrome, Firefox and others. It is drawn by the window, so no website can open or read it. PDF files open like pages, and what you print shows as sheets first. Searches go to DuckDuckGo, or wherever you choose in the menu. There you can also have it offer words while you type, which is off at first: the search engine then hears what you type. What websites sent stays on the disk to have it at hand the next time, 256 MB at most, and goes with the history. A tab that you drag out of the strip gets a window of its own, or goes to the one where you let go of it. A private window (`hemo --private`) keeps nothing but downloads and bookmarks. As it starts, and every few hours, a window asks GitHub for the address of the newest release, without cookies. An empty tab and the menu say so if that is a newer version; "About" has a switch for it. "Update" there fetches it, puts it in the place of the old one and goes on with your tabs. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask, and the same button takes that back. A router or printer at home with a certificate of its own can be opened anyway, if you say so. Files and text from other programs can be dropped on pages, and the middle button pastes what was selected last. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself: under Wayland it is sharp at any scale, also when it moves to another screen, and draws its own frame where the desktop draws none; `HEMO_X11=1` takes the X server all the same. Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
+An empty tab lists your bookmarks and where you often go, and after a start it can bring back the tabs of the last time. "Bookmarks" in the menu has all of them, and imports those of Chrome, Firefox and others. It is drawn by the window, so no website can open or read it. PDF files open like pages, with their contents, the page number and buttons to save and print at the top, and what you print shows as sheets first. Searches go to DuckDuckGo, or wherever you choose in the menu. There you can also have it offer words while you type, which is off at first: the search engine then hears what you type. What websites sent stays on the disk to have it at hand the next time, 256 MB at most, and goes with the history. A tab that you drag out of the strip gets a window of its own, or goes to the one where you let go of it. A private window (`hemo --private`) keeps nothing but downloads and bookmarks. As it starts, and every few hours, a window asks GitHub for the address of the newest release, without cookies. An empty tab and the menu say so if that is a newer version; "About" has a switch for it. "Update" there fetches it, puts it in the place of the old one and goes on with your tabs. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask, and the same button takes that back. A router or printer at home with a certificate of its own can be opened anyway, if you say so. Files and text from other programs can be dropped on pages, and the middle button pastes what was selected last. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself: under Wayland it is sharp at any scale, also when it moves to another screen, and draws its own frame where the desktop draws none; `HEMO_X11=1` takes the X server all the same. Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
 
 If you like your tabs at the side, one below the other, `Ctrl+Shift+S` puts them there, and so does "Tabs at the side" in the menu. The page is a sheet beside them then and has the whole height of the window. The same keys put the side away: it comes back over the page while the mouse is at the left edge. Its edge can be pulled to make it wider. Below your tabs it lists the agents that work in this browser, each with what it does right now, and one that needs you says so there. "Tabs on top" in the menu leads back.
 
