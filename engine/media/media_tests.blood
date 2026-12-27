@@ -697,6 +697,64 @@ test "samples as they are" {
     assert first == 1.0 && rest == sound.slice(16000, 20000)
 }
 
+// The second and the third example of RFC 9639.
+priv const FLAC_TWO: str = """
+    ZkxhQwAAACIAEAAQAAAXAABECsRC8AAAABPVsFZJdemLjYuTBCJ1e4EDAwAAEgAAAAAAAAAAAAAAAAAAAAAAEAQAADogAAAAcmVmZXJlbmNlIGxpYkZMQUMgMS4zLjMgMjAxOTA4MDQBAAAADgAAAFRJVExFPdep15zXldedgQAABgAAAAAAAP/4aZgAD5kSCGcBYj0U
+    QpmPXfcNb+AMF8rrIQAO56d6JKFZDBIXtgMJe3hPqpoz0oXgcK1bG0hRtAENmdLNGmjx5rgQ//hpGAECpALDgsQLwUoD7kjdA7Z8EzA=
+    """
+priv const FLAC_THREE: str = "ZkxhQ4AAACIQABAAAAAfAAAfB9AAcAAAABj4+eOW9cvPxtyAf5l3kGsy//hoAgAX6UQAT28xPRBH0ifLbQkIMUUr3CgiIoBXow=="
+
+/// 300 frames with 256 samples each, all of which are the number of their frame. What the frames say of themselves goes up by `by`.
+priv fn long_flac(second: u8, by: u64) -> Vec<u8> {
+    let b = file(FLAC_THREE).slice(0, 42)
+    // 16 bits, and 76,800 samples.
+    for (i, x) in [(21u64, 0xF0u8), (23, 1), (24, 0x2C), (25, 0)] { b[i] = x }
+    let info = FlacInfo.of(b.view_of()[8..]) ?? return []
+    for k in 0..300u64 {
+        let (from, n) = (b.len(), k * by)
+        b.push_bytes([0xFF, second, 0x88, 0x08])
+        if n < 128 { b.push(n.to_u8()) } else {
+            // As in UTF-8.
+            let more: u64 = if n < 2048 { 1 } else if n < 65536 { 2 } else { 3 }
+            b.push(((0x7F80 >> more | n >> 6 * more) & 255).to_u8())
+            for i in 0..more { b.push((n >> 6 * (more - 1 - i) & 63 | 128).to_u8()) }
+        }
+        let check = b.len()
+        b.push_bytes([0, 2, 0, 0, 0, 0])
+        while b[check] < 255 && flac_head(b.view_of()[from..], info).is_none() { b[check] += 1 }
+        b.truncate(check + 2)
+        for _ in 0..256 { b.push_u16_be(k.to_u16()) }
+        b.push_u16_be(0)
+    }
+    b
+}
+
+test "FLAC" {
+    // The files have the MD5 of their samples.
+    for (text, most) in [(FLAC_TWO, 32768.0f32), (FLAC_THREE, 128.0)] {
+        for step in [1000u64, 3] {
+            let b = file(text)
+            let (f, sound, first) = play(b, step, 0.0)?
+            let raw: Vec<u8> = []
+            for x in sound {
+                let n = (x * most).to_i32()
+                raw.push((n & 255).to_u8())
+                if most > 128.0 { raw.push((n >> 8 & 255).to_u8()) }
+            }
+            assert first == 0.0 && f.tracks()[0].codec == .Flac && std.crypto.md5(raw) == b.view_of()[26..42]
+        }
+    }
+    // Frames have numbers, or say which sample is their first. Old files do that, too, but don't tell.
+    for (second, by) in [(0xF8u8, 1u64), (0xF9, 256), (0xF8, 256)] {
+        let b = long_flac(second, by)
+        for time in [0.0f64, 0.7, 1.5, 2.3, 99.0] {
+            let (_, sound, first) = play(b, 7000, time)?
+            let k = (sound[0] * 32768.0).to_u64()
+            assert (first - (k * 256).to_f64() / 32000.0).abs() < 1e-9 && first <= time && first > time.min(2.4) - 1.2 && sound.len() == (300 - k) * 256
+        }
+    }
+}
+
 test "what can be played" {
     for (mime, want) in [
         ("video/mp4", Plays.Maybe), ("Video/MP4; codecs=\"avc1.42E01E, mp4a.40.2\"", .Probably), ("video/mp4;codecs=avc1.640028", .Probably), ("video/mp4; codecs='hvc1.1.6.L93.B0'", .No),
@@ -704,6 +762,7 @@ test "what can be played" {
         ("audio/wav; codecs=\"1\"", .Probably), ("audio/mp4; codecs=\"avc1.42E01E\"", .No), ("video/ogg", .Maybe), ("audio/ogg; codecs=\"vorbis\"", .Probably), ("application/ogg; codecs=opus", .Probably), ("audio/ogg; codecs=speex", .No), ("video/webm; codecs=\"vp9, vorbis\"", .Probably), ("", .No), ("text/html", .No),
         ("video/webm; codecs=\"vp9, opus\"", .Probably), ("video/webm; codecs=\"vp09.00.51.08.01.01.01.01.00\"", .Probably), ("video/webm; codecs=\"vp09.00.61.08\"", .No), ("video/mp4; codecs=\"avc1.64003E\"", .No), ("video/mp4; codecs=\"vp09.00.10.08\"", .Probably),
         ("video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\"", .No), ("video/webm; codecs=\"vp8, vorbis\"", .Probably), ("audio/webm; codecs=\"vp9\"", .No),
+        ("audio/flac", .Probably), ("audio/flac; codecs=\"flac\"", .No), ("audio/x-flac", .No), ("audio/ogg; codecs=flac", .Probably), ("audio/mp4; codecs=\"fLaC\"", .Probably), ("video/webm; codecs=\"vp9, flac\"", .No),
     ] { assert plays(mime) == want && mime != "-" }
 }
 
