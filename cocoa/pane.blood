@@ -36,6 +36,8 @@ struct Pane {
     typed: u64
     has_drafted: bool
     has_command: bool
+    /// While it fills the screen: how far the menu bar and the bar of the window lie over it right now. Our picture goes down by as much.
+    covered: f64
 }
 
 /// A picture, in memory that the screen reads.
@@ -53,6 +55,9 @@ fn keep(view: Obj, p: Pane) needs { Kit, std.Unsafe } { std.ffi.MutPtr.from_raw<
 
 /// An address that we kept, as what it is.
 fn object(raw: u64) -> Option<Obj> { if raw == 0 { .None } else { .Some(Obj { raw }) } }
+
+/// How far down in our picture something is that is so far up in its view, or the other way around.
+fn turned(view: Obj, y: f64) -> f64 needs { Kit, std.Unsafe } { rect(view, c"bounds").height - pane(view).covered - y }
 
 /// Keeps another object in the place of the one that is there.
 fn swap(mut raw: u64, x: Option<Obj>) needs { Kit } {
@@ -197,10 +202,10 @@ fn about(window: Option<Obj>, view: Option<Obj>) -> desk.About needs { Kit } {
     out.width = size.width.to_f32()
     out.height = size.height.to_f32()
     out.scale = real(w, c"backingScaleFactor").to_f32()
-    let (is_full, is_visible) = (1u64 << 14, 2u64)
+    let is_visible: u64 = 2
     out.focused = flag(w, c"isKeyWindow")
     out.seen = number(w, c"occlusionState") & is_visible != 0
-    out.full = number(w, c"styleMask") & is_full != 0
+    out.full = fills_screen(w)
     out.large = flag(w, c"isZoomed")
     let zoom: u64 = 2
     if !out.full && get_at(w, c"standardWindowButton:", zoom) is .Some(button) {
@@ -221,6 +226,45 @@ fn tell_about(w: Obj, view: Obj) needs { Kit, std.Unsafe } { tell(pane(view).lin
 
 /// Where the pixels of a surface are, and how many bytes a row has.
 priv fn pixels(surface: Obj) -> (u64, u64) needs { Kit } { (Kit.address(surface, Kit.sel(c"baseAddress")), number(surface, c"bytesPerRow")) }
+
+fn fills_screen(w: Obj) -> bool needs { Kit } {
+    let full: u64 = 1 << 14
+    number(w, c"styleMask") & full != 0
+}
+
+/// Whether a window fills the screen and the mouse is at the upper edge, where the menu bar comes out and the bar of the window with it.
+fn is_at_edge(w: Obj) -> bool needs { Kit } {
+    if !fills_screen(w) { return false }
+    let (r, at) = (rect(w, c"frame"), point(class(c"NSEvent"), c"mouseLocation"))
+    at.y >= r.y + r.height - 4.0 && at.x >= r.x && at.x <= r.x + r.width
+}
+
+/// How far those two lie over the window. On a whole screen its bar is in a window of the system, where a box around its buttons moves.
+priv fn cover_of(w: Obj) -> f64 needs { Kit } {
+    if !fills_screen(w) { return 0.0 }
+    let close: u64 = 0
+    let button = get_at(w, c"standardWindowButton:", close) ?? return 0.0
+    let there = get(button, c"window") ?? return 0.0
+    let box = get(get(button, c"superview") ?? return 0.0, c"superview") ?? return 0.0
+    if there == w { return 0.0 }
+    let (bar, r) = (Kit.rect_to(there, Kit.sel(c"convertRectToScreen:"), Kit.rect_with(box, Kit.sel(c"convertRect:toView:"), rect(box, c"bounds"), .None)), rect(w, c"frame"))
+    (r.y + r.height - bar.y).max(0.0).min(r.height / 2.0)
+}
+
+/// Our picture goes along with them, so that nobody has to look for the tabs below. Answers whether it may have to again.
+fn follow_bars(w: Obj, view: Obj) -> bool needs { Kit, std.Unsafe } {
+    let (now, p) = (cover_of(w), pane(view))
+    if now != p.covered {
+        keep(view, Pane { covered: now, ..p })
+        let (changes, layer) = (class(c"CATransaction"), sure(get(view, c"layer")))
+        send(changes, c"begin")
+        set_flag(changes, c"setDisableActions:", true)
+        Kit.send_rect_only(layer, Kit.sel(c"setContentsRect:"), Rect { x: 0.0, y: -now / rect(view, c"bounds").height, width: 1.0, height: 1.0 })
+        send(changes, c"commit")
+        set(w, c"invalidateCursorRectsForView:", .Some(view))
+    }
+    now > 0.0 || is_at_edge(w)
+}
 
 /// Begins with the next picture, in memory that the screen doesn't read. It is as the last one if that has the same size.
 fn begin(view: Obj, width: u32, height: u32, scale: f32) needs { Kit, std.Unsafe } {

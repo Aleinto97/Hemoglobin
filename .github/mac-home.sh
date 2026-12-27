@@ -36,12 +36,25 @@ hands key 50 cmd wait 600; title 'the other window'; hands key 50 cmd wait 600; 
 hands key 45 cmd wait 2500; count 'after Command+N in a private window'; shot three; hands key 13 cmd wait 1200
 open -b io.hemoglobin.hemo http://127.0.0.1:8765/second.html; sleep 2; count 'after a link from elsewhere'
 hands key 45 cmd shift wait 3500; count 'with one more private window'; pkill -9 -n -f -- --guest; sleep 1; count 'after that crashed'
-out/Hemoglobin.app/Contents/MacOS/hemo --private http://127.0.0.1:8765/cookie.html; sleep 3; count 'after hemo --private'; title 'a third browser'
+out/Hemoglobin.app/Contents/MacOS/hemo --private http://127.0.0.1:8765/cookie.html; sleep 3; count 'after hemo --private'; title 'a third browser'; ps -axo pid,ppid,etime,command | grep '[g]uest'
 costs; hands key 12 cmd wait 3000; echo "so many are left after Command+Q: $(pgrep hemo | wc -l)"; ps -axo pid,ppid,command | grep '[h]emo'
-out/Hemoglobin.app/Contents/MacOS/hemo --private http://127.0.0.1:8765/cookie.html & sleep 5; count 'hemo --private alone'; apps; shot 'private-alone'
+out/Hemoglobin.app/Contents/MacOS/hemo --private http://127.0.0.1:8765/cookie.html & sleep 5; count 'hemo --private alone'; apps; shot 'private-alone'; ps -axo pid,ppid,etime,command | grep '[g]uest'
 hands key 45 cmd wait 2500; count 'and Command+N'; apps
 pkill -9 -f 'running/[0-9]*/hemo --private'; sleep 1; count 'when the browser of the app crashed'; hands key 45 cmd wait 5000; count 'and Command+N'; apps; shot 'after-a-crash'
 pkill hemo; sleep 1
+
+echo '--- The bars of the system on a whole screen'
+# They come over the window as soon as the mouse is at the upper edge, and our tabs go down with them.
+whole() {
+  open out/Hemoglobin.app; sleep 4; go http://127.0.0.1:8765/second.html; hands key 17 cmd wait 500; go http://127.0.0.1:8765/cookie.html
+  hands key 3 cmd ctrl wait 2500; title "$1: the second tab"; shot "$1"; hands move 500 6 move 500 1 move 500 0 wait 1500; shot "$1-bars"
+  hands click 120 $2 wait 700; title 'the first tab, clicked where it is now'; hands move 500 $(($2 + 44)) wait 1500; shot "$1-address"
+  hands move 500 400 wait 1500; shot "$1-after"; hands click 120 18 wait 700; title 'the same place without them'; hands click 330 18 wait 700; title 'the second tab again'
+  hands key 3 cmd ctrl wait 2500; title 'back'; place; hands key 12 cmd wait 2500
+}
+low=$(( $(sw_vers -productVersion | cut -d. -f1) > 15 ? 80 : 70 ))
+whole full $low
+defaults write NSGlobalDomain AppleMenuBarVisibleInFullscreen -bool true; whole always $low; defaults delete NSGlobalDomain AppleMenuBarVisibleInFullscreen
 
 echo '--- The end'
 open out/Hemoglobin.app; sleep 4
