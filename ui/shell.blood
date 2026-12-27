@@ -70,6 +70,8 @@ priv struct Shell {
     /// Where the page begins, in CSS pixels, and the places that belong to the interface.
     top: f32 = BAR
     covered: Vec<paint.Rect> = []
+    /// Where it lies over the page while somebody picks an element there for the developer tools.
+    glass: Vec<paint.Rect> = []
     /// From where to where the rows of the interface's picture aren't empty.
     filled: Vec<(u32, u32)> = []
     /// What of the window has to be drawn again, after the page in it slid.
@@ -392,13 +394,13 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
             if fd == d.notices.bus.fd { return hear_notices(mut shells, mut d, mut b) }
             if fd == d.remote.bus.fd { return hear_remote(shells, mut d, mut b) }
             if fd == d.wishes.fd() {
-                let was = (d.wishes.larger(), d.wishes.is_sharp())
+                let was = (d.wishes.larger(), d.wishes.is_sharp(), d.wishes.stripes())
                 if !d.wishes.read() {
                     b.unwatch(fd)
                     d.wishes.close()
                 }
                 d.display.enlarge(d.wishes.larger())
-                let looks_other = was != (d.wishes.larger(), d.wishes.is_sharp())
+                let looks_other = was != (d.wishes.larger(), d.wishes.is_sharp(), d.wishes.stripes())
                 for s in mut shells {
                     s.look_again(d, mut b)
                     if looks_other { s.take(mut d, mut b, .Rescaled) }
@@ -500,7 +502,8 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             let zoom = s.zoom(b)
             // The page chose these numbers.
             let (x, y) = (within(menu.x * zoom, s.view(d).width), s.top + within(menu.y * zoom, s.view(d).height))
-            s.tell(mut b, "menu", "{\"x\":$x,\"y\":$y,\"link\":${quote(menu.link)},\"image\":${quote(menu.image)},\"film\":${quote(menu.film)},\"selected\":${quote(menu.selected)},\"editable\":${menu.editable}}")
+            let better = if menu.wrong == "" { [] } else { [quote(x) for x in b.suggest_words(menu.wrong)] }
+            s.tell(mut b, "menu", "{\"x\":$x,\"y\":$y,\"link\":${quote(menu.link)},\"image\":${quote(menu.image)},\"film\":${quote(menu.film)},\"selected\":${quote(menu.selected)},\"editable\":${menu.editable},\"wrong\":${quote(menu.wrong)},\"better\":[${std.text.join(better, ",")}]}")
         }
         .Pick { page, many, accept } => s.show_files(mut d, mut b, page, many, accept)
         .Choose { page: asker, top, choose: c } => if top == s.shown {
@@ -562,6 +565,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             if name == "ui.carry" && !s.is_held { b.send(s.face, .Mouse(page.Mouse { kind: .Up, x: s.mouse_at.0, y: s.mouse_at.1, button: 0, buttons: 0, clicks: 1, mods: 0 })) }
         }
         .Notice(text) => s.tell(mut b, "notice", quote(text))
+        .Guessed { text, words } => s.tell(mut b, "guessed", "{\"text\":${quote(text)},\"words\":[${std.text.join([quote(x) for x in words], ",")}]}")
         .Start(x) => s.start(mut d, x)
         .Popup { page: number, address } => s.tell(mut b, "popup", "{\"url\":${quote(address)},\"tab\":${b.tab_with(number)}}")
         .Raise(token) => d.display.raise(s.w, token)
@@ -597,7 +601,6 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
     let is_empty = !b.is_driven && b.tabs[i].is_fresh()
     if b.tabs[i].page != s.shown || is_empty != s.is_empty {
         s.leave_draft(mut d)
-        if is_empty { b.asked_quiet() }
         // What shows now stays until there is something of the other tab, or a white page would flash.
         if s.shown != 0 { s.whole_by = std.sys.Clock.now() + FOR_SIZE }
         // What the last page said about the place under the mouse goes with it.
@@ -805,13 +808,8 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             s.tell_files(mut b)
         }
         "ui.cover" => {
-            s.covered = []
-            if p.get_view("rects") is .Some(rects) {
-                for i in 0..rects.len() {
-                    let .Some(r) = rects.at_view(i) else { break }
-                    s.covered.push(paint.Rect { x: number(r.at_view(0)), y: number(r.at_view(1)), w: number(r.at_view(2)), h: number(r.at_view(3)) })
-                }
-            }
+            s.covered = places(p, "rects")
+            s.glass = places(p, "glass")
             let top = number(p.get_view("top"))
             if top != s.top {
                 s.top = top
@@ -871,6 +869,8 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             if to < b.tabs[i].visits.len() { b.go_to(b.active_in(s.id), to) }
         }
         "ui.copy_image" => b.copy_image(s.menu_by, word(p, "url"))
+        "ui.respell" => b.send(s.menu_by, .Respell(word(p, "text")))
+        "ui.learn" => b.learn_word(s.menu_by, word(p, "word"))
         "ui.save" => b.save_address(b.active_in(s.id), word(p, "url"))
         "ui.key" => s.act(mut d, mut b, word(p, "do"))
         "ui.open" => {
@@ -951,6 +951,15 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         "ui.newer" => {
             if p.get_view("on").is_some() { b.let_look(is_on(p, "on")) } else { b.look_for_newer() }
             return "{\"result\":${b.looks_for_newer()}}"
+        }
+        "ui.guess" => {
+            if p.get_view("on").is_some() { b.let_guess(is_on(p, "on")) } else if p.get_view("text").is_some() { b.guess(word(p, "text")) }
+            let (is_on, can) = b.guesses()
+            return "{\"result\":{\"on\":$is_on,\"can\":$can}}"
+        }
+        "ui.usual" => {
+            match word(p, "do") { "ask" => b.ask_usual(), "take" => b.become_usual(), "no" => b.offered_usual(), _ => {} }
+            return "{\"result\":{\"is\":${if b.is_usual() is .Some(x) { "$x" } else { "null" }},\"due\":${b.offers_usual()}}}"
         }
         "ui.update" => if b.update_goes() != "there" { b.update() } else if s.may_quit(mut b) { b.start_again() }
         "ui.keep" => b.keep_icon(word(p, "url"), word(p, "icon"))
@@ -1453,7 +1462,16 @@ priv fn Shell.note_hint(mut s: Shell, mut b: hemo.Browser, text: str) needs { De
 }
 
 /// Whether the interface is there, and not the page.
-priv fn Shell.covers(s: Shell, x: f32, y: f32) -> bool { s.covered.any({ r => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }) }
+priv fn Shell.covers(s: Shell, x: f32, y: f32) -> bool { are_at(s.covered, x, y) || are_at(s.glass, x, y) }
+
+priv fn are_at(all: Vec<paint.Rect>, x: f32, y: f32) -> bool { all.any({ r => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }) }
+
+/// Some places in the window, as the interface says them.
+priv fn places(p: std.json.Value, name: str) -> Vec<paint.Rect> {
+    let (out, all): (Vec<paint.Rect>, std.json.Value) = ([], p.get(name) ?? std.json.Value.Null)
+    for i in 0..all.len() { if all.at_view(i) is .Some(r) { out.push(paint.Rect { x: number(r.at_view(0)), y: number(r.at_view(1)), w: number(r.at_view(2)), h: number(r.at_view(3)) }) } }
+    out
+}
 
 /// A place in the window as the page that has the mouse sees it.
 priv fn Shell.place(s: Shell, b: hemo.Browser, x: f32, y: f32) -> (f32, f32) { if s.over_face { (x, y) } else { s.in_page(b, x, y) } }
@@ -1601,6 +1619,11 @@ priv fn Shell.turn_wheel(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, x: f
     s.note_hint(mut b, "")
     if s.locked != 0 { return b.send(s.locked, .Wheel { x: s.went.0, y: s.went.1, dx, dy, mods }) }
     s.follow_mouse(mut d, mut b, x, y)
+    // They can scroll to it.
+    if are_at(s.glass, x, y) && mods & page.CONTROL == 0 {
+        let (zoom, at) = (s.zoom(b), s.in_page(b, x, y))
+        return b.send(s.shown, .Wheel { x: at.0, y: at.1, dx: dx / zoom, dy: dy / zoom, mods })
+    }
     if mods & page.SWIPE != 0 { s.is_swiping = true }
     // On a Mac Control and the wheel are for the system.
     if mods & page.CONTROL != 0 && (!std.os.macos() || mods & page.PINCH != 0) {
@@ -1839,6 +1862,7 @@ priv fn Shell.view(s: Shell, d: Desktop) -> page.View {
     page.View {
         width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, scale, rate: d.display.rate_of(s.w), dark: s.look.dark, reduced_motion: s.look.still, touch: false, fingers: d.display.has_touch(),
         left: s.left, top: s.above, screen_width: width.to_f32() / scale, screen_height: height.to_f32() / scale, sharp: !std.os.macos() && scale < 1.5 && d.wishes.is_sharp(),
+        stripes: if std.os.target() is .Linux { d.wishes.stripes() } else { .None },
     }
 }
 
