@@ -23,6 +23,8 @@ namespace cocoa
     clip: u64
     /// The kinds of notifications that there are: `notify`.
     kinds: u64
+    /// What macOS gave for `Order.Awake`.
+    awake: u64
 }
 
 fn Head.is_clip_of(h: Head, changes: u64) -> bool { h.clip == changes + 1 }
@@ -41,6 +43,8 @@ struct Line {
     /// Where the memory for its pictures is, from which this process only reads.
     sheet: u64
     source: u64
+    /// `Order.Awake`
+    awake: bool
 }
 
 /// So many at a time.
@@ -52,6 +56,8 @@ fn line(number: u32) -> Option<Line> needs { Kit, std.Unsafe } {
     let i = all.find_index({ l => l.is_open && l.number == number })?
     .Some(all[i])
 }
+
+priv fn keep_line(l: Line) needs { Kit, std.Unsafe } { if all_lines().find_index({ x => x.is_open && x.number == l.number }) is .Some(i) { std.ffi.MutPtr.from_raw<Line>(head().lines).add(i).write(l) } }
 
 /// Hears a browser from now on, and tells it the screen. Answers whether there is room for it.
 priv fn add_line(fd: i32, memory: i32) -> bool needs { Kit, std.Unsafe } {
@@ -66,7 +72,7 @@ priv fn add_line(fd: i32, memory: i32) -> bool needs { Kit, std.Unsafe } {
     // What the browser says counts also while a menu is open or somebody pulls a window larger: AppKit has a loop of its own then, and that serves
     // the queue, too.
     let source = sure(Kit.source(Kit.readable(), fd.to_u64(), 0, Kit.main_queue()))
-    std.ffi.MutPtr.from_raw<Line>(h.lines).add(free ?? 0).write(Line { is_open: true, number: h.last, fd, sheet, source: source.raw })
+    std.ffi.MutPtr.from_raw<Line>(h.lines).add(free ?? 0).write(Line { is_open: true, number: h.last, fd, sheet, source: source.raw, awake: false })
     Kit.with(source, h.last.to_u64())
     Kit.on_source(source, Kit.on_orders())
     Kit.on_cancel(source, Kit.on_lost())
@@ -81,8 +87,9 @@ priv fn lose_line(l: Line) needs { Kit, std.Unsafe } {
     for w in all_of(get(app(), c"windows")) { if view_of(w) is .Some(view) && pane(view).id != 0 && pane(view).line == l.number { close_window(w, view) } }
     let all = all_lines()
     if all.all({ x => !x.is_open || x.number == l.number }) { Kit._exit(0) }
-    let i = all.find_index({ x => x.is_open && x.number == l.number }) ?? return
-    std.ffi.MutPtr.from_raw<Line>(head().lines).add(i).write(Line { is_open: false, ..l })
+    if line(l.number).is_none() { return }
+    keep_line(Line { is_open: false, ..l })
+    stay_awake()
     let _ = Kit.munmap(l.sheet, head().room)
     if object(l.source) is .Some(source) {
         // The system may still wait for the descriptor, until it says that it doesn't: `on_lost`.
@@ -109,7 +116,7 @@ pub fn run(room: u64) -> u8 needs { Kit, std.Unsafe } {
     // It is there for good, which the first two words say. The last two are what else is known of it: its size.
     let (stays, size) = (1u64 << 28, 32u64)
     let lines = Kit.calloc(MOST_LINES, std.mem.size_of<Line>())
-    keep_head(Head { block: [Kit.block().raw(), stays, Kit.on_chosen().raw(), place_of_block() + size, 0, size], panel: 0, asks: 0, asker: 0, lines, last: 0, room, holds: false, plain: 0, html: 0, image: 0, clip: 0, kinds: 0 })
+    keep_head(Head { block: [Kit.block().raw(), stays, Kit.on_chosen().raw(), place_of_block() + size, 0, size], panel: 0, asks: 0, asker: 0, lines, last: 0, room, holds: false, plain: 0, html: 0, image: 0, clip: 0, kinds: 0, awake: 0 })
     make_menus(head)
     if !add_line(0, 3) { return 1 }
     send(pool, c"drain")
@@ -234,6 +241,10 @@ priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
         .WantSecret(new) => return want_secret(l.number, new)
         .Guest => return if l.number == 0 && along is .Some((fd, memory)) { let _ = add_line(fd, memory) }
         .Pick(what) => return tell_app(.Pick(what.clone()))
+        .Awake(on) => {
+            keep_line(Line { awake: on, ..l })
+            return stay_awake()
+        }
         .Close(id) | .Show(id) | .Beat(id) | .Leave(id) | .Zoom(id) | .Press(id) | .PutAway(id) | .Raise(id) | .Drag(id) => id
         .Title { id, .. } | .Least { id, .. } | .Begin { id, .. } | .Put { id, .. } | .Slide { id, .. } | .Cursor { id, .. } | .Caret { id, .. } | .Fill { id, .. } | .Move { id, .. } | .Hold { id, .. } | .Choose { id, .. } => id
     }
@@ -285,6 +296,15 @@ priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
         .Drag(_) => if object(pane(view).press) is .Some(event) { set(w, c"performWindowDragWithEvent:", .Some(event)) }
         _ => {}
     }
+}
+
+/// `Order.Awake`, of any browser: as long as this activity goes on, macOS keeps the screen on.
+priv fn stay_awake() needs { Kit, std.Unsafe } {
+    let (process, h, screen_stays_on, on) = (sure(get(class(c"NSProcessInfo"), c"processInfo")), head(), 1u64 << 40, all_lines().any({ l => l.is_open && l.awake }))
+    if on == (h.awake != 0) { return }
+    if object(h.awake) is .Some(old) { set(process, c"endActivity:", .Some(old)) }
+    swap(mut h.awake, if on { Kit.get_at_with(process, Kit.sel(c"beginActivityWithOptions:reason:"), screen_stays_on, .Some(text("A page plays a film"))) } else { .None })
+    keep_head(h)
 }
 
 /// A mouse pointer by its name in `NSCursor`, one for this edge of a frame, or none that anybody sees.
@@ -416,7 +436,7 @@ priv fn on_reopen(_me: Obj, _name: Sel, _app: Option<Obj>, _sees_any: bool) -> b
 @target(os: "macos")
 @c_fn("hemo_cocoa_can")
 priv fn can_pick(_me: Obj, _name: Sel, item: Obj) -> bool {
-    provide { Kit, std.Unsafe } { has_window() || words(get(item, c"representedObject")) is "about" | "engine" | "new tab" | "new window" | "private window" | "reopen" | "address" | "open file" | "history" | "downloads" | "clear" | "website" | "report" }
+    provide { Kit, std.Unsafe } { has_window() || words(get(item, c"representedObject")) is "about" | "engine" | "new tab" | "new window" | "private window" | "reopen" | "address" | "open file" | "history" | "bookmarks" | "downloads" | "clear" | "website" | "report" }
 }
 
 /// What the icon in the Dock offers besides the windows.
