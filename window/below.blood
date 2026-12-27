@@ -20,9 +20,8 @@ struct Film {
     /// Where it belongs together with the next picture of the window, and whether that is still to come.
     spot: Option<FilmSpot> = .None
     waits: bool = false
-    /// What the compositor was told last: the spot, the size of a picture and the scale of the window. And what it was told is opaque of that.
+    /// What the compositor was told last: the spot, the size of a picture and the scale of the window.
     told: Option<(FilmSpot, u32, u32, f32)> = .None
-    solid: Option<(u32, u32, [i32; 4])> = .None
     /// The pictures that the compositor knows, and the one that shows.
     leaves: Vec<FilmLeaf> = []
     front: u64 = 0
@@ -41,6 +40,11 @@ priv const MOST_FILM_LEAVES: u64 = 24
 /// Whether windows can have a film below their picture.
 pub fn Display.shows_below(d: Display) -> bool { !(std.os.target() is .MacOs | .Windows) && d.way.is_on && global(d, "wl_subcompositor") != 0 && global(d, "wp_viewporter") != 0 }
 
+/// Whether they can be as they were unpacked, `FilmPicture.planes`, which is less work for us and a third of that for the desktop. GNOME takes such
+/// pictures for BT.709 with brightness from 16 to 235.
+// shortcut: only there, say it with wp_color_representation_v1 once others take them, too
+pub fn Display.takes_planes(d: Display) -> bool { d.way.is_gnome && d.way.knows_planes }
+
 /// With its next picture the window has a hole there, or none any more, and the film moves with that.
 pub fn Display.place_film(mut d: Display, w: Window, spot: Option<FilmSpot>) {
     let t = d.way.find(w.id) ?? return
@@ -58,13 +62,13 @@ pub fn Display.show_film(mut d: Display, w: Window, x: hemo.FilmPicture) needs {
     if std.os.target() is .MacOs | .Windows { return }
     let t = d.way.find(w.id) ?? return
     if d.way.tops[t].film.spot.is_none() || d.way.tops[t].film.surface == 0 && !make_film(mut d, t) { return }
-    let at = d.way.tops[t].film.leaves.find_index({ l => l.what.page == x.page && (l.what.from, l.what.width, l.what.height) == (x.from, x.width, x.height) })
+    let at = d.way.tops[t].film.leaves.find_index({ l => l.what.page == x.page && (l.what.from, l.what.width, l.what.height, l.what.planes) == (x.from, x.width, x.height, x.planes) })
     let k = at ?? {
         let dup_cloexec = 1030i32
         // Whoever has the file may close it before this goes out.
         let fd = std.os.Libc.fcntl(x.fd, dup_cloexec, 5) catch { std.os.Errno { .. } => return }
         clear_film(mut d, t)
-        let buffer = share_sheet(mut d, fd, true, x.width, x.height, OPAQUE, x.from)
+        let buffer = share_sheet(mut d, fd, true, x.width, x.height, if x.planes { PLANES } else { OPAQUE }, x.from)
         d.way.tops[t].film.leaves.push(FilmLeaf { buffer, what: x })
         d.way.tops[t].film.leaves.len() - 1
     }
@@ -90,14 +94,9 @@ priv fn clear_film(mut d: Display, t: u64) {
 
 /// Its surface, right below that of the window. Answers whether there is one.
 priv fn make_film(mut d: Display, t: u64) -> bool {
-    let us = d.way.tops[t].surface
-    let surface = get_from(mut d, global(d, "wl_compositor"), 0, .Nothing, [])
-    let place = get_from(mut d, global(d, "wl_subcompositor"), 1, .Nothing, [surface, us]) // get_subsurface
-    let view = get_from(mut d, global(d, "wp_viewporter"), 1, .Nothing, [surface])
-    if surface == 0 || place == 0 || view == 0 { return false }
-    say(mut d, place, 3, [us]) // place_below
-    // It changes together with the window until that says otherwise: `set_desync`.
-    d.way.tops[t].film = Film { surface, place, view, spot: d.way.tops[t].film.spot, waits: true, solid: d.way.tops[t].film.solid }
+    let (surface, place, view) = surface_below(mut d, t) ?? return false
+    // Until `set_desync`.
+    d.way.tops[t].film = Film { surface, place, view, spot: d.way.tops[t].film.spot, waits: true }
     true
 }
 
@@ -132,10 +131,9 @@ priv fn aim_film(mut d: Display, t: u64, width: u32, height: u32) {
 
 /// Before the next picture of window `t`: nothing shines through but in the hole, so nobody has to paint what is behind.
 priv fn tell_solid(mut d: Display, t: u64) {
-    let s = d.way.tops[t].film.spot ?? return
     let (us, (width, height)) = (d.way.tops[t].surface, d.way.tops[t].size)
-    let hole = bed(s, own_scale(d, Window { id: us }))
-    if std.mem.replace(mut d.way.tops[t].film.solid, .Some((width, height, hole))) == .Some((width, height, hole)) { return }
+    let hole = if d.way.tops[t].film.spot is .Some(s) { bed(s, own_scale(d, Window { id: us })) } else if d.way.tops[t].through.shown is .Some((_, _, p)) { [p.x0.to_i32(), p.y0.to_i32(), p.x1.to_i32(), p.y1.to_i32()] } else { return }
+    if std.mem.replace(mut d.way.tops[t].solid, .Some((width, height, hole))) == .Some((width, height, hole)) { return }
     let all = get_from(mut d, global(d, "wl_compositor"), 1, .Nothing, [])
     say(mut d, all, 1, [0, 0, width, height]) // add
     say(mut d, all, 2, [hole[0].cast_unsigned(), hole[1].cast_unsigned(), std.num.max(hole[2] - hole[0], 0).to_u32(), std.num.max(hole[3] - hole[1], 0).to_u32()]) // subtract
@@ -151,7 +149,7 @@ priv fn settle_film(mut d: Display, t: u64) {
 
 /// Takes the film away.
 priv fn drop_film(mut d: Display, t: u64) {
-    let f = std.mem.replace(mut d.way.tops[t].film, Film { solid: d.way.tops[t].film.solid })
+    let f = std.mem.replace(mut d.way.tops[t].film, Film {})
     for id in [f.view, f.place, f.surface] { if id != 0 { end_object(mut d, id, DESTROY) } }
     for l in f.leaves { end_object(mut d, l.buffer, DESTROY) }
 }

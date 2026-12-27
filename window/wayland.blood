@@ -10,7 +10,7 @@ namespace hemo.window
 @derive(Copy, Eq)
 priv enum Kind {
     Nothing, Display, Registry, Synced, Drawn, Buffer, Surface, Base, Shell, Top, Frame, Scale, Output, Place, Seat, Pointer, Pinch, Keyboard, Touch, Moves, Writing, Data,
-    Primary, Offer, Source, PrimarySource, Token, Right, Handle,
+    Primary, Offer, Source, PrimarySource, Token, Right, Handle, Memory,
 }
 
 /// What we use, and up to which version. Without the first three there is no window.
@@ -40,6 +40,9 @@ struct Way {
     /// Memory for what the kernel wants to have in C structs: `carry`.
     priv block: u64 = 0
     priv outputs: Vec<Output> = []
+    /// It takes pictures in the format `PLANES`, and it is GNOME.
+    knows_planes: bool = false
+    is_gnome: bool = false
     tops: Vec<Top> = []
     /// The window for which the screen stays on, and what the compositor made for that.
     priv awake: u32 = 0
@@ -91,8 +94,10 @@ struct Top {
     priv fresh: Vec<hemo.ui.Part> = []
     has_frame: bool = false
     priv shade: Shade = Shade {}
-    /// What lies below it, where its pictures have a hole: `below.blood`.
+    /// What lies below it, where its pictures have a hole: `below.blood`, `through.blood`. And its size and that hole, as the compositor knows what is opaque.
     film: Film = Film {}
+    through: Through = Through {}
+    solid: Option<(u32, u32, [i32; 4])> = .None
     /// The compositor says the scale itself, so nobody has to guess it from the screens.
     priv knows_scale: bool = false
 }
@@ -260,12 +265,14 @@ priv fn hear_object(mut d: Display, mut events: Vec<Event>, m: [u8]) {
         .Synced => d.way.waits = false
         .Buffer => for t in 0..d.way.tops.len() {
             if d.way.tops[t].film.leaves.find_index({ l => l.buffer == id }) is .Some(k) { d.way.tops[t].film.leaves[k].is_taken = false }
+            for h in mut d.way.tops[t].through.halves { if h.buffer == id { h.is_taken = false } }
             let k = d.way.tops[t].leaves.find_index({ l => l.buffer == id }) ?? continue
             d.way.tops[t].leaves[k].is_taken = false
             // Nothing else would tell.
             if d.way.tops[t].next == 0 { d.way.tops[t].is_hidden = false }
         }
         .Base => say(mut d, id, 3, [a]) // ping, which a pong answers
+        .Memory => if a == PLANES { d.way.knows_planes = true } // format
         .Drawn | .Shell | .Top | .Frame | .Scale | .Surface | .Handle => {
             let t = d.way.find(id) ?? return
             hear_top(mut d, mut events, t, kind, what, m)
@@ -300,6 +307,8 @@ priv fn hear_top(mut d: Display, mut events: Vec<Event>, t: u64, kind: Kind, wha
             d.way.tops[t].is_coming = false
             d.way.tops[t].is_hidden = false
             d.way.tops[t].began = .Some(a)
+            // Some never say that they have read a picture before there is another one, but by now they have.
+            for h in mut d.way.tops[t].through.halves { h.is_taken = false }
         }
         .Shell => take_wish(mut d, mut events, t, d.way.tops[t].wish, a)
         .Handle => d.way.tops[t].handle = words_at(m, 8)
@@ -338,9 +347,10 @@ priv fn hear_top(mut d: Display, mut events: Vec<Event>, t: u64, kind: Kind, wha
 priv fn take_global(mut d: Display, name: u32, what: str, newest: u32) {
     let v: u32 = 0
     for (known, most) in GLOBALS { if known == what { v = std.num.min(newest, most) } }
+    if what == "gtk_shell1" { d.way.is_gnome = true }
     // There can be several screens. Of all else one is enough.
     if v == 0 || what != "wl_output" && global(d, what) != 0 { return }
-    let id = new_object(mut d, match what { "wl_output" => .Output, "wl_seat" => .Seat, "xdg_wm_base" => .Base, _ => .Nothing })
+    let id = new_object(mut d, match what { "wl_output" => .Output, "wl_seat" => .Seat, "xdg_wm_base" => .Base, "wl_shm" => .Memory, _ => .Nothing })
     say_text(mut d, REGISTRY, 0, [name], what, [v, id]) // bind
     d.way.globals.insert(what.clone(), (id, v))
     if what == "wl_output" {
@@ -416,6 +426,7 @@ priv fn open_top(mut d: Display, title: str, width: u32, height: u32, large: boo
 /// Takes window `t` off the desktop, with all that it was made of.
 priv fn close_top(mut d: Display, t: u64) needs { hemo.Paper, std.os.Libc } {
     drop_film(mut d, t)
+    drop_page(mut d, t)
     let x = d.way.tops.try_remove(t) ?? return
     for (surface, place, view) in x.shade.pieces { for id in [view, place, surface] { end_object(mut d, id, DESTROY) } }
     if x.shade.buffer != 0 { end_object(mut d, x.shade.buffer, DESTROY) }
@@ -563,9 +574,11 @@ priv fn scale_on(d: Display, o: Output) -> f32 {
 
 // --- Pictures -----------------------------------------------------------------------------------
 
-/// The formats of `wl_shm`: `0xAARRGGBB` with what it lets through, and without.
+/// The formats of `wl_shm`: `0xAARRGGBB` with what it lets through, and without, and a plane for brightness before two with a quarter of the samples
+/// for the colours.
 const SEE_THROUGH: u32 = 0
 const OPAQUE: u32 = 1
+const PLANES: u32 = 0x3231_5559
 
 /// Whether the next picture has to wait.
 fn Top.is_busy(w: Top) -> bool { w.is_new || w.is_coming || w.leaves.all({ l => l.is_taken }) }
@@ -590,9 +603,9 @@ fn Top.can_slide(w: Top) -> bool { !w.leaves[1 - w.front].is_taken && w.leaves[w
 /// Offers pixels in a file to the compositor, which begin after `from` others. Answers our number for the picture. `closes`: the file is only for that.
 priv fn share_sheet(mut d: Display, fd: i32, closes: bool, width: u32, height: u32, format: u32, from: u64 = 0) -> u32 {
     d.way.goes.push((fd, closes))
-    let first = from.to_u32() * 4
-    let pool = get_from(mut d, global(d, "wl_shm"), 0, .Nothing, [first + width * height * 4])
-    let buffer = get_from(mut d, pool, 0, .Buffer, [first, width, height, width * 4, format])
+    let (first, across, rows) = (from.to_u32() * 4, if format == PLANES { width } else { width * 4 }, if format == PLANES { height / 2 * 3 } else { height })
+    let pool = get_from(mut d, global(d, "wl_shm"), 0, .Nothing, [first + across * rows])
+    let buffer = get_from(mut d, pool, 0, .Buffer, [first, width, height, across, format])
     // The picture keeps the memory.
     say(mut d, pool, 1, [])
     buffer
@@ -679,7 +692,7 @@ priv fn turn_leaf(mut d: Display, t: u64, width: u32, height: u32, new: [hemo.ui
     let last = d.way.tops[t].front
     let i = if other || d.way.tops[t].leaves[last].is_taken { 1 - last } else { last }
     if d.way.tops[t].leaves[i].is_taken { return false }
-    let format = if d.way.tops[t].film.spot.is_some() { SEE_THROUGH } else { OPAQUE }
+    let format = if d.way.tops[t].film.spot.is_some() || d.way.tops[t].through.shown.is_some() { SEE_THROUGH } else { OPAQUE }
     if (d.way.tops[t].leaves[i].width, d.way.tops[t].leaves[i].height, d.way.tops[t].leaves[i].format) != (width, height, format) {
         let size = width.to_u64() * height.to_u64()
         if d.way.tops[t].leaves[i].sheet.fd < 0 { d.way.tops[t].leaves[i].sheet = hemo.Sheet.new() }
@@ -695,10 +708,13 @@ priv fn turn_leaf(mut d: Display, t: u64, width: u32, height: u32, new: [hemo.ui
     let (to, from) = (d.way.tops[t].leaves[i].sheet.address, d.way.tops[t].leaves[last].sheet.address)
     let has_all = i != last && (d.way.tops[t].leaves[last].width, d.way.tops[t].leaves[last].height) == (width, height)
     if has_all && d.way.tops[t].leaves[i].old is .Some(o) {
-        for y in o.y0..o.y1 {
-            if new.any({ p => y >= p.y0 && y < p.y1 && o.x0 >= p.x0 && o.x1 <= p.x1 }) { continue }
-            let at = (y.to_u64() * width.to_u64() + o.x0.to_u64()) * 4
-            let _ = Memory.copy(to + at, from + at, (o.x1 - o.x0).to_u64() * 4)
+        let rest: Vec<hemo.ui.Part> = [o]
+        for p in new { rest = p.taken_from(rest) }
+        for p in rest {
+            for y in p.y0..p.y1 {
+                let at = (y.to_u64() * width.to_u64() + p.x0.to_u64()) * 4
+                let _ = Memory.copy(to + at, from + at, (p.x1 - p.x0).to_u64() * 4)
+            }
         }
     }
     d.way.tops[t].leaves[i].old = .None
@@ -713,7 +729,8 @@ fn show(mut d: Display) { for t in 0..d.way.tops.len() { show_top(mut d, t) } }
 
 priv fn show_top(mut d: Display, t: u64) {
     let (parts, surface, i) = (std.mem.take(mut d.way.tops[t].fresh), d.way.tops[t].surface, d.way.tops[t].front)
-    let asks = d.way.tops[t].next == 0 && (!parts.is_empty() || d.way.tops[t].wants_beat && !d.way.tops[t].is_new)
+    let is_new = std.mem.replace(mut d.way.tops[t].through.waits, false) || !parts.is_empty()
+    let asks = d.way.tops[t].next == 0 && (is_new || d.way.tops[t].wants_beat && !d.way.tops[t].is_new)
     if asks { d.way.tops[t].next = get_from(mut d, surface, 3, .Drawn, []) } // frame
     if !parts.is_empty() {
         if std.mem.replace(mut d.way.tops[t].answers, .None) is .Some(serial) { say(mut d, d.way.tops[t].shell, 4, [serial]) } // ack_configure
@@ -726,12 +743,16 @@ priv fn show_top(mut d: Display, t: u64) {
         say(mut d, surface, 1, [d.way.tops[t].leaves[i].buffer, 0, 0]) // attach
         for p in parts { say(mut d, surface, 9, [p.x0, p.y0, p.x1 - p.x0, p.y1 - p.y0]) } // damage_buffer
         tell_solid(mut d, t)
+    }
+    if is_new {
         d.way.tops[t].is_coming = true
         d.way.tops[t].patience = 0
         d.due = 0
     }
-    if asks || !parts.is_empty() { say(mut d, surface, COMMIT, []) }
-    if !parts.is_empty() { settle_film(mut d, t) }
+    if asks || is_new { say(mut d, surface, COMMIT, []) }
+    if parts.is_empty() { return }
+    settle_film(mut d, t)
+    if d.way.tops[t].through.shown.is_none() { drop_page(mut d, t) }
 }
 
 // --- Descriptors --------------------------------------------------------------------------------

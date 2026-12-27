@@ -195,13 +195,13 @@ priv const IDLE_FILMS: u64 = 100_000_000
 priv const AIM: u64 = 9
 
 priv fn put_aim(to: Vec<std.sync.Atomic<u64>>, a: page.FilmAim) {
-    let words = [a.clock.round.to_u64(), a.clock.time.to_bits(), a.clock.since.to_bits(), a.clock.rate.to_bits(), if a.trays { 1 } else { 0 }, a.width.to_u64(), a.height.to_u64()]
+    let words = [a.clock.round.to_u64(), a.clock.time.to_bits(), a.clock.since.to_bits(), a.clock.rate.to_bits(), (if a.trays { 1 } else { 0 }) + if a.planes { 2 } else { 0 }, a.width.to_u64(), a.height.to_u64()]
     for i in 0..words.len { to[i].store(words[i], .Release) }
 }
 
 priv fn aim_of(from: Vec<std.sync.Atomic<u64>>) -> page.FilmAim {
     let w = [from[i].load(.Acquire) for i in 0..7]
-    page.FilmAim { clock: page.FilmClock { round: w[0].to_u32(), time: f64.from_bits(w[1]), since: f64.from_bits(w[2]), rate: f64.from_bits(w[3]) }, trays: w[4] != 0, width: w[5].to_u32(), height: w[6].to_u32() }
+    page.FilmAim { clock: page.FilmClock { round: w[0].to_u32(), time: f64.from_bits(w[1]), since: f64.from_bits(w[2]), rate: f64.from_bits(w[3]) }, trays: w[4] & 1 != 0, planes: w[4] & 2 != 0, width: w[5].to_u32(), height: w[6].to_u32() }
 }
 
 /// Where the memory with the trays is, and how many pixels fit into it.
@@ -220,8 +220,17 @@ priv const FOR_ONE: u64 = 1_500_000
 /// So many rows are made at a time, which stay close to the processor until they go into a tray.
 priv const ROWS: u64 = 32
 
-/// Makes the pixels of a picture in its tray, with so many threads, and says so in the table.
+/// Makes the pixels of a picture in its tray, with so many threads, or puts its planes there, and says so in the table.
 priv fn Trays.fill(t: Trays, x: page.Unpacked, k: u64, to: page.Tray, hands: u64) needs { Paper, std.tasks.Tasks } {
+    if to.planes {
+        let p: view media.Picture = x.picture() ?? return
+        let (at, colours) = (t.at + to.from * 4, p.y.len())
+        let _ = Paper.put_bytes(at, p.y, p.y.len())
+        let _ = Paper.put_bytes(at + colours, p.u, p.u.len())
+        let _ = Paper.put_bytes(at + colours + p.u.len(), p.v, p.v.len())
+        let _ = Paper.put(t.at + k * page.TRAY_WORDS * 4, to.words(), page.TRAY_WORDS * 4)
+        return
+    }
     let made = x.sizes()
     let .Some(sizes) = move made else { return }
     let (across, rows) = (to.width.to_u64(), to.height.to_u64())
@@ -394,9 +403,9 @@ priv fn hear_browser(mut p: page.Page, mut sheet: Sheet, mut trays: Sheet, door:
         }
         match m {
             .Room(pixels) => { let _ = sheet.map(pixels) }
-            .Trays(pixels) => {
+            .Trays { room, .. } => {
                 trays = Sheet { fd: TRAYS }
-                if !trays.map(pixels) { m = .Trays(0) }
+                if !trays.map(room) { m = .Trays { room: 0, planes: false } }
             }
             .Taken(beat) => {
                 if p.near.hearing == 0 { sheet.forget_old() }

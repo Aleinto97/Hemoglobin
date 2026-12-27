@@ -21,6 +21,8 @@ pub struct Options {
     pub window: bool = false
     /// The windows can show a film below a page: `Display.shows_below`.
     pub below: bool = false
+    /// `Display.takes_planes`
+    pub planes: bool = false
     /// Where cookies, storage and history are kept. Without a name nothing is.
     pub profile: str = ""
     /// A private window shows the bookmarks and settings of this profile, but keeps nothing there.
@@ -66,6 +68,7 @@ pub struct Browser {
     trim_at: u64 = std.u64.MAX
     spelling: Spelling = Spelling {}
     guessed: Guesses = Guesses {}
+    captures: Captures = Captures {}
     fonts: SystemFonts = SystemFonts {}
     /// Where the list of fonts comes from.
     installed: view std.sync.Channel<Vec<FontFile>>
@@ -108,6 +111,8 @@ pub struct Browser {
     ending: Vec<(u32, u32)> = []
     host: Host
     speaker: sound.Speaker
+    peers: Peers = Peers {}
+    finder: Finder = Finder {}
     /// The folder with the picture that the user dragged out last, or nothing: `file_to_give`.
     given: str = ""
     /// `Options.driver`, except while it works, and what pages answered it.
@@ -319,6 +324,9 @@ struct Page {
     /// Its picture is in one of these: in the sheet once that lies there.
     picture: paint.Bitmap
     sheet: Sheet = Sheet {}
+    /// How it lay in there when it was complete the last time, and which spots are new since somebody took it from there: `Browser.sheet_picture`.
+    shows: Lies = Lies {}
+    spots: Vec<(u32, u32, u32, u32)> = []
     /// Pictures of the film below it: `below.blood`.
     trays: Sheet = Sheet {}
     below: Below = Below {}
@@ -623,7 +631,10 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     if b.host.listener >= 0 { all.push(Watch { fd: b.host.listener }) }
     for g in b.host.guests { all.push(Watch { fd: g.fd }) }
     if b.speaker.fd >= 0 { all.push(Watch { fd: b.speaker.fd, write: b.speaker.wants_write() }) }
+    for s in b.peers.sockets { all.push(Watch { fd: s.fd }) }
+    if b.finder.fd >= 0 { all.push(Watch { fd: b.finder.fd }) }
     if b.driver is .Some(d) { all.push(Watch { fd: d.input }) }
+    for w in b.captures.watches() { all.push(w) }
     b.watch(all)
     b.flush()
     let now = std.sys.Clock.now()
@@ -638,7 +649,8 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
             b.hear_network()
         } else if e.token.raw >= WATCHED {
             let fd = (e.token.raw - WATCHED).to_i32()
-            if fd == b.speaker.fd { b.feed_speaker() } else if b.hears_guest(fd) { b.hear_guest(fd) } else if b.driver is .Some(d) && fd == d.input { driver.hear(mut b) } else { b.news.push(.Ready(fd)) }
+            if b.hear_device(fd) { continue }
+            if fd == b.speaker.fd { b.feed_speaker() } else if b.hears_peer(fd) { b.hear_peer(fd) } else if fd == b.finder.fd { b.hear_names() } else if b.hears_guest(fd) { b.hear_guest(fd) } else if b.driver is .Some(d) && fd == d.input { driver.hear(mut b) } else { b.news.push(.Ready(fd)) }
         } else {
             b.hear_page((e.token.raw - PAGES).to_u32(), e)
         }
@@ -816,7 +828,7 @@ fn Browser.give_process(mut b: Browser, number: u32, picture: page.Picture) -> b
         return false
     }
     c.send(page.In.Start { view: b.pages[i].view, seed: seed(), picture, around: .None })
-    if b.pages[i].trays.room > 0 { c.send(page.In.Trays(TRAYS_ROOM)) }
+    if b.pages[i].trays.room > 0 { c.send(page.In.Trays { room: TRAYS_ROOM, planes: b.options.planes }) }
     b.pages[i].process = .Some(c)
     true
 }
@@ -860,6 +872,7 @@ fn Page.see(mut p: Page, picture: page.Picture) {
     if std.mem.replace(mut p.sees, picture) == picture { return }
     p.picture = blank_picture()
     p.sheet.lies = Lies {}
+    p.shows = Lies {}
     p.slid = .None
     p.fresh = []
     // Of a frame the page around it keeps the last picture.
@@ -964,6 +977,8 @@ priv fn Browser.end_process(mut b: Browser, i: u64) needs { Machine } {
     if b.pages[i].fd() >= 0 { std.sys.Poll.deregister(mut b.poll, b.pages[i].fd()) ?? () }
     b.net.forget(b.pages[i].number)
     b.speaker.hush(b.pages[i].number, .None)
+    b.end_captures(b.pages[i].number)
+    b.end_calls(b.pages[i].number, .None)
     b.leave_process(i)
     b.pages[i].stop()
     // Nobody may ask it any more.
@@ -1060,7 +1075,13 @@ priv fn Browser.lose_one(mut b: Browser, number: u32, why: str) needs { Machine 
     if role is .Plugin { b.lose_plugin(number, why) }
     b.fail_runs(number, "The page crashed: $why")
     if role is .Child(_) {
-        if b.top_of(number) is .Some((_, tab)) { b.warn(tab, "A frame or a Worker crashed: $why") }
+        if b.top_of(number) is .Some((top, tab)) {
+            let text = "A frame or a Worker crashed: $why"
+            b.warn(tab, text)
+            // Test suites hear of it as an error of the page that it was in.
+            let ms = std.sys.Clock.wall().ns / 1_000_000
+            driver.note(mut b, top, "", .Says { name: "log.entryAdded", text: "{\"type\":\"javascript\",\"level\":\"error\",\"text\":${quoted(text)},\"timestamp\":$ms}" })
+        }
         return b.end_child(number, why)
     }
     let .Tab(id) = role else {
@@ -1365,6 +1386,18 @@ pub fn Browser.row(b: Browser, number: u32, x: u32, y: u32, mut to: [u32]) -> u6
     n
 }
 
+/// How large the picture of a page is, if the desktop can read it from where it lies.
+fn Browser.sheet_size(b: Browser, number: u32) -> Option<(u32, u32)> {
+    let p: view Page = b.pages[b.page(number)?]
+    if p.shows.size() == 0 || p.shows.from + p.shows.size() > p.sheet.room { .None } else { .Some((p.shows.across, p.shows.high)) }
+}
+
+/// That picture, for `Display.show_page`.
+fn Browser.sheet_picture(mut b: Browser, number: u32) -> Option<SheetPicture> {
+    let (_, i) = (b.sheet_size(number)?, b.page(number)?)
+    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, lies: b.pages[i].shows, new: std.mem.take(mut b.pages[i].spots) })
+}
+
 /// Whether there is a page with this number.
 pub fn Browser.has(b: Browser, number: u32) -> bool { b.page(number).is_some() }
 
@@ -1635,6 +1668,7 @@ fn Browser.hear_for(mut b: Browser, number: u32, move m: page.In) needs { Machin
             _ => b.arrive(number, move m)
         }
     } else if is_icon(m) { b.hear_icon(number, move m) }
+    else if m is .Call { id, news: .Found { ask, all } } { b.tell_place(number, id, ask, all) }
     else { b.pages[i].send(m) }
 }
 
@@ -1878,7 +1912,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
         // Menus would open by themselves if a new page knew of a mouse that nobody moved.
         if b.pages[o].has_mouse { b.rest_mouse(i, b.pages[o].mouse_x, b.pages[o].mouse_y, false) }
         let keeps = b.tabs[t].page == old && b.pages[o].has_picture()
-        if b.pages[o].may_rest { b.put_to_rest(id, old, words) } else if keeps { b.end_process(o) } else { b.drop_page(old) }
+        if b.does_rest(old) { b.put_to_rest(id, old, words) } else if keeps { b.end_process(o) } else { b.drop_page(old) }
     }
     if b.page(b.tabs[t].page).is_none() { b.tabs[t].page = number }
     if b.tabs[t].is_a_visit() { b.profile.visited(address, "") }
@@ -1914,7 +1948,7 @@ fn Browser.costume(b: Browser, t: u64, i: u64) -> page.Costume {
     page.Costume {
         user_agent: g.agent ?? b.net.agent_at(origin, path), languages: if g.language is .Some(x) { [x.clone()] } else { b.languages.clone() }, zone_name: g.zone ?? b.zone_name,
         touches: g.touches, turn: g.turn.clone(), features: g.features ?? [], is_offline: g.offline ?? false, is_mute: g.mute ?? false,
-        grants: if b.options.window && !b.is_driven { [(x.clone(), b.grant(t, origin, x)) for x in WISHES] } else { [(x.2.clone(), x.3.clone()) for x in b.grants if x.0 == b.tabs[t].user && x.1 == origin] },
+        grants: if b.options.window && !b.is_driven { [(x.clone(), if is_capture(x) && !b.lets_use(b.pages[i].number, x) { "denied" } else { b.grant(t, origin, x) }) for x in WISHES] } else { [(x.2.clone(), x.3.clone()) for x in b.grants if x.0 == b.tabs[t].user && x.1 == origin] },
     }
 }
 
