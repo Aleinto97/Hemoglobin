@@ -1080,6 +1080,7 @@ test "a service worker script's embedder policy is kept for its own requests" {
             assert b.services[0].all[0].workers[0].embedder == .WithoutCookies && b.pages[b.page(runner) ?? 0].embedder == .WithoutCookies
             b.services[0].all[0].workers[0].state = .Activated
             b.save_services(0)
+            b.let_keep()
             b.services = []
             let k = b.services_of("https://a.example")
             assert b.services[k].all[0].workers[0].embedder == .WithoutCookies
@@ -1328,8 +1329,11 @@ test "what is behind a blob: address comes from the page that made it" {
 priv fn cached(mut b: Browser, number: u32, ask: page.CacheAsk) -> page.CacheAnswer needs { Machine } {
     let _ = b.sent(number)
     b.say(number, .Cache { id: 1, ask: ask.clone() })
-    for m in b.sent(number) { if m is .Cached { answer, .. } { return answer.clone() } }
-    .Full
+    loop {
+        b.hear_chores()
+        for m in b.sent(number) { if m is .Cached { answer, .. } { return answer.clone() } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
 }
 
 test "caches are those of their origin, and are there again the next time" {
@@ -1353,6 +1357,7 @@ test "caches are those of their origin, and are there again the next time" {
                 if round == 1 {
                     std.sys.Fs.write_atomic("$folder/99", "x") ?? ()
                     b.save_caches()
+                    b.let_keep()
                     b.caches = []
                     id = if cached(mut b, one, .Open("v")) is .Number(n) { n } else { 0 }
                     assert (std.sys.Fs.list(folder) ?? []).len() == 3
@@ -1366,7 +1371,17 @@ test "caches are those of their origin, and are there again the next time" {
             assert cached(mut b, one, .Remove { cache: id, like: page.CacheMatch { any_vary: true, ..like.clone() } }) is .Number(2) && b.caches[0].size == "v".len()
             assert cached(mut b, one, .Delete("v")) is .Number(1) && cached(mut b, one, .Delete("v")) is .Number(0) && b.caches[0].size == 0
             b.save_caches()
+            b.let_keep()
             assert (std.sys.Fs.list(folder) ?? []).is_empty()
+            // Who asks before a body is on the disk gets it, and whoever has it kept hears if it can't be.
+            std.sys.Fs.write_atomic(folder, "x") ?? ()
+            id = if cached(mut b, one, .Open("v")) is .Number(n) { n } else { 0 }
+            b.say(one, .Cache { id: 2, ask: .Put { cache: id, entries: [entry.clone()] } })
+            b.say(one, .Cache { id: 3, ask: .Find { cache: id, name: .None, like: like.clone(), all: true, bodies: true } })
+            b.let_keep()
+            let answers = b.sent(one)
+            assert answers.any({ m => m is .Cached { id: 3, answer: .Entries(all) } && all[0].body == entry.body }) && answers.any({ m => m is .Cached { id: 2, answer: .Full } })
+            std.sys.Fs.remove(folder) ?? ()
             // Without a profile the bodies are in memory. Whoever asks what is there doesn't get them.
             b.profile.folder = ""
             b.caches = []
@@ -1590,6 +1605,7 @@ test "a service worker comes, answers for the network, and makes way for the nex
             let activate = b.event_for(next, "activate")
             b.say(next, .EventDone { id: activate, ok: true })
             // It is there again after a new start, and gone after somebody wants that.
+            b.let_keep()
             b.services = []
             let (_, two) = b.pretend_tab("https://a.example/z")
             let _ = b.sent(two)
@@ -1599,6 +1615,7 @@ test "a service worker comes, answers for the network, and makes way for the nex
             assert b.services[0].all[0].workers[0].files.len() == 1
             b.say(two, .Service { id: 11, ask: .Unregister(b.services[0].all[0].id) })
             assert b.services[0].all.is_empty() && b.sent(two).any({ m => m is .Serviced { id: 11, answer: .Done(true) } })
+            b.let_keep()
             b.services = []
             b.say(two, .Service { id: 12, ask: .All })
             assert b.sent(two)[0] is .Serviced { answer: .Registrations(all), .. } && all.is_empty()
