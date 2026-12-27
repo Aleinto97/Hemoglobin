@@ -296,6 +296,8 @@ priv fn Band1.unring(mut g: Band1, x: Av1Plan, p: u64, skipped: u64, rows: u64, 
     // The first row of blocks of 8x8 in this band is the last one of the band before.
     let first = g.tops[0] / 8
     let across = (x.cols + 31) / 32 * 2
+    // The colours go by the brightness, which comes first.
+    if p == 0 { refill(mut g.ways, (rows / 8 + skipped / 8 + 1) * (x.cols / 2), (0u64, 0i32)) }
     for i in 0..rows / high8 {
         let row = (skipped + i * high8) / high8
         for col in 0..x.cols / 2 {
@@ -304,7 +306,8 @@ priv fn Band1.unring(mut g: Band1, x: Av1Plan, p: u64, skipped: u64, rows: u64, 
             if kind == 255 { continue }
             let k = x.h.cdef[kind]
             // Only the first strengths go by the direction.
-            let (way, much) = if k[0] == 0 && k[2] == 0 { (0u64, 0i32) } else { way_of(g.planes[0], g.row_of(0, 0, row * 8) + col * 8, g.strides[0], shift) }
+            if p == 0 { g.ways[row * (x.cols / 2) + col] = if k[0] == 0 && k[2] == 0 { (0, 0) } else { way_of(g.planes[0], g.row_of(0, 0, row * 8) + col * 8, g.strides[0], shift) } }
+            let (way, much) = g.ways[row * (x.cols / 2) + col]
             let (one, two, damping) = if p == 0 {
                 let more = if much >> 6 > 0 { std.num.min(31 - (much >> 6).to_u32().leading_zeros().to_i32(), 12) } else { 0 }
                 (if much > 0 { (k[0] << shift) * (4 + more) + 8 >> 4 } else { 0 }, k[1] << shift, x.h.damping + shift)
@@ -319,35 +322,41 @@ priv fn Band1.unring(mut g: Band1, x: Av1Plan, p: u64, skipped: u64, rows: u64, 
 /// The direction in which a block of 8x8 changes least, and how clear that is: clause 7.15.2.
 @overflow(wrap)
 priv fn way_of(d: [i16], at: u64, stride: u64, shift: i32) -> (u64, i32) {
-    let sums = [[0i32; 15]; 8]
-    for i in 0..8u64 {
-        for j in 0..8u64 {
-            let x = (d[at + i * stride + j].to_i32() >> shift) - 128
-            sums[0][i + j] += x
-            sums[1][i + j / 2] += x
-            sums[2][i] += x
-            sums[3][3 + i - j / 2] += x
-            sums[4][7 + i - j] += x
-            sums[5][3 - i / 2 + j] += x
-            sums[6][j] += x
-            sums[7][i / 2 + j] += x
-        }
-    }
-    // Sums of fewer samples count more: `Div_Table`.
-    let worth: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105]
+    // Rows with zeros on both sides: moved by one more each, they add up along a line.
+    let rows = [0i16; 256]
+    for i in 0..8u64 { ((std.simd.i16x8.load_slice(d, at + i * stride) >> shift.to_i16()) - few(128)).store_slice(mut rows, i * 32 + 8) }
+    let (steep, flat, down, pairs) = ([many(0); 2], [many(0); 2], many(0), [0i16; 256])
     let cost = [0i32; 8]
     for i in 0..8u64 {
-        cost[2] += sums[2][i] * sums[2][i] * 105
-        cost[6] += sums[6][i] * sums[6][i] * 105
+        steep[0] = steep[0] + std.simd.i16x16.load_slice(rows, i * 32 + 8 - i)
+        steep[1] = steep[1] + std.simd.i16x16.load_slice(rows, i * 32 + 1 + i)
+        let x = std.simd.i16x8.load_slice(rows, i * 32 + 8)
+        let two = x.madd(few(1)).to_array()
+        for k in 0..4 { pairs[i * 32 + 8 + k] = two[k].to_i16() }
+        let all = two[0] + two[1] + two[2] + two[3]
+        cost[2] += all * all
     }
-    for i in 0..15u64 {
-        let w = worth[if i < 8 { i + 1 } else { 15 - i }]
-        cost[0] += sums[0][i] * sums[0][i] * w
-        cost[4] += sums[4][i] * sums[4][i] * w
+    let (left, right) = (many(0), many(0))
+    for i in 0..8u64 {
+        flat[0] = flat[0] + std.simd.i16x16.load_slice(pairs, i * 32 + 8 - i)
+        flat[1] = flat[1] + std.simd.i16x16.load_slice(pairs, i * 32 + 1 + i)
+        // Each two rows count as one.
+        let row = i * 32 + 8
+        down = down + std.simd.i16x16.load_slice(rows, row)
+        left = left + std.simd.i16x16.load_slice(rows, row - i / 2)
+        right = right + std.simd.i16x16.load_slice(rows, row - 3 + i / 2)
     }
-    for k in [1u64, 3, 5, 7] {
-        for i in 0..11u64 { cost[k] += sums[k][i] * sums[k][i] * if i >= 3 && i <= 7 { 105 } else { worth[if i < 3 { 2 * i + 2 } else { 22 - 2 * i }] } }
-    }
+    cost[2] = cost[2] * 105
+    cost[6] = down.madd(down).reduce_add() * 105
+    // Sums of fewer samples count more: `Div_Table`.
+    let (long_even, long_odd) = (std.simd.i32x8.from_array([840, 280, 168, 120, 120, 168, 280, 840]), std.simd.i32x8.from_array([420, 210, 140, 105, 140, 210, 420, 0]))
+    let (short_even, short_odd) = (std.simd.i32x8.from_array([420, 140, 105, 105, 140, 420, 0, 0]), std.simd.i32x8.from_array([210, 105, 105, 105, 210, 0, 0, 0]))
+    cost[0] = squares_of(steep[0], long_even, long_odd)
+    cost[4] = squares_of(steep[1], long_even, long_odd)
+    cost[1] = squares_of(flat[0], short_even, short_odd)
+    cost[3] = squares_of(flat[1], short_even, short_odd)
+    cost[5] = squares_of(right, short_even, short_odd)
+    cost[7] = squares_of(left, short_even, short_odd)
     let (best, way) = (0i32, 0u64)
     for i in 0..8u64 {
         if cost[i] > best {
@@ -356,6 +365,15 @@ priv fn way_of(d: [i16], at: u64, stride: u64, shift: i32) -> (u64, i32) {
         }
     }
     (way, best - cost[way + 4 & 7] >> 10)
+}
+
+/// The squares of 16 numbers, each times what those at even places and at odd ones are worth, all together.
+@inline(always)
+@overflow(wrap)
+priv fn squares_of(x: simd<i16, 16>, even: simd<i32, 8>, odd: simd<i32, 8>) -> i32 {
+    let all = as_eight(x)
+    let (a, b) = (all << 16 >> 16, all >> 16)
+    (a * a * even + b * b * odd).reduce_add()
 }
 
 /// `Cdef_Directions`: how far down and to the right the next two samples are.
@@ -389,30 +407,45 @@ priv fn unring_block(from: [i16], at: u64, n: u64, mut d: [i16], to: u64, stride
             count += 2
         }
     }
-    let far = few(OUTSIDE.to_i32())
-    for i in 0..tall {
+    // Two rows of eight samples at a time, or four rows of four.
+    let (far, none, step) = (many(OUTSIDE.to_i32()), many(0), if wide == 8 { 2u64 } else { 4 })
+    let i: u64 = 0
+    while i < tall {
         let start = at + i * n
-        let x = std.simd.i16x8.load_slice(from, start)
-        let (sum, least, most) = (few(0), x, x)
+        let x = some_rows(from, start, n, wide)
+        let (sum, least, most) = (none, x, x)
         for k in 0..count {
             let (by, tap, is_first) = around[k]
-            let s = std.simd.i16x8.load_slice(from, (start.to_i64() + by).to_u64())
+            let s = some_rows(from, (start.to_i64() + by).to_u64(), n, wide)
             least = least.min(s)
-            most = most.max(std.simd.i16x8.select(s == far, x, s))
+            most = most.max(std.simd.i16x16.select(s == far, x, s))
             // `constrain`: what is too different counts less, and then not at all.
             let by = s - x
-            let size = by.max(few(0) - by)
+            let size = by.max(none - by)
             let (strength, fade) = if is_first { (first, fade1) } else { (second, fade2) }
-            let much = (few(strength) - (size >> fade.to_i16())).max(few(0)).min(size)
-            sum = sum + std.simd.i16x8.select(by < few(0), few(0) - much, much) * few(tap)
+            let much = (many(strength) - (size >> fade.to_i16())).max(none).min(size)
+            sum = sum + std.simd.i16x16.select(by < none, none - much, much) * many(tap)
         }
-        let more = sum + few(8) + std.simd.i16x8.select(sum < few(0), few(-1), few(0)) >> 4
-        let out = (x + more).max(least).min(most)
-        if wide == 8 { out.store_slice(mut d, to + i * stride) } else {
-            let all = out.to_array()
-            for k in 0..wide { d[to + i * stride + k] = all[k] }
+        let more = sum + many(8) + (sum >> 15) >> 4
+        let out = (x + more).max(least).min(most).to_array()
+        for k in 0..step {
+            let place = to + (i + k) * stride
+            if wide == 8 { std.simd.i16x8.load_slice(out, k * 8).store_slice(mut d, place) } else { for c in 0..4u64 { d[place + c] = out[k * 4 + c] } }
         }
+        i += step
     }
+}
+
+/// Two rows of eight samples, or four rows of four.
+@inline(always)
+@overflow(wrap)
+priv fn some_rows(d: [i16], at: u64, n: u64, wide: u64) -> simd<i16, 16> {
+    let all = [0u8; 40]
+    if wide == 8 {
+        std.simd.i16x8.load_slice(d, at).store(mut all, 0)
+        std.simd.i16x8.load_slice(d, at + n).store(mut all, 16)
+    } else { for k in 0..4u64 { std.simd.i16x8.load_slice(d, at + k * n).store(mut all, k * 8) } }
+    std.simd.i16x16.load(all, 0)
 }
 
 // --- Widening -----------------------------------------------------------------------------------
@@ -453,7 +486,7 @@ priv fn restore(x: Av1Plan, s: Shot1, p: u64, first: i64, count: u64, clean: [i1
     let unit = x.h.unit[p]
     // Three samples more on all sides.
     let long = wide + 16
-    if room.rows.len() < long * (64 + 6) { room.rows = Vec.filled(long * (64 + 6), 0) }
+    if room.rows.len() < long * (64 + 6) + 16 { room.rows = Vec.filled(long * (64 + 6) + 16, 0) }
     let last = std.num.min(first + count.to_i64(), high.to_i64()) - 1
     let from = first
     while from <= last {
@@ -483,7 +516,7 @@ priv fn restore(x: Av1Plan, s: Shot1, p: u64, first: i64, count: u64, clean: [i1
             let at = 3 * long + 3 + left
             match r.kind {
                 0 => for y in 0..tall { copy_samples(mut out, place + y * s.strides[p] + left, room.rows, at + y * long, right - left) }
-                1 => wiener(room.rows, long, at, right - left, tall, r, mut out, place + left, s.strides[p], x.q.depth.to_i32(), mut room.guided)
+                1 => wiener(room.rows, long, at, right - left, tall, r, mut out, place + left, s.strides[p], x.q.depth.to_i32())
                 _ => guided(room.rows, long, at, right - left, tall, r, mut out, place + left, s.strides[p], x.q.depth.to_i32(), mut room.guided)
             }
         }
@@ -504,32 +537,47 @@ priv fn Guided.new() -> Guided { Guided { sums: [], squares: [], a: [], b: [], f
 
 /// Seven taps across and seven down: clause 7.17.4.
 @overflow(wrap)
-priv fn wiener(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: Repair, mut to: [i16], place: u64, stride: u64, depth: i32, mut room: Guided) {
-    let taps = [[0i32; 7]; 2]
+priv fn wiener(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: Repair, mut to: [i16], place: u64, stride: u64, depth: i32) {
+    let taps = [[many(0); 4]; 2]
     for k in 0..2 {
-        let c = r.taps[k]
-        taps[k] = [c[0], c[1], c[2], 128 - 2 * (c[0] + c[1] + c[2]), c[2], c[1], c[0]]
+        let c = [r.taps[k][0].to_i16(), r.taps[k][1].to_i16(), r.taps[k][2].to_i16()]
+        taps[k] = all_taps([c[0], c[1], c[2], 128 - 2 * (c[0] + c[1] + c[2]), c[2], c[1], c[0], 0], 0)
     }
     let (first, second) = if depth == 12 { (5i32, 9i32) } else { (3i32, 11i32) }
-    let low = -(1i32 << (depth + 6 - first))
-    let high = (1i32 << (depth + 8 - first)) - 1 + low
-    if room.a.len() < (tall + 6) * wide { room.a = Vec.filled((tall + 6) * wide, 0) }
-    let (f, g) = (taps[1], taps[0])
-    for y in 0..tall + 6 {
-        let row = d[at + y * n - 3 * n - 3..at + y * n - 3 * n + wide + 3]
-        let out = room.a.slice_mut(y * wide, (y + 1) * wide)
-        for x in 0..wide {
-            let sum = (row[x].to_i32() + row[x + 6].to_i32()) * f[0] + (row[x + 1].to_i32() + row[x + 5].to_i32()) * f[1] + (row[x + 2].to_i32() + row[x + 4].to_i32()) * f[2] + row[x + 3].to_i32() * f[3]
-            out[x] = std.num.clamp(sum + (1 << (first - 1)) >> first, low, high)
+    let (low, round, last) = (-(1i32 << (depth + 6 - first)), all8(1 << (first - 1)), many((1i32 << depth) - 1))
+    let (least, most, half) = (all8(low), all8((1i32 << (depth + 8 - first)) - 1 + low), all8(1 << (second - 1)))
+    // One column of 16 after the other. Each two rows are put beside each other once, and used several times.
+    let (even, odd) = ([many(0); 70], [many(0); 70])
+    let k: u64 = 0
+    while k < wide {
+        let before = many(0)
+        for y in 0..tall + 7 {
+            let x = many(0)
+            if y < tall + 6 {
+                let row = d[at + y * n + k - 3 * n - 3..at + y * n + k - 3 * n + 21]
+                let (a, b) = (round, round)
+                for j in 0..4u64 {
+                    a = a + std.simd.i16x16.load_slice(row, j * 2).madd(taps[1][j])
+                    b = b + std.simd.i16x16.load_slice(row, j * 2 + 1).madd(taps[1][j])
+                }
+                x = in_turns((a >> first).max(least).min(most), (b >> first).max(least).min(most))
+            }
+            if y > 0 {
+                let (a, b) = in_pairs(before, x)
+                even[y - 1] = a
+                odd[y - 1] = b
+            }
+            before = x
         }
-    }
-    let last = (1i32 << depth) - 1
-    for y in 0..tall {
-        let rows = room.a[y * wide..(y + 7) * wide]
-        for x in 0..wide {
-            let sum = (rows[x] + rows[x + 6 * wide]) * g[0] + (rows[x + wide] + rows[x + 5 * wide]) * g[1] + (rows[x + 2 * wide] + rows[x + 4 * wide]) * g[2] + rows[x + 3 * wide] * g[3]
-            to[place + y * stride + x] = std.num.clamp(sum + (1 << (second - 1)) >> second, 0, last).to_i16()
+        for y in 0..tall {
+            let (a, b) = (half, half)
+            for j in 0..4u64 {
+                a = a + even[y + j * 2].madd(taps[0][j])
+                b = b + odd[y + j * 2].madd(taps[0][j])
+            }
+            put_moved(in_turns(a >> second, b >> second).max(many(0)).min(last), mut to, place + y * stride + k, wide - k)
         }
+        k += 16
     }
 }
 
