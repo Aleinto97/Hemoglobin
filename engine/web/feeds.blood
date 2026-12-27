@@ -4,8 +4,6 @@ namespace web
 
 pub struct Feeds {
     all: Vec<Feed> = []
-    /// What cameras sent that nobody unpacked yet: the last picture of each. A page that is busy leaves out those before.
-    waiting: Vec<Glimpse> = []
     films: Vec<Filmed> = []
     /// The recordings of the page: `page.Recordings`.
     pub tapes: Vec<u32> = []
@@ -34,8 +32,12 @@ priv struct Feed {
     is_watched: bool = false
 }
 
-/// A picture as a camera sends it: `In.Seen`.
-pub struct Glimpse { pub id: u32, pub kind: u32, pub width: u32, pub height: u32, pub data: Vec<u8> }
+/// A picture as a camera of the page with this number sends it: `In.Seen`. Without scripts, as another thread unpacks it.
+pub struct Glimpse { pub page: u32, pub id: u32, pub kind: u32, pub width: u32, pub height: u32, pub data: Vec<u8> }
+
+pub fn Glimpse.unpacked(g: Glimpse, now: f64) -> Option<page.FeedPicture> {
+    .Some(page.FeedPicture { page: g.page, feed: g.id, picture: media.webcam_picture(g.kind, g.width, g.height, g.data, now / 1000.0)? })
+}
 
 @derive(Copy, js.Builtins)
 pub enum FeedHelper {
@@ -77,6 +79,7 @@ priv fn feed_help(mut p: page.Page, f: FeedHelper, a: js.Args) -> js.Value fails
             let (ear_names, eye_names) = (text_arg(mut p, a, 2)?, text_arg(mut p, a, 3)?)
             let (width, height, pace) = (js.to_number(mut p, p.vm.arg(a, 4))?, js.to_number(mut p, p.vm.arg(a, 5))?, js.to_number(mut p, p.vm.arg(a, 6))?)
             let (id, without) = (p.take_id(), page.Without { echo: p.vm.to_bool(p.vm.arg(a, 7)), noise: p.vm.to_bool(p.vm.arg(a, 8)) })
+            p.near.captures = true
             p.out.push(.Capture(page.Capture { id, ear, eye, ear_names, eye_names, without, width, height, pace, is_screen: p.vm.to_bool(p.vm.arg(a, 9)) }))
             return js.Value.int(id.to_u64())
         }
@@ -95,7 +98,6 @@ priv fn feed_help(mut p: page.Page, f: FeedHelper, a: js.Args) -> js.Value fails
         .DropFeed => {
             let id = js.to_uint32(mut p, x)?
             p.web.api.feeds.all.retain({ f => f.id != id })
-            p.web.api.feeds.waiting.retain({ g => g.id != id })
             p.web.api.feeds.films.retain({ f => f.id != id })
         }
         .ViewFeed => {
@@ -232,18 +234,4 @@ pub fn sound_came(mut p: page.Page, id: u32, samples: [u8]) {
     if p.web.hooks[Hook.index(.Live)].is_undefined() { return }
     let floats = new_floats(mut p, sound)
     tell_live(mut p, "heard", id, [floats])
-}
-
-/// `In.Seen`
-pub fn sighted(mut p: page.Page, move g: Glimpse) {
-    p.web.api.feeds.waiting.retain({ x => x.id != g.id })
-    if p.web.api.feeds.place(g.id) is .Some(i) && (p.web.api.feeds.all[i].is_watched || !p.web.api.feeds.all[i].shown_by.is_empty()) { p.web.api.feeds.waiting.push(move g) }
-}
-
-/// Unpacks the next picture of a camera. `false` when there is none.
-// shortcut: in the thread of the scripts, 3 ms for 640x480 and 8 for 1280x720; give it to the thread that unpacks films once calls are large
-pub fn unpack_glimpse(mut p: page.Page) -> bool {
-    let g = p.web.api.feeds.waiting.try_remove(0) ?? return false
-    if media.webcam_picture(g.kind, g.width, g.height, g.data, p.now / 1000.0) is .Some(picture) { show_feed(mut p, g.id, picture) }
-    true
 }
