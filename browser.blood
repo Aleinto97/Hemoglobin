@@ -74,6 +74,7 @@ pub struct Browser {
     fonts: SystemFonts = SystemFonts {}
     /// Where the list of fonts comes from.
     installed: view std.sync.Channel<Vec<FontFile>>
+    unpacker: view Unpacker
     languages: Vec<str>
     zone_name: str
     runs: Vec<Run>
@@ -563,14 +564,14 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             }
             let installed: std.sync.Channel<Vec<FontFile>> = std.sync.Channel.new(1)
             let (folders, list) = (font_folders(), "${cache_folder()}/fonts")
-            let host = Host { listener: options.listener }
+            let (host, unpacker) = (Host { listener: options.listener }, Unpacker.new())
             let driver = std.mem.replace(mut options.driver, .None)
             let (is_driven, is_watched) = (driver.is_some(), driver is .Some(d) && d.talk.is_on)
             let all_shown = driver is .Some(d) && d.shows_all
             let closed = if options.window && !is_driven { profile.past_tabs() } else { [] }
             let grants = if options.window && !is_driven && profile.folder != "" { grants_in(profile.folder) } else { [] }
             let b = Browser {
-                tabs: [], fronts: [Front { id: 1, view: options.view, is_behind: !options.window }], last: 1, options: move options, poll: move poll, net: network, installed: installed, pages: [], news: [], watched: [],
+                tabs: [], fronts: [Front { id: 1, view: options.view, is_behind: !options.window }], last: 1, options: move options, poll: move poll, net: network, installed: installed, unpacker: unpacker, pages: [], news: [], watched: [],
                 profile: move profile, languages: move languages, zone_name: system_zone(), runs: [], agents: [Agent {}], host,
                 speaker: sound.Speaker.new(), databases: Databases {}, secret: seed(), driver: move driver, is_driven, is_watched, all_shown, users: [(ANYBODY, Guise {}), (0, Guise {})], closed: move closed, grants: move grants,
             }
@@ -580,17 +581,22 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                     let _ = installed.try_send(installed_fonts(folders, list))
                     bell.wake()
                 }
+                let packs: std.tasks.Task<(), std.tasks.NoError> = fork { unpacker.run() }
                 b.start_plugins(b.options.plugins.clone())
                 body(mut b)
                 b.say_goodbye()
                 b.net.stop()
+                unpacker.jobs.close()
                 std.tasks.scope_token().cancel()
                 std.tasks.Task.join_ok(move hands)
                 std.tasks.Task.join_ok(move finder)
+                std.tasks.Task.join_ok(move packs)
             }
             b.close()
             network.close()
             installed.release()
+            unpacker.jobs.release()
+            unpacker.done.release()
             bell.release()
         }
     }
@@ -1239,7 +1245,7 @@ fn Browser.bring_up(mut b: Browser, id: u32) needs { Machine } {
     b.fronts[k].active = id
     b.hide(before)
     // Their pictures have to be whole before the pages hear that somebody sees them.
-    for i in b.row_with(t) { if b.page(b.tabs[i].page) is .Some(n) { b.pages[n].unpack() } }
+    for i in b.row_with(t) { if b.page(b.tabs[i].page) is .Some(n) { b.unpack(n) } }
     b.follow_space(k, t)
     if b.agent(b.fronts[k].id) is .Some(a) { b.agents[a].own = id }
     b.tell_shown(k, !b.fronts[k].is_away)
