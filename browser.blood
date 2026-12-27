@@ -81,6 +81,11 @@ pub struct Browser {
     unpacker: view Unpacker
     writer: view Writer
     chores: view Chores
+    /// What is kept, one thing after the other, and how many bytes of that aren't there yet.
+    keeper: view Chores
+    unwritten: u64 = 0
+    /// Something of that couldn't be written, and nobody who waits for it heard that yet.
+    missed: bool = false
     languages: Vec<str>
     zone_name: str
     runs: Vec<Run>
@@ -191,8 +196,8 @@ pub enum News {
     /// Something in `tabs` changed.
     Tabs
     /// The picture of a page may have moved. Then these parts of it changed: from x and y, up to x and y. `painted` says that all that is on
-    /// the screen.
-    Frame { page: u32, slid: Option<Slid>, parts: Vec<(u32, u32, u32, u32)> }
+    /// the screen, unless it moved `by_itself`, and the page doesn't know.
+    Frame { page: u32, slid: Option<Slid>, parts: Vec<(u32, u32, u32, u32)>, by_itself: bool = false }
     /// The film below a page has another picture, or another place, or goes on otherwise: `Browser.next_film`, `Browser.hole`.
     Film(u32)
     Cursor { page: u32, cursor: css.Cursor }
@@ -268,6 +273,8 @@ pub enum News {
     Private(Vec<str>)
     /// There is a window with this number now, which has to come to the screen.
     Opens(u32)
+    /// What a page wants of the small window. `page` is the one in there.
+    Little { page: u32, wish: page.LittleWish }
     /// The browser shall end, or only this window: `ask_to_end`.
     Quit
     Ends(u32)
@@ -284,7 +291,7 @@ pub fn News.page(n: News) -> u32 {
     match n {
         .Frame { page, .. } | .Cursor { page, .. } | .Caret { page, .. } | .Menu { page, .. } | .Pick { page, .. } | .Choose { page, .. } | .TakeMouse { page, .. } | .Found { page, .. }
         | .Asked { page, .. } | .Popup { page, .. } | .Took { page, .. } | .Zooms { page, .. } | .Swipes { page, .. } | .DroppedAbove { page, .. } | .Drags { page, .. } | .Hint { page, .. } | .Complaint { page, .. } | .Aims { page, .. }
-        | .Access { page, .. } | .Logins { page, .. } | .Signs { page, .. } | .WantsScreen { page, .. } => page
+        | .Access { page, .. } | .Logins { page, .. } | .Signs { page, .. } | .WantsScreen { page, .. } | .Little { page, .. } => page
         .WantsSelected(page) | .ReadsClipboard(page) | .Film(page) => page
         .Refuses(w) => w.page
         _ => 0
@@ -356,6 +363,8 @@ struct Page {
     /// How it lay in there when it was complete the last time, and which spots are new since somebody took it from there: `Browser.sheet_picture`.
     shows: Lies = Lies {}
     spots: Vec<(u32, u32, u32, u32)> = []
+    /// How it goes on moving when the page is late: `coast.blood`.
+    coast: Coasting = Coasting {}
     /// That picture while nobody sees it, and when it is time for that: `packed.blood`.
     packed: Option<Packed> = .None
     pack_at: u64 = std.u64.MAX
@@ -460,6 +469,9 @@ struct Page {
     media_at: u64 = 0
     /// `Out.Cover`, with its number in `stamp`.
     cover: paint.Bitmap = blank_picture()
+    /// Until then it may open the small window without a click, but not any more once somebody closed one that came like that.
+    floats_until: u64 = 0
+    stays_put: bool = false
     /// It comes in the place of others, and waits for the last words of these, until then: `leaving.blood`. This is what it
     /// heard meanwhile.
     leavers: Vec<u32> = []
@@ -581,14 +593,14 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             }
             let installed: std.sync.Channel<Vec<FontFile>> = std.sync.Channel.new(1)
             let (folders, list) = (font_folders(), "${cache_folder()}/fonts")
-            let (host, unpacker, writer, chores) = (Host { listener: options.listener }, Unpacker.new(), Writer.new(), Chores.new())
+            let (host, unpacker, writer, chores, keeper) = (Host { listener: options.listener }, Unpacker.new(), Writer.new(), Chores.new(), Chores.new())
             let driver = std.mem.replace(mut options.driver, .None)
             let (is_driven, is_watched) = (driver.is_some(), driver is .Some(d) && d.talk.is_on)
             let all_shown = driver is .Some(d) && d.shows_all
             let closed = if options.window && !is_driven { profile.past_tabs() } else { [] }
             let grants = if options.window && !is_driven && profile.folder != "" { grants_in(profile.folder) } else { [] }
             let b = Browser {
-                tabs: [], fronts: [Front { id: 1, view: options.view, is_behind: !options.window }], last: 1, options: move options, poll: move poll, net: network, installed: installed, unpacker: unpacker, writer: writer, chores: chores, pages: [], news: [], watched: [],
+                tabs: [], fronts: [Front { id: 1, view: options.view, is_behind: !options.window }], last: 1, options: move options, poll: move poll, net: network, installed: installed, unpacker: unpacker, writer: writer, chores: chores, keeper: keeper, pages: [], news: [], watched: [],
                 profile: move profile, languages: move languages, zone_name: system_zone(), runs: [], agents: [Agent {}], host,
                 speaker: sound.Speaker.new(), databases: Databases {}, secret: seed(), driver: move driver, is_driven, is_watched, all_shown, users: [(ANYBODY, Guise {}), (0, Guise {})], closed: move closed, grants: move grants,
             }
@@ -600,12 +612,15 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 }
                 let packs: std.tasks.Task<(), std.tasks.NoError> = fork { unpacker.run() }
                 let writes: std.tasks.Task<(), std.tasks.NoError> = fork { while writer.write_next() { bell.wake() } }
-                // Two of them, or a website would wait for its database as long as somebody's card is read.
+                // Two of them, or a website would wait for what it kept as long as somebody's card is read.
                 let runs: std.tasks.Task<(), std.tasks.NoError> = fork { while chores.do_next() { bell.wake() } }
                 let runs_too: std.tasks.Task<(), std.tasks.NoError> = fork { while chores.do_next() { bell.wake() } }
+                let keeps: std.tasks.Task<(), std.tasks.NoError> = fork { while keeper.do_next() { bell.wake() } }
                 b.start_plugins(b.options.plugins.clone())
                 body(mut b)
                 b.say_goodbye()
+                b.save()
+                b.let_keep()
                 // For a moment nothing is in the place of a program that gets a newer one, so nobody ends then.
                 if b.newer.step == .Place { while move chores.done.recv_timeout(20 * SECOND) is .Ok(x) { if x is .Placed(_) { break } } }
                 b.net.stop()
@@ -615,6 +630,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 b.close()
                 writer.jobs.close()
                 chores.jobs.close()
+                keeper.jobs.close()
                 // A name server that doesn't answer holds whoever asks it for 20 seconds, and nobody can call them away. The user shouldn't wait for that.
                 if ends_all { std.sys.ProcSys._exit(0) }
                 std.tasks.Task.join_ok(move hands)
@@ -623,6 +639,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 std.tasks.Task.join_ok(move writes)
                 std.tasks.Task.join_ok(move runs)
                 std.tasks.Task.join_ok(move runs_too)
+                std.tasks.Task.join_ok(move keeps)
             }
             network.close()
             installed.release()
@@ -632,13 +649,14 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             writer.done.release()
             chores.jobs.release()
             chores.done.release()
+            keeper.jobs.release()
+            keeper.done.release()
             bell.release()
         }
     }
 }
 
 priv fn Browser.close(move b: Browser) needs { Machine } {
-    b.save()
     b.end_downloads()
     b.forget_given()
     for t in 0..b.tabs.len() { b.end_print(t) }
@@ -678,16 +696,12 @@ pub fn Browser.save(mut b: Browser) needs { Machine } {
     if b.options.profile == "" { return }
     b.profile.cookies = b.net.save_cookies()
     b.profile.guests = b.net.save_guests()
-    let was = b.profile.failed.clone()
-    b.profile.save()
-    for s in b.profile.spaces {
-        if !s.is_apart { continue }
-        let folder = b.profile.folder_of_user(s.user())
-        make_private(folder)
-        std.sys.Fs.write_atomic("$folder/cookies", b.net.save_cookies(s.user())) ?? ()
-        std.sys.Fs.write_atomic("$folder/$GUESTS", b.net.save_guests(s.user())) ?? ()
+    for (file, data) in move b.profile.changes() { b.keep(file, move data) }
+    for user in [s.user() for s in b.profile.spaces if s.is_apart] {
+        let folder = b.profile.folder_of_user(user)
+        b.keep("$folder/cookies", b.net.save_cookies(user))
+        b.keep("$folder/$GUESTS", b.net.save_guests(user))
     }
-    if b.profile.failed != was && b.profile.failed != "" { b.news.push(.Notice("Your history, bookmarks and sign-ins can't be saved: ${b.profile.failed}")) }
     b.save_caches()
     b.save_tabs()
 }
@@ -736,6 +750,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     for number in behind { b.obey_all(number) }
     for k in b.lends() { b.lend_more(k) }
     b.look_on()
+    b.end_float()
     b.tick()
     b.answer_guests()
     if b.is_driven { driver.work(mut b) }
@@ -827,9 +842,10 @@ priv fn Browser.flush(mut b: Browser) needs { Machine } {
 
 fn Page.fd(p: Page) -> i32 { if p.process is .Some(c) { c.fd } else { -1 } }
 
-/// Has room for two pictures more than it shows, so that one with another size fits beside the last one, wherever that lies.
+/// Has room for two pictures more than it shows, so that one with another size fits beside the last one, wherever that lies, and in a tab for rows beyond the
+/// view of each. Only what is written to takes memory, but Windows wants to know that there would be enough.
 priv fn Page.make_room(mut p: Page) needs { Paper } {
-    let need = area_of(p.view) * 3
+    let need = 3 * (area_of(p.view) + if p.role is .Interface(_) || std.os.windows() { 0 } else { page.MOST_SPARE })
     if p.process.is_some() && p.sees != .None && p.sheet.fd >= 0 && need > p.sheet.room && p.sheet.grow(need) { p.send(.Room(need)) }
 }
 
@@ -963,6 +979,7 @@ fn Page.see(mut p: Page, picture: page.Picture) {
     p.picture = blank_picture()
     p.sheet.lies = Lies {}
     p.shows = Lies {}
+    p.coast = Coasting {}
     p.slid = .None
     p.fresh = []
     // Of a frame the page around it keeps the last picture.
@@ -989,7 +1006,7 @@ fn Browser.open_trusted(mut b: Browser, role: Role, view: page.View, address: st
     b.pages[i].is_open = true
     b.pages[i].url = address.clone()
     b.pages[i].send(.Open(page.Opening {
-        url: address.clone(), referrer: "", cookies: "", local: [], session: [], history_length: 1, state: .None, scroll_y: 0.0,
+        url: address.clone(), referrer: "", cookies: page.SeenCookies {}, local: [], session: [], history_length: 1, state: .None, scroll_y: 0.0,
         user_agent: USER_AGENT, languages: b.languages.clone(), zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: scripts.clone(), trusted: true,
     }))
     b.pages[i].send(.Head(text_head(address, "text/html;charset=utf-8")))
@@ -1369,6 +1386,7 @@ pub fn Browser.ask_to_close(mut b: Browser, id: u32) needs { Machine } { if b.ta
 
 pub fn Browser.close_tab(mut b: Browser, id: u32) needs { Machine } {
     let t = b.tab(id) ?? return
+    if b.fronts[b.front_at(b.tabs[t].window)].came_alone && b.tabs[t].opener is .Some((by, _)) && b.page(by) is .Some(i) { b.pages[i].stays_put = true }
     b.note_past(t)
     b.end_print(t)
     b.end_plea(t)
@@ -1453,6 +1471,7 @@ fn Browser.view_of(b: Browser, id: u32) -> page.View {
         if b.night_for(t) is .Some(on) { v = page.View { dark: on, night: on, ..v } }
         let g = b.guise(t)
         if g.size is .Some((width, height)) { v = page.View { width, height, ..v } }
+        v.is_little = b.little(b.tabs[t].window).is_some()
         v.scale = g.ratio ?? v.scale
         if g.screen is .Some((width, height)) { v = page.View { screen_width: width, screen_height: height, ..v } }
         for (name, x) in g.features ?? [] {
@@ -1496,7 +1515,7 @@ fn Browser.fit(mut b: Browser, i: u64) {
 /// Copies a row of the picture of any page, from `(x, y)` on. Answers how many pixels of `to` are in it.
 pub fn Browser.row(b: Browser, number: u32, x: u32, y: u32, mut to: [u32]) -> u64 needs { Machine } {
     let i = b.page(number) ?? return 0
-    if b.pages[i].sheet.lies.across > 0 { return b.pages[i].sheet.get(x, y, mut to) }
+    if b.pages[i].sheet.lies.across > 0 { return b.pages[i].coast.row(b.pages[i].sheet, x, y, mut to) }
     let p: view paint.Bitmap = b.pages[i].picture
     if y >= p.height || x >= p.width { return 0 }
     let (at, n) = (y.to_u64() * p.width.to_u64() + x.to_u64(), std.num.min((p.width - x).to_u64(), to.len))
@@ -1514,7 +1533,8 @@ fn Browser.sheet_size(b: Browser, number: u32) -> Option<(u32, u32)> {
 /// That picture, for `Display.show_page`.
 fn Browser.sheet_picture(mut b: Browser, number: u32) -> Option<SheetPicture> {
     let (_, i) = (b.sheet_size(number)?, b.page(number)?)
-    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, lies: b.pages[i].shows, new: std.mem.take(mut b.pages[i].spots) })
+    let l = b.pages[i].shows
+    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, lies: l.moved(b.pages[i].coast.by), new: std.mem.take(mut b.pages[i].spots), stays: b.pages[i].coast.staying(l) })
 }
 
 /// Whether there is a page with this number.
@@ -1531,6 +1551,20 @@ pub fn Browser.picture_size(b: Browser, number: u32) -> (u32, u32) { if b.page(n
 /// Whether there is a picture of a page.
 pub fn Browser.has_picture(b: Browser, number: u32) -> bool { if b.page(number) is .Some(i) { b.pages[i].has_picture() } else { false } }
 
+/// Has the film that plays in a tab go into the small window, or back.
+pub fn Browser.move_film(mut b: Browser, id: u32) needs { std.sys.Clock } {
+    let t = b.tab(id) ?? return
+    if b.page_that_plays(t) is .Some(number) { b.send(number, .Little { here: false }) }
+}
+
+/// The page in a tab with a film or a song: the first that is heard, that the desktop can pause, that keeps the screen on or that has the small window.
+priv fn Browser.page_that_plays(b: Browser, t: u64) -> Option<u32> {
+    b.all_in(b.tabs[t].live).find({ n => b.speaker.is_heard(n) || b.little_of(n).is_some() || b.page(n) is .Some(i) && (b.pages[i].media.is_some() || b.pages[i].is_awake) })
+}
+
+/// Whether the tab that shows in a window has something for `move_film`.
+pub fn Browser.has_film(b: Browser, window: u32) -> bool { b.tab(b.active_in(window)) is .Some(t) && b.page_that_plays(t).is_some() }
+
 /// Whether a page has painted since it got another size, if it ever did.
 pub fn Browser.is_as_large(b: Browser, number: u32) -> bool {
     let i = b.page(number) ?? return true
@@ -1540,7 +1574,7 @@ pub fn Browser.is_as_large(b: Browser, number: u32) -> bool {
 /// Mouse, wheel, keys, paste, focus. Counts as something the user did.
 pub fn Browser.send(mut b: Browser, number: u32, message: page.In) needs { std.sys.Clock } {
     let i = b.page(number) ?? return
-    if message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(_) | .Paste(_) | .Access(.Press(_)) { b.touch(i) }
+    if message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(_) | .Paste(_) | .Access(.Press(_)) | .Little { .. } { b.touch(i) }
     if message is .MouseLeft { b.pages[i].has_mouse = false }
     if message is .Mouse(m) {
         // A finger is nowhere once it is gone.
@@ -1551,6 +1585,10 @@ pub fn Browser.send(mut b: Browser, number: u32, message: page.In) needs { std.s
     }
     if is_deed(message) { b.pages[i].deeds += 1 }
     if is_deed(message) || message is .Wheel { .. } || message is .Mouse(m) && m.buttons != 0 { b.pages[i].used = std.sys.Clock.now() }
+    if message is .Wheel { x, y, dx, dy, mods, .. } {
+        let at = b.pages[i].note_turn(message)
+        return b.pages[i].send(.Wheel { x, y, dx, dy, mods, at })
+    }
     b.pages[i].send(message)
     // Somebody who clicks wants to know why nothing happens.
     if b.options.window && !b.is_driven && b.pages[i].pinged_at == 0 && b.pages[i].role is .Tab(_) && message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(_) {
@@ -2051,7 +2089,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
         history_length: b.tabs[t].visits.len().to_u32(), state: if v is .Some(x) { x.state.clone() } else { .None },
         scroll_y: if v is .Some(x) { x.scroll_y } else { 0.0 }, typed: move typed, user_agent: costume.user_agent.clone(), languages: costume.languages.clone(),
         zone_offset: zone_minutes(), zone_name: costume.zone_name.clone(), costume, scripts: b.scripts_for(address), trusted: false,
-        waited: b.pages[i].waited(), came, place: b.place_in(t), name: b.pages[i].name.clone(), has_opener: b.tabs[t].opener.is_some(), shows_screens: b.shows_screens && b.has_window(t),
+        waited: b.pages[i].waited(), came, place: b.place_in(t), name: b.pages[i].name.clone(), has_opener: b.tabs[t].opener.is_some(), shows_screens: b.shows_screens && b.has_window(t), has_little: b.has_window(t),
         may_open: b.lets_pages_open(), has_keys: b.has_keys(), driven: driver.words_for(b, number), controller: b.controller_state(b.pages[i].controller),
         seen: if b.options.window && !b.is_driven && b.profile.folder != "" && is_ours(b.tabs[t].user) { .Some(b.profile.seen_from(origin)) } else { .None },
         sandbox: b.pages[i].sandbox.clone(), policies: b.pages[i].policies.clone(), isolated: b.pages[i].is_isolated,
@@ -2191,7 +2229,7 @@ pub fn Browser.visits(b: Browser, text: str, from: u64, most: u64) -> Vec<Sugges
 
 /// Takes an address out of the history.
 pub fn Browser.forget(mut b: Browser, address: str) needs { Machine } {
-    b.profile.forget(address)
+    if b.profile.forget(address) is .Some(file) { b.keep(file, []) }
     b.save_soon()
 }
 
@@ -2201,8 +2239,7 @@ pub fn Browser.keep_icon(mut b: Browser, address: str, icon: str) needs { Machin
     if !b.tabs.any({ t => t.is_own() && (t.home == address || site_of(t.url) == site_of(address)) }) { return }
     let site = site_of(address)
     let had = b.profile.icon(site) != ""
-    b.profile.keep_icon(address, icon)
-    if b.is_at_side(address) { b.profile.keep_icon(address, icon, true) }
+    for alone in [false, true] { if (!alone || b.is_at_side(address)) && b.profile.takes_icon(address, icon, alone) is .Some(file) { b.keep(file, std.bytes.of_str(icon)) } }
     // What rests at the side had none so far.
     if had || !b.places_at_side().any({ p => site_of(p.1) == site }) { return }
     b.kept_at += 1
