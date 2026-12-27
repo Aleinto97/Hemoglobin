@@ -73,6 +73,8 @@ pub struct Screen {
     pub moving: Vec<dom.NodeId>
     /// When something scrolled last and the browser doesn't know yet, and what has still to hear `scrollend`.
     rolled: Option<f64>
+    /// The same, whoever knows it.
+    went: f64 = 0.0
     pub rolls: Vec<dom.NodeId>
     /// Somebody answers each `Out.Painted` with `In.Taken`, and the last answer is still to come. Until then there is no other frame.
     is_answered: bool
@@ -102,6 +104,8 @@ enum Chosen { Nothing, Text, Caret(layout.Area) }
 @derive(Copy, Eq, Ord)
 enum Step { Rest, Focus, Size, Scroll, Calls, Layout, Observe, Move, Turn, Paint }
 
+/// After so many milliseconds a page in the background has loaded what matters.
+const LOADS: f64 = 30_000.0
 /// For so many milliseconds the page knows by itself when the screen begins with the next picture.
 const IN_STEP: f64 = 250.0
 const BLINK: f64 = 530.0
@@ -137,8 +141,20 @@ priv fn Page.sees(p: Page) -> Seen {
 /// Whether it is behind another tab, where nobody wants a frame but test suites, and agents while they do something there.
 fn Page.rests(p: Page) -> bool { p.hidden && p.opening.driven.is_none() && !p.agent.busy }
 
+/// Whether nobody sees anything of it for now, wherever it is.
+fn Page.is_unseen(p: Page) -> bool { (p.hidden || p.out_of_view) && p.opening.driven.is_none() && !p.agent.busy }
+
+/// How long it is behind another tab, in milliseconds.
+pub fn Page.behind_for(p: Page) -> f64 { if p.hidden { p.now - p.hidden_at } else { 0.0 } }
+
+/// Whether its timers can wait for each other, as nobody sees it. Not while it still loads or sounds, and never without a window, where agents
+/// have several tabs at work.
+pub fn Page.is_slow(p: Page) -> bool {
+    p.screen.picture != .None && p.opening.kind != .Worker && p.is_unseen() && (p.loader.stage == .Loaded || p.now > p.started + LOADS) && !web.is_heard(p)
+}
+
 /// Whether somebody takes another frame now.
-fn Page.may_show(p: Page) -> bool { !(p.rests() || p.opening.kind == .Worker || p.holds_picture().is_some() || p.web.cast.holds || p.screen.waits || p.awaits_fonts()) }
+fn Page.may_show(p: Page) -> bool { !(p.is_unseen() || p.opening.kind == .Worker || p.holds_picture().is_some() || p.web.cast.holds || p.screen.waits || p.awaits_fonts()) }
 
 /// Whether something changed since the last frame, or a script waits for one.
 fn Page.wants_frame(p: Page) -> bool {
@@ -254,6 +270,7 @@ fn Page.frame_step(mut p: Page) {
             if web.snap_news(mut p) is .Some((target, type, init)) { return p.ended(web.fire(mut p, target, type, init)) }
             if p.screen.moving.try_remove(0) is .Some(n) {
                 p.screen.rolled = .Some(p.now)
+                p.screen.went = p.now
                 p.screen.moved = true
                 if !p.screen.rolls.contains(n) { p.screen.rolls.push(n) }
                 let (target, init) = web.scroll_event(mut p, n)

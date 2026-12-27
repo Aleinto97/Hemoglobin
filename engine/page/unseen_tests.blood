@@ -1,0 +1,136 @@
+/// What pages do when nobody sees them, and what they go on with all the same.
+namespace page
+
+/// Counts what runs, and says it when the page goes behind another one or comes back.
+const COUNTS: str = r##"<script>
+    const counts = {}, note = k => counts[k] = (counts[k] ?? 0) + 1
+    const say = when => { console.log(when + ' ' + Object.keys(counts).sort().map(k => k + ' ' + counts[k]).join(' ')); for (const k in counts) delete counts[k] }
+    setInterval(() => note('every'), 10)
+    const chain = () => { note('chain'); setTimeout(chain, 20) }; chain()
+    const { port1, port2 } = new MessageChannel; port1.onmessage = () => { note('message'); setTimeout(() => port2.postMessage(0), 20) }; port2.postMessage(0)
+    const frame = () => { note('frame'); requestAnimationFrame(frame) }; frame()
+    const idle = () => { note('idle'); requestIdleCallback(idle) }; idle()
+    document.onvisibilitychange = () => say(document.visibilityState === 'hidden' ? 'front' : 'behind')
+</script>"##
+
+/// How often each of them ran, by the names in `COUNTS`.
+priv fn ran(line: str, what: str) -> u64 {
+    let words = line.split(" ")
+    let i = words.find_index({ w => w == what }) ?? return 0
+    std.num.parse_u64(words[i + 1]) ?? 0
+}
+
+priv fn is_between(n: u64, from: u64, to: u64) -> bool { n >= from && n <= to }
+
+test "timers of a page behind others come once a second, those in a chain once a minute after a minute, and frames never" {
+    let l = lab(COUNTS)
+    l.run(1000.0)
+    l.log()
+    l.p.hear(.Shown(false), l.now)
+    l.run(10_000.0)
+    let front = l.log()
+    assert ran(front, "every") > 50 && ran(front, "chain") > 30 && ran(front, "frame") > 30
+    l.p.hear(.Shown(true), l.now)
+    l.run(1000.0)
+    let behind = l.log()
+    // As in Chrome 159.
+    for k in ["every", "chain", "message"] { assert is_between(ran(behind, k), 9, 12) }
+    assert ran(behind, "frame") <= 1 && is_between(ran(behind, "idle"), 100, 250)
+    l.p.hear(.Shown(false), l.now)
+    l.run(300_000.0)
+    assert ran(l.log(), "every") > 50
+    l.p.hear(.Shown(true), l.now)
+    l.run(1000.0)
+    let long = l.log()
+    for k in ["every", "chain"] { assert is_between(ran(long, k), 62, 68) }
+    // Here no timer sets the next one.
+    assert ran(long, "message") > 290 && ran(long, "idle") < 250
+}
+
+test "a page behind others keeps its pace while it sounds, and as long as it loads" {
+    let l = cinema("<audio id=a loop></audio>$COUNTS")
+    let _ = l.click("#a")
+    let _ = l.eval("a.src = film; a.play(); 1")
+    l.run(500.0)
+    l.p.hear(.Shown(false), l.now)
+    l.log()
+    l.run(3000.0)
+    l.p.hear(.Shown(true), l.now)
+    l.run(100.0)
+    assert ran(l.log(), "every") > 200
+
+    let l = lab("$COUNTS<img src=https://a.example/slow.gif>")
+    l.holds = true
+    l.p.hear(.Shown(false), l.now)
+    l.run(100.0)
+    l.log()
+    l.run(3000.0)
+    l.p.hear(.Shown(true), l.now)
+    l.run(100.0)
+    assert ran(l.log(), "every") > 200
+}
+
+test "without a window tabs behind others keep their pace, since agents work in several" {
+    let l = lab(COUNTS)
+    l.p.screen.picture = .None
+    l.run(1000.0)
+    l.p.hear(.Shown(false), l.now)
+    l.run(100.0)
+    l.log()
+    l.run(3000.0)
+    l.p.hear(.Shown(true), l.now)
+    l.run(100.0)
+    assert ran(l.log(), "every") > 200
+}
+
+test "a frame of another website that nobody sees has no frames, and its timers come once a second" {
+    let l = lab(COUNTS)
+    l.run(1000.0)
+    l.p.hear(.InView(false), l.now)
+    let _ = l.eval("say('seen')", 10.0)
+    l.log()
+    l.run(10_000.0)
+    let _ = l.eval("say('unseen')", 10.0)
+    let unseen = l.log()
+    assert is_between(ran(unseen, "every"), 9, 20) && ran(unseen, "frame") < 5 && l.eval("document.visibilityState", 10.0) == "\"visible\""
+    l.p.hear(.InView(true), l.now)
+    l.run(1000.0)
+    let _ = l.eval("say('seen')", 10.0)
+    let seen = l.log()
+    assert ran(seen, "every") > 50 && ran(seen, "frame") > 30
+}
+
+test "what is in such a frame goes along with it, also what comes later" {
+    let l = lab("<iframe id=f srcdoc='x'></iframe>")
+    l.is_near = true
+    l.run(1000.0)
+    l.p.hear(.InView(false), l.now)
+    assert l.p.near.away[0].out_of_view && l.p.near.away[0].is_unseen()
+    let _ = l.eval("document.body.append(Object.assign(document.createElement('iframe'), { srcdoc: 'y' }))", 1000.0)
+    assert l.p.near.away.len() == 2
+    for i in 0..2 { assert l.p.near.away[i].out_of_view }
+    l.p.hear(.InView(true), l.now)
+    for i in 0..2 { assert !l.p.near.away[i].out_of_view }
+}
+
+test "a page tells the frames of other websites whether they are in view" {
+    let l = played("""
+        <body style="margin: 0"><style>iframe { border: 0; width: 100px; height: 50px; display: block }</style>
+        <iframe src="https://b.example/top"></iframe><div style="width: 50px; overflow: hidden; position: relative; height: 50px"><iframe src="https://b.example/cut" style="position: absolute; left: 60px"></iframe></div>
+        <iframe src="https://b.example/none" style="display: none"></iframe><iframe src="https://b.example/point" style="width: 0; height: 0"></iframe><iframe src="https://b.example/clear" style="opacity: 0"></iframe>
+        <div style="height: 2000px"></div><iframe src="https://b.example/end"></iframe>
+        """)
+    // By the numbers that the page gave them.
+    let ids = [(x.split(" ")[1].clone(), x.split("/")[3].split(" ")[0].clone()) for x in l.said if x.starts_with("child ")]
+    assert views_told(l, ids) == "cut false; none false; end false"
+    l.said.clear()
+    let _ = l.eval("scrollTo(0, 5000)")
+    assert views_told(l, ids) == "top false; clear false; end true"
+}
+
+/// What frames heard of the view, in the order of the document.
+priv fn views_told(l: Lab, ids: [(str, str)]) -> str {
+    let out: Vec<str> = []
+    for (id, name) in ids { for x in l.said { if x.starts_with("input $id in view ") { out.push("$name ${x.split(" ")[4]}") } } }
+    std.text.join(out, "; ")
+}
