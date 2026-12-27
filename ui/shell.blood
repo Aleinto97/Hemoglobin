@@ -667,7 +667,8 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
 priv fn Shell.tell_frame(mut s: Shell, d: Desktop, mut b: hemo.Browser) needs { Desk } {
     let (is_needed, is_large) = d.display.frame(s.w)
     // macOS has its buttons in our bar, so that needs room for them.
-    let now = if std.os.target() is .MacOs { "{\"room\":${d.display.buttons(s.w).0},\"large\":$is_large}" } else if is_needed { "{\"buttons\":${quote(frame_buttons())},\"large\":$is_large}" } else { "null" }
+    let accent = d.display.colours().1
+    let now = if std.os.target() is .MacOs { "{\"room\":${d.display.buttons(s.w).0},\"large\":$is_large,\"accent\":[${accent >> 16},${accent >> 8 & 0xFF},${accent & 0xFF}]}" } else if is_needed { "{\"buttons\":${quote(frame_buttons())},\"large\":$is_large}" } else { "null" }
     if std.mem.replace(mut s.framed, now.clone()) != now { s.tell(mut b, "frame", now) }
 }
 
@@ -973,6 +974,10 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         "ui.keep_login" => b.keep_login(number(p.get_view("tab")).to_u32(), word(p, "said"))
         "ui.choose" => b.send(s.choosing, .Chosen { value: word(p, "value"), done: is_on(p, "done") })
         "ui.copy" => d.display.offer(page.Clip { text: word(p, "text") }, .Clipboard)
+        "ui.offer" => {
+            let how: desk.Offer = match word(p, "how") { "look up" => .LookUp, "share" => .Share, _ => .Services }
+            d.display.hand_out(s.w, how, word(p, "text"), word(p, "url"), number(p.get_view("x")), number(p.get_view("y")))
+        }
         "ui.folder" => return try {
             "{\"result\":{${look_into(word(p, "path"), s.accept)?}}}"
         } catch {
@@ -1353,6 +1358,8 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
             if far != 0.0 { s.tell(mut b, "swipe", "null") }
             if far.abs() >= SWIPE_FAR { b.go(b.active_in(s.id), if far < 0.0 { -1 } else { 1 }) }
         }
+        // shortcut: half as large again, wherever that is; make the column below the fingers as wide as the window once a page can be moved like that
+        .Taps { x, y } => if !s.covers(x, y) && b.tabs.find_index({ t => t.id == b.active_in(s.id) }) is .Some(i) { b.zoom(b.tabs[i].id, if b.tabs[i].zoom == 1.0 { 1.5 } else { 1.0 }) }
         .Carried { x, y, dropped } => s.carry_over(mut b, x, y, dropped)
         .LetGo => b.move_out(std.mem.take(mut d.carried))
         .MouseLeft => if std.mem.replace(mut s.carries_tab, false) { s.tell(mut b, "carried", "null") } else if s.carries { s.leave_files(mut b) } else if !s.is_held { b.send(s.under(), .MouseLeft) }
@@ -1405,6 +1412,7 @@ priv fn Shell.note_shape(s: Shell, mut d: Desktop, b: hemo.Browser) {
 priv fn Shell.look_again(mut s: Shell, d: Desktop, mut b: hemo.Browser) needs { Desk } {
     let look = d.look()
     if std.mem.replace(mut s.look, look) != look { s.fit(d, mut b) }
+    if std.os.macos() && s.is_ready { s.tell_frame(d, mut b) }
 }
 
 /// The page that has the mouse.
@@ -1863,7 +1871,7 @@ priv fn Shell.view(s: Shell, d: Desktop) -> page.View {
     let scale = s.scale(d)
     let (width, height) = d.display.screen_size(s.w)
     page.View {
-        width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, scale, rate: d.display.rate_of(s.w), dark: s.look.dark, reduced_motion: s.look.still, touch: false, fingers: d.display.has_touch(),
+        width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, scale, rate: d.display.rate_of(s.w), dark: s.look.dark, reduced_motion: s.look.still, contrast: s.look.contrast, touch: false, fingers: d.display.has_touch(),
         left: s.left, top: s.above, screen_width: width.to_f32() / scale, screen_height: height.to_f32() / scale, sharp: std.os.target() is .Linux && scale < 1.5 && d.wishes.is_sharp(),
     }
 }
@@ -2053,12 +2061,13 @@ struct Look {
     dark: bool = false
     /// Without movements.
     still: bool = false
+    contrast: bool = false
 }
 
 priv fn Desktop.look(d: Desktop) -> Look needs { std.sys.Fs, std.sys.Env } {
     if std.os.target() is .MacOs {
-        let (dark, still) = d.display.look()
-        return Look { dark, still }
+        let ((dark, still), (contrast, _)) = (d.display.look(), d.display.colours())
+        return Look { dark, still, contrast }
     }
     Look.now(d.wishes)
 }
