@@ -18,6 +18,8 @@ pub struct Mover {
     own: Own
     /// When it looks different again, or `NEVER`.
     due: f64
+    /// Nobody sees that but who asks, for something around it skips what is in it.
+    is_away: bool = false
     /// It moves only where a `<use>` shows it, and that is a copy, which scripts don't know.
     is_copy: bool = false
 }
@@ -223,6 +225,8 @@ priv struct Spot {
     fresh: bool
     /// Something around it doesn't show.
     hidden: bool
+    /// Or skips what is in it. Then what the style moves waits with what it has to say.
+    skipped: bool = false
 }
 
 // --- What the page asks -------------------------------------------------------------------------
@@ -231,7 +235,7 @@ priv struct Spot {
 /// when it waits, and `None` when nothing will.
 pub fn Css.next_move(c: Css) -> Option<f64> {
     let out = NEVER
-    for m in c.cascade.movers { out = out.min(m.due) }
+    for m in c.cascade.movers { if !m.is_away { out = out.min(m.due) } }
     out = out.min(c.cascade.drawn.due)
     if out == NEVER { .None } else { .Some(out) }
 }
@@ -253,7 +257,7 @@ pub fn Css.begin_moves(mut c: Css) {
 }
 
 /// Whether `update` has something to do although the document didn't change.
-pub fn Css.is_due(c: Css) -> bool { c.next_move() is .Some(t) && t <= c.now }
+pub fn Css.is_due(c: Css) -> bool { c.cascade.drawn.due <= c.now || c.cascade.movers.any({ m => m.due <= c.now }) }
 
 /// Whether a style with `display: none` takes its time to go, by a transition or an animation of that. The last item of
 /// `transition` that is about it counts.
@@ -435,6 +439,24 @@ pub fn Cascade.moves(k: Cascade, n: dom.NodeId) -> bool {
 fn Cascade.stir(mut k: Cascade, mut d: dom.Dom, i: u64) {
     k.movers[i].due = 0.0
     d.version += 1
+}
+
+/// The same at once for those in `n`, which skips what is in it now, or doesn't any more. Answers whether there are any.
+fn Cascade.stir_inside(mut k: Cascade, mut d: dom.Dom, n: dom.NodeId) -> bool {
+    let found = false
+    for i in 0..k.movers.len() {
+        let at = k.movers[i].node
+        while at.is_some() && at != n { at = up_from(d, at) }
+        if at.is_none() || k.movers[i].node == n { continue }
+        found = true
+        k.movers[i].due = 0.0
+        at = k.movers[i].node
+        while at != n {
+            if d.nodes[at.i].dirty == .Clean { d.nodes[at.i].dirty = .Inside }
+            at = up_from(d, at)
+        }
+    }
+    found
 }
 
 /// Whether what begins now takes its time in a page without motion, too, where most is at its end at once. Some pages go on with the
@@ -1001,6 +1023,7 @@ priv fn Cascade.show(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fon
         let r = k.movers[i].runs[j]
         if r.hand == .Nobody { continue }
         let (stage, round, place) = r.place(c, k.cap == r.id)
+        let waits = x.skipped && !r.is_scripted()
         let is_current = stage == .Running || r.how.timeline.is_line() || stage == if r.rate < 0.0 { Stage.Over } else { .Waiting }
         if k.cap == 0 {
             // In a still page, too, a frame lies between the start and the end: pages draw something in between.
@@ -1008,9 +1031,11 @@ priv fn Cascade.show(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fon
                 stage = .Running
                 due = c.now + STEP
             }
-            k.tell_stage(c, i, r, stage, round)
-            k.movers[i].runs[j].stage = stage
-            k.movers[i].runs[j].round = round
+            if !waits {
+                k.tell_stage(c, i, r, stage, round)
+                k.movers[i].runs[j].stage = stage
+                k.movers[i].runs[j].round = round
+            }
         }
         if r.held is .None && r.how.timeline == .Auto {
             if c.still && !r.paced {
@@ -1037,6 +1062,8 @@ priv fn Cascade.show(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fon
         let (t, usual) = r.pace(c, part)
         for p in k.posed_by(r) {
             s.will = s.will | p.will()
+            // When all is done once more for them, these two have what they come to already.
+            if k.forced_em.is_some() && p is .FontSize | .Zoom { continue }
             let (low, high, share, easing) = poses_around(k.poses_of(r), t, r.is_scripted(), { pose => pose.props.contains(p) })
             let a = k.end_of(mut c, d, mut fonts, x, r, low, p, s)
             let b = k.end_of(mut c, d, mut fonts, x, r, high, p, s)
@@ -1058,11 +1085,11 @@ priv fn Cascade.show(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fon
             j += 1
             continue
         }
-        if k.cap == 0 && !y.started && (t >= 0.0 || c.still && !y.paced && !y.waits(c)) {
+        if k.cap == 0 && !x.skipped && !y.started && (t >= 0.0 || c.still && !y.paced && !y.waits(c)) {
             k.movers[i].changes[j].started = true
             k.tell(c, i, .TransitionStart, y, (-y.delay).clamp(0.0, y.duration))
         }
-        if y.is_over(c) && !y.ended && k.cap == 0 {
+        if y.is_over(c) && !y.ended && k.cap == 0 && !x.skipped {
             // The same here.
             if c.still && !y.paced && !y.started {
                 due = due.min(c.now + STEP)
@@ -1087,6 +1114,7 @@ priv fn Cascade.show(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fon
     }
     k.forced = []
     k.movers[i].due = due
+    k.movers[i].is_away = x.skipped && !k.movers[i].runs.any({ r => r.is_scripted() })
     if !moved { return x.plain }
     let (plain, zoom) = (c.styles[x.plain], c.extras[s.extra.own].zoom)
     if k.forced_em.is_none() && (s.font_size != plain.font_size || zoom != c.extras[plain.extra.own].zoom) {
@@ -1106,6 +1134,7 @@ priv fn Cascade.show(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fon
         return style
     }
     s.follow_color(c.styles[x.plain])
+    s.away = s.content_visibility == .Auto && x.pseudo == .None && !d.is_near(x.n)
     c.settle_font(mut fonts, mut s)
     if own.style == 0 {
         own.style = c.styles.len().to_u32()
@@ -1327,8 +1356,9 @@ priv fn Prop.moving_parts(p: Prop, w: Ways) -> Vec<Prop> {
     let out: Vec<Prop> = []
     for q in all {
         let r = q.physical(w)
-        // These say how others move, or would change what a style is made of.
-        if r is .Custom | .Direction | .WritingMode | .TextOrientation | .UnicodeBidi | .Display | .Overlay | .WillChange | .InterpolateSize || Prop.index(r) >= Prop.index(.TransitionProperty) && Prop.index(r) <= Prop.index(.TimelineScope) { continue }
+        // These say how others move, would change what a style is made of, or can't move as the standards have it.
+        if r is .Custom | .Direction | .WritingMode | .TextOrientation | .UnicodeBidi | .Display | .Overlay | .WillChange | .InterpolateSize | .ContainerType | .ContainerName | .Contain | .TextCombineUpright
+            || Prop.index(r) >= Prop.index(.TransitionProperty) && Prop.index(r) <= Prop.index(.TimelineScope) { continue }
         // All of them are named once already.
         if p == .All || !out.contains(r) { out.push(r) }
     }
@@ -1541,7 +1571,11 @@ priv fn Css.put_mixed(mut c: Css, mut own: Own, p: Prop, a: Style, b: Style, t: 
             let mixed = a.aspect_ratio is .Some(x) && b.aspect_ratio is .Some(y) && a.soft_ratio == b.soft_ratio
             copy_prop(p, if t < 0.5 { a } else { b }, mut s)
             // From half to twice as wide it passes a square.
-            if mixed && a.aspect_ratio is .Some(x) && b.aspect_ratio is .Some(y) { s.aspect_ratio = .Some(css.Mix.mix(x.ln(), y.ln(), t).exp()) }
+            if mixed && a.aspect_ratio is .Some(x) && b.aspect_ratio is .Some(y) {
+                let ratio = css.Mix.mix(x.ln(), y.ln(), t).exp()
+                s.aspect_ratio = .Some(ratio)
+                s.said_ratio = .Some((ratio, 1.0))
+            }
         }
         _ if p.is_of_offset() => {
             let next = c.between_offsets(p, s.offset, a.offset, b.offset, t)
