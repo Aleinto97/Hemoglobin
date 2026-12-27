@@ -253,23 +253,30 @@ priv fn Av1Tile.consider_flow(t: Av1Tile, v: Av1, mut s: Stack, y: i64, x: i64, 
     let pair = [STILL; 2]
     let is_far = false
     for i in 0..(if has_two { 2u64 } else { 1 }) {
-        pair[i] = v.h.rounded(drawn_out(f.by, v.q.distance(v.h.order, v.h.orders[t.now.b.refs[i]]), f.over.to_i32()))
+        pair[i] = v.h.rounded(drawn_out(f.by, v.flow_shares[t.now.b.refs[i]][f.over]))
         is_far = is_far || (pair[i].x.to_i32() - s.whole[i].x.to_i32()).abs() >= 16 || (pair[i].y.to_i32() - s.whole[i].y.to_i32()).abs() >= 16
     }
     if is_here && !is_far { s.global_context = 0 }
     s.add(pair, has_two, 2)
 }
 
-/// Motion over `from` pictures as it is over `to` of them: clause 7.9.3.
+/// By how much motion over `from` pictures has to be multiplied to be that over `to` of them, in 16384ths: clause 7.9.3.
 @overflow(wrap)
-priv fn drawn_out(m: Move, to: i32, from: i32) -> Move {
-    let by = std.num.clamp(to, -31, 31) * (16384 / std.num.min(from, 31))
-    Move { x: drawn_out_way(m.x, by), y: drawn_out_way(m.y, by) }
-}
+priv fn share_of(to: i32, from: i32) -> i32 { std.num.clamp(to, -31, 31) * (16384 / std.num.clamp(from, 1, 31)) }
 
 @inline(always)
 @overflow(wrap)
-priv fn drawn_out_way(x: i16, by: i32) -> i16 { std.num.clamp(rounded_off(x.to_i64() * by.to_i64(), 14), -16383, 16383).to_i16() }
+priv fn drawn_out(m: Move, by: i32) -> Move { Move { x: drawn_out_way(m.x, by), y: drawn_out_way(m.y, by) } }
+
+/// Motion is kept only up to 4095, so that this fits.
+@inline(always)
+@overflow(wrap)
+priv fn drawn_out_way(x: i16, by: i32) -> i16 {
+    let all = x.to_i32() * by
+    // `Round2Signed`
+    let whole = all + 8192 + (all >> 31) >> 14
+    (if whole > 16383 { 16383 } else if whole < -16383 { -16383 } else { whole }).to_i16()
+}
 
 /// Clause 7.10.2.12: if there is little to choose from, also motion from other pictures counts.
 @overflow(wrap)
@@ -558,6 +565,7 @@ fn Av1Tile.note_past(mut t: Av1Tile, v: Av1) {
 @overflow(wrap)
 fn Av1.find_flow(mut v: Av1) {
     refill(mut v.flow, (v.rows / 2) * (v.cols / 2), Flow { by: STILL, over: 0 })
+    for i in 1..8u64 { for n in 1..32u64 { v.flow_shares[i][n] = share_of(v.q.distance(v.h.order, v.h.orders[i]), n.to_i32()) } }
     let last = v.slots[v.h.refs[1]]
     if last != NO_PICTURE && v.kept[last].h.orders[7] != v.h.orders[4] { let _ = v.project(1, -1) }
     let left: u64 = 2
@@ -584,18 +592,29 @@ priv fn Av1.project(mut v: Av1, from: u64, way: i64) -> bool {
             let n = v.q.distance(order, k.h.orders[r])
             over[r] = if far.abs() <= 31 && n > 0 && n <= 31 { n } else { 0 }
         }
-        let (wide, high) = ((v.cols / 2).to_i64(), (v.rows / 2).to_i64())
-        for y in 0..high { for x in 0..wide {
-            let p = k.past[(y * wide + x).to_u64()]
-            let n = over[p.from]
-            if n == 0 { continue }
-            let m = drawn_out(p.by, far * way.to_i32(), n)
-            // `project`: whole squares of 8, no other row of squares of 64, and at the most one more of these to the side.
-            let (to_y, to_x) = (y + way * (m.y / 64).to_i64(), x + way * (m.x / 64).to_i64())
-            let (from_y, from_x) = (y & -8, (x & -8) - 8)
-            if to_y < from_y || to_y >= std.num.min(from_y + 8, high) || to_x < std.num.max(from_x, 0) || to_x >= std.num.min(from_x + 24, wide) { continue }
-            flow[(to_y * wide + to_x).to_u64()] = Flow { by: p.by, over: n.to_i8() }
-        } }
+        let (wide, high) = ((v.cols / 2).to_i32(), (v.rows / 2).to_i32())
+        // Many in a row are the same.
+        let (last, dy, dx) = (Past { by: STILL, from: 0 }, 0i32, 0i32)
+        for y in 0..high {
+            let (from, up, down) = (k.past.view_of()[(y * wide).to_u64()..(y * wide + wide).to_u64()], y & -8, std.num.min((y & -8) + 8, high))
+            for x in 0..wide {
+                let p = from[x.to_u64()]
+                if p.from == 0 { continue }
+                let n = over[p.from]
+                if n == 0 { continue }
+                if p.by != last.by || p.from != last.from {
+                    let m = drawn_out(p.by, share_of(far * way.to_i32(), n))
+                    // Whole squares of 8.
+                    dy = way.to_i32() * (m.y / 64).to_i32()
+                    dx = way.to_i32() * (m.x / 64).to_i32()
+                    last = p
+                }
+                // `project`: no other row of squares of 64, and at the most one more of these to the side.
+                let (to_y, to_x, left) = (y + dy, x + dx, (x & -8) - 8)
+                if to_y < up || to_y >= down || to_x < left || to_x < 0 || to_x >= left + 24 || to_x >= wide { continue }
+                flow[(to_y * wide + to_x).to_u64()] = Flow { by: p.by, over: n.to_u8() }
+            }
+        }
     }
     v.flow = move flow
     is_fit
