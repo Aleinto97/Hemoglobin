@@ -1423,7 +1423,7 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
         "reopen" => b.reopen()
         // One that is pinned doesn't go from the side by a key that somebody presses by mistake.
         "bookmark" => if d.side.how != .Top && b.is_pinned(tab) { s.tell(mut b, "notice", quote("This page is pinned at the side. The right button of the mouse unpins it there.")) } else { b.star(tab) }
-        "downloads" | "history" | "bookmarks" | "clear" | "engine" | "about" | "more" => {
+        "downloads" | "history" | "bookmarks" | "clear" | "settings" | "about" | "more" => {
             s.focus(mut d, mut b, true)
             s.tell(mut b, what, "null")
         }
@@ -1473,6 +1473,10 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
         "redo" => s.press(mut d, mut b, "Z", "KeyZ", page.SHIFT)
         "paste plain" => s.press(mut d, mut b, "V", "KeyV", page.SHIFT)
         "select all" => s.press(mut d, mut b, "a", "KeyA")
+        // The rest of the menu bar: `entries`.
+        _ if what.starts_with("visit ") => b.visit(tab, what[6..].clone())
+        _ if what.starts_with("reopen ") => b.reopen_at(what[7..])
+        _ if what.starts_with("show ") => b.select((std.num.parse_u64(what[5..]) ?? 0).to_u32())
         _ => if what.starts_with("tab ") {
             let to = (what.byte(4) - '1').to_u64()
             // At the side what rests has its place among them, too.
@@ -1528,6 +1532,10 @@ priv fn read(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser) needs 
         }
         if e.kind is .Noticed { page: number, id, what } { hear_notice(shells, mut d, mut b, number, id, what); continue }
         if e.kind is .Secret(key) { take_key(mut shells, mut b, key); continue }
+        if e.kind is .Lists { ask, menu } {
+            if std.os.target() is .MacOs { d.display.list(ask, entries(b, if shells.find_index({ s => s.w == e.window }) is .Some(i) { shells[i].id } else { 0 }, menu)) }
+            continue
+        }
         if e.kind is .Spelled { ask, here, wrong } { if !(std.os.target() is .Linux) { b.spelled(ask, here, wrong) }; continue }
         if e.kind is .Signed { ask, got, why } { if std.os.target() is .Windows { b.signed_by_windows(ask, got, why) }; continue }
         if e.kind is .CanSign(on) { b.found_keyring(on); continue }
@@ -1541,6 +1549,36 @@ priv fn read(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser) needs 
     }
 }
 
+/// So many tabs that were closed and pages of the history are in the menu bar, and so many bookmarks.
+priv const MOST_CLOSED: u64 = 10
+priv const MOST_SEEN: u64 = 20
+priv const MOST_IN_MENUS: u64 = 1000
+
+priv fn entry(name: str, does: str) -> desk.Entry { desk.Entry { name: name[..name.floor_char_boundary(std.num.min(name.len(), 80))].clone(), does: does.clone() } }
+
+/// What stands in a menu of the menu bar right now, which only a Mac has: `desk.Order.Entries`. `window`: whose tabs those are, or 0.
+priv fn entries(b: hemo.Browser, window: u32, menu: str) -> Vec<desk.Entry> needs { Desk } {
+    let out: Vec<desk.Entry> = []
+    match menu {
+        "History" => {
+            let (closed, seen) = (b.closed_tabs(MOST_CLOSED), b.visits("", 0, MOST_SEEN))
+            if !closed.is_empty() { out.push(entry("Recently Closed", "")) }
+            for (title, address) in closed { out.push(entry(title, "reopen $address")) }
+            if !seen.is_empty() { out.push(entry("Recently Visited", "")) }
+            for x in seen { out.push(entry(if x.title == "" { x.url } else { x.title }, "visit ${x.url}")) }
+            if !out.is_empty() { out.push(desk.Entry {}) }
+        }
+        "Bookmarks" => for (address, title, deep) in b.shelf() {
+            if out.len() < MOST_IN_MENUS { out.push(desk.Entry { is_folder: address == "", deep, ..entry(title, if address == "" { "" } else { "visit $address" }) }) }
+        }
+        _ => {
+            for id in b.strip(window) { if b.tabs.find_index({ t => t.id == id }) is .Some(i) { out.push(desk.Entry { is_on: id == b.active_in(window), ..entry(b.tabs[i].name(), "show $id") }) } }
+            if !out.is_empty() { out.push(desk.Entry {}) }
+        }
+    }
+    out
+}
+
 /// The user wants something of the app while it has no window. Whatever needs one gets one.
 priv fn act_alone(mut d: Desktop, mut b: hemo.Browser, e: hemo.window.EventKind) needs { Desk } {
     if e is .Opens(addresses) { for a in addresses { let _ = b.open_tab(a, true) } }
@@ -1552,10 +1590,12 @@ priv fn act_alone(mut d: Desktop, mut b: hemo.Browser, e: hemo.window.EventKind)
         "quit" if !is_loading => b.ask_to_end()
         "new window" | "new tab" | "address" | "reopen" | "website" | "report" => { let _ = b.open_tab(place_of(what), true) }
         // With files on their way a window says so.
-        "quit" | "about" | "engine" | "open file" | "history" | "bookmarks" | "downloads" | "clear" => {
+        "quit" | "about" | "settings" | "open file" | "history" | "bookmarks" | "downloads" | "clear" => {
             d.first = what.clone()
             let _ = b.open_tab("about:blank", true)
         }
+        _ if what.starts_with("visit ") => { let _ = b.open_tab(what[6..].clone(), true) }
+        _ if what.starts_with("reopen ") => b.reopen_at(what[7..])
         _ => {}
     }
 }
@@ -1577,7 +1617,7 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
         }
         .Exposed { x, y, width, height } => s.soil(Part.of(x, y, width, height))
         .Close => s.leave(d, mut b)
-        .Gone(_) | .Noticed { .. } | .Secret(_) | .Pressed(_) | .Spelled { .. } | .Signed { .. } | .CanSign(_) => {}
+        .Gone(_) | .Noticed { .. } | .Secret(_) | .Pressed(_) | .Spelled { .. } | .Signed { .. } | .CanSign(_) | .Lists { .. } => {}
         .Asks { ask, of, name, with } => if !(std.os.target() is .Linux) { s.access.hear_ask(ask, of, name, with) }
         .Does { of, name, with } => if !(std.os.target() is .Linux) { s.access.hear_wish(mut b, of, name, with) }
         .Refused(why) => s.tell(mut b, "notice", quote("The display refused something: $why"))
