@@ -7,6 +7,8 @@ priv const MAX_ISSUER: u64 = 64 * 1024
 /// So long one may take, and so many may be missing.
 priv const ISSUER_TIME: u64 = 5 * SECOND
 priv const MAX_ISSUERS: u64 = 2
+/// For so many certificates of a chain Windows is asked for the root.
+priv const MAX_ASKED: u64 = 5
 /// So many of them are remembered, and as many hosts that lack one. After a day everything about such a host is checked again.
 priv const MAX_KNOWN: u64 = 100
 priv const STAYS: u64 = 24 * 3600 * SECOND
@@ -142,6 +144,14 @@ priv fn Net.issuer_at(n: Net, mut h: Hand, u: url.Url, from: Space) -> Vec<u8> n
     der
 }
 
+/// What is wrong with a chain, going by the roots.
+priv fn Net.fault_in(n: Net, c: Chain, name: tls.ServerName) -> Option<tls.CertRejected> needs { Outside } fails { Error } {
+    let roots = n.roots()?
+    let fault = std.sync.Shared.with(roots, { r => (try tls.verify_server_chain(r, c.bytes, c.spans, name, std.sys.Clock.wall())).err() })
+    roots.release()
+    fault
+}
+
 /// Looks for what a server has forgotten between its certificate and the roots. Answers whether it holds with that. Then the next connection to this host
 /// knows it. `space` is where the server is: a certificate leads no farther in.
 fn Net.complete(n: Net, mut h: Hand, road: Road, host: str, space: Space, until: u64) -> bool needs { Outside } fails { Error } {
@@ -151,9 +161,18 @@ fn Net.complete(n: Net, mut h: Hand, road: Road, host: str, space: Space, until:
         let sent = chain.spans.len()
         let holds = false
         for step in 0..MAX_ISSUERS + 1 {
-            let roots = n.roots()?
-            let fault = std.sync.Shared.with(roots, { r => (try tls.verify_server_chain(r, chain.bytes, chain.spans, name, std.sys.Clock.wall())).err() })
-            roots.release()
+            let fault = n.fault_in(chain, name)?
+            if std.os.target() is .Windows {
+                // Any of them may be the one whose root is missing: a chain can have two ends, of which we don't trust the farther one.
+                let count = std.num.min(chain.spans.len(), MAX_ASKED)
+                for i in 0..count {
+                    if !(fault is .Some(e) && e.fault is .UnknownIssuer) { break }
+                    if !hemo.find_root(chain.at(count - 1 - i)) { continue }
+                    let old = std.sync.Shared.with_mutex(n.state, { mut s => std.mem.replace(mut s.roots, .None) })
+                    if move old is .Some(r) { r.release() }
+                    fault = n.fault_in(chain, name)?
+                }
+            }
             holds = fault.is_none()
             if holds || step == MAX_ISSUERS || !(fault is .Some(e) && e.fault is .UnknownIssuer) { break }
             let Some(u) = issuer_address(chain.at(chain.last() ?? break)) else { break }
