@@ -21,6 +21,9 @@ priv struct Desktop {
     /// How the window is that the user had last, for the next one, and where its tabs are.
     last: Option<hemo.Shape> = .None
     side: hemo.Side = hemo.Side {}
+    /// The user wants it dark or light, whatever the desktop says, and the windows have to hear of that.
+    dark: Option<bool> = .None
+    looks_new: bool = false
     /// The tab that the user carries to another window, and where on the screen they let go of it, in device pixels, where the display doesn't
     /// tell the window there.
     carried: u32 = 0
@@ -240,6 +243,7 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
     if !has_agents {
         d.last = hemo.last_shape(options)
         d.side = hemo.last_side(options)
+        d.dark = hemo.last_dark(options)
     }
     let shells: Vec<Shell> = [open_shell(mut d, has_agents, .None)]
     // Whoever started us may have given us the right to be in front.
@@ -277,6 +281,7 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
             if news.any({ n => n is .Ready(fd) && fd == ends }) { break }
             for n in move news { pass(mut shells, mut d, mut b, move n) }
             if std.sys.Clock.now() >= d.display.due { read(mut shells, mut d, mut b) }
+            if std.mem.take(mut d.looks_new) { for s in mut shells { s.look_again(d, mut b) } }
             for s in mut shells { s.work(mut d, mut b) }
             d.remote.show(if b.media() is .Some((_, m)) { .Some(m.clone()) } else { .None })
             let awake = shells.find_index({ s => !s.done && b.keeps_awake(s.id) })
@@ -871,6 +876,13 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             // The other windows have them there as well, but each can put its side away by itself.
             for id in b.front_to_back() { if id != s.id { b.tell(id, "{\"name\":\"side\",\"data\":\"${if now.how == .Top { "top" } else { "side" }}\"}") } }
         }
+        "ui.dark" => {
+            // Whoever wants what the desktop has anyway goes on with that.
+            d.dark = .None
+            if d.look().dark != is_on(p, "on") { d.dark = .Some(is_on(p, "on")) }
+            b.keep_dark(d.dark)
+            d.looks_new = true
+        }
         "ui.focus" => s.focus(mut d, mut b, word(p, "to") == "interface")
         "ui.frame" => match word(p, "do") {
             "move" => d.display.drag_window(s.w)
@@ -936,7 +948,9 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             // What a page leads to has the cookies of that page. `kin`: its tab.
             let from = number(p.get_view("kin")).to_u32()
             let user = if b.tabs.find_index({ t => t.id == from }) is .Some(i) { b.tabs[i].user } else { 0 }
-            if is_on(p, "new_tab") { let _ = b.open_tab(address, !is_on(p, "behind"), user, if from != 0 { from } else { b.active_in(s.id) }) } else { b.visit(b.active_in(s.id), address) }
+            if is_on(p, "last") { let _ = b.open_tab(address, true, 0, 0, s.id) }
+            else if is_on(p, "new_tab") { let _ = b.open_tab(address, !is_on(p, "behind"), user, if from != 0 { from } else { b.active_in(s.id) }) }
+            else { b.visit(b.active_in(s.id), address) }
             return "{\"result\":${quote(address)}}"
         }
         "ui.suggest" => {
@@ -1265,12 +1279,13 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
     if what == "new tab" || what == "address" {
         // Without the toolbar there is nothing to type into.
         if s.lacks_place() || s.page_full { s.act(mut d, mut b, "full screen") }
-        if what == "new tab" {
+        // With the tabs at the side one says first where to, unless there is nothing yet to say it over.
+        if what == "address" || tab != 0 && d.side.how != .Top && s.may_have_side(b.size_of(s.id).is_some()) && s.view(d).width >= LEAST {
+            s.tell(mut b, "address", "${what == "new tab"}")
+        } else {
             let _ = b.open_tab("about:blank", true, 0, 0, s.id)
             // The interface has to know of it before the next key comes.
             s.follow(mut d, mut b)
-        } else {
-            s.tell(mut b, "address", "null")
         }
         return s.focus(mut d, mut b, true)
     }
@@ -2128,11 +2143,8 @@ struct Look {
 }
 
 priv fn Desktop.look(d: Desktop) -> Look needs { std.sys.Fs, std.sys.Env } {
-    if std.os.target() is .MacOs | .Windows {
-        let (dark, still) = d.display.look()
-        return Look { dark, still }
-    }
-    Look.now(d.wishes)
+    let look = if std.os.target() is .MacOs | .Windows { Look { dark: d.display.look().0, still: d.display.look().1 } } else { Look.now(d.wishes) }
+    Look { dark: d.dark ?? look.dark, ..look }
 }
 
 fn Look.now(wishes: hemo.window.Wishes) -> Look needs { std.sys.Fs, std.sys.Env } {

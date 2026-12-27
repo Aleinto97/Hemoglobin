@@ -335,6 +335,15 @@ body:has(#suggest:not([hidden])) #promise { display: none; }
 .fresh #slot { background: none; }
 .side .fresh #field { top: calc(var(--top) + var(--high) + 92px); height: 48px; background: var(--raised); }
 
+/* With the tabs at the side the address is typed in the middle of the window, with all that fits to it in the same sheet. */
+#ask { left: calc(var(--left) + 16px); right: calc(var(--right) + 16px); top: calc(var(--top) + max(24px, 14vh)); max-width: 620px; margin: 0 auto; overflow: hidden; }
+#ask #field { flex: none; height: 52px; margin: 0; border: 0; border-radius: 0; outline: 0; background: none; font-size: 16px; }
+#ask #place #address { padding: 0 18px; }
+#ask :is(#safety, #star, #shown) { display: none; }
+#ask #suggest { position: static; border: 0; border-top: 1px solid var(--line); border-radius: 0; box-shadow: none; }
+#ask .row { min-height: 36px; padding: 0 13px; }
+#slot:not(:has(#field))::before { content: attr(data-at); padding: 0 12px; line-height: 32px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--soft); }
+
 /* What lies over the page. `--top` is where that begins. */
 .sheet { position: fixed; background: var(--raised); border: 1px solid var(--line); border-radius: 11px; box-shadow: 0 8px 26px var(--shade); }
 #suggest { padding: 5px; overflow: auto; }
@@ -572,6 +581,7 @@ body:has(#behind:not([hidden])) :is(#plea, #visitor.theirs) { display: none; }
     <p class="soft" id="there"></p>
     <div class="ends"><button class="choice" type="button" id="skip">Not now</button><button class="choice main" type="button" id="help">Show</button></div>
 </section>
+<div class="sheet" id="ask" role="dialog" aria-label="Where to" hidden></div>
 <div class="sheet" id="suggest" role="listbox" aria-label="Suggestions" hidden></div>
 <form class="sheet" id="find" autocomplete="off" hidden>
     <input id="words" aria-label="Find in page" placeholder="Find in page" spellcheck="false">
@@ -711,6 +721,7 @@ const SIGNS = {
     trouble: drawing('M14 8A6 6 0 1 1 2 8a6 6 0 0 1 12 0zM8 4.8v3.7M8 11v.1'),
     star: '<svg class="star" width="16" height="16" role="img" aria-label="Bookmark"><path d="M8 2.6l1.7 3.4 3.7.5-2.7 2.6.7 3.7L8 11l-3.4 1.8.7-3.7L2.6 6.5l3.7-.5z"/></svg>',
     about: drawing('M14 8A6 6 0 1 1 2 8a6 6 0 0 1 12 0zM8 7.4v3.7M8 5v.1'),
+    act: drawing('M3 4.5 6.5 8 3 11.5M8.5 11.5H13'),
     again: drawing(AGAIN),
 }
 
@@ -762,7 +773,9 @@ function draw() {
     show('star', can_star(t))
     $('star').setAttribute('aria-pressed', !!t?.starred)
     $('star').title = `${star_text(t)} (Ctrl+D)`
-    if (document.activeElement !== $('address')) reset_address()
+    if (!asking && document.activeElement !== $('address')) reset_address()
+    // The keys lead to the field in the middle, and not into the small one at the side.
+    $('address').tabIndex = side && !fresh ? -1 : 0
     const zoom = Math.round((t?.zoom ?? 1) * 100)
     show('zoom', zoom !== 100)
     $('zoom').textContent = zoom + '%'
@@ -790,6 +803,7 @@ function draw() {
     const is_other = shown.split(' ')[0] !== now.split(' ')[0]
     shown = now
     close_sheet()
+    stop_asking()
     const draft = drafts.get(t?.id), was_typing = is_other && document.activeElement === $('address')
     if (was_typing) $('address').blur()
     if (fresh || draft && is_other) {
@@ -921,7 +935,7 @@ function reset_address() {
 }
 
 /// While a sheet or a dialog is open, a click beside it must not reach the page. An empty tab has none.
-const is_modal = () => open && open !== 'logins' || ['start', 'dialog', 'pick'].some(id => !$(id).hidden)
+const is_modal = () => open && open !== 'logins' || ['start', 'dialog', 'pick', 'ask'].some(id => !$(id).hidden)
 
 /// Where the page begins in the window, and how much is free at the right and below it.
 const page_at = () => $('bar').hidden ? [0, 0, 0] : !side ? [0, $('bar').offsetHeight, 0] : how === 'away' ? [0, lid(), 0] : [width(), lid(), MARGIN]
@@ -981,6 +995,7 @@ function arrange() {
     root.style.setProperty('--wide', width() + 'px')
     for (const [name, value] of [['now', width()], ['min', 180], ['max', 480]]) $('pull').setAttribute(`aria-value${name}`, value)
     if (now === side) return
+    stop_asking()
     side = now
     root.classList.toggle('side', side)
     $('tabs').setAttribute('aria-orientation', side ? 'vertical' : 'horizontal')
@@ -1444,17 +1459,47 @@ let goes = false
 const signs = new Map()
 
 function focus_address() {
+    if (side && !asking && !tab()?.fresh) return ask('here')
     run('ui.focus', { to: 'interface' })
     $('address').focus()
     $('address').select()
 }
+/// With the tabs at the side somebody types in the middle of the window where to go, in a `new` tab or in the one that is `here`. '' while nobody does.
+let asking = ''
+function ask(what) {
+    const url = tab()?.to || tab()?.url || ''
+    asking = what
+    $('slot').dataset.at = host_of(url) || short(url)
+    $('ask').append($('field'), $('suggest'))
+    $('place').classList.remove('shown')
+    show('ask', true)
+    typed = ''
+    $('address').value = what === 'here' ? url : ''
+    $('address').placeholder = 'Search, or type an address, a tab or a command'
+    focus_address()
+    look()
+}
+/// Everything is as it was before.
+function stop_asking() {
+    if (!asking) return
+    asking = typed = ''
+    show('ask', false)
+    $('slot').prepend($('field'))
+    $('ask').after($('suggest'))
+    $('address').placeholder = 'Search or enter an address'
+    run('ui.focus', { to: 'page' })
+    reset_address()
+    close_offers()
+}
+addEventListener('mousedown', e => { if (asking && !e.target.closest('#ask, #menu')) stop_asking() })
 $('address').addEventListener('focus', () => {
+    if (asking) return
     $('place').classList.remove('shown')
     typed = drafts.get(state.active) ?? ''
     $('address').select()
 })
 $('address').addEventListener('blur', () => {
-    if (menu_of) return
+    if (menu_of || asking) return
     typed = ''
     reset_address()
     if (tab()?.fresh && !going) look()
@@ -1471,7 +1516,7 @@ $('address').addEventListener('mousedown', e => {
 $('address').addEventListener('input', e => {
     typed = $('address').value
     if (goes) return goes = false, take({ is_typed: true, url: typed })
-    drafts.set(state.active, typed)
+    if (!asking) drafts.set(state.active, typed)
     chosen = -1
     may_complete = !e.isComposing && /^insert/.test(e.inputType) && $('address').selectionStart === typed.length
     complete()
@@ -1497,9 +1542,9 @@ function complete() {
 
 /// Finds what fits to what is typed, and for an empty tab where the user often goes. Whoever opens a private window doesn't want to show that.
 async function look() {
-    const text = typed.trim(), at = shown
-    const r = text || tab()?.fresh && !is_private ? await run('ui.suggest', { text }) : { found: [] }
-    if (typed.trim() !== text || shown !== at) return
+    const text = typed.trim(), at = shown + asking
+    const r = text || (asking || tab()?.fresh) && !is_private ? await run('ui.suggest', { text }) : { found: [] }
+    if (typed.trim() !== text || shown + asking !== at) return
     const n = text ? 0 : r.last?.length
     offers = r.go ? [{ ...r.go, is_typed: true }, ...r.found] : r.found
     whole = r.go?.more ? typed + r.go.more : ''
@@ -1512,21 +1557,34 @@ async function look() {
     // Whoever is new here has nothing to go to yet, but maybe in another browser.
     if (!text && !offers.length && tab()?.fresh && !is_private) {
         const all = await run('ui.others')
-        if (typed.trim() || shown !== at) return
+        if (typed.trim() || shown + asking !== at) return
         offers = all.map(from => ({ from, url: '', title: `Bring your bookmarks from ${from}`, names: '' }))
     }
+    if (side) add_own(text)
     chosen = r.go ? 0 : -1
     draw_offers()
 }
+/// At the side the field also finds what is open in this window, and what the browser can do, by its name.
+function add_own(text) {
+    const words = text.toLowerCase().split(/\s+/), first = offers.filter(o => o.is_typed || o.is_whole), others = offers.filter(o => !first.includes(o) && o.tab !== state.active)
+    // What is pinned is in sight already.
+    if (!text) return offers = others.filter(o => !pin_of(o)).slice(0, asking ? 8 : 30)
+    const tabs = state.tabs.filter(t => t.id !== state.active && !t.fresh && !others.some(o => o.tab === t.id) && words.every(w => `${name_of(t)} ${t.url}`.toLowerCase().includes(w)))
+    const acts = text.length < 2 ? [] : commands().filter(c => c?.[2] && words.every(w => c[0].toLowerCase().split(' ').some(x => x.startsWith(w)))).slice(0, 3)
+    offers = [...first, ...others.filter(o => o.tab), ...tabs.map(t => ({ url: t.url, title: name_of(t), tab: t.id, icon: icons.get(t.id) })),
+        ...acts.map(([title, keys, act]) => ({ url: '', title, keys, act })), ...others.filter(o => !o.tab)].slice(0, 10)
+}
+const is_pinned = o => side && /^(Favourites|Pinned)\b/.test(o.folder ?? '')
 
 function draw_offers() {
     const box = $('suggest'), field = $('field').getBoundingClientRect()
     box.replaceChildren(...offers.map((o, i) => {
         const e = o.is_whole ? line(o.title, o.names, o.tab ? 'Open tab' : '') : o.is_typed ? line(typed.trim(), o.search ? `Search on ${new URL(o.url).host.replace(/^www\./, '')}` : '', '')
-            : o.is_guess ? line(o.title, '', '') : line(o.title || short(o.url), o.names ?? (o.title ? short(o.url) : ''), o.tab ? 'Open tab' : '')
+            : o.is_guess ? line(o.title, '', '') : line(o.title || short(o.url), o.names ?? (o.title ? short(o.url) : ''), o.tab ? 'Open tab' : is_pinned(o) ? 'Pinned' : o.keys ?? '')
         let picture = signs.get(o.url)
         if (o.is_last) picture = sign('again')
         else if (o.from) picture = sign('star')
+        else if (o.act) picture = sign('act')
         else if (o.is_typed || o.is_guess) picture = sign(o.search || o.is_guess ? 'search' : 'site')
         else if (!picture) signs.set(o.url, picture = sign(o.icon || 'site'))
         e.prepend(picture)
@@ -1536,7 +1594,7 @@ function draw_offers() {
         e.classList.toggle('on', i === chosen)
         e.classList.toggle('typed', !!o.is_typed)
         if (o.starred) e.insertAdjacentHTML('beforeend', SIGNS.star)
-        if (!o.is_typed && !o.is_whole && !o.is_guess && !o.from && !o.tab) e.insertAdjacentHTML('beforeend', cross(o.starred ? 'Remove bookmark' : 'Forget this'))
+        if (!o.is_typed && !o.is_whole && !o.is_guess && !o.from && !o.act && !o.tab && !is_pinned(o)) e.insertAdjacentHTML('beforeend', cross(o.starred ? 'Remove bookmark' : 'Forget this'))
         e.onmousedown = m => {
             m.preventDefault()
             if (m.target.closest('.forget')) forget(o)
@@ -1544,8 +1602,7 @@ function draw_offers() {
         }
         return e
     }))
-    const across = side && !tab()?.fresh ? Math.min(560, innerWidth - field.x - 16) : field.width
-    box.style.cssText = `left: ${field.x}px; top: ${field.bottom + 4}px; width: ${across}px; max-height: ${innerHeight - field.bottom - 8}px`
+    box.style.cssText = asking ? `max-height: ${innerHeight - field.bottom - 24}px` : `left: ${field.x}px; top: ${field.bottom + 4}px; width: ${field.width}px; max-height: ${innerHeight - field.bottom - 8}px`
     show('suggest', offers.length)
     box.children[chosen]?.scrollIntoView({ block: 'nearest' })
     $('address').setAttribute('aria-expanded', !!offers.length)
@@ -1586,15 +1643,22 @@ function line(text, more, end) {
     return e
 }
 
-function take(offer, new_tab) {
+function take(offer, apart) {
     if (offer.from) return run('ui.import_stars', { from: offer.from })
-    const t = tab(), url = offer.is_typed ? typed : offer.url
+    const t = tab(), url = offer.is_typed ? typed : offer.url, is_new = asking === 'new', new_tab = apart || is_new
     drafts.delete(t.id)
+    stop_asking()
+    if (offer.act) {
+        // An empty tab goes on as it was.
+        if (t.fresh) $('address').value = typed = '', look()
+        return offer.act()
+    }
     if (offer.is_last) run('ui.reopen')
-    else if (offer.tab && !new_tab) run('select', { tab: offer.tab })
+    else if (offer.tab && !apart) run('select', { tab: offer.tab })
+    else if (is_pinned(offer) && !apart) run('ui.open_pin', { what: url })
     else {
         if (!new_tab) going = { tab: t.id, url, from: t.url }
-        run('ui.open', { url, new_tab }).then(url => {
+        run('ui.open', { url, new_tab, last: is_new }).then(url => {
             if (new_tab) return
             going = { tab: t.id, url, from: t.url, is_known: true }
             reset_address()
@@ -1604,24 +1668,25 @@ function take(offer, new_tab) {
 }
 
 $('address').addEventListener('keydown', e => {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        if (!offers.length) return
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || asking && e.key === 'Tab') {
+        if (!offers.length) return asking && e.preventDefault()
         e.preventDefault()
         // With nothing typed there is one place more than there are lines.
         const first = offers[0].is_typed || offers[0].is_whole ? 0 : -1, n = offers.length - first
-        chosen = (chosen - first + (e.key === 'ArrowDown' ? 1 : n - 1)) % n + first
-        $('address').value = chosen < 0 || offers[chosen].is_typed || offers[chosen].is_last ? typed : offers[chosen].is_whole ? whole : offers[chosen].url
+        chosen = (chosen - first + (e.key === 'ArrowUp' || e.shiftKey ? n - 1 : 1)) % n + first
+        $('address').value = chosen < 0 || offers[chosen].is_typed || offers[chosen].is_last || offers[chosen].act ? typed : offers[chosen].is_whole ? whole : offers[chosen].url
         draw_offers()
     } else if (e.key === 'Enter') {
         e.preventDefault()
         const text = $('address').value.trim(), new_tab = e.altKey || e.metaKey
         // As everywhere: `example` with Ctrl is www.example.com, on a Mac as well.
         if (e.getModifierState('Control') && /^[\w-]+$/.test(typed.trim())) take({ url: `https://www.${typed.trim()}.com/` }, new_tab)
-        else if (text || offers[chosen]?.is_last || offers[chosen]?.from) take(offers[chosen] ?? { url: text }, new_tab)
+        else if (text || offers[chosen]?.is_last || offers[chosen]?.from || offers[chosen]?.act) take(offers[chosen] ?? { url: text }, new_tab)
     } else if (e.key === 'Delete' && e.shiftKey && offers[chosen]?.title !== undefined && !offers[chosen].tab) {
         e.preventDefault()
         forget(offers[chosen])
     } else if (e.key === 'Escape') {
+        if (asking) return stop_asking()
         if (tab()?.fresh) return drafts.delete(state.active), $('address').value = typed = '', chosen = -1, look()
         if (offers.length) return close_offers()
         drafts.delete(state.active)
@@ -1750,7 +1815,20 @@ for (const id of ['menu', 'logins']) $(id).addEventListener('keydown', e => {
 $('more').onclick = () => {
     if (open === 'menu') return close_sheet()
     const r = $('more').getBoundingClientRect()
-    open_menu([
+    open_menu(entries(), side ? r.left : r.right - 250, r.bottom + 4, $('more'))
+}
+/// What the field at the side finds by its name: all that the menu has, and what the rows have for the tab that shows.
+function commands() {
+    const t = tab(), to = { tab: t?.id }, can_pin = can_star(t) && !is_private && !pin_of(t), is_dark = matchMedia('(prefers-color-scheme: dark)').matches
+    return [...entries(),
+        ['Pin this page', '', can_pin && (() => run('ui.pin', { ...to, into: PINS }))], ['Make this page a favourite', '', can_pin && (() => run('ui.pin', { ...to, into: FAVES }))],
+        [t?.silent ? 'Unmute this tab' : 'Mute this tab', '', () => run('ui.hush', { ...to, on: !t.silent })], ['Duplicate this tab', '', () => run('ui.duplicate', to)],
+        ['Move this tab to a new window', '', state.tabs.length > 1 && (() => run('ui.move_out', to))], ['Close this tab', 'Ctrl+W', press('close')], ['Clear the tabs of today', '', $('tidy').onclick],
+        [is_dark ? 'Light mode' : 'Dark mode', '', !is_private && (() => run('ui.dark', { on: !is_dark }))]]
+}
+/// The menu of the browser.
+function entries() {
+    return [
         ['New tab', 'Ctrl+T', press('new tab')],
         ['New window', 'Ctrl+N', press('new window')],
         ['New private window', 'Ctrl+Shift+N', press('private window')],
@@ -1784,7 +1862,7 @@ $('more').onclick = () => {
         ...newer ? [newer] : [],
         ['About Hemoglobin', '', open_about],
         ['Quit', 'Ctrl+Q', press('quit')],
-    ], side ? r.left : r.right - 250, r.bottom + 4, $('more'))
+    ]
 }
 
 /// What a right click on the page offers.
@@ -2887,13 +2965,15 @@ hemo.on('hint', h => {
     const r = e.getBoundingClientRect(), below = h.y + (says ? h.height + 5 : 20)
     e.style.transform = `translate(${Math.round(Math.max(4, Math.min(h.x, innerWidth - r.width - 4)))}px, ${Math.round(below + r.height > innerHeight - 4 ? Math.max(4, h.y - r.height - 6) : below)}px)`
 })
-hemo.on('address', () => {
+/// The keys for the address, or for a new tab, where that begins with the question where to.
+hemo.on('address', is_new => {
     close_sheet()
     if (!$('pick').hidden) give([])
-    focus_address()
+    if (side && !tab()?.fresh) ask(is_new ? 'new' : 'here')
+    else focus_address()
 })
 hemo.on('find', open_find)
-hemo.on('leave', () => { close_sheet(); document.activeElement?.blur(); come_near(false) })
+hemo.on('leave', () => { close_sheet(); stop_asking(); document.activeElement?.blur(); come_near(false) })
 arrange()
 run('ui.ready')
 </script>"##
