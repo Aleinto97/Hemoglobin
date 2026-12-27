@@ -364,7 +364,13 @@ fn Lab.hear(mut l: Lab) {
             }
             .Dragged { dx, dy } => l.said.push("dragged ${dx.round().to_i32()} ${dy.round().to_i32()}")
             .Awake(on) => l.said.push("awake $on")
-            .Media(m) => l.said.push(if m is .Some(x) { "media ${x.plays} ${x.title} by ${x.artist} from ${x.album} ${x.has_previous} ${x.has_next}" } else { "media none" })
+            .Media(m) => {
+                let (now, last) = (if m is .Some(x) { "media ${x.plays} ${x.title} by ${x.artist} from ${x.album} ${x.has_previous} ${x.has_next}" } else { "media none" }, "")
+                for x in l.said { if x.starts_with("media") { last = x.clone() } }
+                if now != last { l.said.push(now) }
+                if m is .Some(x) { l.said.push("place ${x.at.round().to_u64()} of ${x.length.round().to_u64()} by ${x.rate} ${x.can_seek}") }
+            }
+            .Cover { across, pixels } => l.said.push("cover $across ${pixels.len()}")
             .Sound { id, rate, at, samples, .. } => l.said.push("sound $id $rate ${samples.len() / 4} $at")
             .Choose(c) => l.said.push("choose ${ChooseKind.name(ChooseKind.index(c.kind))} ${c.value} from ${c.min} to ${c.max}${std.text.join([", ${x.0} ${x.1}" for x in c.suggested], "")}")
             .Login { x, y, width, height, room, name } => l.said.push("login ${x.to_i32()} ${y.to_i32()} ${width.to_i32()} ${height.to_i32()}${if room == 0 { "" } else { ", new for $name: $room" }}")
@@ -2766,8 +2772,8 @@ priv fn Lab.take(mut l: Lab, x: u32, y: u32, width: u32, height: u32) {
 
 /// How many pixels of the picture are others than in one that is painted anew, by more than `by` in one of the colours.
 fn Lab.wrong_pixels(mut l: Lab, by: i32 = 0) -> u64 {
-    let canvas = paint.Canvas.new(800, 600)
-    l.p.draw(mut canvas, 0.0, 0.0, 1.0, l.p.screen.caret && l.p.has_caret(), false)
+    let (canvas, (x, y)) = (paint.Canvas.new(800, 600), l.p.corner())
+    l.p.draw(mut canvas, x, y, l.p.view.scale, l.p.screen.caret && l.p.has_caret(), false)
     let out: u64 = 0
     for i in 0..canvas.bitmap.pixels.len() {
         let (a, b) = (canvas.bitmap.pixels[i], l.picture.pixels[i])
@@ -2861,6 +2867,35 @@ test "a light that follows the mouse is painted only where it was and where it i
     }
 }
 
+test "a canvas over the page changes only where a script drew on it" {
+    // Each lies in another way: over everything, scaled into a box with an edge, cut off, turned, faded, blurred, and below glass.
+    let ways = ["position: fixed; inset: 0", "width: 300px; height: 90px; border: 7px solid; padding: 3px 20px", "width: 90px; height: 70px; object-fit: cover; object-position: 20% 9px; border-radius: 20px",
+        "width: 80px; object-fit: none", "transform: rotate(9deg) scale(0.7)", "opacity: 0.5; mix-blend-mode: multiply; zoom: 1.3", "filter: blur(2px)", "transform: scale(1.5); clip-path: circle(40%)", "image-rendering: pixelated; width: 311px"]
+    for i in 0..ways.len() {
+        let l = played("""
+            <!DOCTYPE html><style>body { margin: 0; font: 16px sans-serif; background: linear-gradient(#fff, #cde) } canvas { ${ways[i]} } header { position: fixed; top: 90px; left: 40px; width: 30px; height: 20px; backdrop-filter: blur(4px) }</style>
+            <p>Some text below</p><div><canvas id=c width=200 height=150></canvas></div><p>More text</p><header></header><div style="height: 900px"></div><script>
+            const g = c.getContext('2d'); let seed = 3; const r = n => (seed = seed * 48271 % 0x7FFFFFFF, seed % n)
+            g.fillStyle = '#8af8'; g.fillRect(0, 0, 200, 150)
+            const step = () => { for (let i = r(4); i >= 0; i--) { g.fillStyle = 'rgb(' + r(256) + ' 0 ' + r(256) + ' / .7)'; const [x, y] = [r(190), r(140)]; g.clearRect(x - 3, y - 3, 20, 16); g.fillRect(x, y, 9.5, 8) } }</script>
+            """)
+        l.said.clear()
+        let _ = l.eval("g.clearRect(0, 0, 200, 150); g.fillRect(0, 0, 200, 150)")
+        l.run(100.0)
+        let (all, sum) = (l.painted(), 0u64)
+        for k in 0..6 {
+            let _ = l.eval("step()")
+            if k == 3 { l.p.hear(.Wheel { x: 700.0, y: 300.0, dx: 0.0, dy: 40.0, mods: NOTCH }, l.now) }
+            l.run(100.0)
+            assert "${ways[i]}, step $k: ${l.wrong_pixels(1)}" == "${ways[i]}, step $k: 0"
+            let n = l.painted()
+            if k < 3 { sum += n }
+        }
+        // What is turned or blurred is painted as a whole.
+        assert "${ways[i]}: $sum of 3 * $all ${sum < 2 * all}" == "${ways[i]}: $sum of 3 * $all ${!(i is 4 | 6)}"
+    }
+}
+
 test "random pages scroll in parts as if all of them were painted anew" {
     for seed in 1..25u64 {
         let l = played("${layout.random_page(seed)}<style>body { min-height: 2000px }</style>")
@@ -2875,6 +2910,26 @@ test "random pages scroll in parts as if all of them were painted anew" {
             assert "page $seed, step $k: $wrong" == "page $seed, step $k: 0"
         }
     }
+}
+
+test "a page that two fingers made larger scrolls in parts, too, and what changes in it is painted alone" {
+    let few = 0u64
+    for seed in 1..13u64 {
+        let l = played("${layout.random_page(seed, seed % 3 == 0)}<style>body { min-height: 1500px } #h { position: fixed; top: 0; left: 0; width: 100%; height: 30px; background: #fff8 } #s { position: sticky; top: 40px; background: #ffe }</style><div id=h>Header</div><p id=s>Text that <a href=x id=a>sticks</a><p style='filter: blur(1px)'>Soft <b id=c>text</b>")
+        if seed % 2 == 0 { l.put_on_screen() }
+        for k in 0..16u64 {
+            let at = seed * 41 + k * 97
+            let (x, y) = ((at * 7 % 800).to_f32(), (at % 600).to_f32())
+            if k % 5 == 0 { l.p.hear(.Pinch { x, y, by: [1.7f32, 1.3, 0.8, 1.1][k / 5 % 4] }, l.now) } else if k % 5 == 4 { let _ = l.eval("a.style.color = c.style.color = 'rgb(${k * 9}, 0, 0)'") }
+            else { l.p.hear(.Wheel { x, y, dx: if k % 2 == 0 { 33.0 } else { 0.0 }, dy: [130.0f32, 41.0, -70.0, 300.0][(seed + k) % 4], mods: if k % 3 == 0 { 0 } else { NOTCH } }, l.now) }
+            l.run(if k % 2 == 0 { 40.0 } else { 400.0 })
+            let wrong = l.wrong_pixels(4)
+            assert "page $seed, step $k: $wrong" == "page $seed, step $k: 0"
+            if l.painted() < 240_000 { few += 1 }
+        }
+        assert l.p.view.zoomed > 1.5 && l.p.density() == 1.0
+    }
+    assert few > 80
 }
 
 test "of something slightly blurred only the strip is painted that comes in, unless something in there changes" {
@@ -3580,6 +3635,10 @@ test "a snapshot leaves out what doesn't show" {
     for (word, is_there) in [("frame \"Number\"", true), ("textbox \"Card\"", false), ("textbox \"Name\"", true), ("frame \"Code\"", true), ("clickable", false), ("No frames", false)] { assert card.contains(word) == is_there }
     assert lines.len() == 6 && lines[0].starts_with("summary \"More\"") && lines[1].starts_with("summary \"Open\"") && lines[2] == "shown"
     assert lines[3] == "table:" && lines[4] == "row:  | left | seen" && lines[5].starts_with("button \"there\"")
+    // One without a summary has that of the browser.
+    let own = played("<details>gone <button>b</button></details><details open>shown</details>")
+    let told = [x.trim() for x in own.ask(.Snapshot { target: "" }).split("\n")]
+    assert told.len() == 3 && told[0].starts_with("summary \"Details\" e") && told[0].ends_with("(collapsed)") && told[1].ends_with("(expanded)") && told[2] == "shown"
 }
 
 test "a snapshot finds what takes clicks without saying so" {
@@ -4009,8 +4068,8 @@ test "a page that goes answers whoever led it away in the same moment, before th
 }
 
 test "a form that a page sends while it loads takes the place of that page, but not of one in another window" {
-    for (target, replaces) in [("", true), ("n", false)] {
-        let l = lab("<iframe name=n></iframe><form action=/to target='$target'></form><script>document.forms[0].submit()</script>")
+    for (target, script, replaces) in [("", "go()", true), ("n", "go()", false), ("", "onload = go", true), ("", "onpageshow = go", true), ("", "onload = () => setTimeout(go, 50)", false)] {
+        let l = lab("<iframe name=n></iframe><form action=/to target='$target'></form><script>const go = () => document.forms[0].submit(); $script</script>")
         let sent: Option<bool> = .None
         for _ in 0..500 {
             l.now += 1.0
@@ -4018,7 +4077,7 @@ test "a form that a page sends while it loads takes the place of that page, but 
             for m in l.p.out { if m is .Navigate(n) { sent = .Some(n.replace) } }
             if sent.is_some() { break }
         }
-        assert sent == .Some(replaces)
+        assert "$script ${if sent == .Some(replaces) { "right" } else { "wrong" }}" == "$script right"
     }
 }
 
@@ -5166,11 +5225,12 @@ test "the pictures of a view transition lie where the elements do, and are as sh
         body { margin: 0 } div { position: absolute; width: 60px; height: 40px; border: 3px solid #f00; background: #0a0 } i { position: absolute; left: 7px; top: 9px; width: 11px; height: 5px; background: #00f }
         ::view-transition-group(*), ::view-transition-new(*) { animation: none; mix-blend-mode: normal } ::view-transition-old(*) { display: none }
         </style><div style='left: 20.5px; top: 20.5px; view-transition-name: a'><i></i></div><div style='left: 140.5px; top: 40px; transform: scale(2, 1.5); view-transition-name: b'><i></i></div>
-        <div style='left: 300px; top: 20.3px; transform: translate(.5px, .7px); view-transition-name: c'><i></i></div>
+        <div style='left: 300px; top: 20.3px; transform: translate(.5px, .7px); view-transition-name: c'><i></i></div><p style='height: 0; margin: 0; view-transition-name: low'></p>
         """)
     let page = l.picture.pixels.clone()
     let _ = l.eval("document.startViewTransition().waitUntil(new Promise(() => {}))", 200.0)
-    assert l.p.images.shots.len() == 8 && l.picture.pixels == page
+    assert l.p.images.shots.len() == 10 && l.picture.pixels == page
+    assert l.eval("getComputedStyle(document.documentElement, '::view-transition-new(low)').height") == "\"0px\""
 }
 
 test "view transitions are over at once where nothing moves, and tell why they don't happen" {
