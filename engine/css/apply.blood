@@ -14,10 +14,12 @@ pub fn apply(mut c: Css, mut x: Cx, p: Prop, v: [Token]) -> bool {
 /// The same for whoever knows that the value is valid, or doesn't mind what is left of one that isn't. Styles are large.
 fn try_apply(mut c: Css, mut x: Cx, p: Prop, v: [Token]) -> bool {
     let r = Reader.new(x, p, v)
-    try {
+    let ok = try {
         r.put(mut c, mut x, p)?
         r.done()
     } catch { Bad => false }
+    if r.inked && p != .Color { x.s.own_edges |= INKED }
+    ok
 }
 
 /// Reads a value of `p` and puts it into `x`. Shorthands come back here for their parts.
@@ -316,15 +318,11 @@ pub fn Reader.put(mut r: Reader, mut c: Css, mut x: Cx, p: Prop) fails { Bad } {
         .Mask => r.mask(mut c, mut x)?
         .ClipPath => { x.s.clip_path = r.clip(mut c)? }
         .Clip => { x.s.clip = r.old_clip(mut c)? }
-        .ContainerType => {
-            // Not about sizes, so it says nothing here.
-            let scrolls = r.eat(c, "scroll-state")
-            x.s.container = if scrolls && r.done() { .Normal } else { r.keyword(c)? }
-        }
+        .ContainerType => { x.s.container = r.container_type(c)? }
         .ContainerName => { x.s.container_name = r.container_names(mut c)? }
         .Container => {
             x.s.container_name = r.container_names(mut c)?
-            x.s.container = if r.slash() { r.keyword(c)? } else { .Normal }
+            x.s.container = if r.slash() { r.container_type(c)? } else { .Normal }
         }
         .ImageOrientation => { x.s.unturned = r.either(c, "from-image", "none")? }
         .ImageRendering => {
@@ -552,6 +550,16 @@ pub fn Reader.length_or_auto(mut r: Reader, mut c: Css) -> Size fails { Bad } {
     if r.eat(c, "auto") { .Auto } else { .Length(r.length(mut c, ANY)?) }
 }
 
+/// Reads `container-type`: about sizes, about scrolling, or both in either order.
+priv fn Reader.container_type(mut r: Reader, c: Css) -> ContainerType fails { Bad } {
+    let first = ContainerType.index(r.keyword<ContainerType>(c)?)
+    if r.done() { return ContainerType.at(first) }
+    let second = ContainerType.index(r.keyword<ContainerType>(c)?)
+    let (size, scrolls) = (std.num.min(first, second), std.num.max(first, second))
+    if size == 0 || size == scrolls || scrolls != ContainerType.index(.ScrollState) { fail Bad {} }
+    ContainerType.at(size + scrolls)
+}
+
 /// Reads the names of a container and answers their number in `Css.names`.
 priv fn Reader.container_names(mut r: Reader, mut c: Css) -> u32 fails { Bad } {
     if r.eat(c, "none") { return 0 }
@@ -677,7 +685,7 @@ priv fn Reader.paint(mut r: Reader, mut c: Css) -> Paint fails { Bad } {
         let text = address_of(c.words.text(r.peek().word)).trim().replace(" ", "%20")
         r.next()
         let id = if text.starts_with("#") { text[1..].clone() } else { text }
-        if !r.done() && !r.eat(c, "none") {
+        if r.eat(c, "none") { id.push(" none") } else if !r.done() {
             let current = r.word(c) == "currentcolor"
             let color = r.color(mut c)?
             id.push(if current { " currentcolor" } else { " ${color_text(color)}" })
