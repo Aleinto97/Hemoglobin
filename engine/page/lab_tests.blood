@@ -1919,6 +1919,23 @@ test "scripts in no order come before one that the document waits for if they we
     assert l.log() == "any\nnext"
 }
 
+test "scripts in no order that were there before the end of the document come before those that waited for it" {
+    let l = lab_with([
+        ("https://a.example/", "<script defer src=big.js></script><script async src=https://b.example/far.js></script><script async src=small.js></script><script src=held.js></script><p>text"),
+        ("https://a.example/big.js", "console.log('big')"), ("https://a.example/held.js", "console.log('held')"), ("https://a.example/small.js", "console.log('small')"), ("https://b.example/far.js", "console.log('far')"),
+    ])
+    l.holds = true
+    l.run(10.0)
+    let all = std.mem.take(mut l.waiting)
+    for name in ["far.js", "big.js", "small.js", "held.js"] {
+        for r in all { if r.url.ends_with(name) { l.answer(r.clone()) } }
+        l.run(10.0)
+    }
+    l.run(100.0)
+    // Scripts of the page's own server count on that order, as it is in Chrome.
+    assert l.log() == "held\nsmall\nbig\nfar"
+}
+
 test "scripts in no order don't wait for what holds up the body longer than they took" {
     let l = lab_with([
         ("https://a.example/", "<style>@font-face { font-family: One; src: url(one.woff) } p { font-family: One }</style><script async src=any.js></script><script src=held.js></script><body><p>text<script src=slow.js></script>"),
@@ -2426,6 +2443,7 @@ test "an important picture starts with the script before it, and only once" {
     l.run(1000.0)
     assert [r.url.clone() for r in l.waiting] == ["https://a.example/wait.js", "https://a.example/one.svg"]
     assert l.waiting[1].mode == .Cors && l.waiting[1].referrer_policy == "no-referrer"
+    assert l.waiting[1].from_set
     for r in std.mem.take(mut l.waiting) { l.answer(r) }
     l.run(1000.0)
     assert !l.waiting.any({ r => r.url.ends_with(".svg") })
@@ -4523,6 +4541,16 @@ test "downloads leave the page where it is" {
     assert l.click("#c").contains("Left for https://b.example/c")
     l.p.hear(.Stay, l.now)
     assert !l.click("#a").contains("Left for")
+}
+
+test "downloads made by a page get an ending only if the name lacks one" {
+    let l = played("<a id=a download=chart>a</a><a id=b download=notes href='data:text/plain,abc'>b</a><a id=c download=notes.md href='data:text/plain,abc'>c</a><script>a.href = URL.createObjectURL(new Blob(['<svg/>'], { type: 'image/svg+xml' }))</script>")
+    let _ = l.click("#a")
+    assert l.said.contains("save chart.svg 6")
+    let _ = l.click("#b")
+    assert l.said.contains("save notes.txt 3")
+    let _ = l.click("#c")
+    assert l.said.contains("save notes.md 3")
 }
 
 test "a page comes under a mouse that rests" {
