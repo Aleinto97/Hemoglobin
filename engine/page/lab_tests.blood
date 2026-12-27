@@ -390,7 +390,7 @@ fn Lab.hear(mut l: Lab) {
             .Painted if by == 0 && l.p.realm == 0 => { l.p.screen.canvas.bitmap.pixels = Vec.filled<u32>(l.picture.pixels.len(), 0xFF12_3456) }
             .Frames(all) => l.said.push("frames ${std.text.join(["${f.0} ${f.1}" for f in all], ", ")}")
             .Dialog { message, .. } => l.said.push("dialog $message")
-            .Aims(a) => l.said.push("aims ${a.x.to_i32()} ${a.y.to_i32()} ${a.width.to_i32()} ${a.height.to_i32()}")
+            .Aims(a) | .Place { area: a, .. } => l.said.push("aims ${a.x.to_i32()} ${a.y.to_i32()} ${a.width.to_i32()} ${a.height.to_i32()}")
             .Menu(menu) => l.said.push("menu ${menu.link} ${menu.selected}${if menu.wrong == "" { "" } else { ", wrong" }}${if menu.film == "" { "" } else { ", film" }}")
             .Spell { language, words } => l.said.push("spell $language ${std.text.join(words, " ")}")
             .Pick { accept, .. } => l.said.push("pick $accept")
@@ -409,7 +409,7 @@ fn Lab.hear(mut l: Lab) {
             .Found { count, at, .. } => l.said.push("found $at of $count")
             .Child(c) => l.said.push("child ${c.id} ${c.url}${if c.source is .Some(m) { " with ${if m.type.starts_with("text/html") { "" } else { "${m.type} " }}${std.text.from_utf8_lossy(m.data)}" } else { "" }} ${c.view.width.to_u32()}x${c.view.height.to_u32()}")
             .ChildView { id, view } => l.said.push("view $id ${view.width.to_u32()}x${view.height.to_u32()}")
-            .ChildInput { id, input } => l.said.push("input $id ${match unpacked(input) { .Mouse(m) => "mouse ${m.x.to_i32()} ${m.y.to_i32()}", .Focused(on) => "focus $on", .Key(k) => "key ${k.key}", .InView(part) => if part is .Some(g) { "in view ${g.x.to_i32()},${g.y.to_i32()},${g.width.to_i32()}x${g.height.to_i32()}${if g.is_clear { " clear" } else { "" }}" } else { "in view no" }, _ => "other" }}")
+            .ChildInput { id, input } => l.said.push("input $id ${match unpacked(input) { .Mouse(m) => "mouse ${m.x.to_i32()} ${m.y.to_i32()}", .MouseRests { x, y } => "rests ${x.to_i32()} ${y.to_i32()}", .Focused(on) => "focus $on", .Key(k) => "key ${k.key}", .InView(part) => if part is .Some(g) { "in view ${g.x.to_i32()},${g.y.to_i32()},${g.width.to_i32()}x${g.height.to_i32()}${if g.is_clear { " clear" } else { "" }}" } else { "in view no" }, _ => "other" }}")
             .ChildGone(id) => l.said.push("gone $id")
             .Dragged { dx, dy } if l.is_near => {
                 let i = l.numbers.find_index({ x => x.2 == by }) ?? continue
@@ -5403,6 +5403,36 @@ test "a frame shows its picture and gets the mouse and the keys" {
     assert l.said.contains("input $id other") && l.eval("f.remove()") == "undefined" && l.said.contains("gone $id")
 }
 
+test "a frame hears of a mouse that rests over it when its page comes, and when it moves below that" {
+    let l = played("<body style='margin: 0; height: 3000px'><iframe id=f src='https://b.example/x' style='position: absolute; left: 10px; top: 20px; border: 3px solid'></iframe>")
+    let id = l.p.children.all[0].id
+    l.p.hear(.MouseRests { x: 50.0, y: 60.0 }, l.now)
+    for (does, want) in [("0", "rests 37 37"), ("f.title = 'x'; f.style.color = 'red'", ""), ("loaded", "rests 37 37"), ("scrollTo(0, 15)", "rests 37 52"), ("scrollTo(0, 1000)", "other"), ("scrollTo(0, 0)", "rests 37 37")] {
+        l.said.clear()
+        if does == "loaded" { l.p.hear(.ChildLoaded(id), l.now) } else { let _ = l.eval(does) }
+        l.run(300.0)
+        assert "$does: ${std.text.join([x[6..].clone() for x in l.said if x.starts_with("input") && !x.contains("in view")], ", ")}" == "$does: ${if want == "" { "" } else { "$id $want" }}"
+    }
+}
+
+test "a page says where a place in one of its frames is" {
+    for (style, want) in [("", "aims 25 47 30 4"), ("transform: scale(.5); transform-origin: 0 0", "aims 17 33 15 2"), ("zoom: 2", "aims 50 94 60 8")] {
+        let l = played("<body style='margin: 0; height: 3000px'><iframe id=f src='https://b.example/x' style='position: absolute; left: 10px; top: 30px; border: 3px solid; padding: 2px; $style'></iframe>")
+        let _ = l.eval("scrollTo(0, 0)")
+        for m in [In.ChildPlace { id: l.p.children.all[0].id, ask: 1, area: ItemArea { x: 10.0, y: 12.0, width: 30.0, height: 4.0 } }, .ChildAims { id: l.p.children.all[0].id, area: ItemArea { x: 10.0, y: 12.0, width: 30.0, height: 4.0 } }] {
+            l.said.clear()
+            l.p.hear(m, l.now)
+            l.run(50.0)
+            assert "$style ${l.said[0]}" == "$style $want"
+        }
+        // It is as large as 300 by 150, whatever its page says.
+        l.said.clear()
+        l.p.hear(.ChildPlace { id: l.p.children.all[0].id, ask: 1, area: ItemArea { x: 5000.0, y: -70.0, width: 9.0, height: 20.0 } }, l.now)
+        l.run(50.0)
+        if style == "" { assert l.said[0] == "aims 315 35 0 0" }
+    }
+}
+
 test "buttons that are pictures load them" {
     let l = lab_with([
         ("https://a.example/", "<input id=a type=image src=x.svg onload='console.log(offsetWidth)'><input id=b src=x.svg>"),
@@ -5417,6 +5447,20 @@ test "a picture right after a new size shows the new layout" {
     l.p.hear(.Resize(View { width: 300.0, ..l.p.view }), l.now)
     l.p.hear(.Paint, l.now)
     assert l.p.tree.boxes.any({ b => b.width == 150.0 })
+}
+
+test "a frame in a picture for an agent has no caret that blinks" {
+    let l = lab_of([("https://b.example/", "<input id=a style='caret-color: red'>")], Opening { kind: .Frame, ..Opening.blank() })
+    l.run(200.0)
+    let _ = l.eval("a.focus()")
+    l.p.hear(.Focused(true), l.now)
+    for (picture, shows) in [(Picture.Frames, true), (.None, false)] {
+        l.p.hear(.Sees(picture), l.now)
+        l.run(50.0)
+        l.p.hear(.Paint, l.now)
+        l.run(50.0)
+        assert l.picture.pixels.any({ c => c == 0xFFFF_0000 }) == shows
+    }
 }
 
 test "a frame says where the focus goes" {
