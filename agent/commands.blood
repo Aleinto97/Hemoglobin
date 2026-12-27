@@ -10,7 +10,7 @@ pub struct Spec {
     pub help: str
 }
 
-pub const COMMANDS: [Spec; 44] = [
+pub const COMMANDS: [Spec; 45] = [
     Spec { name: "open", params: "url", help: "Loads an address and shows what is on the page, or what is different there if you saw it before" },
     Spec { name: "back", params: "", help: "Goes back in the history" },
     Spec { name: "forward", params: "", help: "Goes forward in the history" },
@@ -36,7 +36,7 @@ pub const COMMANDS: [Spec; 44] = [
     Spec { name: "drag", params: "from to", help: "Drags one element onto another, or from point to point; on a phone a finger does that, and swipes and scrolls: \"drag 300,400 50,400\"" },
     Spec { name: "mouse", params: "do target? button?", help: "For what click and drag can't do: \"down\" presses a button at a target, \"move\" goes to one, \"up\" lets the button go" },
     Spec { name: "key", params: "do key", help: "\"down\" holds a key until \"up\"" },
-    Spec { name: "eval", params: "script frame?", help: "Runs JavaScript in the page, or in a frame of it such as f5, and shows the result" },
+    Spec { name: "eval", params: "script frame?", help: "Runs JavaScript in the page, or in a frame of it such as f5, and shows the result. $0 is what somebody picked in the developer tools of the window, which is \"picked\" as a target" },
     Spec { name: "wait", params: "for? timeout?", help: "Tells what is new once a text or a target shows, also hidden=TARGET or script=..: \"wait Saved 20000\" gives up after 20 s, \"wait 8000\" waits for 8 s, and \"wait\" until nothing happens any more. All other commands wait for that, too, but for 5 s at most" },
     Spec { name: "console", params: "last?", help: "What the page wrote to its console, the last 100 messages or more" },
     Spec { name: "network", params: "find? ms? address?", help: "The requests of scripts, and all that failed. \"network /api\": what was sent there and what came back, \"network all\": pictures, scripts and all others too. \"network slow 8000 /api\" has answers from addresses with /api come 8 s later: commands wait 5 s at most, so one can look at the page meanwhile. \"network fail /api\" has none come and cuts open connections, until \"network ok\"" },
@@ -50,6 +50,7 @@ pub const COMMANDS: [Spec; 44] = [
     Spec { name: "select", params: "tab", help: "Shows another tab" },
     Spec { name: "move", params: "tab to", help: "Moves a tab to another place" },
     Spec { name: "close", params: "tab?", help: "Closes a tab" },
+    Spec { name: "show", params: "text? timeout?", help: "Asks the user to do something in a tab that you have behind their window, such as a sign-in, a payment or a decision, and waits until they give it back, 45 s if you don't say how many milliseconds: show \"Please sign in here\"" },
     Spec { name: "resize", params: "width height scale? dark? touch?", help: "Changes the size of the pages, and how they look: \"resize 390x844@3 --touch\" is a phone, until --touch=false" },
     Spec { name: "location", params: "latitude longitude? zone?", help: "Where pages may think you are, and the time zone there: 40.71 -74.01 America/New_York, or only the zone; \"off\" for neither" },
     Spec { name: "zoom", params: "to", help: "Shows the page larger or smaller: 1.5" },
@@ -125,6 +126,8 @@ enum RunStage {
     /// Its frames send their pictures.
     Painting
     Doing
+    /// The user shall look at the tab and do something there: `show`.
+    Showing
 }
 
 /// Pages that never come to rest are shown as they are after this.
@@ -190,6 +193,8 @@ fn is_name(text: str) -> bool {
 /// Puts the page's own marks where the parameters name things by our numbers. Answers the frame that has them, or 0.
 priv fn Browser.resolve(b: Browser, t: u64, mut p: Params) -> u32 fails { Wrong } {
     let frame = p.frame()
+    let (there, wants_picked) = (b.tabs[t].picked_in, ["target", "from", "to"].any({ x => p.text(x) == .Some("picked") }) || p.text("script") is .Some(s) && s.contains(r"$0"))
+    if frame == 0 && wants_picked && there != b.tabs[t].live && b.page(there).is_some() { frame = there }
     for name in ["target", "from", "to", "for"] {
         let said = p.text(name) ?? continue
         let (_, inner) = split_frame(said)
@@ -265,6 +270,8 @@ priv fn page_command(name: str, p: Params) -> Option<page.Command> needs { std.s
         "key" => .Key { key: p.need("key")?, down: match p.need("do")? { "down" => true, "up" => false, x => fail Wrong { why: "A key goes down or up, not \"$x\"" } } }
         "screenshot" => .Screenshot { target, full: p.flag("full"), now: p.flag("now"), shot: driver.shot_of(p) }
         "pdf" => .Pdf { size: p.text("size") ?? "", landscape: p.flag("landscape"), sheets: p.text("sheets") ?? "", bare: p.flag("bare"), paper: driver.paper_of(p) }
+        // Only for `Shell.print_sheet`.
+        "sheet" => .Sheet { number: (p.number("number")? ?? 0.0).to_u32(), sheets: p.text("sheets") ?? "", dots: 300.0 }
         "wait" => {
             let condition = condition_of(p.text("for") ?? "")?
             .Wait { condition: condition.clone(), timeout: std.num.clamp((p.number(if condition is .Late { "for" } else { "timeout" })? ?? 10_000.0).to_u32(), 1, 600_000) }
@@ -282,7 +289,7 @@ fn read_uploads(paths: [str]) -> Vec<page.Upload> needs { std.sys.Fs } fails { W
     for path in paths {
         let data = std.sys.Fs.read_regular_bounded(path, room) catch { std.sys.IoError { kind, .. } => fail Wrong { why: "$path could not be read: ${kind.message()}" } }
         room -= data.len()
-        files.push(upload(path, move std.bytes.Bytes.into_vec(move data)))
+        files.push(upload(net.slashed(path), move std.bytes.Bytes.into_vec(move data)))
     }
     files
 }
@@ -383,7 +390,7 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
             let who = if name == "new" { p.text("user") ?? "" } else { "" }
             let user = b.user_called(k, who)?
             // As when a person types it, another place behind the # needs no new page.
-            if is_new { tab = b.open_tab(address, true, user, 0, b.agents[k].id) } else if b.tab(tab) is .Some(t) && b.is_lent(t) && doing.is_some() { b.open_joined(tab, address) } else if b.tab(tab) is .Some(t) && b.tabs[t].url == address { b.load(tab, .None, typed(address), .Push) } else { b.visit(tab, address) }
+            if is_new { tab = b.open_tab(address, true, user, 0, b.agents[k].id) } else if b.tab(tab) is .Some(t) && doing.is_some() && (b.is_lent(t) || b.has_window(t)) { b.open_joined(tab, address) } else if b.tab(tab) is .Some(t) && b.tabs[t].url == address { b.load(tab, .None, typed(address), .Push) } else { b.visit(tab, address) }
             b.wait_load(id, tab, false)
             if b.run_at(id) is .Some(r) {
                 if is_new && b.tabs_of(k).len() > 1 { b.runs[r].text = "Tab $tab${if who == "" { "" } else { ", ${one_line(who)}" }}:" }
@@ -470,7 +477,7 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
         _ => {}
     }
     if b.run_plugin(id, tab, name, p) { return }
-    if spec_of(name).is_none() { fail Wrong { why: unknown(name) } }
+    if name != "sheet" && spec_of(name).is_none() { fail Wrong { why: unknown(name) } }
     let t = b.tab(tab) ?? fail Wrong { why: b.no_tab(k, tab) }
     match name {
         "back" | "forward" => {
@@ -493,10 +500,12 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
             b.finish(id, tab, "Stopped", [], false)
         }
         "select" => {
-            b.select(tab)
+            // Where the user looks only they decide.
+            if doing is .Some(k) && b.has_window(t) { b.agents[k].own = tab } else { b.select(tab) }
             // What is new there is why somebody goes back.
             if b.tabs[t].crashed != "" { b.finish(id, tab, b.title_line(tab), [], false) } else { b.wait_load(id, tab, true) }
         }
+        "show" => b.plead(id, k, t, p)?
         "move" => {
             b.move_tab(tab, (p.number("to")? ?? 0.0).to_u64())
             b.finish(id, 0, "Moved", [], false)
@@ -511,12 +520,12 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
             b.finish(id, tab, "The page is shown at ${(b.tabs[t].zoom * 100.0).round().to_u32()} %", [], false)
         }
         "console" => {
-            let lines = [with_places(b.tabs[t].traces, console_line(m)) for m in b.tabs[t].log]
+            let lines = [with_places(b.tabs[t].traces, console_line(m)) for m in b.tabs[t].log if !m.elsewhere]
             b.finish(id, tab, if lines.is_empty() { "The console is empty" } else { last_lines(lines, p, name)? }, [], false)
         }
         "network" => {
             let all = b.requests_of(b.tabs[t].live)
-            if doing.is_some() && b.is_lent(t) { for e in mut all { hide_typed(mut e) } }
+            if doing.is_some() { for e in mut all { if b.is_lent(t) || b.tabs[t].hid(e) { hide_typed(mut e) } } }
             for e in all { let _ = b.tabs[t].told.insert("sent ${e.key}") }
             b.finish(id, tab, network_text(all, p.text("find") ?? p.text("target") ?? "", p.text("ms") == .Some("full")), [], false)
         }
@@ -544,7 +553,7 @@ priv fn Browser.list_of_tabs(b: Browser, k: u64) -> str {
     let (out, own): (Vec<str>, u32) = ([], b.tab_of(k))
     for id in b.tabs_of(k) {
         let t = b.tab(id) ?? continue
-        out.push("${if id == own { "*" } else { " " }} $id  ${b.tabs[t].name()}  ${start_of(b.tabs[t].url)}${if b.agents[k].people.find_index({ x => x.1 == b.tabs[t].user }) is .Some(i) { "  (${one_line(b.agents[k].people[i].0)})" } else { "" }}")
+        out.push("${if id == own { "*" } else { " " }} $id  ${b.tabs[t].name()}  ${start_of(b.tabs[t].url)}${if b.agents[k].people.find_index({ x => x.1 == b.tabs[t].user }) is .Some(i) { "  (${one_line(b.agents[k].people[i].0)})" } else { "" }}${if k > 0 && b.has_window(t) { "  (in front of the user)" } else { "" }}")
     }
     std.text.join(out, "\n")
 }
@@ -796,11 +805,12 @@ priv fn Browser.wait_load(mut b: Browser, id: u32, tab: u32, is_brief: bool) nee
     if is_here { b.settle(id) }
 }
 
-/// Closes a tab, and tells whoever wanted that what its page said to it.
-fn Browser.closed(mut b: Browser, tab: u32) needs { Machine } {
+/// Closes a tab, and tells whoever wanted that what its page said to it. If no command did, the user did.
+pub fn Browser.closed(mut b: Browser, tab: u32) needs { Machine } {
     let said = if b.tab(tab) is .Some(t) { std.text.join([("\n! $x") for x in b.tabs[t].happened], "") } else { "" }
     let ids = [r.id for r in b.runs if r.closes && r.tab == tab]
     for r in mut b.runs { if r.closes && r.tab == tab { r.tab = 0 } }
+    if ids.is_empty() && b.tab(tab) is .Some(t) && b.agent(b.tabs[t].agent) is .Some(k) { b.lose_tab(k, tab, "The user closed tab $tab") }
     b.close_tab(tab)
     for id in ids {
         let next = b.tab_of(b.doing(id) ?? 0)
@@ -809,10 +819,20 @@ fn Browser.closed(mut b: Browser, tab: u32) needs { Machine } {
 }
 
 /// Something changed for the page of a tab. The run ends with what that changed on it.
-priv fn Browser.tell_after(mut b: Browser, id: u32, tab: u32, move text: str) needs { Machine } {
+fn Browser.tell_after(mut b: Browser, id: u32, tab: u32, move text: str) needs { Machine } {
     let due = std.sys.Clock.now() + DOING_TIME
     b.runs.push(Run { id, tab, stage: .Settling, text, due, last: due + DOING_TIME })
     b.settle(id)
+}
+
+/// The user gave a tab back that an agent had asked them to look at. Whoever waits for that hears what is there now. Answers whether anybody did.
+fn Browser.runs_shown(mut b: Browser, tab: u32) -> bool needs { Machine } {
+    let all = [r.id for r in b.runs if r.tab == tab && r.stage is .Showing]
+    for id in all {
+        if b.run_at(id) is .Some(r) { b.runs[r].text = BACK }
+        b.settle(id)
+    }
+    !all.is_empty()
 }
 
 /// A run begins with something new, which may take its time.
@@ -992,7 +1012,7 @@ priv fn Browser.end_look(mut b: Browser, id: u32) needs { Machine } {
     let parts: Vec<(u32, str)> = []
     let is_other = !b.knows(number)
     let (seen, passed) = (std.mem.take(mut b.runs[r].seen), std.mem.take(mut b.runs[r].passed))
-    let meant = if b.doing(id) is .Some(k) && b.agents[k].step.name == "snapshot" && b.is_seen(number) { b.meant_in(seen) } else { "" }
+    let meant = b.meant_in(tab, seen, b.doing(id) is .Some(k) && b.agents[k].step.name == "snapshot" && b.is_seen(number))
     if passed != "" && is_news && seen.find_index({ x => x.0 == number }) is .Some(k) { passed = b.passing(number, passed, seen[k].1.lines) } else { passed = "" }
     for (n, sight) in b.in_order(number, move seen) { parts.push((n, if is_news { b.tell_news(n, sight, if keys && n != told { focused_in(sight.lines) } else { "" }) } else { b.tell_all(n, sight, is_brief && n == number) })) }
     if is_news {
@@ -1074,8 +1094,9 @@ fn Browser.hear_reply(mut b: Browser, number: u32, id: u32, move reply: page.Rep
     if b.page(number) is .Some(i) { b.pages[i].deeds = 0 }
     let tab = b.runs[r].tab
     let t = b.tab(tab) ?? return
+    let reply = blotted(move reply, b.tabs[t].hides_from != 0)
     match b.runs[r].stage {
-        .Loading | .Painting => {}
+        .Loading | .Painting | .Showing => {}
         // Whether it came to rest or not, this is what there is.
         .Settling => {
             b.runs[r].rested.push(number)
@@ -1359,6 +1380,7 @@ fn Browser.tick(mut b: Browser) needs { Machine } {
         if stage is .Painting { b.paint_next(id); continue }
         if b.leave_out_silent(id) { continue }
         let why = match stage {
+            .Showing => b.waits_on(tab)
             .Loading => if b.is_downloading(tab) { "The file is still on its way: \"downloads\" shows how far it is." } else { "The server has not answered yet. \"wait\" goes on waiting, \"stop\" gives up." }
             _ => "The page doesn't answer. A script probably runs without end. \"reload\" starts the page again."
         }
@@ -1373,6 +1395,7 @@ fn Browser.tick(mut b: Browser) needs { Machine } {
     if b.save_at <= now { b.save() }
     if b.trim_at <= now {
         b.trim_at = std.u64.MAX
+        b.forget_dictionaries()
         for i in 0..b.pages.len() {
             let c = std.mem.replace(mut b.pages[i].process, .None) ?? continue
             c.make_small()
@@ -1409,7 +1432,7 @@ fn Browser.finish(mut b: Browser, id: u32, tab: u32, text: str, move data: Vec<u
         }
         for e in b.requests_of(b.tabs[t].live) {
             // It was on purpose, and that is over.
-            if e.error == net.HINDERED && b.agents[k].hurdles.is_empty() { continue }
+            if e.error == net.HINDERED && b.agents[k].hurdles.is_empty() || e.error.starts_with(page.LEFT_OUT) { continue }
             if has_failed(e) {
                 // The same picture may be missing on many pages.
                 let line = "Request failed: ${e.method} ${if e.url.len() > MAX_ADDRESS { "${cut(e.url, MAX_ADDRESS)}…" } else { e.url.clone() }}  ${trouble_of(e)}"
@@ -1434,6 +1457,7 @@ fn Browser.finish(mut b: Browser, id: u32, tab: u32, text: str, move data: Vec<u
         if all.len() > MAX_HAPPENED { out.push("\n! and ${all.len() - MAX_HAPPENED} more: see \"console\" and \"network\"") }
         if !b.agents[k].hurdles.is_empty() { out.push("${if all.is_empty() { "\n\n" } else { "\n" }}! ${b.agents[k].hindered()}") }
     }
+    if doing is .Some(k) { for x in std.mem.take(mut b.agents[k].notes) { out.push("\n! $x") } }
     if b.asks.any({ a => a.0 == id }) {
         let text = std.json.Value.Str(out.trim()).encode()
         return b.told(id, if failed { "{\"error\":$text}" } else { "{\"result\":$text}" })

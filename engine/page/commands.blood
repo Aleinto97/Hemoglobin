@@ -8,6 +8,8 @@ pub struct Agent {
     busy: bool
     id: u32
     command: Command
+    /// It looked at the page as a whole, and may do so again.
+    reads: bool = false
     /// When it began, and when it began to wait for rest.
     since: f64 = 0.0
     began: f64
@@ -193,8 +195,19 @@ fn Page.tell_busy(mut p: Page) {
     while p.agent.queue.pop_front() is .Some((id, _)) { p.out.push(.Reply { id, reply: .Failed(why.clone()) }) }
 }
 
+/// Whether it is about all that is on the page, wherever the user is. After an action, too, the agent reads what is new.
+priv fn Command.reads_page(c: Command) -> bool {
+    match c {
+        .Eval { .. } | .Html { .. } | .Profile | .Drive { .. } => false
+        .Wait { condition, .. } => condition is .Visible(_) | .Hidden(_) | .Text(_)
+        .Screenshot { target, full, .. } => full || target != ""
+        _ => true
+    }
+}
+
 priv fn Page.start_command(mut p: Page) {
     p.agent.doing = .Runs
+    p.agent.reads = p.agent.reads || p.agent.command.reads_page()
     p.update_layout()
     let is_for_focus = p.agent.command is .Press { .. } | .Key { .. } || p.agent.command is .Type { target, .. } && target == ""
     if is_for_focus && p.frame_in(p.dom.focus) is .Some(id) { return p.reply(.InFrame(id)) }
@@ -237,6 +250,10 @@ priv fn Page.start_command(mut p: Page) {
             })
         }
         .Eval { script } => p.start_eval(script.clone())
+        .Sheet { number, sheets, dots } => {
+            let made = p.sheet_for_printer(number.to_u64(), sheets.clone(), dots)
+            p.reply(if move made is .Some(data) { .Data(data) } else { .Failed("There are no more sheets") })
+        }
         .Screenshot { .. } | .Pdf { .. } | .Wait { .. } => {
             if p.agent.command is .Pdf { size, .. } && p.before_paper(size.clone()) is .Some(why) { return p.reply(.Failed(why)) }
             if p.agent.command is .Screenshot { full: true, .. } | .Pdf { .. } {
@@ -563,13 +580,9 @@ priv fn Page.is_shown(mut p: Page, target: str) -> bool {
 
 // --- Scripts ------------------------------------------------------------------------------------
 
-/// Runs a script of an agent. `await` works in it, as in the console of other browsers.
+/// Runs a script of an agent.
 priv fn Page.start_eval(mut p: Page, source: str) {
-    let known = p.vm.exec.shared.len()
-    let made = try js.compile_script(mut p, source, "eval", 1)
-    p.free_names(known)
-    if (made is .Err(_) || js.names_await(mut p, source)) && (try js.compile_awaiting(mut p, source, "eval", 1)) is .Ok(f) { made = .Ok(f) }
-    match made {
+    match p.compile_typed(source).0 {
         .Err(e) => p.reply(.Failed("SyntaxError: ${p.message_of(e.value)}"))
         .Ok(f) => {
             p.then = .Command
@@ -580,7 +593,7 @@ priv fn Page.start_eval(mut p: Page, source: str) {
 
 /// As in the console of other browsers, what one script of an agent declares the next one can declare again. `from`: where the new ones
 /// begin in `Exec.shared`.
-priv fn Page.free_names(mut p: Page, from: u64) {
+fn Page.free_names(mut p: Page, from: u64) {
     for k in from..p.vm.exec.shared.len() {
         for n in p.vm.exec.names[p.vm.exec.shared[k].names].names.clone() {
             let bits = n.name.bits

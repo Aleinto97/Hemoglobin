@@ -47,9 +47,9 @@ pub fn paint_page(
     mut t: Tree, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Images, state: PaintState, mut canvas: paint.Canvas,
 ) {
     let seen = canvas.clip_bounds()
-    canvas.fits = state.fits
-    if state.clear { canvas.wipe() } else { canvas.fill_rect(seen, .Color(paper_color(d, c))) }
-    if t.boxes.len() <= PAGE.i { return }
+    canvas.grid = state.grid
+    let paper: Option<css.Color> = if state.clear { .None } else { .Some(paper_color(d, c)) }
+    if t.boxes.len() <= PAGE.i { return canvas.lay_paper(seen, paper) }
     let stage = t.take_stage(d, c)
     let scroll = stage.scroll
     let w = Scene {
@@ -62,9 +62,13 @@ pub fn paint_page(
     }
     let html = if d.html().i < w.s.t.of_node.len() { w.s.t.of_node[d.html().i] } else { NO_BOX }
     for x in w.s.steps { if x.does == .Open && (x.b == html || x.b == PAGE) { p.outermost = x.b } }
-    if p.outermost.is_none() { p.paint_ground(w, mut fonts) }
     let (stands, after): (BoxId, u64) = if state.stands is .Some((n, _)) { w.caret_step(n) } else { (NO_BOX, w.s.steps.len()) }
-    p.paint_steps(w, mut fonts, 0, after)
+    let first = if stands.is_some() { 0 } else { p.lowest(w) }
+    if first == 0 {
+        p.canvas.lay_paper(seen, paper)
+        if p.outermost.is_none() { p.paint_ground(w, mut fonts) }
+    }
+    p.paint_steps(w, mut fonts, first, after)
     if stands.is_some() && state.stands is .Some((_, r)) { p.caret_apart(w, mut fonts, stands, r) }
     p.paint_steps(w, mut fonts, p.at, w.s.steps.len())
     p.enter(w, 0)
@@ -273,8 +277,8 @@ pub fn Tree.rect_of(t: Tree, d: dom.Dom, c: css.Css, b: BoxId) -> paint.Rect {
     if b.is_none() || b.i >= t.boxes.len() { return paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
     let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
     let seat = find_seat(t, d, c, mut panes, b)
-    let (x, (above, below)) = (t.boxes[b.i], t.captions_of(c, b))
-    on_page(t, d, panes[seat.pane], paint.Rect { x: seat.x, y: seat.y - above, w: x.width, h: above + x.height + below })
+    let (x, e) = (t.boxes[b.i], t.captions_of(c, b))
+    on_page(t, d, panes[seat.pane], paint.Rect { x: seat.x - e.left, y: seat.y - e.top, w: e.left + x.width + e.right, h: e.top + x.height + e.bottom })
 }
 
 /// From the coordinates of a pane to those of the page.
@@ -291,6 +295,13 @@ pub fn Tree.point_in(t: Tree, d: dom.Dom, c: css.Css, b: BoxId, x: f32, y: f32) 
     // Of a box that is flat to the eye no point can be seen.
     let (px, py) = (panes[seat.pane].to_view.inverse() ?? return (0.0, 0.0)).apply(x, y)
     (px - seat.x, py - seat.y)
+}
+
+/// The other way round: where points of the border box `b` are in the view.
+pub fn Tree.points_of(t: Tree, d: dom.Dom, c: css.Css, b: BoxId, points: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
+    let seat = find_seat(t, d, c, mut panes, b)
+    [panes[seat.pane].to_view.apply(seat.x + x, seat.y + y) for (x, y) in points]
 }
 
 /// The border boxes of an element, one per line for an inline one, and one per column for others: `getClientRects`, in page
@@ -624,7 +635,8 @@ pub fn Tree.restyle(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, sees: bo
     // As it is, this has things where the last picture has them, wherever they are scrolled to and turned now.
     let g = std.mem.replace(mut t.stage, .None)
     if sees && g is .None { g = .Some(t.take_stage(d, c)) }
-    let (news, out, was) = (m.restyled(d, c), t.redrawn(m, d, c), m.of_node.clone())
+    let (news, out) = (m.restyled(d, c), t.redrawn(m, d, c))
+    let was = std.mem.take(mut m.of_node)
     m.note_styles(c)
     t.put_styles(mut m, d, c, sees, news, was, move g, move out)
 }
@@ -698,8 +710,9 @@ priv fn Tree.put_styles(
     let moved: Vec<BoxId> = []
     for i in 0..t.boxes.len() {
         let (node, old, pseudo) = (t.boxes[i].node, t.boxes[i].style, t.boxes[i].pseudo)
-        if node.is_some() && pseudo == .None && is_list(d, node) && t.restyle_rows(d, c, BoxId { i: i.to_u32() }, news) { out.push(BoxId { i: i.to_u32() }) }
-        if node.is_none() || !news[node.i] || pseudo == .FirstLetter { continue }
+        if node.is_none() || !news[node.i] && t.boxes[i].kind != .Replaced { continue }
+        if pseudo == .None && is_list(d, node) && t.restyle_rows(d, c, BoxId { i: i.to_u32() }, news) { out.push(BoxId { i: i.to_u32() }) }
+        if !news[node.i] || pseudo == .FirstLetter { continue }
         let b = BoxId { i: i.to_u32() }
         let style = if pseudo == .None { own_style(c, node) } else { style_of_pseudo(t.boxes, c, b) ?? 0 }
         // Boxes that only the layout needed have style 0 and keep it. Then that of the element still counts for the order.
@@ -764,6 +777,10 @@ priv fn Tree.restyle_rows(mut t: Tree, d: dom.Dom, c: css.Css, b: BoxId, news: V
 /// By node, whether its boxes or its text may have another style than `m` knows.
 priv fn Memory.restyled(m: Memory, d: dom.Dom, c: css.Css) -> Vec<bool> {
     let out = Vec.filled<bool>(d.nodes.len(), false)
+    if c.restyled.len() <= c.of_node.len() {
+        for n in c.restyled { mark_text(mut out, d, n) }
+        return out
+    }
     let all = [i.to_u32() for i in 0..c.of_node.len() if !is_same_style(c, m.of_node.get_cloned(i) ?? 0, c.of_node[i])]
     if m.of_pseudo.keys_view() != c.of_pseudo.keys_view() || m.of_pseudo.values_view() != c.of_pseudo.values_view() || !c.rewritten.is_empty() {
         for k in c.of_pseudo.keys_view() { if !is_same_style(c, m.of_pseudo.get_cloned(k) ?? 0, c.of_pseudo.get_cloned(k) ?? 0) { all.push(k.0) } }
@@ -787,7 +804,8 @@ priv fn mark_text(mut out: Vec<bool>, d: dom.Dom, n: dom.NodeId) {
 /// The boxes of drawings in which something has another style than `m` knows. What is in a drawing has no box.
 priv fn Tree.redrawn(t: Tree, m: Memory, d: dom.Dom, c: css.Css) -> Vec<BoxId> {
     let out: Vec<BoxId> = []
-    let news = [dom.NodeId { i: i.to_u32() } for i in 0..std.num.min(m.of_node.len(), c.of_node.len()) if (m.of_node[i] != c.of_node[i] || c.rewritten.contains(c.of_node[i])) && d.nodes[i].space == .Svg]
+    let all = if c.restyled.len() <= c.of_node.len() { [n.i.to_u64() for n in c.restyled if n.i < m.of_node.len()] } else { [i for i in 0..std.num.min(m.of_node.len(), c.of_node.len())] }
+    let news = [dom.NodeId { i: i.to_u32() } for i in all if d.nodes[i].space == .Svg && (m.of_node[i] != c.of_node[i] || c.rewritten.contains(c.of_node[i]))]
     for n in c.cascade.redrawn.items_view() { news.push(n) }
     for n in news {
         let .Some(places) = d.users_of(n) else {

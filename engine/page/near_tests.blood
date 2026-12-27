@@ -295,6 +295,32 @@ test "a frame finds in prefers-color-scheme how its element is drawn" {
     ]) == ""
 }
 
+test "a frame has a ground of its own if it is dark and its element isn't, or the other way round" {
+    for (inside, on_dark, want) in [("", false, 0u32), ("", true, 0xFFFF_FFFF), ("dark", true, 0), ("dark", false, 0xFF12_1212)] {
+        let l = lab_of([("https://b.example/", "<meta name=color-scheme content='$inside'>")], Opening { kind: .Frame, ..Opening.blank() })
+        l.p.hear(.Resize(View { on_dark, ..l.p.view }), l.now)
+        l.run(100.0)
+        let got = l.picture.pixels[0]
+        assert "$inside, $on_dark: $got" == "$inside, $on_dark: $want"
+    }
+    // What the page says about the element, if anybody says anything.
+    let l = played("<!doctype html><iframe id=f src='https://b.example/'></iframe>")
+    for (page, own, meta, want) in [
+        ("", "", "", (false, false)), ("dark", "", "", (true, true)), ("dark", "light", "", (false, false)), ("", "dark", "", (true, true)), ("light dark", "", "", (false, false)),
+        ("", "normal", "dark", (true, true)),
+    ] {
+        let _ = l.eval("document.documentElement.style.colorScheme = '$page'; f.style.colorScheme = '$own'; if ('$meta') document.head.insertAdjacentHTML('beforeend', '<meta name=color-scheme content=$meta>')")
+        l.run(100.0)
+        let v = l.p.children.all[0].view
+        assert "$page, $own, $meta: ${v.dark} ${v.on_dark}" == "$page, $own, $meta: ${want.0} ${want.1}"
+    }
+    // Where nobody does, the frame hears what the user wants, but the page is still a light one.
+    let l = played("<!doctype html><iframe id=f src='https://b.example/'></iframe>")
+    l.p.hear(.Resize(View { dark: true, ..l.p.view }), l.now)
+    l.run(100.0)
+    assert l.p.children.all[0].view.dark && !l.p.children.all[0].view.on_dark
+}
+
 test "the mouse in a frame knows its place on the screen, and only pointer events know parts of pixels" {
     let l = lab("<!doctype html><body style='margin: 0'><iframe id=f style='position: absolute; left: 50px; top: 20px; width: 200px; height: 100px; border: 0; zoom: 2' srcdoc=\"<body style='margin: 0; height: 100px'><script>var heard = []; onmousemove = onpointermove = e => heard.push([e.clientX, e.clientY, e.offsetX, e.screenX, e.screenY, e.movementX].join(' '))</script>\"></iframe>")
     l.is_near = true
@@ -565,6 +591,67 @@ test "the methods of one page's history work on that of another" {
         ("const theirs = f.contentWindow.history; theirs.replaceState.call(history, { a: 1 }, '', '?x=1'); [history.state.a, location.search, theirs.state, f.contentWindow.location.href].join()", "1,?x=1,,about:blank"),
         ("theirs.pushState.bind(history)({ a: 2 }, '', '?x=2'); [history.length, Object.getOwnPropertyDescriptor(Object.getPrototypeOf(theirs), 'state').get.call(history).a].join()", "2,2"),
         ("try { theirs.go.call({}) } catch (e) { e.constructor === f.contentWindow.TypeError ? 'TypeError' : e.name }", "TypeError"),
+    ]) == ""
+}
+
+test "nothing in a frame has a size as long as its element has no box" {
+    let l = played("<div id=a style='display: none'><iframe id=f style='width: 300px; height: 100px; border: 0'></iframe></div>")
+    // As in Chrome.
+    assert l.checks([
+        ("const d = f.contentDocument; d.body.innerHTML = '<p id=p style=\"width: 50px; height: 20px\">x</p>'; const el = d.getElementById('p'), see = () => [el.offsetWidth, el.getClientRects().length, d.documentElement.clientWidth, f.contentWindow.innerWidth, f.contentWindow.getComputedStyle(el).width, el.checkVisibility()].join(); see()", "0,0,0,0,50px,false"),
+        ("a.style.display = 'block'; see()", "50,1,300,300,50px,true"),
+        ("f.style.display = 'none'; see()", "0,0,0,300,50px,false"),
+        ("f.style.display = ''; see()", "50,1,300,300,50px,true"),
+    ]) == ""
+}
+
+test "a frame is as large as the page in it, where both of them want that" {
+    let l = lab_with([("https://a.example/", r##"
+        <!doctype html><style>iframe { border: 0; frame-sizing: content-height }</style><div id=all></div>
+        <script>const allow = '<meta name=responsive-embedded-sizing content="allow-origins=*">', wide = 'width: 500px; height: 40px', high = 'height: 200px'
+        const make = (css, box, head = allow) => {
+            all.innerHTML = '<iframe></iframe>'
+            const f = all.firstChild
+            f.style = css
+            f.srcdoc = '<!doctype html>' + head + '<style>body { margin: 0 }</style><div id=box style="' + box + '"></div>'
+            return 'made'
+        }
+        const see = () => all.firstChild.offsetWidth + ' ' + all.firstChild.offsetHeight, inner = () => all.firstChild.contentWindow
+        const go = box => { inner().box.style = box; try { inner().requestResize() } catch (e) { return e.name } return see() }</script>
+        "##), ("https://a.example/in.html", "<!doctype html><meta name=responsive-embedded-sizing content='allow-origins=*'><style>body { margin: 0 }</style><div style='width: 500px; height: 200px'></div>")])
+    l.is_near = true
+    l.run(1000.0)
+    // The numbers are those of Chrome 159.
+    let all: Vec<(str, str)> = [
+        ("'', high", "300 200"), ("'', high + '; margin-bottom: 7px'", "300 207"), ("'', wide", "300 40"), ("'', 'position: absolute; top: 20px; left: 350px; width: 9px; height: 9px'", "300 29"), ("'', 'height: 60.6px'", "300 61"),
+        ("'height: 100px', high", "300 100"), ("'max-height: 60px', high", "300 60"), ("'aspect-ratio: 1', high", "200 200"), ("'zoom: 2', high", "300 200"), ("'padding: 5px', high", "310 210"), ("'contain: size', high", "0 0"),
+        ("'frame-sizing: content-width', wide", "500 150"), ("'frame-sizing: content-inline-size', wide", "500 150"), ("'frame-sizing: content-inline-size; writing-mode: vertical-rl', high", "300 200"), ("'frame-sizing: auto', high", "300 150"),
+        ("'', high, ''", "300 150"), ("'', high, allow.replace('*', 'https://b.example')", "300 150"), ("'', high, allow.replace('*', '\\'self\\' https://b.example')", "300 200"), ("'', high, allow.replace('allow', ' allow')", "300 150"),
+        ("'', high, '<body>' + allow", "300 150"), ("'', high, allow + '<script>document.querySelector(\"meta\").remove()<\\/script>'", "300 200"), ("'', high, allow.replace('responsive-', '') + '<script>document.querySelector(\"meta\").name = \"responsive-embedded-sizing\"<\\/script>'", "300 200"),
+    ]
+    for (how, want) in all { assert "$how: ${l.checks([("make($how)", "made"), ("see()", want.clone())])}" == "$how: " }
+    // What is as high as the window goes by that of the beginning.
+    assert l.checks([
+        ("make('', '100vh; height: 100vh')", "made"), ("see()", "300 150"), ("go('height: 333px')", "300 150"), ("see()", "300 333"), ("go('height: 200vh')", "300 333"), ("see() + ' ' + inner().innerHeight", "300 300 300"),
+        // Nobody asks what changed until the page in there says so.
+        ("inner().box.style = high; see()", "300 300"), ("see()", "300 300"),
+        // It is known also when nobody goes by it, and stays until the next page says otherwise.
+        ("make('frame-sizing: auto', high)", "made"), ("see()", "300 150"), ("all.firstChild.style = ''; see()", "300 200"),
+        ("all.firstChild.srcdoc = '<!doctype html>x'; see()", "300 200"), ("see()", "300 150"),
+        ("try { inner().requestResize() } catch (e) { e.name }", "NotAllowedError"), ("try { requestResize() } catch (e) { e.name }", "NotAllowedError"),
+        // What is embedded goes by all of it, whatever its style says.
+        ("const e = document.createElement('object'); e.type = 'text/html'; e.data = '/in.html'; all.replaceChildren(e); 'embedded'", "embedded"), ("see()", "500 200"),
+    ]) == ""
+}
+
+test "a frame hears that it has another size, but not that it got its first one" {
+    let l = lab("<div id=all></div><script>var heard = []; const doc = '<script>parent.heard.push(innerHeight); onresize = () => parent.heard.push(\"resize \" + innerHeight); onload = () => parent.heard.push(\"load\")</' + 'script>'</script>")
+    l.is_near = true
+    l.run(1000.0)
+    assert l.checks([
+        ("const f = document.createElement('iframe'); f.srcdoc = doc; all.append(f); 'made'", "made"), ("heard.join()", "150,load"), ("f.height = 90; 'smaller'", "smaller"), ("heard.join()", "150,load,resize 90"),
+        // A document that comes where nothing shows has no size at all yet.
+        ("heard = []; f.style.display = 'none'; 'hidden'", "hidden"), ("f.srcdoc = doc + ' '; 'another'", "another"), ("heard.join()", "0,load"), ("heard = []; f.style.display = ''; 'there'", "there"), ("heard.join()", "resize 90"),
     ]) == ""
 }
 

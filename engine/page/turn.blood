@@ -13,6 +13,8 @@ enum Then {
     Script(dom.NodeId)
     /// An agent's command waits for what it gives.
     Command
+    /// The developer tools do, as answer to this question. `awaits`: it gives a promise, for the script uses `await`.
+    Typed { id: u32, awaits: bool }
     /// It is that of a service worker: when it throws, there is none.
     Service
     /// It tells `window.onerror` about another one, which isn't over yet: the jobs that it left still wait.
@@ -85,11 +87,14 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         .Shown(on) => {
             if p.hidden != on { return }
             p.hidden = !on
+            p.hidden_at = p.now
+            p.films.rouse()
             if p.hidden { p.css.begin_moves(); p.tidying_soon(p.now) }
             let document = web.wrap(mut p, dom.DOCUMENT)
             web.fire_later(mut p, document, "visibilitychange", js.UNDEFINED)
             if p.hidden && web.is_turning(p) { p.later(.Call { f: p.web.hooks[web.Hook.index(.Turns)], this: js.UNDEFINED, args: [js.TRUE] }) }
         }
+        .InView(on) => p.take_in_view(on)
         .Sees(picture) => p.show_to(picture)
         .MoveWithin { url, replace } => web.led(mut p, Navigation {
             url, method: "GET", body: [], content_type: "", replace, new_tab: false, reload: false, by_user: false, referrer: web.own_referrer(p),
@@ -134,6 +139,7 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         .Allows { what, said, text } => web.allowed(mut p, what, said, text)
         .Notified { id, what } => web.notified(mut p, id, what)
         .MediaKey(key) => web.press_media(mut p, key)
+        .Spelled(words) => p.hear_spelled(words)
         .CopyImage(address) => web.copy_image(mut p, address)
         .SocketOpened { id, protocol } => web.socket_opened(mut p, id, protocol)
         .SocketText { id, text } => web.socket_text(mut p, id, move text)
@@ -152,6 +158,7 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         .Taken(beat) => {
             p.screen.is_answered = true
             p.screen.waits = false
+            p.screen.is_quiet = beat <= 0.0
             if beat > 0.0 { p.screen.beat = beat }
         }
         .Paint => {
@@ -200,7 +207,7 @@ fn Page.work_own(mut p: Page, now: f64) -> Status {
         let until = p.vm.stands_until()
         if p.stands_still() || until > p.now {
             p.profile.part = .Rest
-            if until > p.now { p.rest_in_wait() }
+            if until > p.now { p.rest_in_wait() } else if p.web.api.awaits_fonts { until = p.fonts_due() }
             return .Idle(if until > p.now && until.is_finite() { .Some(until) } else { .None })
         }
         p.ended(js.resume(mut p))
@@ -217,6 +224,7 @@ fn Page.work_own(mut p: Page, now: f64) -> Status {
         return .Busy
     }
     p.near.loaded.clear()
+    if p.loader.tells_size { p.tell_size() }
     p.agent.free = p.now
     js.make_code_room(mut p)
     if p.first.pop_front() is .Some(t) {
@@ -288,6 +296,7 @@ fn Page.ended(mut p: Page, r: js.Outcome) {
         p.command_ran(r)
         return
     }
+    if then is .Typed { id, awaits } { return p.typed_ran(id, awaits, r) }
     if r is .Threw(e) { if then is .Service { p.refuse_worker(e) } else { p.report(e) } }
     match then {
         .Script(n) => { p.script_over = n }
@@ -325,7 +334,7 @@ priv fn Page.next_thing(mut p: Page) -> bool {
     // Films go on while scripts are busy, but leave them every other turn.
     if p.turns % 2 == 0 && (p.film_step() || p.sound_step()) { return true }
     // Agents get their turn even when frames take longer than there is time for them, but not before what the user did.
-    if p.turns % 4 == 0 && p.inbox.is_empty() && p.agent_step() { return true }
+    if p.turns % 4 == 0 && (p.tools_step() || p.inbox.is_empty() && p.agent_step()) { return true }
     let due = web.next_due(p) ?? std.f64.INFINITY
     // What a script leaves for the next frame comes after what waits already: elsewhere there is up to a whole frame in between.
     let asks = web.wants_frame(p)
@@ -365,7 +374,7 @@ priv fn Page.next_thing(mut p: Page) -> bool {
     if frame <= p.now && (p.near.away.is_empty() || p.screen.fair <= p.now) { return p.begin_frame() }
     if p.agent_step() || p.film_step() || p.sound_step() { return true }
     if p.loader.stage == .Loaded && p.loader.refresh is .Some((at, _)) && at <= p.now { return p.refresh() }
-    if p.sheet_step() || p.wake_ahead() || p.access_step() { return true }
+    if p.sheet_step() || p.wake_ahead() || p.access_step() || p.tools_step() { return true }
     // Whoever only looked has no turn less, so that nothing goes by how often that was.
     p.turns = p.turns.wrapping_sub(1)
     false
@@ -397,9 +406,10 @@ priv fn Page.wakes_at(p: Page) -> Option<f64> {
     if p.loader.stage == .Loaded && p.loader.refresh is .Some((t, _)) { at = at.min(t) }
     for x in p.loader.any_order { at = at.min(p.loader.due(x)) }
     // What moves by itself waits for what frames wait for.
-    if !p.hidden && !p.screen.waits && !p.awaits_fonts() {
+    if !p.hidden && !p.is_unseen() && !p.screen.waits && !p.awaits_fonts() {
         at = at.min(p.moves_at().min(p.flips_at()).max(p.screen.next))
         if p.caret_blinks() { at = at.min((p.screen.blinks + BLINK).max(p.screen.next)) }
+        if p.screen.owes && p.may_show() { at = at.min((p.screen.looked + STOCK).max(p.screen.next)) }
     }
     if p.agent.busy { at = at.min(p.now + 10.0) }
     if p.moved_to(0).is_some() { at = at.min(p.move_due()) }
@@ -453,8 +463,12 @@ priv fn slot_of(m: Mouse) -> u64 { std.num.min(m.finger.to_u64(), MOST_FINGERS) 
 /// Passes on what the user did.
 priv fn Page.user_did(mut p: Page, move m: In) {
     m = p.through_glass(m)
+    p.note_typing(m)
     if m is .Mouse(e) && p.grips(e) { return }
-    if web.user_did(mut p, m) is .Some(r) {
+    p.dom.by_person = true
+    let done = web.user_did(mut p, m)
+    p.dom.by_person = false
+    if done is .Some(r) {
         p.ended(r)
         return
     }
@@ -462,10 +476,13 @@ priv fn Page.user_did(mut p: Page, move m: In) {
         .Ping => p.out.push(.Pong)
         .Find { text, step } => p.find(text, step)
         .ShowChild { id, y } => if p.node_of_child(id) is .Some(n) {
+            web.bring_near(mut p, n)
+            p.update_layout()
             let r = web.bounds(mut p, n)
             web.show_part(mut p, n, paint.Rect { y: r.y + y, h: 20.0, ..r })
         }
         .Access(ask) => p.access_ask(ask)
+        .Tools { id, ask } => p.tools_ask(id, ask)
         .ChildLoaded(id) => p.child_loaded(id)
         .ChildStays { id, saves } => {
             // A download is none of the files of the page.

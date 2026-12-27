@@ -274,6 +274,12 @@ test "a page, a frame of another website, and what they may do to each other" {
             assert got.any({ m => m is .ChildPicture { id: 5, y: 1, pixels, .. } && pixels == [1, 2, 3, 4] })
             assert b.sent(frame).any({ m => m is .Resize(v) && v.width == 0.0 && v.height == 90.0 })
 
+            // What comes into the frame next knows as well that nobody sees it.
+            let next = b.pretend(.Child(top), 5, "https://b.example/next")
+            b.say(top, .ChildInput { id: 5, input: .InView(false) })
+            assert b.sent(frame).any({ m => m is .InView(false) }) && b.pages[b.page(next) ?? 0].out_of_view
+            b.drop_page(next)
+
             // Who gives a frame what only the browser may is stopped, and everything in it.
             b.say(top, .ChildInput { id: 5, input: .Told { id: 1, text: "x" } })
             assert b.tabs[t].crashed != "" && b.page(frame).is_none()
@@ -1100,6 +1106,30 @@ test "every page of a tab hears of the frames in the others" {
             let told = b.sent(next)
             assert told.any({ m => m is .Open(o) && o.name == long && o.window == far_number(b.pages[b.page(next) ?? 0].window) })
             assert told.any({ m => m is .Frames { window: 0, frames } && frames == [(page.SELF, cut(long, 1000))] })
+        }
+    } }
+}
+
+test "a frame stays as large as its page said until another website comes into it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (_, top) = b.pretend_tab("https://a.example/")
+            let frame = b.pretend(.Child(top), 5, "https://b.example/")
+            let k = b.page(frame) ?? 0
+            b.pages[k].mark = Mark { origin: "https://b.example", ..Mark.new(.None) }
+            b.say(frame, .Drawn { width: 300.0, height: 900.0, ratio: 0.0 })
+            assert b.sent(top).any({ m => m is .ChildDrawn { id, height, .. } && id == 5 && height == 900.0 })
+            let large = page.View { height: 900.0, ..DEFAULT_VIEW }
+            b.say(top, .ChildView { id: 5, view: large })
+            for (address, stays) in [("https://b.example/next", true), ("https://c.example/", false)] {
+                b.say(top, .Child(page.Child { id: 5, kind: .Frame, url: address.clone(), source: .None, module: false, sandbox: .None, name: "", view: large }))
+                let next = [p.number for p in b.pages if p.role == .Child(top) && p.child == 5 && !p.is_open][0]
+                let _ = b.sent(top)
+                assert b.net.place(next, address, .Public, .None, b.who_at(next))
+                b.hear_for(next, .Head(page.Head { id: 0, url: address.clone(), redirected: false, status: 200, status_text: "", headers: [], visibility: .Basic }))
+                assert b.sent(top).any({ m => m is .ChildDrawn { ratio, .. } && ratio < 0.0 }) != stays
+                assert b.pages[b.page(next) ?? 0].view.height == if stays { 900.0 } else { DEFAULT_VIEW.height }
+            }
         }
     } }
 }
@@ -2029,6 +2059,12 @@ test "ports in messages of ports in messages go without end when the first of th
     } }
 }
 
+test "where people sign in with Google we say our own name and nobody else's" {
+    let own = net.agent_at(USER_AGENT, "https://accounts.google.com")
+    assert own.starts_with("Mozilla/5.0 (") && own.ends_with(") Hemoglobin/0.1") && !own.contains("Chrome")
+    assert net.agent_at(USER_AGENT, "https://www.google.com") == USER_AGENT && net.agent_at("Mozilla/5.0 (iPhone)", "https://accounts.google.com") == "Mozilla/5.0 (iPhone)"
+}
+
 test "a file is held by its own lock, whatever a page calls others" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
@@ -2099,7 +2135,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
         21 => .ChildInput { id, input: if r.below(8) == 0 { .Shown(true) } else { press(.Down) } }
         22 => .ChildGone(id)
         23 => .Post { to: id, data: [1], target: address, ports: [id, 0x8000_0001] }
-        30 => .Sound { id, rate: r.below(1 << 32).to_u32(), at: 0.0 / 0.0, haste: .Soon(0.0 / 0.0), samples: [1, 2, 3] }
+        30 => .Sound { id, rate: r.below(1 << 32).to_u32(), at: 0.0 / 0.0, haste: .Soon(0.0 / 0.0), volume: 0.0 / 0.0, samples: [1, 2, 3] }
         31 => .Silence(id)
         25 => .Shift { x: if r.below(2) == 0 { std.i32.MIN } else { std.i32.MAX }, y: 1, but: [page.Patch { x: id, y: id, width: 3, height: id }] }
         26 => .Painted

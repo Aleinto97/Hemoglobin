@@ -23,6 +23,8 @@ struct Running {
     is_own: bool = false
     /// When an attribute asked for what is on its way, or 0: `Page.note_frame`.
     asked: f64 = 0.0
+    /// `In.InView`, as it heard last.
+    in_view: bool = true
 }
 
 fn Children.new() -> Children { Children { all: [] } }
@@ -76,6 +78,7 @@ fn Page.tell_frames(mut p: Page) {
 /// An `<iframe>` or a `<frame>` came, went, or should show something else.
 fn Page.took_frame(mut p: Page, n: dom.NodeId, on: bool) {
     p.dom.frames_changed = true
+    p.leave_out(n, false)
     let had = p.children.place_of(n)
     let wanted: Option<(str, Option<Made>)> = if on { p.frame_source(n) } else { .None }
     let rules: Vec<SourceRule> = []
@@ -127,8 +130,8 @@ fn Page.took_frame(mut p: Page, n: dom.NodeId, on: bool) {
     let key = address.clone()
     let sandbox: Option<str> = if p.dom.attr(n, "sandbox") is .Some(words) { .Some(words.to_owned()) } else { .None }
     if had is .Some(i) && p.children.all[i].key != "" {
-        // What is there stays until the next document comes.
-        p.forget_size(n)
+        // What is there stays until the next document comes. A page in an `<iframe>` then says how large that is.
+        if p.is_embedded(n) { p.forget_size(n) }
         let id = p.children.all[i].id
         // Its scripts may not want to go, and maybe it only has to scroll.
         if p.near_child(id) is .Some(realm) && !p.near.seats[realm].waits && (source.is_some() || web.minds_going(p.of_realm(realm), address)) {
@@ -145,8 +148,14 @@ fn Page.took_frame(mut p: Page, n: dom.NodeId, on: bool) {
         p.children.all[i].loaded = false
         p.children.all[i].asked = p.now
         p.children.all[i].is_own = source.is_some() || web.has_own_origin(p, address)
+        // As long as its element has no box, a new document has no size either.
+        let view = p.view_in(n)
+        if !p.tree.boxes.is_empty() && p.tree.content_size(p.css, n).is_none() {
+            view.width = 0.0
+            view.height = 0.0
+        }
         return p.out.push(.Child(Child {
-            id, kind: .Frame, url: address, source, module: false, sandbox, name: p.dom.attr_or_empty(n, "name"), view: p.view_in(n), may_fill: p.lets_fill(n), rules, base, policy: REFERRER_POLICIES[p.manner_of(n).policy].clone(),
+            id, kind: .Frame, url: address, source, module: false, sandbox, name: p.dom.attr_or_empty(n, "name"), view, may_fill: p.lets_fill(n), rules, base, policy: REFERRER_POLICIES[p.manner_of(n).policy].clone(),
         }))
     }
     let empty = if had is .Some(i) && p.children.all[i].key == "" { p.near_child(p.children.all[i].id) } else { Option<u8>.None }
@@ -230,14 +239,19 @@ pub fn Page.end_child(mut p: Page, id: u32) {
 fn Page.view_in(p: Page, n: dom.NodeId) -> View {
     let was = if p.children.all.find_index({ c => c.node == n }) is .Some(i) { p.children.all[i].view } else { View { width: 0.0, height: 0.0, ..p.view } }
     let z = if p.tree.boxes.is_empty() { 1.0f32 } else { p.css.style(n).zoom }
-    let (width, height) = if p.tree.boxes.is_empty() { (300.0f32, 150.0f32) } else { p.tree.content_size(n) ?? (was.width * z, was.height * z) }
+    let size = p.tree.content_size(p.css, n)
+    let (width, height) = if p.tree.boxes.is_empty() { (300.0f32, 150.0f32) } else { size ?? (was.width * z, was.height * z) }
     let (screen_width, screen_height) = p.whole_screen()
-    // What is in there finds in `prefers-color-scheme` how the element is drawn, if that says so.
-    let dark = if p.tree.boxes.is_empty() || p.css.style(n).scheme.said == 0 { p.view.dark } else { p.css.style(n).scheme.dark }
+    // What is in there finds in `prefers-color-scheme` how the element is drawn, if that or the page says so.
+    let on_dark = !p.tree.boxes.is_empty() && p.css.style(n).scheme.dark
+    let dark = if p.tree.boxes.is_empty() || p.css.style(n).scheme.said == 0 && !p.css.cascade.has_schemes() { p.view.dark } else { on_dark }
+    // Those that are embedded go by all of it, as with drawings.
+    let (follows_width, follows_height) = if p.is_embedded(n) { (true, true) } else if p.tree.boxes.is_empty() { (false, false) } else { p.css.style(n).goes_by_page() }
     View {
-        width: (width / z).round(), height: (height / z).round(), scale: p.view.scale * z, screen_width, screen_height, dark,
+        width: (width / z).round(), height: (height / z).round(), scale: p.view.scale * z, screen_width, screen_height, dark, on_dark,
         still: p.dom.attr_or_empty(n, "scrolling").ascii_lower_str() is "no" | "noscroll" | "off",
-        margin_x: css.pixels(p.dom, n, "marginwidth"), margin_y: css.pixels(p.dom, n, "marginheight"), fills: p.is_embedded(n), ..p.view
+        margin_x: css.pixels(p.dom, n, "marginwidth"), margin_y: css.pixels(p.dom, n, "marginheight"), fills: p.is_embedded(n), gone: size is .None && !p.tree.boxes.is_empty() && p.is_laid_out(),
+        follows_width, follows_height, ..p.view
     }
 }
 
@@ -260,6 +274,37 @@ fn Page.fit_frames(mut p: Page) {
         }
     }
 }
+
+/// Tells frames of other websites whether anything of them is in the view.
+fn Page.tell_in_view(mut p: Page) {
+    let far = [i for i in 0..p.children.all.len() if p.children.all[i].node.is_some() && p.near_child(p.children.all[i].id).is_none()]
+    if far.is_empty() { return }
+    let seen = p.tree.shows(p.dom, p.css, [p.children.all[i].node for i in far])
+    for k in 0..far.len() {
+        // One without a size is there for what its scripts do.
+        let on = seen[k] || p.tree.content_size(p.css, p.children.all[far[k]].node) is .Some((width, height)) && (width == 0.0 || height == 0.0)
+        p.note_in_view(far[k], on)
+    }
+}
+
+/// Nothing of this page is in the view of the one around it, and so nothing of its frames is. Or something is again.
+fn Page.take_in_view(mut p: Page, on: bool) {
+    p.out_of_view = !on
+    p.films.rouse()
+    // After a layout it tells them with the next picture.
+    if on && p.is_laid_out() { p.tell_in_view() }
+    for i in 0..p.children.all.len() {
+        if p.children.all[i].node.is_none() { continue }
+        if p.near_child(p.children.all[i].id) is .Some(realm) {
+            let home = p.realm
+            js.turn(mut p, realm)
+            p.take_in_view(on)
+            js.turn(mut p, home)
+        } else if !on { p.note_in_view(i, false) }
+    }
+}
+
+priv fn Page.note_in_view(mut p: Page, i: u64, on: bool) { if std.mem.replace(mut p.children.all[i].in_view, on) != on { p.out.push(.ChildInput { id: p.children.all[i].id, input: .InView(on) }) } }
 
 /// Puts new pixels into the picture of a frame.
 fn Page.child_picture(mut p: Page, id: u32, x: u32, y: u32, width: u32, height: u32, pixels: Vec<u8>) {
@@ -287,16 +332,54 @@ fn Page.child_picture(mut p: Page, id: u32, x: u32, y: u32, width: u32, height: 
     }
     b.opaque = solid && (b.opaque || !b.pixels.any({ c => c < 0xFF00_0000 }))
     p.images.nodes.insert(n.i, move b)
-    p.note_node(n)
+    p.note_boxes(n)
 }
 
-/// `<object>` and `<embed>` are as large as the drawing in them.
+/// `<object>` and `<embed>` are as large as the drawing in them, and an `<iframe>` can be as the page in it.
 fn Page.child_drawn(mut p: Page, id: u32, width: f32, height: f32, ratio: f32) {
     let n = p.node_of_child(id) ?? return
-    if !p.dom.is_tag(n, .Object) && !p.dom.is_tag(n, .Embed) { return }
+    if ratio < 0.0 { return p.forget_size(n) }
     p.images.frames.insert(n.i, layout.Natural { width: side(width), height: side(height), ratio: side(ratio) })
     p.dom.touch_boxes(n)
     p.show_again()
+}
+
+/// Tells the page around this frame how large all that is in here is, if the document lets it know, so that the element can be as large. If not, it takes
+/// back what the last document there said.
+pub fn Page.tell_size(mut p: Page) {
+    if p.view.gone || p.awaits_fonts() || !std.mem.replace(mut p.loader.tells_size, false) { return }
+    if p.view.fills && layout.svg_page_size(p.dom).is_some() { return }
+    if !p.loader.shares_size {
+        if p.view.follows_width || p.view.follows_height { p.out.push(.Drawn { width: 0.0, height: 0.0, ratio: -1.0 }) }
+        return
+    }
+    p.update_layout()
+    let (room, size) = (p.phone.room, p.tree.own)
+    if p.loader.first_room == (0.0, 0.0) { p.loader.first_room = room }
+    // Where the window follows the page, this goes by how large it was at first. A `100vh` in there would never get smaller again.
+    let own = (if p.view.follows_width { p.loader.first_room.0 } else { room.0 }, if p.view.follows_height { p.loader.first_room.1 } else { room.1 })
+    if own != room {
+        p.take_room(own)
+        p.update_layout()
+        size = p.tree.own
+        p.take_room(room)
+    }
+    p.out.push(.Drawn { width: size.0.round(), height: size.1.round(), ratio: 0.0 })
+}
+
+/// Has the next layout go by this room.
+priv fn Page.take_room(mut p: Page, room: (f32, f32)) {
+    p.phone.room = room
+    p.styled = std.u64.MAX
+    p.effect = .Layout
+}
+
+/// Whether the page around this frame may know how large it is, by the `content` of a `<meta name=responsive-embedded-sizing>`. That is a list as in
+/// `frame-ancestors`.
+fn Page.shares_with(p: Page, content: str) -> bool {
+    if !content.starts_with("allow-origins=") || p.opening.kind != .Frame || p.opening.ancestors.is_empty() { return false }
+    let rule = SourceRule { origin: web.page_origin(p), sources: content[14..].split_whitespace() }
+    rule.sources.contains("*") || (try url.parse(p.opening.ancestors[0], .None)) is .Ok(u) && rule.allows(u)
 }
 
 /// Another process may say anything, even what isn't a number.
@@ -367,6 +450,7 @@ fn Page.child_ended(mut p: Page, id: u32, why: str) {
     let n = p.children.all[i].node
     if n.is_some() {
         // Its last picture stays. For the page a frame that failed has loaded too.
+        if why == LEFT_OUT { p.leave_out(n, true) }
         if !p.children.all[i].loaded { p.child_loaded(id) }
         return
     }
