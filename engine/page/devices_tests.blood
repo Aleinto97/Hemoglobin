@@ -125,33 +125,42 @@ test "which microphones and cameras there are" {
 test "what a script draws on a canvas goes into a stream" {
     for (kind, paint) in [("2d", "x => { g.fillStyle = `rgb($${x} $${x} $${x})`; g.fillRect(0, 0, 4, 2) }"), ("webgl", "x => { g.clearColor(x / 255, x / 255, x / 255, 1); g.clear(g.COLOR_BUFFER_BIT) }")] {
         for place in ["document.body.append(c)", "0"] {
-            let l = lab("<video id=v autoplay muted></video>")
+            let l = lab("<video id=v autoplay muted></video><video id=w autoplay muted></video>")
             l.run(50.0)
-            let color = "(() => { const c = new OffscreenCanvas(1, 1).getContext('2d'); c.drawImage(v, 0, 0, 1, 1); return c.getImageData(0, 0, 1, 1).data.join() })()"
-            assert l.eval("const c = document.createElement('canvas'), g = c.getContext('$kind'), paint = $paint; c.width = 4; c.height = 2; $place; const seen = []; v.onresize = () => seen.push(v.videoWidth + 'x' + v.videoHeight); paint(255); const stream = c.captureStream(), [track] = stream.getTracks(); v.srcObject = stream; 1") == "1"
+            let color = "color(v)"
+            assert l.eval("const color = v => { const c = new OffscreenCanvas(1, 1).getContext('2d'); c.drawImage(v, 0, 0, 1, 1); return c.getImageData(0, 0, 1, 1).data.join() }, c = document.createElement('canvas'), g = c.getContext('$kind'), paint = $paint; c.width = 4; c.height = 2; $place; const seen = []; v.onresize = () => seen.push(v.videoWidth + 'x' + v.videoHeight); paint(255); const stream = c.captureStream(), [track] = stream.getTracks(); v.srcObject = stream; w.srcObject = c.captureStream(20); 1") == "1"
             l.run(100.0)
             assert l.eval("seen.join()") == "\"4x2\"" && l.eval(color) == "\"255,255,255,255\""
             assert l.eval("[track.kind, track.canvas === c, track.constructor.name, track.getSettings().width, track.clone().canvas === c, track.readyState].join()") == "\"video,true,CanvasCaptureMediaStreamTrack,4,true,live\""
             for x in [0u32, 255, 0] {
                 let _ = l.eval("paint($x); 1")
                 l.run(60.0)
-                assert l.eval(color) == "\"$x,$x,$x,255\""
+                assert l.eval("color(v) + color(w)") == "\"$x,$x,$x,255$x,$x,$x,255\""
             }
             // What was drawn leaves nothing to the collector.
             let _ = l.eval("for (let i = 0; i < 50; i++) $color; 1")
             assert l.p.web.api.drawing.bitmaps.cells.len() < 5
-            // Or only when a script asks for it.
+            // Or only when a script asks for it. What the page showed of WebGL is gone, so that the next picture is the first one there.
             let _ = l.eval("for (const x of stream.getTracks()) x.stop(); const few = c.captureStream(0), [slow] = few.getTracks(); v.srcObject = few; 1")
             l.run(60.0)
             let _ = l.eval("paint(255); 1")
             l.run(200.0)
-            assert l.eval(color) == "\"0,0,0,255\""
-            let _ = l.eval("slow.requestFrame(); 1")
-            l.run(60.0)
-            assert l.eval(color) == "\"255,255,255,255\"" || kind == "webgl"
+            assert l.eval(color) == if kind == "2d" || place == "0" { "\"0,0,0,255\"" } else { "\"255,255,255,255\"" }
+            for (does, x) in [("paint(255); slow.requestFrame()", 255u32), ("paint(0)", 255), ("paint(0); slow.requestFrame()", 0)] {
+                let _ = l.eval("$does; 1")
+                l.run(60.0)
+                assert l.eval(color) == "\"$x,$x,$x,255\""
+            }
         }
     }
-    let l = lab("<canvas id=c></canvas>")
+    let l = lab("<canvas id=c></canvas><video id=v autoplay muted></video>")
     l.run(50.0)
+    // Whoever only reads it sends nothing.
+    let _ = l.eval("const g = c.getContext('2d'); v.srcObject = c.captureStream(); g.getImageData(0, 0, 1, 1); 1")
+    l.run(100.0)
+    assert l.eval("v.readyState") == "0"
+    let _ = l.eval("g.fillRect(0, 0, 1, 1); 1")
+    l.run(100.0)
+    assert l.eval("v.readyState") == "4"
     assert l.eval("try { c.captureStream(-1) } catch (e) { e.name }") == "\"NotSupportedError\"" && l.eval("c.captureStream().getVideoTracks().length") == "1"
 }
