@@ -60,13 +60,13 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
 | The program on the disk | 30 MB | 481 MB |
-| Start, read a page, end | 58 ms | 373 ms |
-| Memory with one page open | 38 MB | 334 MB |
-| Read a website of 597 pages in 4 tabs | 14.9 s | 32.9 s |
-| Most memory for that | 758 MB | 1,695 MB |
-| Speedometer 3.1, more is better | 12.2 | 19.8 |
+| Start, read a page, end | 65 ms | 350 ms |
+| Memory with one page open | 38 MB | 337 MB |
+| Read a website of 597 pages in 4 tabs | 13.5 s | 29.8 s |
+| Most memory for that | 757 MB | 1,630 MB |
+| Speedometer 3.1, more is better | 15.1 | 23.8 |
 
-Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.4.0, the middle one of three runs. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.4.1, the middle one of three runs. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 Twelve news sites in tabs of a window, each with a yes to its question about cookies, take 2.6 GB of memory and 55 seconds of processor time here, where ads are left out from the start, and 4.6 GB and 251 seconds in Chrome 159. With all their ads they take 7.5 GB and 190 seconds here, so then Chrome needs less memory.
 
