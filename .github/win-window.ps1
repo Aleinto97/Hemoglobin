@@ -96,7 +96,7 @@ if (part Mouse) {
     hands click $at.link wait 800; title 'a link'; hands xbutton 1 wait 800; title 'back by the mouse'; hands xbutton 2 wait 800; title 'and forward'; hands key alt+left wait 800; title 'back by the key'
 }
 if (part Tabs) {
-    hands middle $at.link wait 1000; shot 'link-in-a-tab'; hands down 100 18 drag 160 300 wait 500; shot 'tab-on-its-way'; hands up 160 300 wait 1500; shot 'tab-as-window'; title 'a tab as a window'
+    hands middle $at.link wait 1000; shot 'link-in-a-tab'; hands down 320 18 drag 360 300 wait 500; shot 'tab-on-its-way'; hands up 360 300 wait 1500; shot 'tab-as-window'; title 'a tab as a window'
     hands key ctrl+w wait 1000; title 'and it is gone'; hands key ctrl+t wait 800 type 'example.com' wait 600; shot address; hands key escape wait 100 key ctrl+w wait 500; title 'after a tab came and went'
     hands key ctrl+n wait 2000; shot 'two-windows'; hands key ctrl+shift+w wait 1000; title 'after a window came and went'
 }
@@ -141,11 +141,12 @@ if (part Print) {
     # A printer that writes into a file.
     $printed = 'C:\Users\Public\printed.pdf'
     Add-PrinterPort $printed; Add-Printer 'Into a file' -DriverName 'Microsoft Print To PDF' -PortName $printed; (New-Object -ComObject WScript.Network).SetDefaultPrinter('Into a file')
-    hands key ctrl+p wait 3000; shot 'before-print'; hands key enter wait 5000; shot printed; "printed: $((Get-Item $printed).Length) bytes"; Copy-Item $printed out
+    hands key ctrl+p wait 3000; shot 'before-print'; hands key enter wait 2000; shot printed; hands wait 5000; Get-PrintJob 'Into a file' | Format-Table; "printed: $((Get-Item $printed).Length) bytes"; Copy-Item $printed out
 }
 if (part Window) {
     $was = place
-    hands down 500 18 drag 530 48 up 530 48 wait 500; "moved by 30, 30 from $was`: $(place)"
+    # To the left, so that its right edge is on the screen.
+    hands down 500 18 drag 460 48 up 460 48 wait 500; "moved by -40, 30 from $was`: $(place)"
     hands click 600 18 2 wait 800; "double click on the bar: $(place)"; shot large; title large; hands click 600 18 2 wait 800; "and once more: $(place)"
     # What one pulls at lies around what one sees.
     $r = [Hands]::Place(); hands down ($r.Width + 2) ($r.Height + 2) drag ($r.Width - 98) ($r.Height - 78) wait 100; shot pulls; hands up ($r.Width - 98) ($r.Height - 78) wait 600; "smaller: $(place)"; title resized; shot smaller
