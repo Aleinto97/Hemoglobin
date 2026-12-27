@@ -186,6 +186,12 @@ priv fn init_window(mut p: page.Page) {
     }
 }
 
+/// Whether the page wants nothing to do with others of its website: `Origin-Agent-Cluster`. It never has, here. Pages without an address of their
+/// own go by the one around them.
+priv fn stays_apart(p: page.Page) -> bool {
+    if p.opening.url.starts_with("about:") && p.around is .Some((home, _)) { p.of_realm(home).loader.is_alone } else { p.loader.is_alone }
+}
+
 priv fn window_get(mut p: page.Page, f: WindowGet) -> js.Value fails { js.Throw } {
     if f is .InnerWidth | .InnerHeight | .OuterWidth | .OuterHeight {
         // What is too wide for a phone makes the view wider.
@@ -202,7 +208,7 @@ priv fn window_get(mut p: page.Page, f: WindowGet) -> js.Value fails { js.Throw 
         .ScreenY | .ScreenTop => js.Value.num(v.top.to_f64())
         .Closed => js.Value.bool(!page.is_held(p, p.realm))
         .CrossOriginIsolated => js.Value.bool(p.opening.isolated)
-        .OriginAgentCluster => js.FALSE
+        .OriginAgentCluster => js.Value.bool(stays_apart(p))
         .Name => text_value(mut p, p.web.api.name.clone())
         .Origin => text_value(mut p, page_origin(p))
         .IsSecureContext => js.Value.bool(is_secure(p))
@@ -582,13 +588,15 @@ priv fn is_safe(u: url.Url) -> bool {
 priv fn timing_value(mut p: page.Page, t: page.Timing) -> js.Value {
     let since = [js.Value.num(((x - p.started) * 10.0).floor() / 10.0) for x in [t.start, if t.head == 0.0 { p.started } else { t.head }, t.end]]
     let (url, by, type, coding) = (text_value(mut p, t.url.clone()), text_value(mut p, t.by.clone()), text_value(mut p, t.type.clone()), text_value(mut p, t.coding.clone()))
-    let (how, cached, said) = t.known.clone() ?? ("", false, "")
+    let known = t.known.clone() ?? page.Timed { protocol: "" }
     let times: Vec<js.Value> = []
-    for (name, ms, what) in page.server_times(said) { for v in [text_value(mut p, name.clone()), js.Value.num(ms), text_value(mut p, what.clone())] { times.push(v) } }
-    let protocol = if t.known.is_some() { text_value(mut p, move how) } else { js.NULL }
+    for (name, ms, what) in page.server_times(known.server) { for v in [text_value(mut p, name.clone()), js.Value.num(ms), text_value(mut p, what.clone())] { times.push(v) } }
+    let protocol = if t.known.is_some() { text_value(mut p, known.protocol.clone()) } else { js.NULL }
     let servers = p.vm.new_array(move times).value()
+    let steps = p.vm.new_array([js.Value.num(((x - p.started) * 10.0).floor() / 10.0) for x in t.steps()]).value()
     p.vm.new_array([
-        url, by, since[0], since[1], since[2], js.Value.int(t.status.to_u64()), type, coding, js.Value.int(t.size), js.Value.int(t.packed), protocol, js.Value.bool(cached), servers,
+        url, by, since[0], since[1], since[2], js.Value.int(t.status.to_u64()), type, coding, js.Value.int(t.size), js.Value.int(t.packed), protocol, js.Value.bool(known.from_cache), servers,
+        steps, js.Value.int(known.steps.leads.to_u64()), js.Value.bool(known.steps.told > 0.0),
     ]).value()
 }
 

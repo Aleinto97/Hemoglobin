@@ -1,13 +1,14 @@
 namespace web
 
-/// `location`. Its members sit on the object itself, where no page can replace them.
+/// `location`. Its members sit on the object itself, where no page can replace them, but for that of a Worker, which only tells.
 pub const SOURCE_LOCATION: str = r##"
 const { Symbol, TypeError, define, need, KEY, illegal } = $.use('base')
 const PARTS = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']
 const HREF = 0, ORIGIN = 1, USER = 3, PASSWORD = 4
 
 class Location { constructor(key) { illegal(key) } }
-const location = new Location(KEY)
+class WorkerLocation { constructor(key) { illegal(key) } }
+const isFixed = !$.isWorker(), location = new (isFixed ? Location : WorkerLocation)(KEY), home = isFixed ? location : WorkerLocation.prototype
 // Its functions are of no use without it.
 const mine = it => { if (it !== location) throw new TypeError('Illegal invocation') }
 
@@ -43,7 +44,7 @@ for (let i = 0; i < PARTS.length; i++) {
     },
   }
   const { get, set } = Reflect.getOwnPropertyDescriptor(own, name)
-  define(location, name, { get, set: i === ORIGIN ? undefined : set, enumerable: true })
+  define(home, name, { get, set: isFixed && i !== ORIGIN ? set : undefined, enumerable: true, configurable: !isFixed })
 }
 class DOMStringList {
   #names
@@ -66,7 +67,7 @@ define(DOMStringList.prototype, Symbol.iterator, { value: $.proto('Array')[Symbo
 const listNames = names => new DOMStringList(KEY, names)
 
 let ancestors
-define(location, 'ancestorOrigins', { get() { return ancestors ??= listNames($.ancestors()) }, set: undefined, enumerable: true })
+if (isFixed) define(location, 'ancestorOrigins', { get() { return ancestors ??= listNames($.ancestors()) }, set: undefined, enumerable: true })
 
 const methods = {
   assign(url) {
@@ -88,11 +89,13 @@ const methods = {
     return address()[HREF]
   },
 }
-for (const name in methods) define(location, name, { value: methods[name], enumerable: true })
-define(location, 'valueOf', { value: Object.prototype.valueOf })
-define(location, Symbol.toPrimitive, { value: undefined })
+for (const name in methods) if (isFixed || name === 'toString') define(home, name, { value: methods[name], enumerable: true, writable: !isFixed, configurable: !isFixed })
+if (isFixed) {
+  define(location, 'valueOf', { value: Object.prototype.valueOf })
+  define(location, Symbol.toPrimitive, { value: undefined })
+}
 
-$.part({ Location, WorkerLocation: Location, location, DOMStringList, listNames })
+$.part({ Location, WorkerLocation, location, DOMStringList, listNames })
 "##
 
 /// `history`
@@ -145,7 +148,7 @@ $.part({ History, history, own })
 
 /// `alert`, `confirm` and `prompt`. The script stands still until the user answered.
 pub const SOURCE_DIALOGS: str = r##"
-const { standStill } = $.use('base')
+const { standStill, ofWindow } = $.use('base')
 
 const ask = (kind, message, initial) => {
   $.openDialog(kind, message.replace(/\r\n?/g, '\n'), initial)
@@ -153,9 +156,18 @@ const ask = (kind, message, initial) => {
 }
 
 $.part({
-  alert(message = '') { ask('alert', `${message}`, '') },
-  confirm(message = '') { return ask('confirm', `${message}`, '') !== null },
-  prompt(message = '', initial = '') { return ask('prompt', `${message}`, `${initial}`) },
+  alert(message = '') {
+    ofWindow(this)
+    ask('alert', `${message}`, '')
+  },
+  confirm(message = '') {
+    ofWindow(this)
+    return ask('confirm', `${message}`, '') !== null
+  },
+  prompt(message = '', initial = '') {
+    ofWindow(this)
+    return ask('prompt', `${message}`, `${initial}`)
+  },
 })
 "##
 
@@ -222,7 +234,7 @@ const checkHandler = (args, name, scheme, url) => {
   if (!/^https?:/.test(parts[0]) || parts[1] !== $.origin()) refuse('SecurityError', `The url provided ('${url}') is not one of this website.`)
 }
 // Only pages that nobody could have changed on their way have these.
-if (!$.isSecure() || $.isWorker()) for (const name of ['registerProtocolHandler', 'unregisterProtocolHandler']) delete Navigator.prototype[name]
+if (!$.isSecure()) for (const name of ['registerProtocolHandler', 'unregisterProtocolHandler']) delete Navigator.prototype[name]
 if ($.isSecure()) {
   define(Navigator.prototype, 'locks', { get() { return $.use('locks').locks }, enumerable: true, configurable: true })
   if (!$.isWorker()) {
@@ -570,6 +582,14 @@ define(Navigator.prototype, 'geolocation', { get() { return geolocation }, enume
 const permissions = new Permissions(KEY), clipboard = new Clipboard(KEY)
 define(Navigator.prototype, 'permissions', { get() { return permissions }, enumerable: true, configurable: true })
 if ($.isSecure()) define(Navigator.prototype, 'clipboard', { get() { return clipboard }, enumerable: true, configurable: true })
+// That of a Worker only tells what doesn't need a document.
+if ($.isWorker()) {
+  define(Navigator, 'name', { value: 'WorkerNavigator', configurable: true })
+  for (const name of [
+    'productSub', 'vendor', 'vendorSub', 'cookieEnabled', 'maxTouchPoints', 'webdriver', 'pdfViewerEnabled', 'doNotTrack', 'plugins', 'mimeTypes', 'userActivation', 'javaEnabled',
+    'getGamepads', 'vibrate', 'sendBeacon', 'registerProtocolHandler', 'unregisterProtocolHandler', 'geolocation', 'clipboard',
+  ]) delete Navigator.prototype[name]
+}
 
 $.part({
   Navigator, WorkerNavigator: Navigator, navigator, UserActivation, clientInformation: navigator, Plugin, PluginArray, MimeType, MimeTypeArray, Permissions, PermissionStatus,
@@ -600,7 +620,7 @@ class ScreenOrientation extends EventTarget {
   get type() { return $.screenTurn()[0] }
   get angle() { return $.screenTurn()[1] }
   // Nothing here holds the screen in place.
-  lock() { return rejected($.domError('NotSupportedError', 'screen.orientation.lock() is not available on this device.')) }
+  lock(orientation) { return rejected($.domError('NotSupportedError', 'screen.orientation.lock() is not available on this device.')) }
   unlock() {}
 }
 handlers(ScreenOrientation, 'change')
@@ -708,7 +728,7 @@ $.part({
 
 /// `requestIdleCallback`
 pub const SOURCE_IDLE: str = r##"
-const { Map, TypeError, options, need, KEY, illegal, Math } = $.use('base')
+const { Map, TypeError, options, need, ofWindow, KEY, illegal, Math } = $.use('base')
 
 class IdleDeadline {
   #end
@@ -739,6 +759,7 @@ $.part({
     return id
   },
   cancelIdleCallback(id) {
+    ofWindow(this)
     need(arguments, 1, 'execute \'cancelIdleCallback\' on \'Window\'')
     waiting.delete(id >>> 0)
   },
