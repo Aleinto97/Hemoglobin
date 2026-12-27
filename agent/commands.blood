@@ -383,7 +383,7 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
             let who = if name == "new" { p.text("user") ?? "" } else { "" }
             let user = b.user_called(k, who)?
             // As when a person types it, another place behind the # needs no new page.
-            if is_new { tab = b.open_tab(address, true, user, 0, b.agents[k].id) } else if b.tab(tab) is .Some(t) && b.is_lent(t) && doing.is_some() { b.open_joined(tab, address) } else if b.tab(tab) is .Some(t) && b.tabs[t].url == address { b.load(tab, .None, typed(address), .Push) } else { b.visit(tab, address) }
+            if is_new { tab = b.open_tab(address, true, user, 0, b.agents[k].id) } else if b.tab(tab) is .Some(t) && doing.is_some() && (b.is_lent(t) || b.has_window(t)) { b.open_joined(tab, address) } else if b.tab(tab) is .Some(t) && b.tabs[t].url == address { b.load(tab, .None, typed(address), .Push) } else { b.visit(tab, address) }
             b.wait_load(id, tab, false)
             if b.run_at(id) is .Some(r) {
                 if is_new && b.tabs_of(k).len() > 1 { b.runs[r].text = "Tab $tab${if who == "" { "" } else { ", ${one_line(who)}" }}:" }
@@ -493,7 +493,8 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
             b.finish(id, tab, "Stopped", [], false)
         }
         "select" => {
-            b.select(tab)
+            // Where the user looks only they decide.
+            if doing is .Some(k) && b.has_window(t) { b.agents[k].own = tab } else { b.select(tab) }
             // What is new there is why somebody goes back.
             if b.tabs[t].crashed != "" { b.finish(id, tab, b.title_line(tab), [], false) } else { b.wait_load(id, tab, true) }
         }
@@ -516,7 +517,7 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
         }
         "network" => {
             let all = b.requests_of(b.tabs[t].live)
-            if doing.is_some() && b.is_lent(t) { for e in mut all { hide_typed(mut e) } }
+            if doing.is_some() { for e in mut all { if b.is_lent(t) || b.tabs[t].hid(e) { hide_typed(mut e) } } }
             for e in all { let _ = b.tabs[t].told.insert("sent ${e.key}") }
             b.finish(id, tab, network_text(all, p.text("find") ?? p.text("target") ?? "", p.text("ms") == .Some("full")), [], false)
         }
@@ -544,7 +545,7 @@ priv fn Browser.list_of_tabs(b: Browser, k: u64) -> str {
     let (out, own): (Vec<str>, u32) = ([], b.tab_of(k))
     for id in b.tabs_of(k) {
         let t = b.tab(id) ?? continue
-        out.push("${if id == own { "*" } else { " " }} $id  ${b.tabs[t].name()}  ${start_of(b.tabs[t].url)}${if b.agents[k].people.find_index({ x => x.1 == b.tabs[t].user }) is .Some(i) { "  (${one_line(b.agents[k].people[i].0)})" } else { "" }}")
+        out.push("${if id == own { "*" } else { " " }} $id  ${b.tabs[t].name()}  ${start_of(b.tabs[t].url)}${if b.agents[k].people.find_index({ x => x.1 == b.tabs[t].user }) is .Some(i) { "  (${one_line(b.agents[k].people[i].0)})" } else { "" }}${if k > 0 && b.has_window(t) { "  (in front of the user)" } else { "" }}")
     }
     std.text.join(out, "\n")
 }
@@ -796,11 +797,12 @@ priv fn Browser.wait_load(mut b: Browser, id: u32, tab: u32, is_brief: bool) nee
     if is_here { b.settle(id) }
 }
 
-/// Closes a tab, and tells whoever wanted that what its page said to it.
-fn Browser.closed(mut b: Browser, tab: u32) needs { Machine } {
+/// Closes a tab, and tells whoever wanted that what its page said to it. If no command did, the user did.
+pub fn Browser.closed(mut b: Browser, tab: u32) needs { Machine } {
     let said = if b.tab(tab) is .Some(t) { std.text.join([("\n! $x") for x in b.tabs[t].happened], "") } else { "" }
     let ids = [r.id for r in b.runs if r.closes && r.tab == tab]
     for r in mut b.runs { if r.closes && r.tab == tab { r.tab = 0 } }
+    if ids.is_empty() && b.tab(tab) is .Some(t) && b.agent(b.tabs[t].agent) is .Some(k) { b.lose_tab(k, tab, "The user closed tab $tab") }
     b.close_tab(tab)
     for id in ids {
         let next = b.tab_of(b.doing(id) ?? 0)
@@ -1434,6 +1436,7 @@ fn Browser.finish(mut b: Browser, id: u32, tab: u32, text: str, move data: Vec<u
         if all.len() > MAX_HAPPENED { out.push("\n! and ${all.len() - MAX_HAPPENED} more: see \"console\" and \"network\"") }
         if !b.agents[k].hurdles.is_empty() { out.push("${if all.is_empty() { "\n\n" } else { "\n" }}! ${b.agents[k].hindered()}") }
     }
+    if doing is .Some(k) { for x in std.mem.take(mut b.agents[k].notes) { out.push("\n! $x") } }
     if b.asks.any({ a => a.0 == id }) {
         let text = std.json.Value.Str(out.trim()).encode()
         return b.told(id, if failed { "{\"error\":$text}" } else { "{\"result\":$text}" })
