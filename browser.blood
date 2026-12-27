@@ -29,6 +29,8 @@ pub struct Options {
     pub is_guest: bool = false
     /// The first window of that app is such a guest, with these addresses.
     pub starts_private: Option<Vec<str>> = .None
+    /// The languages of the user, best first, if somebody knows them already: `Display.languages`.
+    pub languages: Vec<str> = []
     /// Folders of plugins besides the user's own.
     pub plugins: Vec<str> = []
     /// A socket for commands from outside, or -1. This closes it.
@@ -106,6 +108,8 @@ pub struct Browser {
     ending: Vec<(u32, u32)> = []
     host: Host
     speaker: sound.Speaker
+    peers: Peers = Peers {}
+    finder: Finder = Finder {}
     /// The folder with the picture that the user dragged out last, or nothing: `file_to_give`.
     given: str = ""
     /// `Options.driver`, except while it works, and what pages answered it.
@@ -139,6 +143,13 @@ pub struct Browser {
     preloads: Vec<driver.Preload> = []
     /// The users, and how their tabs are: `Tab.user`. The first is for all of them.
     users: Vec<(u32, Guise)>
+    /// The windows have the tabs at their side, and how often something changed about what stays there: `pins.blood`.
+    has_side: bool = false
+    pub kept_at: u64 = 1
+    /// The tabs that the user cleared away together, the one of them that showed, and how many of those are closed by now.
+    clears: Vec<u32> = []
+    cleared_from: u32 = 0
+    cleared: u64 = 0
     /// Tabs that were, the one that closed last at the end, and where each was in the strip: `past.blood`.
     closed: Vec<(PastTab, u64)> = []
 }
@@ -210,7 +221,7 @@ pub enum News {
     DroppedAbove { page: u32, text: str }
     /// The user drags this in a page, which other programs may get, too. Or that is over.
     Drags { page: u32, what: Option<page.Dragged> }
-    /// Which of these words are wrong in these languages: `spelled`. Only on Windows, where only the system knows that.
+    /// Which of these words are wrong in these languages: `spelled`. Not on Linux, where we read the dictionaries.
     Spell { ask: u32, by: Vec<str>, words: Vec<str> }
     /// A page may see what is on the clipboard: `give_clipboard`.
     ReadsClipboard(u32)
@@ -316,6 +327,9 @@ struct Page {
     /// Its picture is in one of these: in the sheet once that lies there.
     picture: paint.Bitmap
     sheet: Sheet = Sheet {}
+    /// How it lay in there when it was complete the last time, and which spots are new since somebody took it from there: `Browser.sheet_picture`.
+    shows: Lies = Lies {}
+    spots: Vec<(u32, u32, u32, u32)> = []
     /// Pictures of the film below it: `below.blood`.
     trays: Sheet = Sheet {}
     below: Below = Below {}
@@ -511,7 +525,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
     needs { Machine, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
-    let languages = system_languages()
+    let languages = system_languages(options.languages)
     let made = try poll.waker(NETWORK)
     match move made {
         .Err(e) => {
@@ -589,10 +603,11 @@ pub fn Browser.private_words(b: Browser, addresses: [str]) -> Vec<str> {
 }
 
 /// Opens addresses in the browser that is the user's, whether that is there already or not.
-pub fn Browser.open_for_user(b: Browser, addresses: Vec<str>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, Sockets } {
-    let argv: Vec<str> = ["hemo", "--session", "", "--profile", b.options.private_of.clone()]
-    for a in addresses { argv.push(a.clone()) }
-    let _ = start_alone(first_program(), argv)
+pub fn Browser.open_for_user(b: Browser, addresses: Vec<str>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, Sockets } { let _ = start_alone(first_program(), b.words_for_user(addresses)) }
+pub fn Browser.words_for_user(b: Browser, addresses: [str]) -> Vec<str> {
+    let out: Vec<str> = ["hemo", "--session", "", "--profile", b.options.private_of.clone()]
+    for a in addresses { out.push(a.clone()) }
+    out
 }
 
 /// Writes down what the profile keeps.
@@ -621,6 +636,8 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     if b.host.listener >= 0 { all.push(Watch { fd: b.host.listener }) }
     for g in b.host.guests { all.push(Watch { fd: g.fd }) }
     if b.speaker.fd >= 0 { all.push(Watch { fd: b.speaker.fd, write: b.speaker.wants_write() }) }
+    for s in b.peers.sockets { all.push(Watch { fd: s.fd }) }
+    if b.finder.fd >= 0 { all.push(Watch { fd: b.finder.fd }) }
     if b.driver is .Some(d) { all.push(Watch { fd: d.input }) }
     for fd in b.key_fds() { all.push(Watch { fd }) }
     b.watch(all)
@@ -637,7 +654,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
             b.hear_network()
         } else if e.token.raw >= WATCHED {
             let fd = (e.token.raw - WATCHED).to_i32()
-            if fd == b.speaker.fd { b.feed_speaker() } else if b.hears_guest(fd) { b.hear_guest(fd) } else if b.key_fds().contains(fd) { b.hear_key(fd) } else if b.driver is .Some(d) && fd == d.input { driver.hear(mut b) } else { b.news.push(.Ready(fd)) }
+            if fd == b.speaker.fd { b.feed_speaker() } else if b.hears_peer(fd) { b.hear_peer(fd) } else if fd == b.finder.fd { b.hear_names() } else if b.hears_guest(fd) { b.hear_guest(fd) } else if b.key_fds().contains(fd) { b.hear_key(fd) } else if b.driver is .Some(d) && fd == d.input { driver.hear(mut b) } else { b.news.push(.Ready(fd)) }
         } else {
             b.hear_page((e.token.raw - PAGES).to_u32(), e)
         }
@@ -859,9 +876,11 @@ fn Page.see(mut p: Page, picture: page.Picture) {
     if std.mem.replace(mut p.sees, picture) == picture { return }
     p.picture = blank_picture()
     p.sheet.lies = Lies {}
+    p.shows = Lies {}
     p.slid = .None
     p.fresh = []
-    p.below.hole = .None
+    // Of a frame the page around it keeps the last picture.
+    if !(p.role is .Child(_)) { p.below.shine = .Nothing }
     p.send(.Sees(picture))
 }
 
@@ -962,6 +981,7 @@ priv fn Browser.end_process(mut b: Browser, i: u64) needs { Machine } {
     if b.pages[i].fd() >= 0 { std.sys.Poll.deregister(mut b.poll, b.pages[i].fd()) ?? () }
     b.net.forget(b.pages[i].number)
     b.speaker.hush(b.pages[i].number, .None)
+    b.end_calls(b.pages[i].number, .None)
     b.leave_process(i)
     b.pages[i].stop()
     // Nobody may ask it any more.
@@ -1128,6 +1148,7 @@ fn Browser.add_tab(mut b: Browser, select: bool, user: u32 = 0, from: u32 = 0, w
         // Whoever only wanted to look something up in a tab at the end comes back to this one.
         if from == 0 { b.fronts[k].came_from = old }
     }
+    b.sort_tabs()
     b.news.push(.Tabs)
     id
 }
@@ -1298,6 +1319,7 @@ pub fn Browser.move_tab(mut b: Browser, id: u32, to: u64) {
         let mine = [i for i in 0..b.tabs.len() if b.tabs[i].window == x.window]
         let _ = try b.tabs.insert(if to < mine.len() { mine[to] } else { b.tabs.len() }, x)
     }
+    b.sort_tabs()
     b.news.push(.Tabs)
 }
 
@@ -1360,6 +1382,18 @@ pub fn Browser.row(b: Browser, number: u32, x: u32, y: u32, mut to: [u32]) -> u6
     let row = p.pixels.view_of()[at..at + n]
     for k in 0..n { to[k] = row[k] }
     n
+}
+
+/// How large the picture of a page is, if the desktop can read it from where it lies.
+fn Browser.sheet_size(b: Browser, number: u32) -> Option<(u32, u32)> {
+    let p: view Page = b.pages[b.page(number)?]
+    if p.shows.size() == 0 || p.shows.from + p.shows.size() > p.sheet.room { .None } else { .Some((p.shows.across, p.shows.high)) }
+}
+
+/// That picture, for `Display.show_page`.
+fn Browser.sheet_picture(mut b: Browser, number: u32) -> Option<SheetPicture> {
+    let (_, i) = (b.sheet_size(number)?, b.page(number)?)
+    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, lies: b.pages[i].shows, new: std.mem.take(mut b.pages[i].spots) })
 }
 
 /// Whether there is a page with this number.
@@ -1632,6 +1666,7 @@ fn Browser.hear_for(mut b: Browser, number: u32, move m: page.In) needs { Machin
             _ => b.arrive(number, move m)
         }
     } else if is_icon(m) { b.hear_icon(number, move m) }
+    else if m is .Call { id, news: .Found { ask, all } } { b.tell_place(number, id, ask, all) }
     else { b.pages[i].send(m) }
 }
 
@@ -2003,4 +2038,9 @@ pub fn Browser.forget(mut b: Browser, address: str) needs { Machine } {
 }
 
 /// Keeps a small picture for the site of an address, as a `data:` address that the interface made. Only for what the user has open themselves.
-pub fn Browser.keep_icon(b: Browser, address: str, icon: str) needs { Machine } { if b.tabs.any({ t => t.is_own() && site_of(t.url) == site_of(address) }) { b.profile.keep_icon(address, icon) } }
+pub fn Browser.keep_icon(b: Browser, address: str, icon: str) needs { Machine } {
+    // What is pinned may lead to another site.
+    if !b.tabs.any({ t => t.is_own() && (t.home == address || site_of(t.url) == site_of(address)) }) { return }
+    b.profile.keep_icon(address, icon)
+    if b.is_at_side(address) { b.profile.keep_icon(address, icon, true) }
+}
