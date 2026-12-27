@@ -52,9 +52,18 @@ vo() { limit 10 osascript -e "tell application \"VoiceOver\" to $1" 2>&1; }
 # macOS asks whether this script may do that, and macOS 27 also whether the website above may be on the network.
 sleep 8; vo 'get content of last phrase' & sleep 4; shot 'may-it'; hands click 600 373 wait 1000 click 571 340 wait 1500; wait $!; vo 'get content of last phrase'
 events "set frontmost of $US to true"; sleep 1; hands click $(at 300 20) wait 1500; shot voice
-said() { for ((i = 0; i < ${2:-1}; i++)); do hands key $1 wait 900; echo "  $(vo 'get content of last phrase') | $(vo 'tell vo cursor to get text under cursor')"; done; }
+# VoiceOver takes keys of its own only from System Events.
+said() {
+  local code=${1%% *} held=
+  for m in ${1#"$code"}; do case $m in ctrl) held+=', control down';; alt) held+=', option down';; cmd) held+=', command down';; shift) held+=', shift down';; esac; done
+  for ((i = 0; i < ${2:-1}; i++)); do
+    if [[ $1 == *'ctrl alt'* ]]; then events "key code $code using {${held:2}}"; sleep 1.2; else hands key $1 wait 900; fi
+    echo "  $(vo 'get content of last phrase') | $(vo 'tell vo cursor to get text under cursor')"
+  done
+}
 echo 'into the page and on from thing to thing'; hands click $(at 700 300) wait 800; echo "  $(vo 'get content of last phrase')"
 said '125 ctrl alt shift'; said '124 ctrl alt' 14; shot 'voice-text'
+echo 'the same by its own script'; for step in 'move into item' 'move right' 'move right' 'move right' 'move right'; do echo "  $step: $(vo "tell vo cursor to $step") $(vo 'get content of last phrase') | $(vo 'tell vo cursor to get text under cursor')"; done
 echo 'from heading to heading, link to link, to the table and on in there'; said '4 ctrl alt cmd' 2; said '37 ctrl alt cmd' 2; said '17 ctrl alt cmd'; said '125 ctrl alt shift'; said '124 ctrl alt' 3; said '125 ctrl alt'; shot 'voice-table'; said '126 ctrl alt shift'
 echo 'a paragraph, a line, a sentence and a word of it'; said '4 ctrl alt cmd shift' 2; said '124 ctrl alt' 2; for code in 35 37 1 13; do said "$code ctrl alt"; done
 echo 'Tab through the fields, and what is typed'; hands click $(at 145 460) wait 700; echo "  $(vo 'get content of last phrase')"; for word in t e 'a '; do hands type "$word" wait 600; echo "  $(vo 'get content of last phrase')"; done
