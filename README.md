@@ -160,10 +160,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 
 A plugin is a folder in `~/.config/hemo/plugins`, on Windows in `%LOCALAPPDATA%\Hemoglobin\plugins`, with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
 
-Two to use and to learn from are in `plugin/examples`. `others` adds `hemo others`, which says whom pages asked besides their own website. `sponsors` jumps over the paid parts of films on YouTube that people have marked at [SponsorBlock](https://sponsor.ajay.app). Its server hears four letters of a hash that thousands of films have in common, not which film you watch. Copy a folder there, or try it with `--plugin`:
-
-    mkdir -p ~/.config/hemo/plugins/sponsors && cd ~/.config/hemo/plugins/sponsors
-    curl -fsSLO "https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/plugin/examples/sponsors/{plugin.json,page.js}"
+One to use and to learn from is `plugin/examples/others`: copied there, or with `--plugin`, it adds `hemo others`, which says whom pages asked besides their own website.
 
 ## How it is built
 
