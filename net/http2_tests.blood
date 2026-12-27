@@ -5,7 +5,7 @@ priv fn lay(net: Net, site: str) needs { Outside, std.tasks.Tasks } {
     let u = at("$site/")
     let begun = std.sys.Net.connect_start(std.sys.SocketAddr.localhost(u.port ?? 0)) ?? return
     let fd = match move begun { .Connected { fd } => fd, .InProgress { fd } => fd }
-    net.lay_trunk(Conn { line: .Plain(tls.io.Wire.new(move fd)), to: destination(u), space: .Local }, u.authority())
+    net.lay_trunk(Conn { line: .Plain(tls.io.Wire.new(move fd)), to: destination(u), space: .Local }, u.authority(), 0)
     while !std.sync.Shared.with_mutex(net.state, { mut s => s.trunks.view_linear().all({ t => t.is_carried() }) }) { std.tasks.sleep(std.time.millis(1)) ?? () }
 }
 
@@ -18,6 +18,24 @@ priv fn is_served(net: Net, to: str, from: Space) -> bool needs { Outside } {
     std.sys.Poll.close(mut h.poll) ?? ()
     std.sync.Shared.with_mutex(net.state, { mut s => s.end(key) })
     r == .Ok(true)
+}
+
+test "a trunk that comes along takes the requests still connecting, even a POST" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let secure = site.replace("http:", "https:")
+            pretend(net, mut l, site, "$secure/", .Local)
+            // The server speaks no TLS: the first connection waits for its hello.
+            net.fetch(1, page.Request { method: "POST", body: std.bytes.of_str("once"), ..request(2, "$secure/say?body=yes") })
+            for _ in 0..1000 { if count(seen).1 >= 2 { break }; std.tasks.sleep(std.time.millis(1)) ?? () }
+            assert count(seen).1 == 2
+            for i in 3u32..7 { net.fetch(1, request(i, "$secure/say?body=$i")) }
+            lay(net, secure)
+            assert finish(net, mut l, 1, 2).body == "yes"
+            for i in 3u32..7 { assert finish(net, mut l, 1, i).body == "$i" }
+            assert count(seen).0 == 6
+        }
+    }
 }
 
 test "many requests share a connection" {
