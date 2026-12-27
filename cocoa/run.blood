@@ -194,8 +194,10 @@ priv fn make_classes() needs { Kit } {
 // --- What the browser wants ---------------------------------------------------------------------
 
 /// Tells a browser something, and waits until it takes that. One that is gone hears nothing.
-fn tell(to: u32, n: desk.News) needs { Kit, std.Unsafe } {
-    let l = line(to) ?? return
+fn tell(to: u32, n: desk.News) needs { Kit, std.Unsafe } { if line(to) is .Some(l) { write_letter(l.fd, n) } }
+
+/// Writes a message after its length.
+fn write_letter<T: bind.Pack>(fd: i32, n: T) needs { Kit } {
     let out = std.buf.new<u8>()
     std.buf.push_le(mut out, 0, 4)
     n.pack(mut out)
@@ -203,7 +205,7 @@ fn tell(to: u32, n: desk.News) needs { Kit, std.Unsafe } {
     for i in 0..4u64 { std.buf.set(mut out, i, (size >> (8 * i) & 0xFF).to_u8()) }
     let at: u64 = 0
     while at < out.len() {
-        let n = Kit.write(l.fd, std.buf.slice_u8(out, at, out.len())) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        let n = Kit.write(fd, std.buf.slice_u8(out, at, out.len())) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
         // Whoever reads next finds out that it is gone.
         if n <= 0 { return }
         at += n.to_u64()
@@ -218,11 +220,11 @@ fn tell_app(n: desk.News) needs { Kit, std.Unsafe } {
 }
 
 /// The next so many bytes, as soon as they are there, or nothing if the browser is gone.
-priv fn read_all(l: Line, size: u64) -> Option<Vec<u8>> needs { Kit } {
+fn read_all(fd: i32, size: u64) -> Option<Vec<u8>> needs { Kit } {
     let out = Vec.zeroed_u8(size)
     let at: u64 = 0
     while at < size {
-        let n = Kit.read(l.fd, mut out.slice_mut(at, size)) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        let n = Kit.read(fd, mut out.slice_mut(at, size)) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
         if n <= 0 { return .None }
         at += n.to_u64()
     }
@@ -248,18 +250,18 @@ priv fn hears(l: Line, milliseconds: i32) -> bool needs { Kit } {
     (Kit.poll(mut wait, 1, milliseconds) catch { std.os.Errno { .. } => 0 }) > 0
 }
 
-priv fn read_order(bytes: [u8]) -> desk.Order fails { std.Malformed } {
+fn unpack<T: bind.Pack>(bytes: [u8]) -> T fails { std.Malformed } {
     let r = bind.reader_with_limit(bytes, bytes.len()) catch { bind.TooLarge { .. } => fail std.Malformed { at: 0 } }
-    let o: desk.Order = bind.Pack.unpack(bytes, mut r)?
+    let x: T = bind.Pack.unpack(bytes, mut r)?
     bind.finished(bytes, r)?
-    o
+    x
 }
 
 /// Carries out one order of a browser.
 priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
     let (size, along) = read_size(l) ?? return lose_line(l)
-    let bytes = read_all(l, size) ?? return lose_line(l)
-    let order = read_order(bytes) catch { std.Malformed { .. } => return }
+    let bytes = read_all(l.fd, size) ?? return lose_line(l)
+    let order = unpack<desk.Order>(bytes) catch { std.Malformed { .. } => return }
     let id = match order {
         .Open { id, title, width, height, dark, .. } => return open_window(l, id, title, width, height, dark)
         .Copy { text, html, image, secret } => return copy(text, html, image, secret)
@@ -327,8 +329,7 @@ priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
         }
         .Hold { on, .. } => {
             keep_head(Head { holds: on, ..head() })
-            let everywhere: u64 = 0xFFFF_FFFF_FFFF_FFFE
-            let _ = Pointer.turn(Pointer.dlsym(everywhere, c"CGAssociateMouseAndMouseCursorPosition"), if on { 0 } else { 1 })
+            let _ = Pointer.turn(Pointer.dlsym(EVERYWHERE, c"CGAssociateMouseAndMouseCursorPosition"), if on { 0 } else { 1 })
         }
         .Choose { many, kinds, .. } => choose(w, view, many, kinds)
         .Stale(_) => keep(view, Pane { stamp: pane(view).stamp.wrapping_add(1), ..pane(view) })
