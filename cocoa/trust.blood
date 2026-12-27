@@ -9,8 +9,41 @@ priv const AS_ROOT: u64 = 1
 priv const LIKE_ROOT: u64 = 2
 priv const NEVER: u64 = 3
 
-/// `News.Trusts`
-fn trusted() -> Vec<Vec<u8>> needs { Kit, Pointer, std.Unsafe } {
+/// Tells a browser `News.Trusts` in a moment. macOS takes some 40 milliseconds for its first answer, for which no window should wait.
+fn tell_trusted(line: u32) needs { Kit } { Kit.soon(Kit.any_queue(0, 0), line.to_u64(), Kit.on_trust()) }
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_trust")
+priv fn on_trust(line: u64) {
+    provide { std.Unsafe } { provide { Kit, Pointer } {
+        let (pool, out) = (new(c"NSAutoreleasePool"), std.buf.new<u8>())
+        desk.News.Trusts(trusted()).pack(mut out)
+        // How long it is, whom to tell, and that.
+        let (all, at) = (std.buf.new<u8>(), Kit.calloc(1, out.len() + 8))
+        std.buf.push_le(mut all, out.len(), 4)
+        std.buf.push_le(mut all, line, 4)
+        let _ = Kit.put(at, all.view_of(), 8)
+        let _ = Kit.put(at + 8, out.view_of(), out.len())
+        Kit.soon(Kit.main_queue(), at, Kit.on_trusted())
+        send(pool, c"drain")
+    } }
+}
+
+@target(os: "macos")
+@c_fn("hemo_cocoa_trusted")
+priv fn on_trusted(at: u64) {
+    provide { Kit, std.Unsafe } {
+        let head = Vec.zeroed_u8(8)
+        let _ = Kit.fetch(mut head, at, 8)
+        let size = std.bytes.load_u32_le(head, 0).to_u64()
+        let bytes = Vec.zeroed_u8(size)
+        let _ = Kit.fetch(mut bytes, at + 8, size)
+        Kit.free(at)
+        tell(std.bytes.load_u32_le(head, 4), unpack<desk.News>(bytes) catch { std.Malformed { .. } => return })
+    }
+}
+
+priv fn trusted() -> Vec<Vec<u8>> needs { Kit, Pointer, std.Unsafe } {
     let (now, out, known): (i32, Vec<Vec<u8>>, Vec<Vec<u8>>) = (2, [], [])
     let library = Kit.dlopen(c"/System/Library/Frameworks/Security.framework/Security", now)
     let (all_of_them, rules_for, bytes) = (Kit.dlsym(library, c"SecTrustSettingsCopyCertificates"), Kit.dlsym(library, c"SecTrustSettingsCopyTrustSettings"), Kit.dlsym(library, c"SecCertificateCopyData"))
