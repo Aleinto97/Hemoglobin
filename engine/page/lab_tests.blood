@@ -1047,6 +1047,23 @@ test "a page registers a service worker and hears how that goes" {
     assert l.log() == "heard up true https://a.example\nredundant false false false\ncontrolled by activated"
 }
 
+test "the page forgets service workers and registrations once the last worker is gone" {
+    let l = played("<body><script>navigator.serviceWorker.ready</script>")
+    let before = 0u64
+    for i in 1..22u32 {
+        let state = RegistrationState { id: i, scope: "https://a.example/", imports: "imports", workers: [WorkerState { id: i, url: "https://a.example/sw.js", state: .Installing }] }
+        l.p.hear(.Registration { state: state.clone(), controls: false }, l.now)
+        l.p.hear(.Registration { state: RegistrationState { workers: [], ..state }, controls: false }, l.now)
+        l.run(100.0)
+        if i == 1 {
+            js.collect(mut l.p)
+            before = l.p.vm.objs.len() - l.p.vm.free_objs.len()
+        }
+    }
+    js.collect(mut l.p)
+    assert l.p.vm.objs.len() - l.p.vm.free_objs.len() < before + 10
+}
+
 test "an agent waits for promises, also for those of libraries" {
     let l = played("<p id=p>x</p>")
     for (code, want) in [
@@ -4599,6 +4616,28 @@ test "a new observer hears something soon, also when nobody looks at the page" {
     assert l.log() == "true"
 }
 
+test "observers stay with their elements but don't keep them" {
+    let l = played(r##"<body><script>
+        const kept = document.createElement('div'), shared = new ResizeObserver(() => {})
+        let told = 0
+        for (const Class of [ResizeObserver, IntersectionObserver]) {
+            new Class(() => ++told).observe(kept)
+            for (let i = 0; i < 10; i++) {
+                const dead = document.createElement('div')
+                document.body.append(dead)
+                shared.observe(dead)
+                new Class(() => dead.id).observe(dead)
+                dead.remove()
+            }
+        }
+    </script>"##)
+    js.collect(mut l.p)
+    assert l.p.dom.nodes.filter({ n => n.tag == .Div }).len() == 1
+    let _ = l.eval("told = 0; kept.style.height = '20px'; document.body.append(kept); 0")
+    l.run(100.0)
+    assert l.eval("told") == "2"
+}
+
 test "a list that loads more at its end does so without a window, too, however fast somebody scrolls" {
     let l = played("<ul id=u></ul><p id=end>more</p><style>li { height: 60px }</style><script>const more = () => { for (let i = 0; i < 20; i++) u.append(document.createElement('li')) }; new IntersectionObserver(all => { if (all.some(x => x.isIntersecting)) setTimeout(more, 10) }).observe(end)</script>")
     l.p.screen.picture = .None
@@ -5178,6 +5217,17 @@ test "scripts find the frames of other pages by their places and names" {
     l.p.hear(.Frames { window: 0, frames: [(SELF, "inner")] }, l.now)
     l.p.hear(.Frames { window: own, frames: [] }, l.now)
     assert l.eval("[next.closed, inside.closed, parent.closed, parent.length, own.contentWindow.length].join()") == "\"true,true,false,1,0\""
+    let before = l.p.web.api.windows_known.len()
+    for i in 1..16u32 {
+        l.p.hear(.Frames { window: own, frames: [(FAR + 50 + i, "deep")] }, l.now)
+        assert l.eval("own.contentWindow.deep.closed") == "false"
+    }
+    l.p.hear(.Frames { window: own, frames: [] }, l.now)
+    js.collect(mut l.p)
+    assert l.p.web.api.windows_known.len() <= before && l.eval("inside.closed") == "true"
+    let _ = l.eval("outerFrame = own.contentWindow; own.remove(); 0")
+    l.run(100.0)
+    assert !l.p.web.api.windows_known.contains(own) && l.eval("outerFrame.closed") == "true"
 }
 
 test "a page says which frames it has, and what they are called" {
@@ -5405,7 +5455,7 @@ test "a page and the tab that it opened know each other" {
     assert l.eval("['_self', '_top', '_parent'].map(x => open('', x, 'noopener') === window).join()") == "\"true,true,true\""
     assert l.eval("[open('https://b.example/2', 'login', 'noopener'), open('', 'login') === w, w.closed, w.close(), w.closed, open('', 'login')].join()") == "\",true,false,,true,\"" && l.said.contains("GET https://b.example/2 in $id")
     l.p.hear(.WindowGone(id), l.now)
-    assert l.eval("w.closed") == "true"
+    assert l.eval("w.closed") == "true" && !l.p.web.api.windows_known.contains(id)
 }
 
 test "a tab that a script opened reaches the page of that" {
