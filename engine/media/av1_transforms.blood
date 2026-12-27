@@ -470,14 +470,14 @@ priv fn inverse(mut t: [simd<i32, 8>; 64], way: u8, n: u64, most: i32) { match w
 
 /// Adds a transform to the samples from `at` on: `reconstruct`, and clause 7.13.3. `numbers` are its coefficients, which are zeros behind that.
 @overflow(wrap)
-fn add_transform(mut d: [i16], at: u64, stride: u64, l: Levels, is_lossless: bool, depth: i32, mut numbers: [i32], mut work: [i32]) {
+fn add_transform<T: Dot + std.Copy>(mut d: [T], at: u64, stride: u64, l: Levels, is_lossless: bool, depth: i32, mut numbers: [i32], mut work: [i32]) {
     let cut = l.cut
     let (w, h) = (1u64 << cut.0, 1u64 << cut.1)
     let (tw, th) = (std.num.min(w, 32), std.num.min(h, 32))
     let (down, across) = WAYS_OF_KIND[l.kind]
     let sizes = cut.0 + cut.1
-    // `Transform_Row_Shift`
-    let shift = if is_lossless { 0i32 } else if sizes & 1 == 1 { if sizes == 5 { 0 } else { 1 } } else { std.num.min(sizes - 4, 4).to_i32() / 2 }
+    if l.count == 1 && l.kind == 0 && numbers[0] != 0 && !is_lossless { return add_mean(mut d, at, stride, cut, depth, mut numbers) }
+    let shift = if is_lossless { 0i32 } else { row_shift(sizes) }
     let (most_row, most_col) = (1i32 << (depth + 7), 1i32 << (std.num.max(depth + 6, 16) - 1))
     let is_oblong = sizes & 1 == 1
     let zero = all8(0)
@@ -522,18 +522,46 @@ fn add_transform(mut d: [i16], at: u64, stride: u64, l: Levels, is_lossless: boo
             let by = if is_lossless { t[k] } else { t[k] + all8(8) >> 4 }
             if across != 2 && count == 8 {
                 let to = at + row * stride + j
-                narrow(std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(d, to)) + by, last).store_slice(mut d, to)
+                put_dots8(mut d, to, narrow(std.simd.i32x8.widen_i16(dots8(d, to)) + by, last))
             } else {
                 let by = by.to_array()
                 for c in 0..count {
                     let to = at + row * stride + if across == 2 { w - 1 - j - c } else { j + c }
-                    d[to] = std.num.clamp(d[to].to_i32() + by[c], 0, last).to_i16()
+                    put_dot(mut d, to, std.num.clamp(dot_at(d, to) + by[c], 0, last))
                 }
             }
         }
         j += 8
     }
 }
+
+/// The same if there is nothing but the first coefficient: all samples change by as much.
+@overflow(wrap)
+priv fn add_mean<T: Dot + std.Copy>(mut d: [T], at: u64, stride: u64, cut: (u64, u64), depth: i32, mut numbers: [i32]) {
+    let sizes = cut.0 + cut.1
+    let shift = row_shift(sizes)
+    let (most_row, most_col) = (1i32 << (depth + 7), 1i32 << (std.num.max(depth + 6, 16) - 1))
+    let x = numbers[0]
+    numbers[0] = 0
+    if sizes & 1 == 1 { x = x * 2896 + 2048 >> 12 }
+    x = std.num.clamp(x * 2896 + 2048 >> 12, -most_row, most_row - 1)
+    x = std.num.clamp(x + (if shift > 0 { 1i32 << (shift - 1) } else { 0 }) >> shift, -most_col, most_col - 1)
+    x = std.num.clamp(x * 2896 + 2048 >> 12, -most_col, most_col - 1) + 8 >> 4
+    let (by, most, w) = (many(std.num.clamp(x, -4095, 4095)), many((1i32 << depth) - 1), 1u64 << cut.0)
+    for y in 0..1u64 << cut.1 {
+        let k: u64 = 0
+        while k < w {
+            let to = at + y * stride + k
+            put_dots(mut d, to, (dots16(d, to) + by).max(many(0)).min(most), w - k)
+            k += 16
+        }
+    }
+}
+
+/// `Transform_Row_Shift`
+@inline
+@overflow(wrap)
+priv fn row_shift(sizes: u64) -> i32 { if sizes & 1 == 1 { if sizes == 5 { 0 } else { 1 } } else { std.num.min(sizes - 4, 4).to_i32() / 2 } }
 
 /// Samples from 0 to `last`.
 @inline(always)

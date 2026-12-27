@@ -7,19 +7,19 @@ namespace media
 
 /// Smooths the edges between transforms: clause 7.14. All that run down come before those that run across, of which the first ones have to wait for
 /// the rows above.
-fn Band1.smooth_edges(mut g: Band1, x: Av1Plan) {
+fn Band1.smooth_edges<T: Dot + std.Copy>(g: Band1, x: Av1Plan, mut d: [T]) {
     for p in 0..x.q.planes {
         if !x.smooths(p) { continue }
-        g.smooth_rows(x, p, true, 0, g.rows[p] / 4)
-        g.smooth_rows(x, p, false, 1, g.rows[p] / 4)
+        g.smooth_rows(x, p, true, 0, g.rows[p] / 4, mut d)
+        g.smooth_rows(x, p, false, 1, g.rows[p] / 4, mut d)
     }
 }
 
-fn Band1.smooth_first(mut g: Band1, x: Av1Plan) { for p in 0..x.q.planes { if x.smooths(p) && g.rows[p] > 0 { g.smooth_rows(x, p, false, 0, 1) } } }
+fn Band1.smooth_first<T: Dot + std.Copy>(g: Band1, x: Av1Plan, mut d: [T]) { for p in 0..x.q.planes { if x.smooths(p) && g.rows[p] > 0 { g.smooth_rows(x, p, false, 0, 1, mut d) } } }
 
 @overflow(wrap)
-priv fn Band1.smooth_rows(mut g: Band1, x: Av1Plan, p: u64, is_down: bool, from: u64, to: u64) {
-    let (long, stride) = (g.longs[p], g.strides[p])
+priv fn Band1.smooth_rows<T: Dot + std.Copy>(g: Band1, x: Av1Plan, p: u64, is_down: bool, from: u64, to: u64, mut d: [T]) {
+    let (long, stride, start) = (g.longs[p], g.strides[p], g.place(p, 0, g.tops[p]))
     // Four parts of an edge at a time, which are 16 samples: each has a strength and a reach of its own.
     let (step_y, step_k, next) = if is_down { (4u64, 1u64, long) } else { (1u64, 4u64, 1u64) }
     let y = from
@@ -32,7 +32,7 @@ priv fn Band1.smooth_rows(mut g: Band1, x: Av1Plan, p: u64, is_down: bool, from:
             if four[0] | four[1] | four[2] | four[3] != 0 {
                 let lanes = [0u8; 32]
                 for i in 0..4u64 { std.bytes.store_u64_le_slice(mut lanes, i * 8, four[i].to_u64() * 0x1_0001_0001_0001) }
-                smooth_edge16(mut g.planes[p], (HEAD + y * 4) * stride + SIDE + k * 4, stride, is_down, std.simd.i16x16.load(lanes, 0), x.h.sharpness, (x.q.depth - 8).to_i32(), p > 0)
+                smooth_edge16(mut d, start + y * 4 * stride + k * 4, stride, is_down, std.simd.i16x16.load(lanes, 0), x.h.sharpness, (x.q.depth - 8).to_i32(), p > 0)
             }
             k += step_k
         }
@@ -43,7 +43,7 @@ priv fn Band1.smooth_rows(mut g: Band1, x: Av1Plan, p: u64, is_down: bool, from:
 /// Smooths 16 lines of samples across an edge, of which the first sample behind it is at `at`: clause 7.14.6. `how` has the strength for each of them, and
 /// 256 times how far it may reach.
 @overflow(wrap)
-priv fn smooth_edge16(mut d: [i16], at: u64, stride: u64, is_down: bool, how: simd<i16, 16>, sharpness: i32, shift: i32, is_colour: bool) {
+priv fn smooth_edge16<T: Dot + std.Copy>(mut d: [T], at: u64, stride: u64, is_down: bool, how: simd<i16, 16>, sharpness: i32, shift: i32, is_colour: bool) {
     let (level, size, deep) = (how & many(63), how >> 8, shift.to_i16())
     // `limit`, `blimit` and `thresh`: clause 7.14.6.2.
     let limit = level >> (if sharpness > 4 { 2 } else if sharpness > 0 { 1 } else { 0 })
@@ -106,15 +106,15 @@ priv fn smooth_edge16(mut d: [i16], at: u64, stride: u64, is_down: bool, how: si
                         put_columns16(mut d, at - 8, stride, front)
                         put_columns16(mut d, at, stride, back)
                     } else {
-                        for i in 2..8 { front[i].store_slice(mut d, at - (8 - i) * stride) }
-                        for i in 0..6 { back[i].store_slice(mut d, at + i * stride) }
+                        for i in 2..8 { put_dots(mut d, at - (8 - i) * stride, front[i], 16) }
+                        for i in 0..6 { put_dots(mut d, at + i * stride, back[i], 16) }
                     }
                     return
                 }
             }
         }
     }
-    if is_down { put_columns16(mut d, at - 4, stride, out) } else { for i in 1..7 { out[i].store_slice(mut d, at + i * stride - 4 * stride) } }
+    if is_down { put_columns16(mut d, at - 4, stride, out) } else { for i in 1..7 { put_dots(mut d, at + i * stride - 4 * stride, out[i], 16) } }
 }
 
 /// The six samples on each side of an edge as the mean of 13 around each, of which the three in the middle count twice. What is further out is like the last.
@@ -140,21 +140,21 @@ priv fn mean_of_thirteen(front: [simd<i16, 16>; 8], back: [simd<i16, 16>; 8]) ->
 /// Eight rows of 16 samples.
 @inline(always)
 @overflow(wrap)
-priv fn rows16(d: [i16], at: u64, stride: u64) -> [simd<i16, 16>; 8] {
+priv fn rows16<T: Dot>(d: [T], at: u64, stride: u64) -> [simd<i16, 16>; 8] {
     let x = [many(0); 8]
-    for i in 0..8 { x[i] = std.simd.i16x16.load_slice(d, at + i * stride) }
+    for i in 0..8 { x[i] = dots16(d, at + i * stride) }
     x
 }
 
 /// Eight columns of 16 samples.
 @inline(always)
 @overflow(wrap)
-priv fn columns16(d: [i16], at: u64, stride: u64) -> [simd<i16, 16>; 8] {
+priv fn columns16<T: Dot>(d: [T], at: u64, stride: u64) -> [simd<i16, 16>; 8] {
     let x = [many(0); 8]
     for i in 0..8 {
         let both = [0u8; 32]
-        std.simd.i16x8.load_slice(d, at + i * stride).store(mut both, 0)
-        std.simd.i16x8.load_slice(d, at + (i + 8) * stride).store(mut both, 16)
+        dots8(d, at + i * stride).store(mut both, 0)
+        dots8(d, at + (i + 8) * stride).store(mut both, 16)
         x[i] = std.simd.i16x16.load(both, 0)
     }
     weave16(weave16(weave16(x)))
@@ -162,13 +162,13 @@ priv fn columns16(d: [i16], at: u64, stride: u64) -> [simd<i16, 16>; 8] {
 
 @inline(always)
 @overflow(wrap)
-priv fn put_columns16(mut d: [i16], at: u64, stride: u64, x: [simd<i16, 16>; 8]) {
+priv fn put_columns16<T: Dot>(mut d: [T], at: u64, stride: u64, x: [simd<i16, 16>; 8]) {
     let x = weave16(weave16(weave16(x)))
     for i in 0..8 {
         let both = [0u8; 32]
         x[i].store(mut both, 0)
-        std.simd.i16x8.load(both, 0).store_slice(mut d, at + i * stride)
-        std.simd.i16x8.load(both, 16).store_slice(mut d, at + (i + 8) * stride)
+        put_dots8(mut d, at + i * stride, std.simd.i16x8.load(both, 0))
+        put_dots8(mut d, at + (i + 8) * stride, std.simd.i16x8.load(both, 16))
     }
 }
 
@@ -195,126 +195,117 @@ priv fn woven16(a: simd<i16, 16>, b: simd<i16, 16>, from: u8) -> simd<i16, 16> {
 
 // --- Rings --------------------------------------------------------------------------------------
 
-@inline
-priv fn copy_samples(mut to: [i16], at: u64, from: [i16], start: u64, n: u64) { for i in 0..n { to[at + i] = from[start + i] } }
-
 /// Room for the filters that come after the edges.
 struct CleanRoom {
-    /// By plane, the rows of a chunk behind CDEF, and the rows as they were before that, made as wide as the picture is to be. Both begin
-    /// with the two rows above the chunk, which are empty in the first one, and end with two below.
-    clean: [Vec<i16>; 3]
-    before: [Vec<i16>; 3]
+    /// The direction in which each 8x8 of a chunk changes least, and how clear that is.
+    ways: Vec<(u64, i32)>
+    /// Blocks without rings of the last two rows of blocks, and where they belong. They wait, since the next row needs the samples as they were.
+    blocks: [Vec<i16>; 2]
+    places: [Vec<u32>; 2]
+    /// Four rows between two stripes as they were before, and those of a stripe with some around it.
+    before: Vec<i16>
     rows: Vec<i16>
     guided: Guided
 }
 
-fn CleanRoom.new() -> CleanRoom { CleanRoom { clean: [[], [], []], before: [[], [], []], rows: [], guided: Guided.new() } }
+fn CleanRoom.new() -> CleanRoom { CleanRoom { ways: [], blocks: [[], []], places: [[], []], before: [], rows: [], guided: Guided.new() } }
 
 /// Stands for a sample outside of the picture. It is so far from any other that it counts for nothing.
 priv const OUTSIDE: i16 = 30000
 
-/// Does all that comes after the edges, and puts out a chunk: CDEF, widening and restoration. Clause 7.4.
+/// Does all that comes after the edges to the rows of a chunk: CDEF, widening and restoration. Clause 7.4. Above and below them are two rows more, which
+/// stay as they are.
 @overflow(wrap)
-fn Band1.clean(mut g: Band1, x: Av1Plan, s: Shot1, k: u64, mut out: [i16]) {
+fn Band1.clean<T: Dot + std.Copy>(mut g: Band1, x: Av1Plan, s: Shot1<T>, k: u64, mut d: [T]) {
     let is_wider = x.h.wide != x.h.full_wide
-    let has_cdef = x.q.has_cdef && !x.h.is_lossless
-    let top = (k * s.square).to_i64() - LATER.to_i64()
-    let last = (x.rows * 4).to_i64()
-    if has_cdef { g.fence(x, top) }
+    let (top, last) = ((k * s.square).to_i64() - LATER.to_i64(), (x.rows * 4).to_i64())
     for p in 0..x.q.planes {
         let (sx, sy) = x.q.halves(p)
         let (from, to) = (std.num.max(top, 0) >> sy.to_i64(), std.num.min(top + s.square.to_i64(), last) >> sy.to_i64())
         if from >= to { continue }
-        // The first row of the chunk that is in the picture, and where it is in this band.
+        // The first row of the chunk that is in the picture.
         let skipped = (from - (top >> sy.to_i64())).to_u64()
-        let at = g.row_of(p, sy, skipped)
-        let (rows, stride) = ((to - from).to_u64(), s.strides[p])
-        let to_out = s.starts[p] + skipped * stride
-        if x.h.restore[p] == 0 && !is_wider {
-            if has_cdef { g.unring(x, p, skipped, rows, mut out, to_out, stride) } else {
-                let wide = s.plane(p).0
-                for y in 0..rows { std.slice.copy_from(mut out[to_out + y * stride..to_out + y * stride + wide], g.planes[p].view_of()[at + y * g.strides[p]..at + y * g.strides[p] + wide]) }
-            }
-            continue
+        let (rows, stride, at) = ((to - from).to_u64(), g.strides[p], g.starts[p] + (MORE + skipped) * g.strides[p] + SIDE)
+        let (coded, wide) = (x.cols * 4 >> sx, s.plane(p).0)
+        // In a large square there are two stripes to restore, and what is where they meet has to be kept as it is now.
+        let border = (64 >> sy) - skipped
+        let has_two = x.h.restore[p] != 0 && s.square == 128 && rows > border
+        if has_two {
+            if g.clean.before.len() != stride * 4 { g.clean.before = Vec.filled(stride * 4, 0) }
+            for y in 0..std.num.min(4, rows + 4 - border) { for i in 0..coded { g.clean.before[y * stride + i] = dot_at(d, at + (border + y - 2) * stride + i).to_i16() } }
         }
-        let (long, wide, plain) = (std.num.max(stride, g.strides[p]), s.plane(p).0, x.cols * 4 >> sx)
-        let n = long * (rows + 4)
-        let (clean, before) = (std.mem.take(mut g.room_clean.clean[p]), std.mem.take(mut g.room_clean.before[p]))
-        if clean.len() < n { clean = Vec.filled(n, 0) }
-        if before.len() < n { before = Vec.filled(n, 0) }
-        if has_cdef { g.unring(x, p, skipped, rows, mut clean, 2 * long, long) } else { for y in 0..rows { std.slice.copy_from(mut clean[(y + 2) * long..(y + 2) * long + plain], g.planes[p].view_of()[at + y * g.strides[p]..at + y * g.strides[p] + plain]) } }
-        if x.h.restore[p] != 0 { for y in 0..rows + 4 { std.slice.copy_from(mut before[y * long..y * long + plain], g.planes[p].view_of()[at + y * g.strides[p] - 2 * g.strides[p]..at + y * g.strides[p] - 2 * g.strides[p] + plain]) } }
+        if x.q.has_cdef && !x.h.is_lossless { g.unring(x, p, from, rows, mut d, at) }
         if is_wider {
             let narrow = x.h.wide + sx >> sx
-            widen(mut clean[2 * long..], long, narrow, wide, plain, rows, x.q.depth)
-            if x.h.restore[p] != 0 { widen(mut before, long, narrow, wide, plain, rows + 4, x.q.depth) }
+            let (above, below) = if x.h.restore[p] != 0 { (2u64, 2u64) } else { (0u64, 0u64) }
+            widen(mut d, at - above * stride, stride, narrow, wide, coded, rows + above + below, x.q.depth)
+            if has_two { widen(mut g.clean.before, 0, stride, narrow, wide, coded, 4, x.q.depth) }
         }
-        if x.h.restore[p] == 0 { for y in 0..rows { std.slice.copy_from(mut out[to_out + y * stride..to_out + y * stride + wide], clean.view_of()[(y + 2) * long..(y + 2) * long + wide]) } } else {
-            restore(x, s, p, from, rows, clean, before, long, mut out, to_out, mut g.room_clean)
-        }
-        g.room_clean.clean[p] = move clean
-        g.room_clean.before[p] = move before
+        if x.h.restore[p] != 0 { restore(x, s, p, from, rows, mut d, at, mut g.clean) }
     }
 }
 
-/// Where a row of the chunk begins in this band.
-@inline
+/// Takes rings away around sharp things in some rows, of which `first` is the first one in the picture: clause 7.15.
 @overflow(wrap)
-priv fn Band1.row_of(g: Band1, p: u64, sy: u64, y: u64) -> u64 { (HEAD - (LATER >> sy) + y) * g.strides[p] + SIDE }
-
-/// Marks what is around the picture: CDEF looks up to two samples far.
-@overflow(wrap)
-priv fn Band1.fence(mut g: Band1, x: Av1Plan, top: i64) {
-    for p in 0..x.q.planes {
-        let (sx, sy) = x.q.halves(p)
-        let (wide, stride, later) = (x.cols * 4 >> sx, g.strides[p], LATER >> sy)
-        let first = top >> sy.to_i64()
-        let below = (x.rows * 4 >> sy).to_i64()
-        for i in 0..later + g.rows[p] + 4 {
-            let y = first + i.to_i64() - 2
-            if i >= later + g.rows[p] + 2 && g.rows[p] > 0 { break }
-            let at = (HEAD - later - 2 + i) * stride
-            if y < 0 || y >= below { std.slice.fill(mut g.planes[p][at..at + stride], OUTSIDE) } else {
-                for k in 0..8u64 {
-                    g.planes[p][at + SIDE - 1 - k] = OUTSIDE
-                    g.planes[p][at + SIDE + wide + k] = OUTSIDE
-                }
-            }
-        }
-    }
-}
-
-/// Takes rings away around sharp things in some rows of a chunk, and puts them out: clause 7.15.
-@overflow(wrap)
-priv fn Band1.unring(mut g: Band1, x: Av1Plan, p: u64, skipped: u64, rows: u64, mut out: [i16], to: u64, stride: u64) {
+priv fn Band1.unring<T: Dot + std.Copy>(mut g: Band1, x: Av1Plan, p: u64, first: i64, rows: u64, mut d: [T], at: u64) {
     let (sx, sy) = x.q.halves(p)
-    let shift = (x.q.depth - 8).to_i32()
+    let (shift, stride, cols, long) = ((x.q.depth - 8).to_i32(), g.strides[p], x.cols / 2, g.longs[0] / 2)
     let (wide8, high8) = (8 >> sx, 8 >> sy)
-    let from = g.row_of(p, sy, skipped)
-    let wide = x.cols * 4 >> sx
-    for y in 0..rows { std.slice.copy_from(mut out[to + y * stride..to + y * stride + wide], g.planes[p].view_of()[from + y * g.strides[p]..from + y * g.strides[p] + wide]) }
-    // The first row of blocks of 8x8 in this band is the last one of the band before.
-    let first = g.tops[0] / 8
+    let (row0, all_rows) = (first.to_u64() / high8, x.rows / 2)
     let across = (x.cols + 31) / 32 * 2
+    // The first row of blocks that this band knows is the last one of the band before.
+    let known = g.tops[0] / 8 - 1
     // The colours go by the brightness, which comes first.
-    if p == 0 { refill(mut g.ways, (rows / 8 + skipped / 8 + 1) * (x.cols / 2), (0u64, 0i32)) }
+    if p == 0 { refill(mut g.clean.ways, rows / 8 * cols, (0u64, 0i32)) }
+    for c in 0..2 { if g.clean.blocks[c].len() < cols * 64 { g.clean.blocks[c] = Vec.filled(cols * 64, 0) } }
+    let around = [0i16; 192]
     for i in 0..rows / high8 {
-        let row = (skipped + i * high8) / high8
-        for col in 0..x.cols / 2 {
-            if !g.busy[row * (g.longs[0] / 2) + col] { continue }
-            let kind = x.cdef_kinds[(first + row - 1) / 8 * across + col / 8]
+        let (row, c) = (row0 + i, i & 1)
+        g.clean.places[c].clear()
+        for col in 0..cols {
+            if !g.busy[(row - known) * long + col] { continue }
+            let kind = x.cdef_kinds[row / 8 * across + col / 8]
             if kind == 255 { continue }
             let k = x.h.cdef[kind]
+            if k == [0; 4] { continue }
+            let here = at + i * high8 * stride + col * wide8
+            // The block and two samples around it.
+            for y in 0..high8 + 4 { dots16(d, here + y * stride - 2 * stride - 2).store_slice(mut around, y * 16) }
             // Only the first strengths go by the direction.
-            if p == 0 { g.ways[row * (x.cols / 2) + col] = if k[0] == 0 && k[2] == 0 { (0, 0) } else { way_of(g.planes[0], g.row_of(0, 0, row * 8) + col * 8, g.strides[0], shift) } }
-            let (way, much) = g.ways[row * (x.cols / 2) + col]
+            if p == 0 && (k[0] != 0 || k[2] != 0) { g.clean.ways[i * cols + col] = way_of(around, 34, 16, shift) }
+            let (way, much) = g.clean.ways[i * cols + col]
             let (one, two, damping) = if p == 0 {
                 let more = if much >> 6 > 0 { std.num.min(31 - (much >> 6).to_u32().leading_zeros().to_i32(), 12) } else { 0 }
                 (if much > 0 { (k[0] << shift) * (4 + more) + 8 >> 4 } else { 0 }, k[1] << shift, x.h.damping + shift)
             } else { (k[2] << shift, k[3] << shift, x.h.damping + shift - 1) }
             if one == 0 && two == 0 { continue }
+            for y in 0..2u64 {
+                if row == 0 { many(OUTSIDE.to_i32()).store_slice(mut around, y * 16) }
+                if row + 1 == all_rows { many(OUTSIDE.to_i32()).store_slice(mut around, (high8 + 2 + y) * 16) }
+            }
+            for y in 0..high8 + 4 {
+                for j in 0..2u64 {
+                    if col == 0 { around[y * 16 + j] = OUTSIDE }
+                    if col + 1 == cols { around[y * 16 + 2 + wide8 + j] = OUTSIDE }
+                }
+            }
             let turned = if (if p == 0 { k[0] } else { k[2] }) == 0 { 0u64 } else if p > 0 && sx != sy { if sx == 1 { [7u64, 0, 2, 4, 5, 6, 6, 6][way] } else { [1u64, 2, 2, 2, 3, 4, 6, 0][way] } } else { way }
-            unring_block(g.planes[p], from + i * high8 * g.strides[p] + col * wide8, g.strides[p], mut out, to + i * high8 * stride + col * wide8, stride, wide8, high8, turned, one, two, damping, shift)
+            unring_block(around, 34, 16, mut g.clean.blocks[c], g.clean.places[c].len() * 64, 8, wide8, high8, turned, one, two, damping, shift)
+            g.clean.places[c].push(here.to_u32())
+        }
+        if i > 0 { g.clean.put_blocks(1 - c, wide8, high8, stride, mut d) }
+    }
+    if rows >= high8 { g.clean.put_blocks((rows / high8 - 1) & 1, wide8, high8, stride, mut d) }
+}
+
+/// Puts blocks where they belong.
+@overflow(wrap)
+priv fn CleanRoom.put_blocks<T: Dot + std.Copy>(r: CleanRoom, c: u64, wide: u64, high: u64, stride: u64, mut d: [T]) {
+    for i in 0..r.places[c].len() {
+        let at = r.places[c][i].to_u64()
+        for y in 0..high {
+            let line = i * 64 + y * 8
+            if wide == 8 { put_dots8(mut d, at + y * stride, std.simd.i16x8.load_slice(r.blocks[c], line)) } else { for k in 0..4u64 { put_dot(mut d, at + y * stride + k, r.blocks[c][line + k].to_i32()) } }
         }
     }
 }
@@ -452,73 +443,74 @@ priv fn some_rows(d: [i16], at: u64, n: u64, wide: u64) -> simd<i16, 16> {
 
 /// Makes rows as wide as they should be, for pictures that were packed narrower: clause 7.16.
 @overflow(wrap)
-priv fn widen(mut d: [i16], stride: u64, from: u64, to: u64, most: u64, rows: u64, depth: u64) {
+priv fn widen<T: Dot + std.Copy>(mut d: [T], at: u64, stride: u64, from: u64, to: u64, most: u64, rows: u64, depth: u64) {
     let step = ((from << 14) + to / 2) / to
     let error = (to * step).to_i64() - (from << 14).to_i64()
     let start = (-(((to - from) << 13).to_i64()) + (to / 2).to_i64()) / to.to_i64() + 128 - error / 2 & 16383
     let last = (1i32 << depth.to_i32()) - 1
-    let row = Vec.filled<i16>(most, 0)
+    let row = Vec.filled<i32>(most, 0)
     for y in 0..rows {
-        copy_samples(mut row, 0, d, y * stride, most)
+        for x in 0..most { row[x] = dot_at(d, at + y * stride + x) }
         for x in 0..to {
-            let at = start + (x * step).to_i64() - 16384
-            let (whole, part) = (at >> 14, ((at & 16383) >> 8).to_u64())
+            let place = start + (x * step).to_i64() - 16384
+            let (whole, part) = (place >> 14, ((place & 16383) >> 8).to_u64())
             let sum: i32 = 64
             for k in 0..8u64 {
                 let i = std.num.clamp(whole + k.to_i64() - 3, 0, most.to_i64() - 1).to_u64()
                 let tap = if part <= 32 { WIDENING[part][k].to_i32() } else { WIDENING[64 - part][7 - k].to_i32() }
-                sum += row[i].to_i32() * tap
+                sum += row[i] * tap
             }
-            d[y * stride + x] = std.num.clamp(sum >> 7, 0, last).to_i16()
+            put_dot(mut d, at + y * stride + x, std.num.clamp(sum >> 7, 0, last))
         }
     }
 }
 
 // --- Restoration --------------------------------------------------------------------------------
 
-/// Restores some rows of a plane, from the row `first` on: clause 7.17. They go by stripes of 64 rows of brightness, as chunks do. `clean` and `before` are
-/// those of `CleanRoom`: beyond a stripe samples count as they were before CDEF, two rows far.
+/// Restores some rows of a plane, from the row `first` on: clause 7.17. They go by stripes of 64 rows of brightness, as chunks do. Beyond a stripe two rows
+/// count as they were before CDEF: they are those around the chunk, or in `CleanRoom.before`.
 @overflow(wrap)
-priv fn restore(x: Av1Plan, s: Shot1, p: u64, first: i64, count: u64, clean: [i16], before: [i16], stride: u64, mut out: [i16], to: u64, mut room: CleanRoom) {
-    let sy = x.q.halves(p).1
+priv fn restore<T: Dot + std.Copy>(x: Av1Plan, s: Shot1<T>, p: u64, first: i64, count: u64, mut d: [T], at: u64, mut room: CleanRoom) {
+    let (sy, stride) = (x.q.halves(p).1, s.strides[p])
     let (wide, high) = s.plane(p)
     let (across, down) = x.h.units(x.q, p)
     let unit = x.h.unit[p]
     // Three samples more on all sides.
-    let long = wide + 16
+    let long = wide + 32
     if room.rows.len() < long * (64 + 6) + 16 { room.rows = Vec.filled(long * (64 + 6) + 16, 0) }
     let last = std.num.min(first + count.to_i64(), high.to_i64()) - 1
-    let from = first
+    let (from, border) = (first, -8i64)
     while from <= last {
         // `StripeStartY` and `StripeEndY`
         let stripe = (from << sy.to_i64()) + 8 >> 6
         let (start, end) = (stripe * 64 - 8 >> sy.to_i64(), (stripe * 64 + 56 >> sy.to_i64()) - 1)
         let to_row = std.num.min(end, last)
+        if from == first && to_row < last { border = to_row + 1 }
         let k: u64 = 0
         for y in from - 3..to_row + 4 {
-            let row = std.num.clamp(y, 0, high.to_i64() - 1)
-            let at = k * long + 3
-            let is_beyond = row < start || row > end
-            let place = ((std.num.clamp(row, start - 2, end + 2) - first + 2).to_u64()) * stride
-            copy_samples(mut room.rows, at, if is_beyond { before } else { clean }, place, wide)
+            let row = std.num.clamp(std.num.clamp(y, 0, high.to_i64() - 1), start - 2, end + 2)
+            let (to, i) = (k * long + 3, 0u64)
+            let is_kept = (row < start || row > end) && row >= border - 2 && row < border + 2
+            let place = (at.to_i64() + (row - first) * stride.to_i64()).to_u64()
+            while i < wide {
+                (if is_kept { std.simd.i16x16.load_slice(room.before, (row - border + 2).to_u64() * stride + std.num.min(i, stride - 16)) } else { dots16(d, place + i) }).store_slice(mut room.rows, to + i)
+                i += 16
+            }
             for i in 0..3u64 {
-                room.rows[at - 1 - i] = room.rows[at]
-                room.rows[at + wide + i] = room.rows[at + wide - 1]
+                room.rows[to - 1 - i] = room.rows[to]
+                room.rows[to + wide + i] = room.rows[to + wide - 1]
             }
             k += 1
         }
         let row = std.num.min(down - 1, ((stripe.to_u64() * 64) >> sy) / unit)
-        let (place, tall) = (to + (from - first).to_u64() * s.strides[p], (to_row - from + 1).to_u64())
+        let (place, tall) = (at + (from - first).to_u64() * stride, (to_row - from + 1).to_u64())
         for i in 0..across {
             let r = x.repairs[p][row * across + i]
             let left = i * unit
             let right = if i + 1 == across { wide } else { left + unit }
-            let at = 3 * long + 3 + left
-            match r.kind {
-                0 => for y in 0..tall { copy_samples(mut out, place + y * s.strides[p] + left, room.rows, at + y * long, right - left) }
-                1 => wiener(room.rows, long, at, right - left, tall, r, mut out, place + left, s.strides[p], x.q.depth.to_i32())
-                _ => guided(room.rows, long, at, right - left, tall, r, mut out, place + left, s.strides[p], x.q.depth.to_i32(), mut room.guided)
-            }
+            let from = 3 * long + 3 + left
+            if r.kind == 1 { wiener(room.rows, long, from, right - left, tall, r, mut d, place + left, stride, x.q.depth.to_i32()) }
+            if r.kind == 2 { guided(room.rows, long, from, right - left, tall, r, mut d, place + left, stride, x.q.depth.to_i32(), mut room.guided) }
         }
         from = to_row + 1
     }
@@ -537,7 +529,7 @@ priv fn Guided.new() -> Guided { Guided { sums: [], squares: [], a: [], b: [], f
 
 /// Seven taps across and seven down: clause 7.17.4.
 @overflow(wrap)
-priv fn wiener(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: Repair, mut to: [i16], place: u64, stride: u64, depth: i32) {
+priv fn wiener<T: Dot + std.Copy>(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: Repair, mut to: [T], place: u64, stride: u64, depth: i32) {
     let taps = [[many(0); 4]; 2]
     for k in 0..2 {
         let c = [r.taps[k][0].to_i16(), r.taps[k][1].to_i16(), r.taps[k][2].to_i16()]
@@ -575,7 +567,7 @@ priv fn wiener(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: Repair, mut t
                 a = a + even[y + j * 2].madd(taps[0][j])
                 b = b + odd[y + j * 2].madd(taps[0][j])
             }
-            put_moved(in_turns(a >> second, b >> second).max(many(0)).min(last), mut to, place + y * stride + k, wide - k)
+            put_dots(mut to, place + y * stride + k, in_turns(a >> second, b >> second).max(many(0)).min(last), wide - k)
         }
         k += 16
     }
@@ -583,7 +575,7 @@ priv fn wiener(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: Repair, mut t
 
 /// The guided filter: a mixture of the samples and of two pictures that are smoother where nothing happens. Clause 7.17.2.
 @overflow(wrap)
-priv fn guided(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: Repair, mut to: [i16], place: u64, stride: u64, depth: i32, mut room: Guided) {
+priv fn guided<T: Dot + std.Copy>(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: Repair, mut to: [T], place: u64, stride: u64, depth: i32, mut room: Guided) {
     let g = GUIDES[r.set.to_u64()]
     for pass in 0..2u64 { if g[pass * 2] > 0 { smoother(d, n, at, wide, tall, g[pass * 2].to_u64(), g[pass * 2 + 1].to_u32(), pass == 0, depth, mut room) } }
     let (w0, w1) = (r.weights[0], r.weights[1])
@@ -593,7 +585,7 @@ priv fn guided(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: Repair, mut t
         for x in 0..wide {
             let u = d[at + y * n + x].to_i32() << 4
             let v = w1 * u + w0 * (if g[0] > 0 { room.fine[0][y * wide + x] } else { u }) + w2 * if g[2] > 0 { room.fine[1][y * wide + x] } else { u }
-            to[place + y * stride + x] = std.num.clamp(v + 1024 >> 11, 0, last).to_i16()
+            put_dot(mut to, place + y * stride + x, std.num.clamp(v + 1024 >> 11, 0, last))
         }
     }
 }

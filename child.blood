@@ -617,19 +617,24 @@ priv fn make_film(mut makers: Vec<page.Maker>, plan: media.FilmPlan, step: u64, 
     }
 }
 
-/// The same for AV1.
+/// Makes a chunk of a picture in AV1, with a band that no other thread has.
+priv fn make_chunk<T: media.Dot>(m: page.Maker, plan: media.FilmPlan, step: u64, k: u64, mut out: [T], bands: std.sync.Mutex<Vec<media.Band1>>) {
+    let band = bands.with({ all => all.pop() ?? media.Band1.new() })
+    m.make_chunk(plan, step, k, mut out, mut band)
+    bands.with({ all => all.push(move band) })
+}
+
+/// `make_film` for AV1.
 priv fn make_chunks(mut m: page.Maker, plan: media.FilmPlan, step: u64, wants: bool) needs { std.tasks.Tasks } {
     let lent = m.lend_chunks(plan, step)
     if move lent is .Some(c) {
-        let media.Chunks { samples, size, count, bands } = move c
+        let media.Chunks { small, large, size, count, bands } = move c
         let pool: std.sync.Mutex<Vec<media.Band1>> = std.sync.Mutex.new(move bands)
         let maker: view page.Maker = m
-        std.tasks.par_for_chunks_mut(mut samples[..count * size], size, { k, out =>
-            let band = pool.with({ all => all.pop() ?? media.Band1.new() })
-            maker.make_chunk(plan, step, k, mut out, mut band)
-            pool.with({ all => all.push(move band) })
-        })
-        m.take_chunks(media.Chunks { samples: move samples, size, count, bands: std.sync.Mutex.into_inner(move pool) })
+        // They are in one of the two.
+        if large.is_empty() { std.tasks.par_for_chunks_mut(mut small[..count * size], size, { k, out => make_chunk(maker, plan, step, k, mut out, pool) }) }
+        else { std.tasks.par_for_chunks_mut(mut large[..count * size], size, { k, out => make_chunk(maker, plan, step, k, mut out, pool) }) }
+        m.take_chunks(media.Chunks { small: move small, large: move large, size, count, bands: std.sync.Mutex.into_inner(move pool) })
     }
     let seen = m.lend_picture(plan, step, wants)
     let .Some(p) = move seen else { return }
