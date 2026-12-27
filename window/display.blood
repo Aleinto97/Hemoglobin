@@ -52,8 +52,15 @@ pub struct Display {
     priv windows: Vec<Shown>
     /// A window that never shows. Copied text belongs to it, so that it outlives the others.
     priv hidden: u32
-    /// The server's time in the last event, in milliseconds. It wraps around.
+    /// The server's time in the last event, in milliseconds. It wraps around. And where the mouse was on the screen of an X server, and where a
+    /// button of it went down last.
     priv time: u32
+    priv pointer: [i32; 2] = [0; 2]
+    priv pressed: [i32; 2] = [0; 2]
+    /// The part of the screen that no panel takes, as far as an X server knows, in device pixels: from where, and how much.
+    priv free: [u32; 4] = [0; 4]
+    /// The window manager has a list of the windows there are.
+    priv is_managed: bool = false
     priv clicks: Clicks
     /// Set when XInput2 reports the mouse, and with it smooth scrolling and fingers on the screen.
     priv smooth: bool
@@ -99,10 +106,17 @@ priv struct Shown {
     cursor: Option<css.Cursor> = .None
     /// The desktop put it into a window of its own, on X.
     is_framed: bool = false
+    /// X says what is covered, the desktop what it has put away. Either can happen alone.
+    is_covered: bool = false
+    is_minimized: bool = false
     /// There, too: it has all the room that the desktop has, and the size that it had last without that, and the one before.
     is_large: bool = false
     own: [u32; 2] = [0; 2]
     before: [u32; 2] = [0; 2]
+    /// The least size that it may have, whether it is the small one, and so many times as wide as high it has to stay, if that isn't 0: `above.blood`.
+    least: [u32; 2] = [0; 2]
+    above: Option<Above> = .None
+    ratio: f32 = 0.0
 }
 
 /// Why there is no display.
@@ -138,6 +152,12 @@ priv enum Question {
     Place(u32)
     /// How this window is there: `Shown.is_large`.
     State(u32)
+    /// `Display.free`
+    Free
+    /// The desktop has heard of `announce` from this window at this time.
+    Start(u32, u32)
+    /// `Display.is_managed`
+    Managed
     /// All that can show windows, and one of them, which can be the last.
     Screens
     Screen(bool)
@@ -150,14 +170,16 @@ priv struct Extension {
 }
 
 /// Names that the server gives numbers to.
-const ATOMS: [str; 43] = [
+const ATOMS: [str; 56] = [
     "ATOM", "CARDINAL", "STRING", "PRIMARY", "CLIPBOARD", "TARGETS", "UTF8_STRING", "text/plain;charset=utf-8", "INCR",
     "HEMO_PASTE", "RESOURCE_MANAGER", "WM_NAME", "WM_CLASS", "WM_NORMAL_HINTS", "WM_SIZE_HINTS", "WM_PROTOCOLS",
     "WM_DELETE_WINDOW", "_NET_WM_NAME", "_NET_WM_ICON", "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN",
     "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "WM_CHANGE_STATE", "_NET_ACTIVE_WINDOW", "_NET_WM_PID",
     "WM_CLIENT_MACHINE", "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop", "XdndFinished",
     "XdndSelection", "XdndActionCopy", "text/uri-list", "HEMO_DROP", "x-kde-passwordManagerHint", "text/html", "image/png",
-    "_NET_STARTUP_INFO_BEGIN", "_NET_STARTUP_INFO",
+    "_NET_STARTUP_INFO_BEGIN", "_NET_STARTUP_INFO", "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_STICKY", "_NET_WM_STATE_SKIP_TASKBAR",
+    "_NET_WM_STATE_SKIP_PAGER", "_NET_WM_DESKTOP", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_UTILITY", "_NET_WM_USER_TIME", "_MOTIF_WM_HINTS",
+    "_NET_WM_MOVERESIZE", "_NET_WORKAREA", "_NET_CLIENT_LIST", "_NET_WM_STATE_HIDDEN",
 ]
 
 const EXTENSIONS: [str; 7] = ["BIG-REQUESTS", "MIT-SHM", "XInputExtension", "XKEYBOARD", "RENDER", "RANDR", "Present"]
@@ -230,6 +252,7 @@ priv fn open_x() -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc, Memory
     let (events, properties): (u32, u32) = (0x800, 0x40_0000)
     request(mut d, CHANGE_WINDOW, 0, [d.screen.root, events, properties], [])
     ask_resources(mut d)
+    ask_free(mut d)
     let randr = extension(d, "RANDR").opcode
     if randr != 0 {
         request(mut d, randr, RANDR_QUERY_VERSION, [1, 3], [])

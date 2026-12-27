@@ -852,18 +852,15 @@ priv fn state_now(mut p: page.Page, n: dom.NodeId) -> Step {
     let (from, to) = host_range(p, n, flat)
     let copy = p.dom.add(.Fragment)
     for c in p.dom.children(n) { p.dom.append(copy, p.dom.clone_node(c, true, dom.DOCUMENT)) }
-    p.held.push(copy)
     let (size, at) = (flat.text.len(), p.dom.following(copy, copy))
     while at.is_some() {
         size += NODE_BYTES
         at = p.dom.following(at, copy)
     }
-    // The collector frees it once the step is forgotten.
+    // `undo_copies` keeps this tree until the step or the editor goes.
     p.vm.debt += size
     Step { text: flat.text, from: from.to_u32(), to: to.to_u32(), end: (from.to_u32(), to.to_u32()), copy, size }
 }
-
-priv fn forget_step(mut p: page.Page, s: Step) { if s.copy.is_some() { p.held.retain { n => n != s.copy } } }
 
 /// Called before a change: the state now is one to come back to, unless this goes on with the same typing.
 priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
@@ -872,23 +869,20 @@ priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
     let h = p.web.input.undo.remove(n.i) ?? History { steps: [], at: 0, typing: .Alone, ends: (dom.NONE, dom.NONE) }
     let is_same = h.at < h.steps.len() && h.steps[h.at].text == now.text && (now.copy.is_none() || p.dom.is_equal(h.steps[h.at].copy, now.copy))
     if is_same {
-        while h.steps.len() > h.at + 1 { if h.steps.try_pop() is .Some(s) { forget_step(mut p, s) } }
+        h.steps.truncate(h.at + 1)
         let goes_on = if run == .Dropped { h.typing == .Taken } else {
             run is .Typed | .Erased && h.typing is .Typed | .Erased && !(run == .Erased && h.typing == .Typed) && h.steps[h.at].from == now.from && now.from == now.to
         }
         if goes_on && h.steps.len() > 1 {
             // The state after the last letter gives way to the one after this letter.
-            if h.steps.try_pop() is .Some(s) { forget_step(mut p, s) }
+            let _ = h.steps.try_pop()
             h.at -= 1
-            forget_step(mut p, now)
         } else {
             h.steps[h.at].from = now.from
             h.steps[h.at].to = now.to
-            forget_step(mut p, now)
         }
     } else {
         // Someone else changed the text in between.
-        for s in h.steps { forget_step(mut p, s) }
         h.steps = [now]
         h.at = 0
     }
@@ -907,7 +901,6 @@ priv fn keep(mut p: page.Page, n: dom.NodeId) {
     while h.steps.len() > UNDO_STEPS || size > UNDO_BYTES && h.steps.len() > 2 {
         let old = h.steps.try_remove(0) ?? break
         size -= old.size
-        forget_step(mut p, old)
     }
     h.at = h.steps.len() - 1
     h.ends = (p.dom.nodes[n.i].first, p.dom.nodes[n.i].last)
@@ -924,10 +917,7 @@ priv fn is_replaced(p: page.Page, n: dom.NodeId, h: History) -> bool {
 /// Undoes a step, or does it again.
 priv fn go_back(mut p: page.Page, n: dom.NodeId, again: bool) -> bool {
     let h = p.web.input.undo.remove(n.i) ?? return false
-    if is_replaced(p, n, h) {
-        for s in h.steps { forget_step(mut p, s) }
-        return false
-    }
+    if is_replaced(p, n, h) { return false }
     let can = if again { h.at + 1 < h.steps.len() } else { h.at > 0 && h.at < h.steps.len() }
     let done = false
     if can {

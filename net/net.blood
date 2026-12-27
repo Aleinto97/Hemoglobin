@@ -63,6 +63,8 @@ struct State {
     jars: Vec<(u32, Jar)> = []
     cache: Cache = Cache {}
     strict: Vec<Strict> = []
+    /// Hosts for which trying HTTPS first didn't work, only until the browser ends.
+    plain: Vec<(str, i64)> = []
     consents: Vec<Consent> = []
     logins: Vec<Login> = []
     /// The certificates we trust. The first secure connection loads them. And those that count besides what the system has.
@@ -117,6 +119,8 @@ struct Tab {
     cookies: page.SeenCookies = page.SeenCookies {}
     /// Where the answers lead that this page only knows as `Visibility.OpaqueRedirect`: request, status, address and `Referrer-Policy`.
     leads: Vec<(u32, u16, str, str)> = []
+    /// The destinations for which this page already asked for a connection in advance.
+    hinted: Vec<str> = []
 }
 
 /// A request or a socket, waiting or at work.
@@ -133,6 +137,7 @@ struct Job {
     /// It goes on when the page is gone.
     outlives: bool = false
     is_socket: bool = false
+    warming: bool = false
     started: bool = false
     stopped: bool = false
     waker: Option<std.sys.Waker> = .None
@@ -155,14 +160,20 @@ enum Work {
     Find { ask: u32, host: str, port: u16, from: Space }
     /// `Net.open_line`
     Line { call: u32, to: url.Url, from: Space }
+    Warm { to: url.Url, from: Space }
 }
 
 /// A host that wants `https:` only (`Strict-Transport-Security`).
-struct Strict {
-    host: str
-    below: bool
-    until: i64
+@derive(bind.Pack)
+pub struct Strict {
+    pub host: str
+    pub below: bool
+    /// When it asked and when that ends, in seconds since 1970.
+    pub since: i64
+    pub until: i64
 }
+
+priv const MAX_STRICT: u64 = 2000
 
 /// A request in the log of a page.
 @derive(Eq, Show)
@@ -302,12 +313,12 @@ pub fn Net.close(move n: Net) needs { Outside } {
 /// Loads the document of page `tab`, a number that the caller picks. The answer comes as request 0.
 /// `from` is the page that leads there; `None` when the user typed the address, or an agent asked.
 /// `t.by_user` must be what the browser saw, not what a page claims. `is_inside`: `Quest.is_inside`.
-pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation, who: Who = Who {}, is_inside: bool = false) {
+pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation, who: Who = Who {}, is_inside: bool = false, https_first: bool = false) {
     let source: Option<Document> = if from is .Some(f) && n.key(f) is .Some(k) { n.document(k) } else { .None }
     let key = n.add_page(tab, who)
     let (method, address, size) = (t.method.clone(), t.url.clone(), t.body.len() + t.url.len())
     let lost = from.is_some() && source.is_none()
-    let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try { n.take_login(Quest { is_inside, ..Quest.document(move t, move source, .None)? }, who.user) } }
+    let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try { n.take_login(Quest { is_inside, ..Quest.document(move t, move source, .None, https_first)? }, who.user) } }
     n.begin(key, 0, method, address, size, move made)
 }
 
@@ -378,6 +389,33 @@ pub fn Net.fetch(n: Net, tab: u32, move r: page.Request, passes_on: bool = false
     let from = n.document(key)
     let made = if from is .Some(d) { try { Quest { passes_on, hops, ..Quest.of(move r, d)? } } } else { Result<Quest, Error>.Err(.Failed("This page has no document yet")) }
     n.begin(key, id, method, address, size, move made)
+}
+
+/// A hint may open a connection but never sends a request. The same rules apply as for a request of this page.
+pub fn Net.preconnect(n: Net, tab: u32, move address: str) needs { std.sys.Clock } {
+    let key = n.key(tab) ?? return
+    let from = n.document(key) ?? return
+    let size = address.len()
+    let q = Quest.of(page.Request {
+        id: 0, url: move address, method: "GET", headers: [], body: [], purpose: .Other, mode: .NoCors, credentials: .Omit,
+        redirect: .Follow, cache: .Default, referrer: "", referrer_policy: "", integrity: "",
+    }, from) ?? return
+    q.who = n.who_of(tab)
+    if q.who.is_offline || !is_network(q.to) || !q.to.username.is_empty() || !q.to.password.is_empty() { return }
+    n.route(mut q) ?? return
+    let to = destination(q.to)
+    let fits = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.tab(key) ?? return false
+        if s.pages[i].hinted.len() >= 6 || s.pages[i].hinted.contains(to) { return false }
+        let waiting: u64 = 0
+        for j in s.jobs.view_linear() { if j.warming { waiting += 1 } }
+        for t in s.trunks.view_linear() { if t.unused { waiting += 1 } }
+        if waiting >= 3 { return false }
+        if s.trunk_to(to, from.space).is_some() || s.idle.view_linear().any({ c => c.to == to && c.space >= from.space }) { return false }
+        s.pages[i].hinted.push(to.clone())
+        s.add(Job { key: std.sync.next_unique_id(), tab: key, id: 0, host: q.to.authority(), lasting: false, size, warming: true, work: .Some(.Warm { to: q.to, from: from.space }) })
+    })
+    if fits { n.schedule() }
 }
 
 /// About how much of our memory a request takes.
@@ -665,7 +703,11 @@ priv fn Net.work(n: Net, key: u64) needs { Outside } {
 }
 
 priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { Outside } {
-    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return n.refuse(tab, id, "The system has no room for more connections") }
+    let quiet = work is .Warm { .. }
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => {
+        if !quiet { n.refuse(tab, id, "The system has no room for more connections") }
+        return
+    } }
     let h = Hand { key, tab, id, poll: move poll }
     match try h.poll.waker(CALL) {
         .Ok(w) => {
@@ -677,9 +719,10 @@ priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { 
                 .Carry => n.carry(mut h)
                 .Find { ask, host, port, from } => n.look_up(mut h, ask, host, port, from)
                 .Line { call, to, from } => n.hold_line(mut h, call, to, from)
+                .Warm { to, from } => n.warm(mut h, to, from)
             }
         }
-        .Err(_) => n.refuse(tab, id, "The system has no room for more connections")
+        .Err(_) => if !quiet { n.refuse(tab, id, "The system has no room for more connections") }
     }
     std.sys.Poll.close(mut h.poll) ?? ()
 }
@@ -850,12 +893,14 @@ fn Net.take_cookies(n: Net, q: Quest, a: Answer, now: i64) {
 }
 
 /// Takes in `Strict-Transport-Security`.
-fn Net.take_strictness(n: Net, host: str, a: Answer, now: i64) {
-    let value = header(a.headers, "strict-transport-security") ?? return
-    if http.parse_ip(bare_host(host)).is_some() || is_here(host) { return }
+fn Net.take_strictness(n: Net, u: url.Url, a: Answer, now: i64, space: Space) {
+    // Only the first field counts, not a comma-separated list (RFC 6797, 8.1).
+    let i = a.headers.find_index({ h => h.0 == "strict-transport-security" }) ?? return
+    let host = u.host ?? return
+    if !can_be_strict(host) || n.let_in_at(u).is_some() { return }
     let age: Option<i64> = .None
     let below = false
-    for part in value.split(";") {
+    for part in a.headers[i].1.split(";") {
         let (name, text) = split_pair(part)
         match std.text.lower(name) {
             "max-age" => age = (try std.num.parse_i64(text.replace("\"", ""))).ok()
@@ -865,14 +910,60 @@ fn Net.take_strictness(n: Net, host: str, a: Answer, now: i64) {
     }
     let seconds = std.num.clamp(age ?? return, 0, 730 * 86400)
     std.sync.Shared.with_mutex(n.state, { mut s =>
+        if space is .Local && s.trusts_here { return }
         s.strict.retain({ x => x.host != host && x.until > now })
-        if s.strict.len() < 2000 { s.strict.push(Strict { host: host.clone(), below, until: now + seconds }) }
+        if seconds > 0 && s.strict.len() < MAX_STRICT { s.strict.push(Strict { host: host.clone(), below, since: now, until: now + seconds }) }
+    })
+}
+
+priv fn can_be_strict(host: str) -> bool { !host.is_empty() && host.len() <= 254 && http.parse_ip(bare_host(host)).is_none() && !is_here(host) }
+
+/// Even a private window respects what the profile knows.
+pub fn Net.load_strict(n: Net, hosts: [Strict]) needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.strict = [x.clone() for x in hosts[..std.num.min(MAX_STRICT, hosts.len())] if x.until > now && can_be_strict(x.host)]
+    })
+}
+
+pub fn Net.strict_hosts(n: Net) -> Vec<Strict> needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s => [x.clone() for x in s.strict if x.until > now] })
+}
+
+/// When the user clears what sites keep.
+pub fn Net.clear_https(n: Net, host: str, since: i64 = 0) {
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.strict.retain({ x => x.since < since || host != "" && !is_within(x.host, host) })
+        s.plain.retain({ x => x.1 < since || host != "" && !is_within(x.0, host) })
     })
 }
 
 fn Net.is_strict(n: Net, host: str) -> bool needs { std.sys.Clock } {
     let now = wall_seconds()
-    std.sync.Shared.with_mutex(n.state, { mut s => s.strict.any({ x => x.until > now && (x.host == host || x.below && host.ends_with(".${x.host}")) }) })
+    std.sync.Shared.with_mutex(n.state, { mut s => s.strict.any({ x => x.until > now && (if x.below { is_within(host, x.host) } else { host == x.host }) }) })
+}
+
+/// Tries the same address over HTTPS. Only this upgrade may go back to HTTP, with the original relation to the page that led there.
+fn Net.try_https(n: Net, mut q: Quest) -> Option<Relation> needs { std.sys.Clock } {
+    if !q.https_first || q.to.scheme != "http" || q.to.port.is_some() { return .None }
+    let host = q.to.host ?? return .None
+    let name = if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }
+    if !name.contains(".") || !can_be_strict(name) || name.ends_with(".local") || name.ends_with(".internal") || name.ends_with(".home.arpa") || n.is_strict(host) { return .None }
+    if std.sync.Shared.with_mutex(n.state, { mut s => s.plain.any({ x => x.0 == host }) }) { return .None }
+    // HTTPS itself sent us back here.
+    if q.led_by.any({ x => x.0 == "https://$host" }) { n.allow_http(host); return .None }
+    q.to.scheme = "https"
+    .Some(q.relation)
+}
+
+fn Net.allow_http(n: Net, host: str) needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.plain.retain({ x => x.0 != host })
+        if s.plain.len() >= MAX_STRICT { let _ = s.plain.try_remove(0) }
+        s.plain.push((host.clone(), now))
+    })
 }
 
 fn Net.remembered(n: Net, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.find(owner, address, sent) }) }
@@ -930,6 +1021,25 @@ fn Net.store_consent(n: Net, move c: Consent, now: i64) {
     })
 }
 
+const HINT_TIME: u64 = 10 * SECOND
+
+priv fn Net.warm(n: Net, mut h: Hand, to: url.Url, from: Space) needs { Outside } {
+    let c = n.connect(mut h, to, from, true, HINT_TIME) ?? return
+    // A trunk has a thread and an idle timeout of its own.
+    if c.line is .Stream(_, _) { return c.close() }
+    c.warmer = h.key
+    n.keep_conn(move c)
+    let until = std.sys.Clock.now() + HINT_TIME
+    while (h.pause(n, until) ?? .Late) is .Called {
+        if !std.sync.Shared.with_mutex(n.state, { mut s => s.idle.view_linear().any({ x => x.warmer == h.key }) }) { return }
+    }
+    let left: Option<Conn> = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.idle.view_linear().find_index({ x => x.warmer == h.key }) ?? return .None
+        s.pop_idle(i)
+    })
+    if move left is .Some(old) { old.close() }
+}
+
 /// A connection that is open already, at most `age` old in its idleness.
 fn Net.idle_conn(n: Net, u: url.Url, from: Space, age: u64) -> Option<Conn> from {} needs { Outside } {
     let to = destination(u)
@@ -937,6 +1047,11 @@ fn Net.idle_conn(n: Net, u: url.Url, from: Space, age: u64) -> Option<Conn> from
     loop {
         let found = std.sync.Shared.with_mutex(n.state, { mut s => s.take_idle(to, from, now - std.num.min(now, age)) })
         let .Some(c) = move found else { return .None }
+        if c.warmer != 0 {
+            n.wake(c.warmer)
+            c.warmer = 0
+            if now.saturating_sub(c.since) > HINT_TIME { c.close(); continue }
+        }
         if c.is_quiet(n) { return .Some(move c) }
         c.close()
     }
@@ -947,7 +1062,10 @@ fn Net.keep_conn(n: Net, move c: Conn) needs { Outside } {
     c.used = true
     c.since = wall_now()
     let old = std.sync.Shared.with_mutex(n.state, { mut s => s.put_idle(move c) })
-    for o in move old { o.close() }
+    for o in move old {
+        if o.warmer != 0 { n.wake(o.warmer) }
+        o.close()
+    }
 }
 
 fn Net.trusted_here(n: Net) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
@@ -1176,7 +1294,10 @@ priv fn State.take_idle(mut s: State, to: str, from: Space, oldest: u64) -> Opti
     let found: Option<u64> = .None
     let idle = s.idle.view_linear()
     for i in 0..idle.len() { if idle[i].to == to && idle[i].space >= from && idle[i].since >= oldest { found = .Some(i) } }
-    let i = found ?? return .None
+    s.pop_idle(found ?? return .None)
+}
+
+priv fn State.pop_idle(mut s: State, i: u64) -> Option<Conn> {
     s.idle.items.swap(i, s.idle.len_linear() - 1)
     (try s.idle.pop_linear()).ok()
 }
@@ -1199,8 +1320,7 @@ priv fn State.put_idle(mut s: State, move c: Conn) -> Vec<Conn> {
         let o = oldest ?? return out
         let late = idle[o].since + 60 * SECOND < now
         if !late && idle.len() <= 48 && same <= 2 * MAX_HOST_WORKING { return out }
-        s.idle.items.swap(o, idle.len() - 1)
-        if move (try s.idle.pop_linear()).ok() is .Some(old) { out.push_linear(move old) }
+        if move s.pop_idle(o) is .Some(old) { out.push_linear(move old) }
     }
 }
 

@@ -189,6 +189,8 @@ priv struct Mark {
     /// Some of these have an `order`, or, for a stacking context, items somewhere in it do.
     priv sorts: bool = false
     priv sorts_inside: bool = false
+    /// For a stacking context: something that it lifts mixes with what is below that.
+    priv mixes: bool = false
     /// The round in which its frame came among the steps.
     priv framed: u32
 }
@@ -1047,6 +1049,7 @@ priv struct Traits {
     /// It is `fixed` or `sticky`, or beside something that may be.
     loose: bool
     glass: bool
+    mixes: bool
 }
 
 /// What is absolutely positioned is no item, and comes among these as if it had no `order`.
@@ -1059,6 +1062,7 @@ priv fn traits_of(s: css.Style, kind: BoxKind) -> Traits {
             || can_turn(s, kind) && (s.transform != 0 || s.perspective.is_some() || s.keeps_depth || kept_in(s) & (css.CONTAIN_LAYOUT | css.CONTAIN_PAINT) != 0),
         z: s.z_index, floats: s.float != .None, inline: kind == .Marker || s.display.is_inline(), outline: s.outline_width > 0.0 && !(s.outline_style is .None | .Hidden) && !(s.display is .TableColumn | .TableColumnGroup),
         items: s.display is .Flex | .InlineFlex | .Grid | .InlineGrid, may_order: s.will & css.WILL_ORDER != 0, order: order_of(s), loose: is_loose(s), glass: s.backdrop_filter != 0,
+        mixes: s.blend != .Normal,
     }
 }
 
@@ -1070,19 +1074,25 @@ fn Stage.turns(g: Stage, b: BoxId) -> bool { g.panes.any({ x => x.slides == .Tur
 /// The next time all panes are to go along again.
 fn Stage.turn(mut g: Stage) { g.scroll = std.u64.MAX }
 
-/// The text in a box has got a line under it, or has lost that.
-fn Stage.line(mut g: Stage, t: Tree, c: css.Css, b: BoxId) {
-    let todo: Vec<BoxId> = [b]
-    while todo.try_pop() is .Some(b) {
-        let lined = lined_by(c.styles[style_number(t, c, b)], t.boxes[b.i], b, g.marks[t.boxes[b.i].parent.i].lined)
-        if lined == g.marks[b.i].lined { continue }
-        g.marks[b.i].lined = lined
-        let at = t.boxes[b.i].first
-        while at.is_some() {
-            todo.push(at)
-            at = t.boxes[at.i].next
+/// The text in a box has got a line under it, has lost that, or has one that is farther away now. `others` gets all boxes that may reach farther by
+/// that, or less far, and `apart` those among them that don't count for how far `b` reaches.
+fn Stage.line(mut g: Stage, t: Tree, c: css.Css, b: BoxId, mut others: Vec<BoxId>, mut apart: Vec<BoxId>) {
+    let (todo, block): (Vec<BoxId>, BoxId) = ([b], b)
+    while todo.try_pop() is .Some(at) {
+        let (x, s): (view Box, view css.Style) = (t.boxes[at.i], c.styles[style_number(t, c, at)])
+        if at != b && stands_alone(s, x.kind) && x.node.is_some() { continue }
+        g.marks[at.i].lined = lined_by(s, x, at, g.marks[x.parent.i].lined)
+        if at == b || x.lines.len > 0 { others.push(at) }
+        if at != b && g.marks[at.i].role == .Lifted { apart.push(at) }
+        let inner = x.first
+        while inner.is_some() {
+            todo.push(inner)
+            inner = t.boxes[inner.i].next
         }
     }
+    // The text of an inline element is in the lines of the block around it.
+    while t.boxes[block.i].kind == .Inline { block = t.boxes[block.i].parent }
+    if block != b { others.push(block) }
 }
 
 /// `Mark.lined` for a box with this style, where it is `around` for the one that it is in.
@@ -1166,6 +1176,7 @@ priv fn Stack.enter(mut s: Stack, b: BoxId) {
         if on_top { m.z = std.i32.MAX } else if layered { m.z = style.z ?? 0 }
         m.next = s.marks[outer.i].lifted
         s.marks[outer.i].lifted = b
+        if style.mixes { s.marks[outer.i].mixes = true }
     }
     s.marks[b.i] = m
     if context { s.contexts.push(b) }
@@ -1298,6 +1309,8 @@ priv fn reach_of(c: css.Css, s: css.Style, x: Box, seat: Seat, inside: Area) -> 
     let shape = Shape { outer: frame, radii: paint.SQUARE, border: x.border, inner: inset(frame, x.border), inner_radii: paint.SQUARE, content: inset(inset(frame, x.border), x.padding) }
     if bend_of(c, s, x, shape) is .Some(bend) { frame = frame.join(bend.outer.bounds()) }
     let out = inside.join(frame)
+    // The text of an inline element is in the lines of another box, but the lines under it are its own.
+    if x.kind == .Inline && s.text_decoration != 0 { out = out.grow(line_room(c, s)) }
     if s.text_shadow != 0 {
         let text = out
         for shadow in c.shadows[s.text_shadow] { out = out.join(cast(text, shadow)) }
@@ -1608,6 +1621,21 @@ pub fn Tree.loose_parts(mut t: Tree, d: dom.Dom, c: css.Css, scale: f32 = 1.0) -
     out
 }
 
+/// Those of `loose_parts` that are blurred because what is below glass is, and how far from a pixel its colour comes: a picture can be cut there, too, if whoever paints a
+/// part of it paints as much around that. After `Tree.arrange`.
+pub fn Tree.panes_of_glass(t: Tree, c: css.Css) -> Vec<(Area, f32)> {
+    let out: Vec<(Area, f32)> = []
+    let .Some(g) = t.stage else { return out }
+    for b in g.glass {
+        let (s, far) = (c.styles[t.boxes[b.i].style], 0.0f32)
+        // What is blurred as a whole can't be cut.
+        if filter_around(t, c, b).is_some() { continue }
+        for f in c.filters[s.backdrop_filter] { match f { .Blur(r) => { far += 3.0 * r }, .Url(_) | .DropShadow(_) => { far = std.f32.INFINITY }, _ => {} } }
+        out.push((g.source(t, c, b), far * g.panes[g.seats[b.i].pane].to_view.scale()))
+    }
+    out
+}
+
 /// Whether a filter makes the same of a piece as of all: from some size on `paint.Canvas` blurs larger pixels, which begin elsewhere then.
 priv fn comes_out_even(f: css.Filter, k: f32) -> bool {
     match f {
@@ -1831,9 +1859,8 @@ priv fn Stack.all_of(mut s: Stack, b: BoxId, depth: u32) {
     let is_context = s.marks[b.i].context == b
     let (lifted, behind): (Vec<(u64, u32)>, u64) = if is_context { s.lifted(b) } else { ([], 0) }
     // What mixes with its background only does so with what is in the same context. The outermost has the ground of the page, too,
-    // so it only matters there when something shows through that.
-    let mixes = lifted.any({ k => s.c.styles[s.t.boxes[k.1].style].blend != .Normal })
-        && (b != PAGE && s.t.boxes[b.i].node != s.d.html() || !has_solid_ground(s.t, s.d, s.c))
+    // so it only matters there when something shows through that. It counts out of view as well: letters look otherwise in a layer.
+    let mixes = s.marks[b.i].mixes && (b != PAGE && s.t.boxes[b.i].node != s.d.html() || !has_solid_ground(s.t, s.d, s.c))
     let aside = is_context && (s.c.styles[style].draws_aside() || mixes || s.is_glass_around(b))
     let (outlined, steps, scrollers) = (s.outlined.len(), s.steps.len(), s.scrollers.len())
     if aside { s.push(.Open, b) }

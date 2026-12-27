@@ -527,6 +527,24 @@ test "windows: size, exposure, focus, closing" {
     assert events[3].kind is .Close
 }
 
+@target(os: "linux")
+test "X: a page can rest under another window and until the desktop brings it back" {
+    let d = stage()
+    let w = d.new_window("Page", 400, 300)
+    assert word_at(d.outbox.view_of(), 44) & 0x1_0000 != 0
+    let part = message(15, 0, 32, [(4, w.id), (8, 1)])
+    let covered = message(15, 0, 32, [(4, w.id), (8, 2)])
+    let away = message(18, 0, 32, [(8, w.id)])
+    let all = hear(mut d, [part.clone(), covered, part.clone(), away])
+    assert all.len() == 3 && all[0].kind is .Seen(false) && all[1].kind is .Seen(true) && all[2].kind is .Seen(false) && d.is_hidden(w)
+    let news = message(28, 0, 32, [(4, w.id), (8, atom(d, "_NET_WM_STATE"))])
+    let _ = hear(mut d, [news.clone()])
+    let hidden = property(d, atom(d, "ATOM"), 32, 0, to_bytes([atom(d, "_NET_WM_STATE_HIDDEN")]))
+    assert hear(mut d, [hidden, part, news]).is_empty() && d.is_hidden(w)
+    let back = hear(mut d, [property(d, atom(d, "ATOM"), 32, 0, [])])
+    assert back.len() == 1 && back[0].kind is .Seen(true) && !d.is_hidden(w)
+}
+
 test "windows: how they are on the screen" {
     let d = stage()
     let w = Window { id: 7 }
@@ -600,6 +618,48 @@ test "windows: whose they are, and their icon in all sizes" {
     assert word_at(sent, first + 8) == atom(d, "_NET_WM_PID") && word_at(sent, first + 20) == 1 && word_at(sent, first + 24) == 1234
     assert word_at(sent, second + 8) == atom(d, "WM_CLIENT_MACHINE") && sent[second + 24..second + 28] == b"here"
     assert word_at(sent, third + 8) == atom(d, "_NET_WM_ICON") && word_at(sent, third + 20) == 7 && word_at(sent, third + 36) == 2 && word_at(sent, third + 48) == 6
+}
+
+/// The numbers in the last property of this name that the server got.
+priv fn last_told(d: Display, name: str) -> Vec<u32> {
+    let (sent, at, out) = (d.outbox.view_of(), 0u64, Vec<u32>.new())
+    while at < sent.len() {
+        if byte_at(sent, at) == CHANGE_PROPERTY && word_at(sent, at + 8) == atom(d, name) { out = [word_at(sent, at + 24 + 4 * i) for i in 0..word_at(sent, at + 20).to_u64()] }
+        at += std.bytes.load_u16_le(sent, at + 2).to_u64() * 4
+    }
+    out
+}
+
+@target(os: "linux")
+test "windows: the small one stands in its corner, above all others, and keeps its shape" {
+    let d = stage()
+    ask_free(mut d)
+    let _ = hear(mut d, [property(d, atom(d, "CARDINAL"), 32, 0, to_bytes([0, 40, 1900, 1040]))])
+    // Beside the panels, or where it was, but never off the screen.
+    if std.os.linux() { assert d.corner(.None, 400, 300) == .Some((1484, 764)) && d.corner(.Some((-50, 2000)), 400, 300) == .Some((0, 780)) && d.corner(.Some((9, 50)), 4000, 300) == .Some((0, 50)) }
+    let w = d.new_window("Small", 400, 300, false, .Some(Above { at: .Some((1484, 764)), is_bare: true }))
+    let states = last_told(d, "_NET_WM_STATE")
+    assert states.contains(atom(d, "_NET_WM_STATE_ABOVE")) && states.contains(atom(d, "_NET_WM_STATE_STICKY")) && last_told(d, "_MOTIF_WM_HINTS") == [2, 0, 0, 0, 0]
+    d.outbox.clear()
+    d.keep_shape(w, 1.6)
+    let hints = last_told(d, "WM_NORMAL_HINTS")
+    let resized = d.outbox.len() - 16
+    assert hints[11..15] == [1600, 1000, 1600, 1000] && hints[0] & 128 != 0 && byte_at(d.outbox, resized) == CONFIGURE_WINDOW && word_at(d.outbox, resized + 12) == 250
+    // The window manager goes on with the mouse from where it went down.
+    d.pressed = [1500, 800]
+    for (edge, what) in [(0u32, 8u32), (10, 4), (5, 0)] {
+        d.outbox.clear()
+        if edge == 0 { d.drag_window(w) } else { d.pull_edge(w, edge) }
+        assert byte_at(d.outbox, 0) == UNGRAB_POINTER && word_at(d.outbox, 8 + 20) == atom(d, "_NET_WM_MOVERESIZE") && [word_at(d.outbox, 8 + 24 + 4 * i) for i in 0..4] == [1500, 800, what, 1]
+    }
+    // A click in there may bring another window of ours to the front, once the desktop has heard of a start at that time.
+    d.outbox.clear()
+    d.time = 4321
+    d.announce(w)
+    let sent = d.outbox.view_of()
+    assert word_at(sent, 20) == atom(d, "_NET_STARTUP_INFO_BEGIN") && std.bytes.eq(sent[24..44], "new: ID=hemo-${w.id}"[..20])
+    let events = hear(mut d, [property(d, 0, 0, 0, [])])
+    assert events.len() == 1 && events[0].window.id == w.id && events[0].kind is .Right(token) && token == "hemo-${w.id}_TIME4321"
 }
 
 /// A file of a theme: a picture of one pixel for each of these sizes, which has the size as its colour.
@@ -770,10 +830,14 @@ test "files from a file manager" {
     let events = hear(mut d, [answer(d, place.clone())])
     assert events.len() == 1 && events[0].kind is .Files { x, y, paths, dropped, .. } && x == 20.0 && y == 10.0 && !dropped && paths == ["/home/me/a b.txt", "/c.png"]
     d.outbox.clear()
+    // The file manager releases the mouse just before it tells us of the drop.
+    let back = message(7, 3, 32, [(12, 7), (24, pair(40, 20))])
+    assert hear(mut d, [back.clone()]).is_empty()
     let events = hear(mut d, [drag_news(d, "XdndDrop", [0, 6, 0, 0])])
     assert events.len() == 1 && events[0].kind is .Files { paths, dropped, .. } && dropped && paths.len() == 2 && d.drag.is_none()
     let sent = d.outbox.view_of()
     assert byte_at(sent, 0) == SEND_EVENT && word_at(sent, 4) == 90 && word_at(sent, 20) == atom(d, "XdndFinished") && word_at(sent, 28) == 1
+    assert hear(mut d, [back]).len() == 1
     // Let go before anybody knew what they are, taken elsewhere, and something that isn't files.
     assert hear(mut d, [enter.clone(), position.clone(), answer(d, place), drag_news(d, "XdndDrop", [0, 6, 0, 0])]).is_empty()
     let _ = d.asked.pop_front()
