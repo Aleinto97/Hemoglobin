@@ -18,13 +18,13 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
 This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is. To remove it, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`, and with them `~/.local/share/hemo` and `~/.cache/hemo`, where it keeps your bookmarks, cookies and passwords.
 
-On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. The window is new there, and VoiceOver can't read it yet.
+On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. The window is new there. VoiceOver reads it.
 
 On Windows 10 and 11 it is one line in PowerShell, and again for an update:
 
     irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
 
-This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2. The window is new there, too, and Narrator can't read it yet. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
+This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2. The window is new there, too. Narrator and NVDA read it. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
 
 ## Share a tab with your agent
 
@@ -51,6 +51,7 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 - `Show` brings one into your window as it is: the same page with all that stands in it, its history and its connections. `Put behind` sends it back, and the agent goes on there.
 - Where only a person can go on, with a sign-in, a payment or a decision, it runs `show "Please sign in here"`. Your window tells you once and leaves the keyboard to you. The agent waits until you give the tab back, and then hears what is on the page, but not what you typed into its fields or what the page sent.
 - These tabs have cookies and storage of their own, which end with the agent and are never written down, so nobody is signed in there just because you are. None of your other tabs is in its reach.
+- Where it needs your sign-in it asks for a tab as you, and your window says which agent wants to work at which website. Nothing loads before you allow it. Your yes is for that one tab at that one website, also when a page or a server leads it on, and the toolbar says "as you" for as long as there is such a tab. It never gets your saved passwords, and can't read out your cookies.
 - At a terminal that is `hemo --behind open localhost:3000`, with tabs of its own for each `--session NAME`.
 
 ## Next to Chrome
@@ -91,6 +92,8 @@ An empty tab lists your bookmarks and where you often go, and after a start it c
 If you like your tabs at the side, one below the other, `Ctrl+Shift+S` puts them there, and so does "Tabs at the side" in the menu. The page is a sheet beside them then and has the whole height of the window. The same keys put the side away: it comes back over the page while the mouse is at the left edge. Its edge can be pulled to make it wider. Below your tabs it lists the agents that work in this browser, each with what it does right now, and one that needs you says so there. "Tabs on top" in the menu leads back.
 
 A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system: for Swedish that is the package `hunspell-sv`, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that.
+
+On Linux a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it.
 
 Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. "Block ads and trackers" in the menu turns that off. On 60 news sites, shops and forums whose question about cookies got a yes, the page in the middle then asks for 170 files instead of 342, is through after 3.0 seconds instead of 8.2, and takes 309 MB instead of 679; twelve news sites in tabs take 3.0 GB instead of 7.3. Some websites ask you to allow their ads again, and six of these 60 bring them back another way and get no faster. The button at the front of the address says how many requests were left out, and allows them for this website if you like. Which companies these are stands in [`quiet_names.blood`](quiet_names.blood), a list of our own: we looked at whom 1,240 websites ask. Agents and test suites see websites as they are, with all of it.
 
@@ -152,6 +155,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 
 - **One process per document.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Workers and frames of other websites get processes of their own; frames of the same website share one, as their scripts reach into each other.
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
+- **On a Mac the window is locked in, too.** It is in a process of its own, with much of the system's code around it. That process can't read your files or write any, reach the network, start programs or use the camera.
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
@@ -161,9 +165,8 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 ## What it lacks
 
 - Extensions of other browsers.
-- A check of what you spell.
 - A graphics card: WebGL is drawn by the processor, in the process of the page.
-- Calls (WebRTC), the camera and the microphone, and films with copy protection.
+- Calls (WebRTC), the camera and the microphone on a Mac or on Windows, and films with copy protection.
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
 - Dates before the time zones of today: `Temporal` and `Intl` know only the rules that hold now, and `Temporal` no calendars but `iso8601`, `gregory`, `buddhist` and `persian`.
 - In PDF files: filling in forms.
