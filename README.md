@@ -53,19 +53,20 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 - These tabs have cookies and storage of their own, which end with the agent and are never written down, so nobody is signed in there just because you are. None of your other tabs is in its reach.
 - Where it needs your sign-in it asks for a tab as you, and your window says which agent wants to work at which website. Nothing loads before you allow it. Your yes is for that one tab at that one website, also when a page or a server leads it on, and the toolbar says "as you" for as long as there is such a tab. It never gets your saved passwords, and can't read out your cookies.
 - At a terminal that is `hemo --behind open localhost:3000`, with tabs of its own for each `--session NAME`.
+- You don't have to use Hemoglobin yourself for that. An agent in a browser of its own, without a window, opens one with `show`, and goes on without it once you close it.
 
 ## Next to Chrome
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 29 MB | 481 MB |
-| Start, read a page, end | 53 ms | 277 ms |
-| Memory with one page open | 35 MB | 334 MB |
-| Read a website of 597 pages in 4 tabs | 11.3 s | 22.6 s |
-| Most memory for that | 755 MB | 1,787 MB |
-| Speedometer 3.1, more is better | 16.6 | 26.8 |
+| The program on the disk | 30 MB | 481 MB |
+| Start, read a page, end | 58 ms | 373 ms |
+| Memory with one page open | 38 MB | 334 MB |
+| Read a website of 597 pages in 4 tabs | 14.9 s | 32.9 s |
+| Most memory for that | 758 MB | 1,695 MB |
+| Speedometer 3.1, more is better | 12.2 | 19.8 |
 
-Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.4.0, the middle one of three runs. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 Twelve news sites in tabs of a window, each with a yes to its question about cookies, take 2.6 GB of memory and 55 seconds of processor time here, where ads are left out from the start, and 4.6 GB and 251 seconds in Chrome 159. With all their ads they take 7.5 GB and 190 seconds here, so then Chrome needs less memory.
 
@@ -107,7 +108,7 @@ On Linux a website can use your camera and your microphone, once you allow it fo
 
 Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. "Block ads and trackers" in the menu turns that off. On 58 news sites, shops and forums whose question about cookies got a yes, the page in the middle then asks for 178 files instead of 384, is through after 2.5 seconds instead of 7.3, and takes 344 MB instead of 679. Many of the empty places that ads leave behind close, too. Some websites ask you to allow their ads again: "Allow ads on" with the name of the website, in the menu, does that for this one alone. The button at the front of the address says how many requests were left out. Which companies these are stands in [`quiet_names.blood`](quiet_names.blood), a list of our own: we looked at whom 1,240 websites ask. Agents and test suites see websites as they are, with all of it.
 
-When you sign in somewhere, it asks whether to save the password. From then on a click into the field offers it, at exactly that site; nothing fills itself in. Where you sign up, it offers a new password and keeps it. Passwords lie encrypted on your disk, with their key in the keyring of your desktop. The menu lists them and takes in the files of other browsers, and no agent gets at them. Passkeys are kept the same way, behind a PIN that you make up for them, and on Linux security keys on USB work, too. Names and addresses that you sent with a form are offered in the next one that asks for them, with all that it would get.
+When you sign in somewhere, it asks whether to save the password. From then on a click into the field offers it, at exactly that site; nothing fills itself in. Where you sign up, it offers a new password and keeps it. Passwords lie encrypted on your disk, with their key in the keyring of your desktop. The menu lists them and takes in the files of other browsers, and no agent gets at them. Passkeys are kept the same way, behind a PIN that you make up for them, and on Linux security keys on USB work, too. Windows asks for either one itself. Names and addresses that you sent with a form are offered in the next one that asks for them, with all that it would get.
 
 Screen readers such as Orca read the pages and the window itself, over AT-SPI. Nothing of that runs until somebody has one. For the keys with which Orca goes through websites, and to hear what changes on them by itself, copy `packaging/Hemoglobin.py` to `~/.local/share/orca/orca-scripts`, or from version 49 on to `orca/scripts` where Python has Orca; 50 and later have most of the keys without.
 
@@ -157,7 +158,10 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 
 A plugin is a folder in `~/.config/hemo/plugins`, on Windows in `%LOCALAPPDATA%\Hemoglobin\plugins`, with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
 
-One to use and to learn from is `plugin/examples/others`: copied there, or with `--plugin`, it adds `hemo others`, which says whom pages asked besides their own website.
+Two to use and to learn from are in `plugin/examples`. `others` adds `hemo others`, which says whom pages asked besides their own website. `sponsors` jumps over the paid parts of films on YouTube that people have marked at [SponsorBlock](https://sponsor.ajay.app). Its server hears four letters of a hash that thousands of films have in common, not which film you watch. Copy a folder there, or try it with `--plugin`:
+
+    mkdir -p ~/.config/hemo/plugins/sponsors && cd ~/.config/hemo/plugins/sponsors
+    curl -fsSLO "https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/plugin/examples/sponsors/{plugin.json,page.js}"
 
 ## How it is built
 
