@@ -41,8 +41,6 @@ struct Strip {
     lax: bool = false
     /// More than the edges around it has to stay with the end of what is asked about, as a style wants it.
     kept: bool = false
-    /// How much further down than its line the item begins that is broken next, where it still ends with that.
-    late: f32 = 0.0
     /// It is asked how much would fit if the pane were higher, so what is empty counts in full. And how much more that was than what has to be there.
     full: bool = false
     more: f32 = 0.0
@@ -74,6 +72,8 @@ struct Strip {
     spans: f32 = 0.0
     /// How far down something came that sticks out of a box with a height of its own.
     spill: Option<At> = .None
+    /// How far something uncut in the box at hand sticks out of its columns, by pane. The pieces of that box are higher by as much.
+    sticks: Vec<(u32, f32)> = []
     /// The pane that a box ends in which cuts off what is in it: there is nothing to see of that further on, so it isn't cut any more.
     stop: u32 = std.u32.MAX
 }
@@ -206,12 +206,24 @@ fn Strip.next(mut s: Strip, a: At) -> At {
     At { pane: k, y: s.edges[k] + s.upper(k) }
 }
 
-/// So much further down, over as many panes as that takes.
-fn Strip.down(mut s: Strip, a: At, by: f32) -> At {
+/// Notes that something reaches further down than the pane of `a`. Paper goes on there.
+fn Strip.stick(mut s: Strip, a: At) {
+    let by = -s.left(a)
+    if by <= SLACK || s.paper { return }
+    by = by.max(s.stuck(a.pane))
+    s.sticks.retain { x => x.0 != a.pane }
+    s.sticks.push((a.pane, by))
+}
+
+/// How far something in the box at hand sticks out of pane `k`.
+priv fn Strip.stuck(s: Strip, k: u32) -> f32 { (s.sticks.find({ x => x.0 == k }) ?? (k, 0.0)).1 }
+
+/// So much further down, over as many panes as that takes. `stuck`: what sticks out of those is part of that.
+fn Strip.down(mut s: Strip, a: At, by: f32, stuck: bool = false) -> At {
     let (at, rest) = (a, by)
     loop {
         // However much its edges take, something of a box is in each pane.
-        let room = s.left(at).max(if s.is_first(at) { 1.0 } else { 0.0 })
+        let room = s.left(at).max(if s.is_first(at) { 1.0 } else { 0.0 }) + if stuck { s.stuck(at.pane) } else { 0.0 }
         if rest <= room + SLACK || at.pane + 2 >= MOST_PANES { return At { y: at.y + rest, ..at } }
         rest -= room
         s.miss(rest)
@@ -227,13 +239,6 @@ fn Strip.over(mut s: Strip, a: At, by: f32) -> At {
     for k in 0..filled.len() { s.filled[k] = filled[k] }
     s.parts[g].short = short
     out
-}
-
-/// Where a box ends that is `high` and begins at `from`, if its content ends at `end`. What sticks out of a column makes that higher for the box.
-fn Strip.past(mut s: Strip, end: At, from: At, high: f32) -> At {
-    if s.paper || s.left(end) >= -SLACK || end.pane < from.pane { return s.down(from, high) }
-    let rest = high - (end.y - from.y)
-    if rest <= 0.0 { At { pane: end.pane, y: from.y + high } } else { s.down(end, rest) }
 }
 
 /// The place `y` on the strip, in `pane` or a later one.
@@ -430,6 +435,9 @@ priv fn Work.is_sized(w: Work, b: BoxId) -> bool {
     let align = if s.align_self == .Auto { w.block_style(up).align_items } else { s.align_self }
     align is .Normal | .Stretch && !(s.margin.top is .Auto || s.margin.bottom is .Auto)
 }
+
+/// Whether `b` ends with the line or the row that it is in, however high that gets.
+priv fn Work.fills_line(w: Work, b: BoxId) -> bool { w.info[b.i].role == .TableCell || w.is_sized(b) }
 
 /// Whether `b` is a flex box with items that stand below each other.
 priv fn Work.goes_down(w: Work, b: BoxId) -> bool { w.info[b.i].role is .Flex | .InlineFlex && w.runs_down(b) }
@@ -922,8 +930,8 @@ fn Work.is_high(w: Work, b: BoxId) -> bool {
 
 // --- Breaking -------------------------------------------------------------------------------------
 
-/// Puts `c` at `at`, in a box whose upper edge is at height `from`, breaks what is in it, and answers where it ends.
-fn Work.lay(mut w: Work, c: BoxId, at: At, from: f32, tail: Tail) -> At {
+/// Puts `c` at `at`, in a box whose upper edge is at height `from`, breaks what is in it, and answers where it ends. `fits`: it may stay as it is.
+fn Work.lay(mut w: Work, c: BoxId, at: At, from: f32, tail: Tail, fits: bool = true) -> At {
     let (above, below) = w.captions(c)
     if above + below > 0.0 && w.goes_on(c) { return w.lay_captioned(c, at, from, tail) }
     let top = At { y: at.y + above, ..at }
@@ -931,7 +939,7 @@ fn Work.lay(mut w: Work, c: BoxId, at: At, from: f32, tail: Tail) -> At {
     w.strip.old += w.t.boxes[c.i].y
     w.t.boxes[c.i].y = top.y - from
     w.info[c.i].pane = at.pane
-    if w.goes_on(c) && !(w.info[c.i].calm && w.strip.late == 0.0 && !w.strip.looks && w.t.boxes[c.i].height + tail.sum() <= w.strip.left(top) + SLACK) {
+    if w.goes_on(c) && !(w.info[c.i].calm && fits && !w.strip.looks && w.t.boxes[c.i].height + tail.sum() <= w.strip.left(top) + SLACK) {
         let end = w.break_up(c, top, tail)
         w.strip.old = old
         return end
@@ -939,7 +947,9 @@ fn Work.lay(mut w: Work, c: BoxId, at: At, from: f32, tail: Tail) -> At {
     w.strip.old = old
     let end = At { y: top.y + w.t.boxes[c.i].height + below, ..top }
     // Paper goes on below, but what sticks out of a column is alone there.
-    if w.strip.paper && w.strip.left(end) < -SLACK { w.strip.at(end.y, end.pane) } else { end }
+    if w.strip.paper && w.strip.left(end) < -SLACK { return w.strip.at(end.y, end.pane) }
+    w.strip.stick(end)
+    end
 }
 
 /// The same for a table with captions, which stand above and below it like blocks.
@@ -980,7 +990,7 @@ priv fn Work.lay_captioned(mut w: Work, b: BoxId, at: At, from: f32, tail: Tail)
 
 /// Breaks what is in `b`, whose upper edge is at `top`, and answers where its lower edge is then.
 fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
-    let (s, late) = (w.block_style(b), std.mem.replace(mut w.strip.late, 0.0))
+    let s = w.block_style(b)
     // To end a pane in one that asks for none is no better than right after it.
     let tail = if w.lets_go(b) { Tail {} } else if w.avoids(s.break_inside) { Tail { edge: tail.edge } } else { tail }
     if w.in_columns(b) {
@@ -1000,6 +1010,7 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
     }
     let (apart, turns, part, seen, spans) = (w.starts_flow(b), w.strip.turns, w.strip.part, w.strip.seen, w.strip.spans)
     let floated = if apart { std.mem.take(mut w.floated) } else { [] }
+    let sticks = std.mem.take(mut w.strip.sticks)
     let start = w.strip.down(top, upper)
     if w.is_out(b) || w.strip.begins(top) { w.strip.start = .Some(start) }
     let spent = w.strip.spent.len()
@@ -1027,11 +1038,13 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
     w.strip.stop = stop
     if apart {
         w.strip.fill(end)
-        for f in w.floated { if f.old <= room + SLACK || f.within != b { end = later(end, f.end) } }
-        w.floated = move floated
+        for f in std.mem.replace(mut w.floated, move floated) { if f.old <= room + SLACK || f.within != b {
+            end = later(end, f.end)
+            w.strip.stick(f.end)
+        } }
     }
-    // What is higher than its content still is, and what has a height keeps it, as does what something made lower. An item gets no lower where a margin in it
-    // ends with a pane, if its height is up to the box around it.
+    // What is higher than its content still is, and what has a height keeps it, as does what something made lower. An item or a cell whose height is up to its
+    // line gets that there.
     let (keeps, grows) = (w.is_high(b) || x.height < old + lower - SLACK, x.height > old + lower + SLACK || w.is_sized(b))
     // The edges that show again on each piece aren't part of that, unless the style counts them in.
     let adds = clones && !(s.box_sizing == .Border && w.is_high(b))
@@ -1049,31 +1062,29 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
     // Edges that every piece has are right below what sticks out of a column.
     if whole > 0.0 && !(clones && !w.strip.paper && w.strip.left(end) < -SLACK) { end = w.strip.seat(end, 0.0, whole, whole) }
     end.y += whole
-    if !adds && (keeps || grows) {
+    w.strip.stick(end)
+    if !adds && (keeps || grows && !w.fills_line(b)) {
         // What went across the columns took none of its height, but it goes on after that. A height that a style sets doesn't count that.
         let (from, rest) = if w.strip.part == part { (top, x.height) } else { (w.strip.resumed, (x.height + w.strip.old - w.strip.resumed_old + if w.is_high(b) { w.strip.spans - spans } else { 0.0 }).max(0.0)) }
-        let full = w.strip.past(end, from, if keeps { rest } else { (rest - late).max(0.0) })
+        let full = w.strip.down(from, rest, true)
         if keeps && is_later(content, full) && !cuts(w.t, w.d, w.c, b).1 { w.strip.spill = .Some(later(content, w.strip.spill ?? content)) }
         end = if keeps { full } else { later(end, full) }
     }
     // It never gets higher than its style lets it.
     if !clones && !w.is_plain(b) && w.sized(s, w.heights_set(b).1, .None, w.around(b).1) is .Some(h) && x.height <= h + SLACK {
-        let limit = w.strip.down(top, h)
+        let limit = w.strip.down(top, h, true)
         if is_later(end, limit) { end = limit }
     }
     if w.strip.paper && w.strip.left(end) < -SLACK { end = w.strip.at(end.y, end.pane) }
     if w.strip.part == part && cuts(w.t, w.d, w.c, b).1 { w.strip.seen = std.num.max(seen, end.pane) }
-    w.t.boxes[b.i].height = (end.y - top.y).max(0.0)
-    // What would stand in the middle of a flex box or at its end still does.
-    if w.info[b.i].role is .Flex | .InlineFlex {
-        let a = w.info[b.i].found
-        while a.is_some() {
-            w.info[a.i].static_y += (w.t.boxes[b.i].height - x.height) * w.info[a.i].pull.1
-            a = w.info[a.i].after
-        }
-    }
+    w.end_at(b, end, end.y - top.y)
+    // What sticks out of it up to there sticks out of the box around it, too.
+    w.strip.sticks.retain { x => x.0 < end.pane }
+    w.strip.stick(end)
+    let own = std.mem.replace(mut w.strip.sticks, move sticks)
+    for (pane, by) in own { w.strip.stick(At { pane, y: w.strip.edges[pane + 1] - w.strip.lower(pane) + by }) }
+    if !own.is_empty() || w.sticks.contains(b.i) { w.sticks.insert(b.i, move own) }
     if end.y > top.y + SLACK && !w.is_out(b) && w.style_float(b) == .None { w.strip.begun = true }
-    w.info[b.i].last_pane = end.pane
     w.info[b.i].far_pane = if w.strip.part != part || w.strip.paper || cuts(w.t, w.d, w.c, b).1 { end.pane } else { std.num.max(content.pane, if w.strip.seen > seen { w.strip.seen } else { end.pane }) }
     w.info[b.i].cut = w.strip.turns != turns || (w.t.boxes[b.i].height - x.height).abs() > SLACK
     end
@@ -1245,10 +1256,17 @@ priv fn Work.repeated(w: Work, all: Vec<BoxId>, role: css.Display) -> BoxId { al
 /// The head or the foot of a table does that if it isn't to be cut and isn't too high.
 priv fn Work.is_repeated(w: Work, c: BoxId) -> bool { w.t.boxes[c.i].height <= w.strip.most / 4.0 && w.avoids(w.block_style(c).break_inside) }
 
-/// Makes a box that is broken already end at `end`, where it is `high`.
+/// Makes a box that is broken end at `end`, where it is `high`. What would stand in the middle of a flex box or at its end still does.
 priv fn Work.end_at(mut w: Work, b: BoxId, end: At, high: f32) {
+    let by = high.max(0.0) - w.t.boxes[b.i].height
     w.t.boxes[b.i].height = high.max(0.0)
     w.info[b.i].last_pane = end.pane
+    if !(w.info[b.i].role is .Flex | .InlineFlex) { return }
+    let a = w.info[b.i].found
+    while a.is_some() {
+        w.info[a.i].static_y += by * w.info[a.i].pull.1
+        a = w.info[a.i].after
+    }
 }
 
 /// Row `c` ended at `old` and ends at `end` now, and so do its cells and those that reach down to it.
@@ -1350,32 +1368,39 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
             least = least.max(w.reach_of(c).0 + w.need(c, 0.0))
             w.strip.lax = false
         } }
+        // Where they would begin and where they do, where each ends, and where that was.
+        let laid: Vec<(At, At, At, (f32, f32))> = []
         for k in i..next {
             let (c, (y, z)) = (all[k], w.reach_of(all[k]))
             let own = At { y: spot.y + (y - from).min(0.0), ..spot }
+            let place = own
             // Where nothing but margins is at the start of a line, each goes on by itself.
             let alone = above > 0.0 && !asks && !w.goes_down(b)
-            let late = 0.0f32
             if alone || y - from > SLACK {
                 let base = if alone { (at, y - old) } else { (spot, y - from) }
                 own = w.strip.down(base.0, base.1)
-                let place = own.y
+                place = own
                 w.strip.rest = w.strip.left(own)
                 // In a line that goes on from another pane nothing makes way for that. It begins wherever it is, if its edge fits.
                 let goes_on = role is .Flex | .InlineFlex && own.pane > base.0.pane && w.goes_on(c) && !w.stays_whole(c, z - y)
                 let need = if goes_on { w.corner(c).1.max(1.0) } else { w.need(c, 0.0) }
                 let most = w.strip.most - w.strip.above - w.strip.below
                 own = if alone || need <= most { w.strip.seat(own, 0.0, need.min(most), z - y) } else { w.strip.begin(own, z - y) }
-                late = own.y - place
             }
             let after = if !ends { Tail { kept: (hold - z).max(0.0), least: (least - z).max(0.0) } } else {
                 let (limit, tail) = (y + w.strip.left(own), if own.pane > top.pane { Tail {} } else { tail })
                 let edge = w.glued(b, z, tail.edge, limit)
                 Tail { edge, kept: w.glued(b, z, tail.sum(), limit) - edge, least: tail.least }
             }
-            if (z + margin[k] - line).abs() < SLACK && !w.is_high(c) { w.strip.late = late }
-            let end = w.lay(c, own, top.y, after)
-            w.strip.late = 0.0
+            laid.push((place, own, w.lay(c, own, top.y, after, own.y <= place.y + SLACK), (y, z)))
+        }
+        for k in i..next {
+            let (c, (place, own, end, (y, z))) = (all[k], laid[k - i])
+            // One that is stretched up to the end of the line still is, even if a margin in it ended with a pane. What sticks out beside it counts, too.
+            if w.fills_line(c) {
+                end = later(end, w.strip.down(place, z - y, true))
+                w.end_at(c, end, end.y - own.y - w.captions(c).0 - w.captions(c).1)
+            }
             // Below the last items of a flex box it ends with the pane.
             let far = if ends && role is .Flex | .InlineFlex { At { y: end.y + margin[k].min(w.strip.left(end)).max(0.0), ..end } } else { w.strip.down(end, margin[k]) }
             open.push(Tall { box: c, old: z + margin[k], end: far, top: own.y, margin: if far.pane == end.pane { far.y - end.y } else { margin[k] } })
@@ -1384,7 +1409,7 @@ priv fn Work.break_rows(mut w: Work, b: BoxId, all: Vec<BoxId>, top: At, start: 
         let ended: Option<At> = .None
         for t in open { if t.old <= line + SLACK { ended = .Some(if ended is .Some(x) { later(x, t.end) } else { t.end }) } }
         // Where nothing begins, it is still as high as it was.
-        let end = if ended is .Some(x) && !bare { later(x, spot) } else { later(w.strip.down(spot, line - from), ended ?? spot) }
+        let end = if ended is .Some(x) && !bare { later(x, spot) } else { later(w.strip.down(spot, line - from, true), ended ?? spot) }
         for t in open {
             // Those that reach down to the end of the row still do so after.
             if (t.old - line).abs() < SLACK && !w.is_high(t.box) && w.t.boxes[t.box.i].kind != .Replaced { w.end_at(t.box, end, end.y - t.top - t.margin - w.captions(t.box).0 - w.captions(t.box).1) }
@@ -1540,6 +1565,7 @@ priv fn Work.break_passage(mut w: Work, b: BoxId, top: At, start: At, tail: Tail
         w.broken[l].pane = spot.pane
         old = was[solid[k]] + w.t.lines[l].height
         at = At { y: spot.y + w.t.lines[l].height, ..spot }
+        w.strip.stick(at)
         // It ends with the pane then.
         if lower > 0.0 { at.y += w.strip.left(at).min(0.0) }
         k += 1
@@ -1590,7 +1616,10 @@ priv fn Work.break_float(mut w: Work, f: BoxId, b: BoxId, top: At, old: f32, at:
         w.pushes.insert(f.i, (next.y - spot.y, spot.pane))
         spot = next
     }
+    // It sticks out of a box that holds it, but not of the one it is in.
+    let sticks = std.mem.take(mut w.strip.sticks)
     let end = w.lay(f, At { y: spot.y + margin.top, ..spot }, top.y, Tail {})
+    w.strip.sticks = move sticks
     w.floated.push(Floated { side: w.style_float(f), within: b, old: z + margin.bottom, from: spot, end: if margin.bottom < w.strip.left(end) { At { y: end.y + margin.bottom, ..end } } else { end } })
 }
 
