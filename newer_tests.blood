@@ -15,10 +15,13 @@ test "a window hears of a newer version, knows it the next time, and can be told
                 b.hear_for(7, .Head(text_head(address, "text/html")))
                 assert b.newer() == version && b.newer.asks == 0
             }
-            // It asked just now, so it asks nobody but its file.
-            b.newer = Newer {}
-            b.look_for_newer()
-            assert b.newer() == "9.0.2" && b.newer.asks == 0 && b.newer.due < std.u64.MAX
+            // It still knows that while it asks again, also from the file of an older one.
+            for file in ["", "1798320000 9.0.4\n"] {
+                if file != "" { std.sys.Fs.write_atomic("${b.profile.own}/newer", std.bytes.of_str(file)) ?? () }
+                b.newer = Newer { asks: 7 }
+                b.look_for_newer()
+                assert b.newer() == (if file == "" { "9.0.2" } else { "9.0.4" }) && b.newer.due < std.u64.MAX
+            }
             b.let_look(false)
             b.newer.asks = 8
             b.hear_for(8, .Head(text_head("https://github.com/x/tag/v9.0.3", "text/html")))
@@ -44,7 +47,7 @@ priv fn packed(script: str) -> Vec<u8> {
 }
 
 test "a newer program takes the place of the old one once it has shown that it runs" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets } {
         let folder = "/tmp/hemo-newer-${std.sys.Clock.wall().ns}"
         let path = "$folder/hemo"
         std.sys.Fs.create_dir_mode(folder, 0o700) ?? ()
@@ -58,6 +61,21 @@ test "a newer program takes the place of the old one once it has shown that it r
         }
         assert put_in_place(path, packed(script), false) == "" && (std.sys.Fs.read_text(path) ?? "") == script && runs(path)
         assert put_in_place("$folder/none/hemo", packed(script), false) != ""
+        std.sys.Fs.remove_tree(folder) ?? ()
+    }
+}
+
+test "a newer app takes the place of the old one on a Mac" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets } {
+        let folder = "/tmp/hemo-app-${std.sys.Clock.wall().ns}"
+        // The old one, and one that runs and one that doesn't.
+        let make = r##"at=Hemoglobin.app/Contents/MacOS; mkdir -p $1/$at $1/0/$at $1/1/$at && cd $1 && echo old > $at/hemo && for x in 0 1; do printf '#!/bin/sh\nexit %s\n' $x > $x/$at/hemo; chmod +x $x/$at/hemo; ditto -c -k --keepParent $x/Hemoglobin.app $x.zip || exit 1; done"##
+        assert ends_well("/bin/sh", ["sh", "-c", make, "sh", folder.clone()])
+        let (app, good, bad) = ("$folder/Hemoglobin.app", std.sys.Fs.read("$folder/0.zip") ?? [], std.sys.Fs.read("$folder/1.zip") ?? [])
+        for (file, why, now) in [(std.bytes.of_str("<html>"), "it is broken", "old\n"), (bad, "it doesn't run on this system", "old\n"), (good, "", "#!/bin/sh\nexit 0\n")] {
+            assert put_app(app, file) == why && (std.sys.Fs.read_text(program_in(app)) ?? "") == now && (try std.sys.Fs.stat("$app.new")).is_err()
+        }
         std.sys.Fs.remove_tree(folder) ?? ()
     }
 }

@@ -21,6 +21,8 @@ priv struct History {
     at: u64
     /// The last change was typing, so the next letter belongs to the same step.
     typing: Run
+    /// The first and the last child of an editing host after the last step.
+    ends: (dom.NodeId, dom.NodeId)
 }
 
 /// What belongs to one step of undoing with what comes right after it: letters with other letters, what is erased with more of
@@ -102,14 +104,15 @@ pub enum EditHelper {
     /// The field or the editing host that commands of scripts change: where the focus is or, if one can't type there, where
     /// something is selected. Null if that is nowhere.
     EditTarget
-    /// `(inputType)`: what is so for the selected text already, as that step would set it. Null when it differs from place
-    /// to place.
+    /// `(inputType, isFirst)`: what is so for the selected text already, as that step would set it. Null when it differs from place
+    /// to place, unless this is only about where it begins.
     TraitNow
+    /// The elements that the first and the last selected text are in.
+    SelectedEnds
     /// `(command, value)`: `styleWithCSS` and `defaultParagraphSeparator`, in lower case. Answers with what holds now, or with null
     /// for a value that can't be.
     EditWith
-    /// Whom `copy` and `paste` are about: the field with the focus, or the element where the selection
-    /// begins. `(true)`: always the latter.
+    /// Whom `copy` and `paste` are about: the field with the focus, or the element where the selection begins.
     SelectionTarget
     SelectedText
     /// Whether that is in a password, which nobody copies.
@@ -283,19 +286,29 @@ priv fn edit_help(mut p: page.Page, f: EditHelper, a: js.Args) -> js.Value fails
             js.UNDEFINED
         }
         .RevealCaret => {
-            reveal_caret(mut p, n)
+            reveal_caret(mut p, n, "nearest", "nearest")
             js.UNDEFINED
         }
         .EditTarget => {
             let focus = p.dom.focus
             if focus.is_some() && p.dom.is_text_field(focus) { return wrap(mut p, focus) }
-            let host = if focus.is_some() { editing_host(p, focus) } else { dom.NONE }
-            if host.is_none() && selected(p) is .Some(s) { host = editing_host(p, s.from.node) }
+            // As in Chrome, nothing can be done to what begins outside of an editor or in what can't be changed there.
+            let host = if selected(p) is .Some(s) { editing_host(p, s.from.node) } else if focus.is_some() { editing_host(p, focus) } else { dom.NONE }
             if host.is_some() { wrap(mut p, host) } else { js.NULL }
         }
         .TraitNow => {
-            let t = trait_of(text_arg(mut p, a, 0)?) ?? return js.NULL
-            if trait_now(mut p, t) is .Some(v) { text_value(mut p, v) } else { js.NULL }
+            let type = text_arg(mut p, a, 0)?
+            let is_side = type.starts_with("formatJustify")
+            let t = if is_side { Trait.Side } else { trait_of(type) ?? return js.NULL }
+            if trait_now(mut p, t, p.vm.to_bool(p.vm.arg(a, 1))) is .Some(v) { text_value(mut p, v) } else if is_side && !texts_now(p).any({ n => trait_at(p, n, t) == word_for(type) }) { text_value(mut p, "") } else { js.NULL }
+        }
+        .SelectedEnds => {
+            p.update_styles()
+            let s = selected(p) ?? return frozen_list(mut p, [])
+            let texts = texts_now(p)
+            let out: Vec<js.Value> = []
+            for n in if texts.is_empty() { [s.from.node, s.to.node] } else { [texts[0], texts[texts.len() - 1]] } { out.push(wrap(mut p, if p.dom.is_element(n) { n } else { p.dom.parent_element(n) })) }
+            frozen_list(mut p, move out)
         }
         .EditWith => {
             let (name, value) = (text_arg(mut p, a, 0)?, maybe_text(mut p, a, 1)?.map({ move x => x.ascii_lower_str() }))
@@ -308,7 +321,7 @@ priv fn edit_help(mut p: page.Page, f: EditHelper, a: js.Args) -> js.Value fails
         }
         .SelectionTarget => {
             let focus = p.dom.focus
-            if !p.vm.to_bool(p.vm.arg(a, 0)) && focus.is_some() && (p.dom.is_text_field(focus) || is_editable(p, focus)) { return wrap(mut p, focus) }
+            if focus.is_some() && (p.dom.is_text_field(focus) || is_editable(p, focus)) { return wrap(mut p, focus) }
             let at = if selected(p) is .Some(s) { s.from.node } else { dom.NONE }
             if at.is_some() && !p.dom.is_element(at) { at = p.dom.parent_element(at) }
             if at.is_none() { at = p.dom.body() }
@@ -718,7 +731,7 @@ priv fn move_in_field(mut p: page.Page, n: dom.NodeId, by: str, back: bool, exte
         select_field(mut p, n, std.num.min(anchor, units), std.num.max(anchor, units), units < anchor)
     }
     p.web.input.goal = goal
-    reveal_caret(mut p, n)
+    reveal_caret(mut p, n, "nearest", "nearest")
 }
 
 /// Where the caret begins on its way to the paragraph above or below: at the edge of its own, in the same column.
@@ -785,7 +798,7 @@ priv fn forget_step(mut p: page.Page, s: Step) { if s.copy.is_some() { p.held.re
 priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
     if p.web.input.is_drafting { return }
     let now = state_now(mut p, n)
-    let h = p.web.input.undo.remove(n.i) ?? History { steps: [], at: 0, typing: .Alone }
+    let h = p.web.input.undo.remove(n.i) ?? History { steps: [], at: 0, typing: .Alone, ends: (dom.NONE, dom.NONE) }
     let is_same = h.at < h.steps.len() && h.steps[h.at].text == now.text && (now.copy.is_none() || p.dom.is_equal(h.steps[h.at].copy, now.copy))
     if is_same {
         while h.steps.len() > h.at + 1 { if h.steps.try_pop() is .Some(s) { forget_step(mut p, s) } }
@@ -826,12 +839,24 @@ priv fn keep(mut p: page.Page, n: dom.NodeId) {
         forget_step(mut p, old)
     }
     h.at = h.steps.len() - 1
+    h.ends = (p.dom.nodes[n.i].first, p.dom.nodes[n.i].last)
     p.web.input.undo.insert(n.i, move h)
+}
+
+/// Whether a script has put something else in the place of what was edited. That isn't ours to take away.
+priv fn is_replaced(p: page.Page, n: dom.NodeId, h: History) -> bool {
+    if h.at >= h.steps.len() { return false }
+    if p.dom.is_text_field(n) { return p.dom.typed_value(n) != h.steps[h.at].text }
+    p.dom.nodes[h.ends.0.i].parent != n && p.dom.nodes[h.ends.1.i].parent != n && flatten(p, n).text != h.steps[h.at].text
 }
 
 /// Undoes a step, or does it again.
 priv fn go_back(mut p: page.Page, n: dom.NodeId, again: bool) -> bool {
     let h = p.web.input.undo.remove(n.i) ?? return false
+    if is_replaced(p, n, h) {
+        for s in h.steps { forget_step(mut p, s) }
+        return false
+    }
     let can = if again { h.at + 1 < h.steps.len() } else { h.at > 0 && h.at < h.steps.len() }
     let done = false
     if can {
@@ -850,6 +875,7 @@ priv fn go_back(mut p: page.Page, n: dom.NodeId, again: bool) -> bool {
             let flat = flatten(p, n)
             select_span(mut p, point_in(flat, p.dom, s.from.to_u64()), point_in(flat, p.dom, s.to.to_u64()))
         }
+        h.ends = (p.dom.nodes[n.i].first, p.dom.nodes[n.i].last)
         done = true
     }
     p.web.input.undo.insert(n.i, move h)
@@ -875,8 +901,32 @@ priv fn place_at(mut p: page.Page, within: dom.NodeId, x: f32, y: f32) -> Option
 /// The place in the text of `root` that a point of the page means. What is between two lines belongs to the lower one. The caret goes
 /// to the start of a line that is below the point, and to the end of one above it.
 priv fn place_inside(mut p: page.Page, root: dom.NodeId, x: f32, y: f32) -> Option<dom.Point> {
-    let best: Option<(bool, f32, f32, Spot)> = .None
-    let all = spots(p, root)
+    if p.dom.nodes[root.i].space == .Svg && !is_editable(p, root) && drawn_place(mut p, root, x, y) is .Some(at) { return .Some(at) }
+    let (all, within) = (spots(p, root), root)
+    while closest_apart(p, all, within, x, y) is .Some(n) {
+        all.retain({ s => holds_shown(p.dom, n, s.node) })
+        within = n
+    }
+    let best = spot_for(all, x, y, .None)
+    // A drawing with text counts as one line.
+    let drawings: Vec<Spot> = []
+    for i in 1..p.tree.boxes.len() {
+        let n = p.tree.boxes[i].node
+        if p.dom.is_tag(n, .Svg) && n != root && has_drawn_text(p.dom, n) && !is_editable(p, n) && holds_shown(p.dom, root, n) {
+            drawings.push(Spot { r: box_bounds(p, n), mode: .HorizontalTb, node: n, from: 0, to: 0, line: std.u32.MAX })
+        }
+    }
+    if spot_for(drawings, x, y, best) is .Some((_, _, _, s)) && s.line == std.u32.MAX && drawn_place(mut p, s.node, x, y) is .Some(at) { return .Some(at) }
+    let (is_above, dy, _, s) = best?
+    if is_above || dy > 0.0 { return end_of_line(mut p, all, s, !is_above) }
+    let way = reading(s.mode)
+    let r = way.bounds(s.r)
+    nearest_place(mut p, within, way, way.apply(x, y).0, r.y + r.h / 2.0)
+}
+
+/// Which of these a point means, unless it is `best`: whether that is above the point, how far away it is up or down and to the side, and
+/// where it is.
+priv fn spot_for(all: Vec<Spot>, x: f32, y: f32, move best: Option<(bool, f32, f32, Spot)>) -> Option<(bool, f32, f32, Spot)> {
     for s in all {
         // All of this as its lines have it.
         let way = reading(s.mode)
@@ -887,11 +937,29 @@ priv fn place_inside(mut p: page.Page, root: dom.NodeId, x: f32, y: f32) -> Opti
         let is_better = if best is .Some(b) { if is_above != b.0 { b.0 } else { dy < b.1 || dy == b.1 && dx < b.2 } } else { true }
         if is_better { best = .Some((is_above, dy, dx, s)) }
     }
-    let (is_above, dy, _, s) = best?
-    if is_above || dy > 0.0 { return end_of_line(mut p, all, s, !is_above) }
-    let way = reading(s.mode)
-    let r = way.bounds(s.r)
-    nearest_place(mut p, root, way, way.apply(x, y).0, r.y + r.h / 2.0)
+    best
+}
+
+/// If all text of `root` is in boxes out of the flow, as on a sheet of a PDF, the one of them that is closest to a point of the page:
+/// lines at the same height can be in another column. `all`: where that text is.
+priv fn closest_apart(p: page.Page, all: [Spot], root: dom.NodeId, x: f32, y: f32) -> Option<dom.NodeId> {
+    let best: Option<(f32, dom.NodeId)> = .None
+    let last = dom.NONE
+    for s in all {
+        let (n, apart) = (s.node, dom.NONE)
+        while n.is_some() && n != root {
+            if p.dom.is_element(n) && p.css.style(n).position is .Absolute | .Fixed { apart = n }
+            n = css.flat_parent(p.dom, n)
+        }
+        if apart.is_none() { return .None }
+        if apart == last { continue }
+        last = apart
+        let r = p.tree.rect_of(p.dom, p.css, p.tree.of_node[apart.i])
+        let (dx, dy) = ((r.x - x).max(x - r.x - r.w).max(0.0), (r.y - y).max(y - r.y - r.h).max(0.0))
+        let far = dx * dx + dy * dy
+        if if best is .Some(b) { far < b.0 } else { true } { best = .Some((far, apart)) }
+    }
+    best.map({ move b => b.1 })
 }
 
 /// The field that has the focus and its text, if that is where the selection is.
@@ -961,7 +1029,7 @@ priv fn paragraph_around(p: page.Page, at: dom.Point) -> (dom.Point, dom.Point) 
             is_open = false
         } else if is_text && own == block {
             let text: view str = p.dom.nodes[n.i].text
-            let has_lines = p.css.style(p.dom.parent_element(n)).white_space is .Pre | .PreWrap | .PreLine | .BreakSpaces
+            let has_lines = keeps_feeds(p, p.dom.parent_element(n))
             if has_lines || n == at.node || text.trim() != "" {
                 let here = if n == at.node { dom.byte_of(text, at.at) } else if is_past { 0u64 } else { text.len() }
                 let (start, end) = if has_lines { (line_edge(text, here, true), line_edge(text, here, false)) } else { (0u64, text.len()) }
@@ -1235,7 +1303,7 @@ priv fn after_feed(p: page.Page, block: dom.NodeId, typed: str, end: Option<(dom
     let is_field = p.dom.is_text_field(block)
     let (n, at) = end ?? (if is_field { block } else { p.dom.following(block, block) }, 0)
     while n.is_some() {
-        if is_field || p.dom.kind(n) == .Text && !collapses(p, p.dom.parent_element(n)) {
+        if is_field || p.dom.kind(n) == .Text && keeps_feeds(p, p.dom.parent_element(n)) {
             let b: [u8] = if is_field { typed } else { p.dom.nodes[n.i].text }
             while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 }
             if at < b.len() { return if b[at] != '\n' { .None } else { .Some((n, if end.is_none() { at } else { at + 1 })) } }
@@ -1378,7 +1446,7 @@ priv fn next_in_line(p: page.Page, at: dom.Point, back: bool) -> Beside {
 priv fn letter_beside(p: page.Page, n: dom.NodeId, from: u64, back: bool) -> Option<Beside> {
     let text: view str = p.dom.nodes[n.i].text
     let b: [u8] = text
-    let feeds = !collapses(p, p.dom.parent_element(n))
+    let feeds = keeps_feeds(p, p.dom.parent_element(n))
     let at = from
     while if back { at > 0 } else { at < b.len() } {
         let next = if back { text.prev_grapheme(at) } else { text.next_grapheme(at) }
@@ -1613,14 +1681,14 @@ priv fn edge_of(way: paint.Matrix, r: paint.Rect, first: bool) -> paint.Rect {
 }
 
 /// Scrolls so that the caret in a field or an editing host shows, as `scroll_into_view` has it.
-priv fn reveal_caret(mut p: page.Page, n: dom.NodeId, block: str = "nearest", inline: str = "nearest") {
+priv fn reveal_caret(mut p: page.Page, n: dom.NodeId, block: str, inline: str) {
     p.update_layout()
     let at = caret_point(p, n) ?? return
     let around = if p.dom.is_element(at.node) { at.node } else { p.dom.parent_element(at.node) }
     // An empty line has no letters to stand at.
     let r = caret_rect(p, at) ?? bounds(mut p, around)
     let (down, across) = on_page(p.css.style(around), block, inline)
-    show_rect(mut p, around, r, down, across)
+    show_rect(mut p, around, r, down, across, .Now, NO_MARGIN)
 }
 
 /// The start or the end of the line, as laid out, that a place is on.

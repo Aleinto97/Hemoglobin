@@ -10,10 +10,6 @@ stop() {
     exit 1
 }
 
-fetch() {
-    curl -fL --progress-bar -o "$new/file" "https://github.com/G-man3207/Hemoglobin/releases/latest/download/$1" && tar -xf "$new/file" -C "$new"
-}
-
 # In a function, so that nothing runs of a script that arrived in part.
 main() {
     to=${PREFIX:-$HOME/.local}
@@ -26,8 +22,8 @@ main() {
     esac
     new=$(mktemp -d)
     trap 'rm -rf "$new"' EXIT
-    # Up to 0.1.3 releases had only the program for a Mac. This goes once there is one with the app.
-    fetch "$file" || { [ -n "$app" ] && app= && fetch hemoglobin-macos-arm64.tar.gz; } || stop 'The download failed.'
+    curl -fL --progress-bar -o "$new/file" "https://github.com/G-man3207/Hemoglobin/releases/latest/download/$file" || stop 'The download failed.'
+    tar -xf "$new/file" -C "$new"
     version=$("$new/${app:-bin}/hemo" --version) || stop "It does not run here. It needs $needs."
     mkdir -p "$to/bin"
     # A browser that is running keeps the file that it was started from.
@@ -43,14 +39,16 @@ main() {
     else
         mv -f "$new/bin/hemo" "$to/bin/"
         cp -R "$new/share" "$to/"
+        # Desktops don't show a program that they can't find, and few have this folder in the PATH that they were started with.
+        sed "s|^Exec=hemo|Exec=\"$to/bin/hemo\"|" "$new/share/applications/hemoglobin.desktop" > "$to/share/applications/hemoglobin.desktop"
         ! command -v update-desktop-database > /dev/null || update-desktop-database -q "$to/share/applications" || true
         echo "$version is in $to/bin."
     fi
     case ":$PATH:" in
-        *":$to/bin:"*) ;;
-        *) echo "That folder isn't in your PATH yet: export PATH=\"$to/bin:\$PATH\"" ;;
+        *":$to/bin:"*) run=hemo ;;
+        *) run=$to/bin/hemo; echo "That folder isn't in your PATH yet: export PATH=\"$to/bin:\$PATH\"" ;;
     esac
-    echo 'Run "hemo" for the window, or "hemo help" for what agents and scripts can do.'
+    echo "Run \"$run\" for the window, or \"$run help\" for what agents and scripts can do."
 }
 
 main

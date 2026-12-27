@@ -465,11 +465,11 @@ const MAX_ICON: u64 = 256 * 1024
 /// Pictures don't get larger than this, in device pixels.
 const MAX_SIDE: u32 = 16384
 
-pub const VERSION: str = "0.2.1"
+pub const VERSION: str = "0.2.4"
 
-/// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this starts like the
-/// string of the browser that most know, as in all others, and ends with our own name.
-pub const USER_AGENT: str = "Mozilla/5.0 (${if std.os.macos() { "Macintosh; Intel Mac OS X 10_15_7" } else { "X11; Linux x86_64" }}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Hemoglobin/0.1"
+/// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this is the string of the
+/// browser that most know, as in all others, with our own name in the first brackets: at the end WhatsApp takes none that it doesn't know.
+pub const USER_AGENT: str = "Mozilla/5.0 (${if std.os.windows() { "Windows NT 10.0; Win64; x64" } else if std.os.macos() { "Macintosh; Intel Mac OS X 10_15_7" } else { "X11; Linux x86_64" }}; Hemoglobin/0.1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 
 /// Makes a browser, runs its network, and cleans up when `body` is done.
 // Inline, so that `body` may use the system: otherwise it would count as work for another thread.
@@ -545,12 +545,12 @@ priv fn Browser.close(move b: Browser) needs { Machine } {
 pub fn Browser.is_private(b: Browser) -> bool { b.options.private_of != "" }
 
 /// Opens a private window: a browser of its own, which knows nothing of this one.
-pub fn Browser.open_private(b: Browser) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env } {
+pub fn Browser.open_private(b: Browser) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, Sockets } {
     let _ = start_alone(first_program(), ["hemo", "--session", "", "--private", "--profile", if b.is_private() { b.options.private_of.clone() } else { b.options.profile.clone() }])
 }
 
 /// Opens addresses in the browser that is the user's, whether that is there already or not.
-pub fn Browser.open_for_user(b: Browser, addresses: Vec<str>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env } {
+pub fn Browser.open_for_user(b: Browser, addresses: Vec<str>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, Sockets } {
     let argv: Vec<str> = ["hemo", "--session", "", "--profile", b.options.private_of.clone()]
     for a in addresses { argv.push(a.clone()) }
     let _ = start_alone(first_program(), argv)
@@ -582,7 +582,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     if b.host.listener >= 0 { all.push(Watch { fd: b.host.listener }) }
     for g in b.host.guests { all.push(Watch { fd: g.fd }) }
     if b.speaker.fd >= 0 { all.push(Watch { fd: b.speaker.fd, write: b.speaker.wants_write() }) }
-    if b.is_driven { all.push(Watch { fd: 0 }) }
+    if b.driver is .Some(d) { all.push(Watch { fd: d.input }) }
     b.watch(all)
     b.flush()
     let now = std.sys.Clock.now()
@@ -597,7 +597,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
             b.hear_network()
         } else if e.token.raw >= WATCHED {
             let fd = (e.token.raw - WATCHED).to_i32()
-            if fd == b.speaker.fd { b.feed_speaker() } else if b.hears_guest(fd) { b.hear_guest(fd) } else if b.is_driven && fd == 0 { driver.hear(mut b) } else { b.news.push(.Ready(fd)) }
+            if fd == b.speaker.fd { b.feed_speaker() } else if b.hears_guest(fd) { b.hear_guest(fd) } else if b.driver is .Some(d) && fd == d.input { driver.hear(mut b) } else { b.news.push(.Ready(fd)) }
         } else {
             b.hear_page((e.token.raw - PAGES).to_u32(), e)
         }
@@ -709,7 +709,7 @@ fn Page.send(mut p: Page, message: page.In) {
 }
 
 /// Ends the process and keeps the picture.
-fn Page.stop(mut p: Page) needs { std.os.Libc, std.sys.ProcSys } {
+fn Page.stop(mut p: Page) needs { std.os.Libc, std.sys.ProcSys, Sockets } {
     if move std.mem.replace(mut p.process, .None) is .Some(c) { c.stop() }
 }
 
@@ -747,8 +747,9 @@ fn Browser.give_process(mut b: Browser, number: u32, picture: page.Picture) -> b
     let i = b.page(number) ?? return false
     b.pages[i].sheet.close()
     if picture == .Frames { b.pages[i].sheet = Sheet.new() }
-    // Nothing else of the environment: what the user keeps there is none of a page's business. It has a few threads for films.
-    let c = Process.start(b.options.program, "--page", ["BLOOD_THREADS=$MOST_HANDS"], b.pages[i].sheet.fd) catch {
+    // Nothing else of the environment: what the user keeps there is none of a page's business. It has a few threads for films, and on Windows one that
+    // reads what we say.
+    let c = Process.start(page_program(b.options.program), "--page", ["BLOOD_THREADS=${MOST_HANDS + if std.os.windows() { 1u64 } else { 0 }}"], b.pages[i].sheet.fd) catch {
         std.sys.IoError { kind, .. } => {
             b.news.push(.Notice("A page could not start: ${kind.message()}"))
             return false
@@ -1331,7 +1332,7 @@ pub fn Browser.answer(mut b: Browser, id: u32, text: Option<str>, password: str 
             if text is .Some(name) { let _ = b.log_in(id, name, password) }
         } else if b.tabs[t].wish.is_some() { b.keep_grant(id, if text is .Some(x) { x } else { "prompt" }) } else {
             let address = std.mem.take(mut b.tabs[t].outside)
-            if address != "" && text.is_some() { b.news.push(.Start(Start { script: "xdg-open \"$1\"", words: [address] })) }
+            if address != "" && text.is_some() { b.news.push(.Start(Start { script: if std.os.macos() { "open \"$1\"" } else { "xdg-open \"$1\"" }, words: [address] })) }
         }
         return b.news.push(.Tabs)
     }
@@ -1760,8 +1761,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
         if b.pages[o].may_rest { b.put_to_rest(id, old, words) } else if keeps { b.end_process(o) } else { b.drop_page(old) }
     }
     if b.page(b.tabs[t].page).is_none() { b.tabs[t].page = number }
-    // Without a status nothing came: no place to go back to.
-    if status != 0 && b.tabs[t].print.is_none() { b.profile.visited(address, "") }
+    if b.tabs[t].is_a_visit() { b.profile.visited(address, "") }
     b.save_soon()
     b.runs_arrived(id)
     b.news.push(.Tabs)

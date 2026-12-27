@@ -7,10 +7,10 @@ namespace hemo
 fn with_lab(window: bool, body: (mut Browser) -> ()) needs { Machine, std.sys.Env.TestControl, std.tasks.Tasks } {
     let home = "${std.sys.temp_dir()}/hemo-test-${hex(std.sys.Random.bytes(6) ?? [])}"
     for name in ["HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] { std.sys.Env.TestControl.set(name, home) }
-    let made = try with_browser(Options { program: "/usr/bin/true", view: DEFAULT_VIEW, window, profile: "test" }, { mut b =>
+    let made = try with_browser(Options { program: if std.os.windows() { "C:\\Windows\\System32\\whoami.exe" } else { "/usr/bin/true" }, view: DEFAULT_VIEW, window, profile: "test" }, { mut b =>
         body(mut b)
         // Nobody can stop what never started.
-        for p in mut b.pages { p.process = .None }
+        for i in 0..b.pages.len() { b.pages[i].process = .None }
     })
     std.sys.Fs.remove_tree(home) ?? ()
     assert made.is_ok()
@@ -866,6 +866,8 @@ test "an error without a word from the server gets one from the browser" {
                 let said = b.sent(number).any({ m => m is .Body { data, .. } && std.text.from_utf8_lossy(data).contains("The server answered 403 and said nothing else.") })
                 let i = b.page(number) ?? 0
                 assert said == silent && (b.pages[i].origin == "null") == silent && b.tabs[b.tab(id) ?? 0].status == status
+                b.say(number, .Title("Just a moment"))
+                assert b.profile.places.any({ x => x.url == "https://a.example/" }) == (status == 200)
             }
         }
     } }
@@ -1622,12 +1624,35 @@ test "an answer is about the page that comes, and reads what is in frames in the
             b.run_as(8, "snapshot", "{}")
             let next = b.arrived(id, "https://a.example/next", page.Head { id: 0, url: "https://a.example/next", redirected: false, status: 200, status_text: "", headers: [], visibility: .Basic })
             assert b.runs.len() == 1 && b.runs[0].stage == .Settling && b.runs[0].asked == [next] && b.runs[0].seen.is_empty()
+            // One that waits for the page before says so only after that: a page can take a moment to rest.
+            b.runs.push(Run { id: 10, tab: id, stage: .Settling, asked: [top], due: std.u64.MAX })
+            b.fail_runs(top, "The page went away")
+            assert b.runs.len() == 2 && b.runs[1].stage == .Settling && b.runs[1].asked == [next]
+            b.runs.truncate(1)
             // It leads on, but nothing comes of that.
             b.load(id, .None, typed("https://a.example/file"), .Push)
             b.say(next, .Reply { id: 8, reply: .Text("") })
             assert b.runs[0].stage == .Loading && b.runs[0].asked.is_empty()
             b.runs_stay(id, "Only a file came", false)
             assert b.runs[0].stage == .Looking && b.runs[0].asked == [next] && b.runs[0].text == "Only a file came"
+        }
+    } }
+}
+
+test "whoever clicks in a frame hears of the page that it leads to, or that the frame is gone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        for sleeps in [true, false] {
+            with_lab(false) { mut b =>
+                let (id, top) = b.pretend_tab("https://a.example/")
+                let (one, two) = (b.pretend(.Child(top), 1, "https://b.example/"), b.pretend(.Child(top), 2, "https://c.example/"))
+                for n in [one, two] { b.runs.push(Run { id: n, tab: id, stage: .Doing, asked: [n], due: std.u64.MAX }) }
+                b.drop_page(one)
+                assert b.runs[0].stage == .Settling && b.runs[0].asked == [top] && b.runs[1].stage == .Doing
+                b.runs.try_remove(0)
+                if sleeps { b.pages[b.page(top) ?? 0].reached = .Some(.Loaded) }
+                let next = b.arrived(id, "https://a.example/next", page.Head { id: 0, url: "https://a.example/next", redirected: false, status: 200, status_text: "", headers: [], visibility: .Basic })
+                assert (b.page(two) is .Some(_)) == sleeps && b.runs.len() == 1 && b.runs[0].stage == .Settling && b.runs[0].asked == [next] && b.runs[0].is_arrival
+            }
         }
     } }
 }
@@ -2069,4 +2094,33 @@ test "whatever a page sends, the browser stays" (seed: u64) {
             for t in b.tabs { assert t.visits.len() <= MAX_VISITS && t.title.len() <= MAX_TITLE }
         }
     } }
+}
+
+/// A packed message with bytes that were changed, dropped or added.
+priv fn twisted(mut r: std.rand.Rng, base: [u8]) -> Vec<u8> {
+    let b = base.to_vec()
+    for _ in 0..r.below(8) + 1 {
+        match r.below(4) {
+            0 => if !b.is_empty() { b[r.below(b.len())] = r.below(256).to_u8() }
+            1 => if !b.is_empty() { b[r.below(b.len())] ^= 1u8 << r.below(8).to_u8() }
+            2 => for _ in 0..r.below(8) + 1 { b.push(r.below(256).to_u8()) }
+            _ => if !b.is_empty() { b.truncate(r.below(b.len()) + 1) }
+        }
+    }
+    b
+}
+
+test "whatever bytes a page sends over its socket, nothing traps" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let seeds: [Vec<u8>; 4] = [
+        pack(page.Out.Title("hello")),
+        pack(page.Out.Frame { x: 1, y: 2, width: 3, height: 4 }),
+        pack(page.Out.Login { x: 1.0, y: 2.0, width: 3.0, height: 4.0, room: 0, name: "a" }),
+        pack(page.Out.SignedIn { name: "a", password: "b", is_new: false }),
+    ]
+    for _ in 0..120 {
+        let b = if r.below(5) == 0 { [r.below(256).to_u8() for _ in 0..r.below(80)] } else { twisted(mut r, seeds[r.below(seeds.len())]) }
+        let made = try unpack<page.Out>(b)
+        if made is .Ok(m) { let _ = m }
+    }
 }

@@ -173,6 +173,7 @@ fn Browser.hear_download(mut b: Browser, number: u32, move m: page.In) needs { M
             if (try append(b.downloads[k].part(), data)) is .Err(e) { return b.end_download(k, e.kind.message()) }
             b.downloads[k].got += data.len()
             b.tell_downloads()
+            if done { mark_foreign(b.downloads[k].part()) }
             if done { b.end_download(k, if (try std.sys.Fs.rename(b.downloads[k].part(), b.downloads[k].path)) is .Err(e) { e.kind.message() } else { "" }) }
         }
         .Failed { message, .. } => b.end_download(k, message)
@@ -209,6 +210,7 @@ pub fn Browser.keep_file(mut b: Browser, tab: u32, name: str, data: Vec<u8>, by:
     let r = try {
         let path = b.expect_file(tab, name, address, id, by, 0, is_secret)?
         append(path, data)?
+        mark_foreign(path)
         path
     }
     if r is .Ok(path) { b.tell_saved(id, by, 0, address, .Some(path.clone())) }
@@ -284,8 +286,19 @@ priv fn Browser.new_file(mut b: Browser, name: str, folder: str, is_secret: bool
     fail std.sys.io(.Exists, name)
 }
 
+/// Says on a file that it is from the web. macOS and Windows look at such a program before that runs for the first time, and ask the user.
+priv fn mark_foreign(path: str) needs { Paper, std.sys.Clock, std.sys.Fs } {
+    // It lies in the shadow of the file, where the disk has room for that.
+    if std.os.target() is .Windows { return append("$path:Zone.Identifier", std.bytes.of_str("[ZoneTransfer]\r\nZoneId=3\r\n")) ?? () }
+    if !(std.os.target() is .MacOs) { return }
+    let now = wall_seconds().to_u32()
+    let said = "0081;${hex([(now >> 24).to_u8(), (now >> 16 & 0xFF).to_u8(), (now >> 8 & 0xFF).to_u8(), (now & 0xFF).to_u8()])};Hemoglobin;"
+    provide { std.mem.Arena } { if (try std.ffi.CStr.from_str(path)) is .Ok(name) { let _ = Paper.setxattr(name, c"com.apple.quarantine", said, 0, 0) } }
+}
+
 /// Shows a file in the file manager of the desktop: marked, if that can do it, or else just its folder.
 pub fn in_folder(path: str) -> Start {
+    if std.os.macos() { return Start { script: "open -R \"$1\"", words: [path.clone()] } }
     Start { script: r#"dbus-send --session --print-reply --dest=org.freedesktop.FileManager1 /org/freedesktop/FileManager1 org.freedesktop.FileManager1.ShowItems "array:string:$1" "string:$XDG_ACTIVATION_TOKEN" || xdg-open "$2""#, words: [file_address(path), std.path.parent(path) ?? "/"] }
 }
 
@@ -320,9 +333,15 @@ priv fn name_of(disposition: str, address: str) -> str {
 /// A strangers' name for a file, without what could lead it elsewhere or hide it.
 priv fn safe_name(name: str) -> str {
     let out = ""
-    for c in harmless(name).chars() { if c < 0x20 || c == 0x7F || c == '/' || c == '\\' { out.push("_") } else if out.len() < 180 { out.push_char(c) } }
+    for c in harmless(name).chars() { if c < 0x20 || c == 0x7F || c == '/' || c == '\\' || std.os.windows() && c is ':' | '*' | '?' | '"' | '<' | '>' | '|' { out.push("_") } else if out.len() < 180 { out.push_char(c) } }
     let plain = out.trim()
     while plain.starts_with(".") { plain = plain[1..].clone() }
+    if std.os.windows() {
+        // Dots at the end aren't part of a name there, and some names are devices, whatever follows a dot.
+        while plain.ends_with(".") || plain.ends_with(" ") { plain = plain[..plain.len() - 1].clone() }
+        let stem = std.text.lower(plain.split(".")[0]).trim()
+        if stem is "con" | "prn" | "aux" | "nul" || stem.len() == 4 && stem.byte(3) >= '0' && stem.byte(3) <= '9' && (stem.starts_with("com") || stem.starts_with("lpt")) { plain = "_$plain" }
+    }
     if plain == "" { "download" } else { plain }
 }
 
@@ -336,6 +355,7 @@ test "names of files" {
         ("attachment; filename=\"..\"", "", "download"),
     ]
     for (header, address, want) in cases { assert safe_name(name_of(header, address)) == want }
+    if std.os.windows() { for (name, want) in [("a.exe:x", "a.exe_x"), ("nul.txt", "_nul.txt"), ("COM1", "_COM1"), ("a. .", "a"), ("comb.txt", "comb.txt")] { assert safe_name(name) == want } }
     assert with_ending("photo", "image/jpeg; q=1") == "photo.jpg" && with_ending("a.b", "image/png") == "a.b" && with_ending("", "image/png") == "download.png" && with_ending("x", "a/b") == "x"
     assert bytes_text(999) == "999 B" && bytes_text(1500) == "1.5 KB" && bytes_text(12_345_678) == "12 MB"
     // A server can say anything.
