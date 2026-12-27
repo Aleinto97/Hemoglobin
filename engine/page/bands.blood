@@ -52,10 +52,12 @@ fn Page.cut(p: Page, areas: [paint.Area], glass: Vec<(layout.Area, f32)>) -> Vec
     for a in areas {
         // A pixel of what is blurred comes from others around it: all of that is in one band. Behind glass a band only needs some rows more.
         let whole = [b for b in blurred if !b.meet(a).is_empty()]
-        let (n, top) = (std.num.clamp((pixels_in(a) * hands + all / 2) / all, 1, hands), a.y0)
+        let (n, top, step) = (std.num.clamp((pixels_in(a) * hands + all / 2) / all, 1, hands), a.y0, std.num.max((a.y1 - a.y0) / 32, 1))
         for k in 0..n {
             let y = if k + 1 == n { a.y1 } else { p.share_of(top, a.y1, 1.0 / (n - k).to_f64()) }
             if k + 1 < n {
+                // In steps, since bands as high as the last ones need no new memory.
+                y = std.num.max(top, a.y0 + (y - a.y0 + step / 2) / step * step)
                 let (up, down) = (y, y)
                 while whole.find_index({ b => b.y0 < up && up < b.y1 }) is .Some(i) { up = whole[i].y0 }
                 while whole.find_index({ b => b.y0 < down && down < b.y1 }) is .Some(i) { down = whole[i].y1 }
@@ -127,12 +129,22 @@ fn Page.plan_bands(mut p: Page, parts: Option<Vec<paint.Area>>, left: f32, top: 
     true
 }
 
-/// Gets a canvas ready to be drawn on in bands. Answers whether there is one that is worth it.
+/// Has a canvas drawn that a script has much to draw on: now, or in bands if that was quicker the last times. Answers whether there was one.
 fn Page.plan_canvas(mut p: Page) -> bool {
+    if std.mem.replace(mut p.screen.sketched, .None) is .Some((id, at, work)) { web.note_drawing(mut p, id, p.now - at, work) }
     if p.near.hands < 2 || p.realm != 0 || p.opening.kind == .Frame || p.screen.picture == .None || p.fonts.weight() > MANY_LETTERS { return false }
-    let (id, all) = web.busy_canvas(mut p) ?? return false
+    let (id, all, shares) = web.busy_canvas(mut p) ?? return false
+    p.screen.sketched = .Some((id, p.now, .None))
+    if !shares {
+        web.draw_now(mut p, id)
+        return true
+    }
     let n = p.near.hands.to_i32()
-    for k in 0..n { p.screen.sketches.push(p.new_band(.Some(id), paint.Area { y0: all.y1 * k / n, y1: all.y1 * (k + 1) / n, ..all })) }
+    for k in 0..n {
+        let b = p.new_band(.Some(id), paint.Area { y0: all.y1 * k / n, y1: all.y1 * (k + 1) / n, ..all })
+        if p.screen.drafts.try_remove(0) is .Some(c) { b.canvas = c }
+        p.screen.sketches.push(move b)
+    }
     true
 }
 
@@ -162,10 +174,7 @@ pub fn Page.take_bands(mut p: Page) -> Vec<Band> { if p.screen.showing.is_some()
 
 /// Paints one of them. Several threads can do that at once.
 pub fn Page.paint_band(p: Page, mut b: Band) {
-    if b.board is .Some(id) {
-        b.canvas = web.draw_rows(p, id, b.area, mut b.fonts)
-        return
-    }
+    if b.board is .Some(id) { return web.draw_rows(p, id, b.area, mut b.canvas, mut b.fonts) }
     let .Some(x) = p.screen.showing else { return }
     let (k, top, canvas) = (p.view.scale, b.area.y0 - b.above, std.mem.replace(mut b.canvas, paint.Canvas.new(0, 0)))
     canvas.save()
@@ -180,7 +189,11 @@ pub fn Page.paint_band(p: Page, mut b: Band) {
 pub fn Page.join_bands(mut p: Page, move bands: Vec<Band>) {
     let lacks = p.lent_back(mut bands)
     if bands.get_view(0) is .Some(b) && b.board is .Some(id) {
-        if lacks { web.draw_now(mut p, id) } else { web.join_rows(mut p, id, bands) }
+        if lacks { web.draw_now(mut p, id) } else {
+            web.join_rows(mut p, id, bands)
+            if p.screen.sketched is .Some((_, at, _)) { p.screen.sketched = .Some((id, at, .Some(bands.fold(0.0f64, { sum, b => sum + b.took })))) }
+        }
+        for b in mut bands { p.screen.drafts.push(std.mem.replace(mut b.canvas, paint.Canvas.new(0, 0))) }
         return
     }
     let x = std.mem.replace(mut p.screen.showing, .None) ?? return
