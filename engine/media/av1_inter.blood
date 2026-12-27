@@ -1,0 +1,394 @@
+namespace media
+
+// How the samples of an AV1 picture come from other pictures: clause 7.11.3.
+
+/// Room to work in.
+struct MoveRoom {
+    /// What was found in one or two pictures, 128 in a row: 16 times the samples, less `BIAS`, if there are two.
+    guesses: [Vec<i16>; 2]
+    halfway: Halfway
+    /// How much the first of two counts, in 64ths, 128 in a row.
+    mask: Vec<i16>
+}
+
+/// The rows of another picture as they go on beyond its edges, 280 in a row, and what they become across, 128 in a row.
+struct Halfway {
+    around: Vec<i16>
+    between: Vec<i16>
+}
+
+/// Twice as high as a block and a few more: that much of another picture can be needed.
+priv const FAR_ROWS: u64 = 280
+/// What two guesses are lowered by, so that they fit into 16 bits.
+priv const BIAS: i32 = 8192
+
+fn MoveRoom.new() -> MoveRoom {
+    MoveRoom {
+        guesses: [Vec.filled(128 * 129, 0), Vec.filled(128 * 129, 0)], halfway: Halfway { around: Vec.filled(FAR_ROWS * FAR_ROWS, 0), between: Vec.filled(FAR_ROWS * 128 + 16, 0) }, mask: Vec.filled(128 * 129, 0),
+    }
+}
+
+/// Makes the samples of a block from other pictures: `predict_inter`.
+@overflow(wrap)
+fn Band1.move_block(mut g: Band1, m: Av1Maker, x: Av1Plan, t: Av1Tile, b: Av1Block, has_colour: bool) {
+    for p in 0..(if has_colour { 3u64 } else { 1 }) {
+        let (sx, sy) = x.q.halves(p)
+        let (row, col) = (b.row.to_u64(), b.col.to_u64())
+        let (wide, high) = (1u64 << b.wide.to_u64() >> sx, 1u64 << b.high.to_u64() >> sy)
+        let (left, top, stride) = ((col >> sx) * 4, (row >> sy) * 4, g.strides[p])
+        let at = g.place(p, left, top)
+        if wide < 4 || high < 4 {
+            // These samples of colours belong to several blocks of brightness, and each of them has its own motion.
+            let (back_x, back_y) = (if wide < 4 { 1u64 } else { 0 }, if high < 4 { 1u64 } else { 0 })
+            let is_mixed = false
+            for i in 0..back_y + 1 { for k in 0..back_x + 1 { if t.block_at(row - back_y + i, col - back_x + k).refs[0] == 0 { is_mixed = true } } }
+            if is_mixed { fetch(m, x, t, b, 0, p, (left, top), (std.num.max(wide, 4), std.num.max(high, 4)), false, mut g.room.halfway, mut g.planes[p], at, stride) } else {
+                for i in 0..back_y + 1 { for k in 0..back_x + 1 {
+                    let c = t.block_at(row - back_y + i, col - back_x + k)
+                    fetch(m, x, t, c, 0, p, (left + k * wide, top + i * high), (wide, high), false, mut g.room.halfway, mut g.planes[p], at + i * high * stride + k * wide, stride)
+                } }
+            }
+            continue
+        }
+        if b.refs[1] == 0 && !b.is_mixed {
+            fetch(m, x, t, b, 0, p, (left, top), (wide, high), false, mut g.room.halfway, mut g.planes[p], at, stride)
+            if b.motion == 1 { g.overlap(m, x, t, b, p, wide, high) }
+            continue
+        }
+        if b.is_mixed {
+            // One is mixed with a guess from the edges.
+            let mode = [0u64, 1, 2, 9][b.mixed_mode]
+            let mask = x.square() - 1
+            let (c, r) = ((col & mask) >> sx, (row & mask) >> sy)
+            let (up, beside) = edges_of(x.q, t, b, p)
+            let (has_right, has_below) = (g.ready[p][r] >> (c + wide / 4 + 1) & 1 == 1, g.ready[p][r + high / 4 + 1] >> c & 1 == 1)
+            g.guess(x, t, b, p, left, top, beside, up, has_right, has_below, mode, (b.wide.to_u64() - sx, b.high.to_u64() - sy))
+            fetch(m, x, t, b, 0, p, (left, top), (wide, high), false, mut g.room.halfway, mut g.room.guesses[0], 0, 128)
+            g.mix_edges(b, p, (sx, sy), at, wide, high)
+            continue
+        }
+        for i in 0..2u64 { fetch(m, x, t, b, i, p, (left, top), (wide, high), true, mut g.room.halfway, mut g.room.guesses[i], 0, 128) }
+        g.mix_two(x, b, p, at, wide, high)
+    }
+}
+
+/// Takes the samples of a block of a plane from where one of its motions goes, and puts them at `at`: clauses 7.11.3.3 to 7.11.3.5. If `has_two` they are
+/// as in `MoveRoom.guesses`.
+@overflow(wrap)
+priv fn fetch(m: Av1Maker, x: Av1Plan, t: Av1Tile, b: Av1Block, which: u64, p: u64, place: (u64, u64), size: (u64, u64), has_two: bool, mut half: Halfway, mut out: [i16], at: u64, stride: u64) {
+    let from = b.refs[which].to_u64()
+    // The reader has made sure that it is there.
+    if m.refs[from] == NO_PICTURE { return }
+    let s: view Shot1 = m.kept[m.refs[from]]
+    let (wide, high) = size
+    let (sx, sy) = x.q.halves(p)
+    let (scale_x, scale_y) = x.h.scales[from]
+    let is_same = scale_x == 1 << 14 && scale_y == 1 << 14
+    if wide >= 8 && high >= 8 && !x.h.is_whole {
+        let warp: Option<Warp> = if b.motion == 2 && b.warp > 0 { .Some(t.warps[b.warp]) } else if is_same && b.mode is MV_GLOBAL | MV_BOTH_GLOBAL { m.warps[from] } else { .None }
+        if warp is .Some(w) { return warp_block(s, p, place, size, w, has_two, mut half, mut out, at, stride) }
+    }
+    let (by, taps_x, taps_y) = (b.moves[which], taps_for(b.filters[1], wide), taps_for(b.filters[0], high))
+    let (shift, after) = shifts_for(x.q.depth, has_two)
+    let (last_x, last_y) = s.plane(p)
+    if !is_same {
+        // In 1024ths of a sample.
+        let (from_x, from_y) = (placed_in(place.0, by.x, sx, scale_x), placed_in(place.1, by.y, sy, scale_y))
+        let (step_x, step_y) = (rounded_off(scale_x.to_i64(), 4), rounded_off(scale_y.to_i64(), 4))
+        let rows = ((high.to_i64() - 1) * step_y + 1023 >> 10).to_u64() + 8
+        for i in 0..rows {
+            let row = s.row(p, std.num.clamp((from_y >> 10) + i.to_i64() - 3, 0, last_y.to_i64() - 1).to_u64())
+            for k in 0..wide {
+                let pos = from_x + k.to_i64() * step_x
+                let tap: view [i16; 8] = FINE_TAPS[taps_x + (pos >> 6 & 15).to_u64()]
+                let sum: i32 = 0
+                for j in 0..8u64 { sum += tap[j].to_i32() * s.data[row + std.num.clamp((pos >> 10) + j.to_i64() - 3, 0, last_x.to_i64() - 1).to_u64()].to_i32() }
+                half.between[i * 128 + k] = (sum + (1 << (shift - 1)) >> shift).to_i16()
+            }
+        }
+        let most = (1i32 << x.q.depth.to_i32()) - 1
+        for i in 0..high {
+            let pos = (from_y & 1023) + i.to_i64() * step_y
+            let (row, tap): (u64, view [i16; 8]) = ((pos >> 10).to_u64() * 128, FINE_TAPS[taps_y + (pos >> 6 & 15).to_u64()])
+            for k in 0..wide {
+                let sum: i32 = 0
+                for j in 0..8u64 { sum += tap[j].to_i32() * half.between[row + j * 128 + k].to_i32() }
+                let c = sum + (1 << (after - 1)) >> after
+                out[at + i * stride + k] = (if has_two { c - BIAS } else { std.num.clamp(c, 0, most) }).to_i16()
+            }
+        }
+        return
+    }
+    // In 16ths of a sample.
+    let (pos_x, pos_y) = ((place.0 << 4).to_i64() + (2 * by.x.to_i64() >> sx.to_i64()), (place.1 << 4).to_i64() + (2 * by.y.to_i64() >> sy.to_i64()))
+    let (x0, y0) = ((pos_x >> 4) - 3, (pos_y >> 4) - 3)
+    // Where each row that is needed begins, in the other picture itself, or in `around` if it goes beyond the edges on the sides.
+    let rows = [0u64; 136]
+    let is_inside = x0 >= 0 && x0 + wide.to_i64() + 8 <= last_x.to_i64()
+    for i in 0..high + 7 {
+        let row = s.row(p, std.num.clamp(y0 + i.to_i64(), 0, last_y.to_i64() - 1).to_u64())
+        rows[i] = if is_inside { row + x0.to_u64() } else { i * FAR_ROWS }
+        if !is_inside { for k in 0..wide + 7 { half.around[i * FAR_ROWS + k] = s.data[row + std.num.clamp(x0 + k.to_i64(), 0, last_x.to_i64() - 1).to_u64()] } }
+    }
+    let d = if is_inside { s.data.view_of() } else { half.around.view_of() }
+    move_samples(d, rows, wide, high, FINE_TAPS[taps_x + (pos_x & 15).to_u64()], FINE_TAPS[taps_y + (pos_y & 15).to_u64()], (pos_x & 15 != 0, pos_y & 15 != 0), (shift, after), has_two, x.q.depth.to_i32(), mut half.between, mut out, at, stride)
+}
+
+/// Clause 7.11.3.4 for a picture of the same size.
+@overflow(wrap)
+priv fn move_samples(
+    d: [i16], rows: [u64; 136], wide: u64, high: u64, across: [i16; 8], down: [i16; 8], is_between: (bool, bool), shifts: (i32, i32), has_two: bool, depth: i32, mut between: [i16], mut out: [i16], at: u64, stride: u64,
+) {
+    let (shift, after) = shifts
+    let most = (1i32 << depth) - 1
+    for i in 0..high + 7 {
+        for k in 0..wide {
+            let sum: i32 = 0
+            for j in 0..8u64 { sum += across[j].to_i32() * d[rows[i] + k + j].to_i32() }
+            between[i * 128 + k] = (sum + (1 << (shift - 1)) >> shift).to_i16()
+        }
+    }
+    for i in 0..high {
+        for k in 0..wide {
+            let sum: i32 = 0
+            for j in 0..8u64 { sum += down[j].to_i32() * between[(i + j) * 128 + k].to_i32() }
+            let c = sum + (1 << (after - 1)) >> after
+            out[at + i * stride + k] = (if has_two { c - BIAS } else { std.num.clamp(c, 0, most) }).to_i16()
+        }
+    }
+}
+
+/// `InterRound0` and `InterRound1`
+@inline
+priv fn shifts_for(depth: u64, has_two: bool) -> (i32, i32) { if depth == 12 { if has_two { (5, 7) } else { (5, 9) } } else if has_two { (3, 7) } else { (3, 11) } }
+
+/// Which of `FINE_TAPS` belong to a filter. Small blocks take from fewer samples.
+@inline
+priv fn taps_for(filter: u8, size: u64) -> u64 { (if size > 4 || filter == 3 { filter.to_u64() } else if filter == 1 { 5 } else { 4 }) * 16 }
+
+/// Clause 7.11.3.3: where a block begins in a picture of another size, in 1024ths of a sample.
+@overflow(wrap)
+priv fn placed_in(place: u64, by: i16, half: u64, scale: u32) -> i64 {
+    let here = (place << 4).to_i64() + (2 * by.to_i64() >> half.to_i64()) + 8
+    rounded_off(here * scale.to_i64() - (8 << 14), 8) + 32
+}
+
+/// Takes a block from another picture as the samples there are turned and stretched: clause 7.11.3.5.
+@overflow(wrap)
+priv fn warp_block(s: Shot1, p: u64, place: (u64, u64), size: (u64, u64), w: Warp, has_two: bool, mut half: Halfway, mut out: [i16], at: u64, stride: u64) {
+    let (sx, sy) = s.q.halves(p)
+    let (wide, high) = s.plane(p)
+    let (last_x, last_y) = (wide.to_i64() - 1, high.to_i64() - 1)
+    let (shift, after) = shifts_for(s.q.depth, has_two)
+    let most = (1i32 << s.q.depth.to_i32()) - 1
+    for i8 in 0..size.1 / 8 {
+        for j8 in 0..size.0 / 8 {
+            let (from_x, from_y) = ((place.0 + j8 * 8 + 4 << sx).to_i64(), (place.1 + i8 * 8 + 4 << sy).to_i64())
+            let x4 = w.by[2].to_i64() * from_x + w.by[3].to_i64() * from_y + w.by[0].to_i64() >> sx.to_i64()
+            let y4 = w.by[4].to_i64() * from_x + w.by[5].to_i64() * from_y + w.by[1].to_i64() >> sy.to_i64()
+            let (part_x, part_y) = ((x4 & 65535).to_i32(), (y4 & 65535).to_i32())
+            for i in 0..15u64 {
+                let row = s.row(p, std.num.clamp((y4 >> 16) + i.to_i64() - 7, 0, last_y).to_u64())
+                for k in 0..8u64 {
+                    let tap: view [i16; 8] = WARP_TAPS[(part_x + w.alpha * (k.to_i32() - 4) + w.beta * (i.to_i32() - 7) + 512 >> 10).to_u64() + 64]
+                    let sum: i32 = 0
+                    for j in 0..8u64 { sum += tap[j].to_i32() * s.data[row + std.num.clamp((x4 >> 16) + (k + j).to_i64() - 7, 0, last_x).to_u64()].to_i32() }
+                    half.between[i * 128 + k] = (sum + (1 << (shift - 1)) >> shift).to_i16()
+                }
+            }
+            for i in 0..8u64 {
+                for k in 0..8u64 {
+                    let tap: view [i16; 8] = WARP_TAPS[(part_y + w.gamma * (k.to_i32() - 4) + w.delta * (i.to_i32() - 4) + 512 >> 10).to_u64() + 64]
+                    let sum: i32 = 0
+                    for j in 0..8u64 { sum += tap[j].to_i32() * half.between[(i + j) * 128 + k].to_i32() }
+                    let c = sum + (1 << (after - 1)) >> after
+                    out[at + (i8 * 8 + i) * stride + j8 * 8 + k] = (if has_two { c - BIAS } else { std.num.clamp(c, 0, most) }).to_i16()
+                }
+            }
+        }
+    }
+}
+
+// --- Several guesses ----------------------------------------------------------------------------
+
+/// How much a block counts beside its neighbour, in 64ths, by the distance from the edge: for 2 samples (from 0), for 4 (from 2), for 8, and so on.
+priv const OVERLAPS: [i16; 62] = [
+    45, 64, 39, 50, 59, 64, 36, 42, 48, 53, 57, 61, 64, 64, 34, 37, 40, 43, 46, 49, 52, 54, 56, 58, 60, 61, 64, 64, 64, 64, 33, 35, 36, 38, 40, 41, 43, 44, 45, 47, 48, 50, 51, 52, 53, 55, 56, 57, 58, 59, 60, 60, 61,
+    62, 64, 64, 64, 64, 64, 64, 64, 64,
+]
+
+/// Mixes in what neighbours would have been like here, if their motion went on into this block, but without a warp: clause 7.11.3.9.
+@overflow(wrap)
+priv fn Band1.overlap(mut g: Band1, m: Av1Maker, x: Av1Plan, t: Av1Tile, b: Av1Block, p: u64, wide: u64, high: u64) {
+    let (sx, sy) = x.q.halves(p)
+    let (row, col, across, down) = (b.row.to_u64(), b.col.to_u64(), 1u64 << (b.wide - 2).to_u64(), 1u64 << (b.high - 2).to_u64())
+    let stride = g.strides[p]
+    if row > t.top && wide * high >= 64 {
+        let (count, i) = (0u64, col)
+        while count < std.num.min(4, b.wide.to_u64() - 2) && i < std.num.min(x.cols, col + across) {
+            let c = t.block_at(row - 1, i | 1)
+            let step = std.num.clamp(1u64 << (c.wide - 2).to_u64(), 2, 16)
+            if c.refs[0] > 0 {
+                count += 1
+                let (w, h) = (std.num.min(wide, step * 4 >> sx), std.num.min(high >> 1, 32 >> sy))
+                let at = g.place(p, i * 4 >> sx, row * 4 >> sy)
+                fetch(m, x, t, Av1Block { motion: 0, mode: MV_NEAR, ..c }, 0, p, (i * 4 >> sx, row * 4 >> sy), (w, h), false, mut g.room.halfway, mut g.room.guesses[0], 0, 128)
+                for y in 0..h {
+                    let much = OVERLAPS[h - 2 + y].to_i32()
+                    for k in 0..w { g.planes[p][at + y * stride + k] = (much * g.planes[p][at + y * stride + k].to_i32() + (64 - much) * g.room.guesses[0][y * 128 + k].to_i32() + 32 >> 6).to_i16() }
+                }
+            }
+            i += step
+        }
+    }
+    if col <= t.left { return }
+    let (count, i) = (0u64, row)
+    while count < std.num.min(4, b.high.to_u64() - 2) && i < std.num.min(x.rows, row + down) {
+        let c = t.block_at(i | 1, col - 1)
+        let step = std.num.clamp(1u64 << (c.high - 2).to_u64(), 2, 16)
+        if c.refs[0] > 0 {
+            count += 1
+            let (w, h) = (std.num.min(wide >> 1, 32 >> sx), std.num.min(high, step * 4 >> sy))
+            let at = g.place(p, col * 4 >> sx, i * 4 >> sy)
+            fetch(m, x, t, Av1Block { motion: 0, mode: MV_NEAR, ..c }, 0, p, (col * 4 >> sx, i * 4 >> sy), (w, h), false, mut g.room.halfway, mut g.room.guesses[0], 0, 128)
+            for y in 0..h {
+                for k in 0..w {
+                    let much = OVERLAPS[w - 2 + k].to_i32()
+                    g.planes[p][at + y * stride + k] = (much * g.planes[p][at + y * stride + k].to_i32() + (64 - much) * g.room.guesses[0][y * 128 + k].to_i32() + 32 >> 6).to_i16()
+                }
+            }
+        }
+        i += step
+    }
+}
+
+/// Mixes what is there with `guesses[0]`: clauses 7.11.3.13 and 7.11.3.14 for a guess from the edges.
+@overflow(wrap)
+priv fn Band1.mix_edges(mut g: Band1, b: Av1Block, p: u64, half: (u64, u64), at: u64, wide: u64, high: u64) {
+    if b.mix == MIX_WEDGE && p == 0 { wedge_mask(b, mut g.room.mask) }
+    let (stride, step) = (g.strides[p], 128 / std.num.max(wide, high))
+    for y in 0..high {
+        for k in 0..wide {
+            let much = if b.mix == MIX_WEDGE { mask_at(g.room.mask, half, y, k) } else if b.mixed_mode == 0 { 32 } else { FADING[(if b.mixed_mode == 1 { y } else if b.mixed_mode == 2 { k } else { std.num.min(y, k) }) * step].to_i32() }
+            g.planes[p][at + y * stride + k] = (much * g.planes[p][at + y * stride + k].to_i32() + (64 - much) * g.room.guesses[0][y * 128 + k].to_i32() + 32 >> 6).to_i16()
+        }
+    }
+}
+
+/// The mask for a sample of a plane, which may be the mean of several.
+@inline(always)
+@overflow(wrap)
+priv fn mask_at(mask: [i16], half: (u64, u64), y: u64, x: u64) -> i32 {
+    let at = (y << half.1) * 128 + (x << half.0)
+    if half.0 == 0 { return mask[at].to_i32() }
+    if half.1 == 0 { return mask[at].to_i32() + mask[at + 1].to_i32() + 1 >> 1 }
+    mask[at].to_i32() + mask[at + 1].to_i32() + mask[at + 128].to_i32() + mask[at + 129].to_i32() + 2 >> 2
+}
+
+/// Mixes two guesses: evenly, by how far away their pictures are, or by a mask.
+@overflow(wrap)
+priv fn Band1.mix_two(mut g: Band1, x: Av1Plan, b: Av1Block, p: u64, at: u64, wide: u64, high: u64) {
+    let stride = g.strides[p]
+    let more = if x.q.depth == 12 { 2i32 } else { 4 }
+    let most = (1i32 << x.q.depth.to_i32()) - 1
+    if b.mix is MIX_EVEN | MIX_DISTANCE {
+        let (first, second) = if b.mix == MIX_EVEN { (8i32, 8i32) } else { shares_of(x, b.refs) }
+        for y in 0..high {
+            for k in 0..wide {
+                let sum = first * (g.room.guesses[0][y * 128 + k].to_i32() + BIAS) + second * (g.room.guesses[1][y * 128 + k].to_i32() + BIAS)
+                g.planes[p][at + y * stride + k] = std.num.clamp(sum + (8 << more) >> 4 + more, 0, most).to_i16()
+            }
+        }
+        return
+    }
+    if p == 0 {
+        if b.mix == MIX_WEDGE { wedge_mask(b, mut g.room.mask) } else {
+            // The more they differ, the more the first counts: clause 7.11.3.12.
+            let shift = x.q.depth.to_i32() - 8 + more
+            for y in 0..high {
+                for k in 0..wide {
+                    let far = (g.room.guesses[0][y * 128 + k].to_i32() - g.room.guesses[1][y * 128 + k].to_i32()).abs() + (1 << (shift - 1)) >> shift
+                    let much = std.num.min(38 + far / 16, 64)
+                    g.room.mask[y * 128 + k] = (if b.sign == 1 { 64 - much } else { much }).to_i16()
+                }
+            }
+        }
+    }
+    let half = x.q.halves(p)
+    for y in 0..high {
+        for k in 0..wide {
+            let much = mask_at(g.room.mask, half, y, k)
+            let sum = much * (g.room.guesses[0][y * 128 + k].to_i32() + BIAS) + (64 - much) * (g.room.guesses[1][y * 128 + k].to_i32() + BIAS)
+            g.planes[p][at + y * stride + k] = std.num.clamp(sum + (32 << more) >> 6 + more, 0, most).to_i16()
+        }
+    }
+}
+
+/// How much each of two pictures counts, in 16ths, by how long before or after this one they show: clause 7.11.3.15.
+@overflow(wrap)
+priv fn shares_of(x: Av1Plan, refs: [u8; 2]) -> (i32, i32) {
+    let (a, b) = (std.num.min(x.q.distance(x.h.orders[refs[1]], x.h.order).abs(), 31), std.num.min(x.q.distance(x.h.orders[refs[0]], x.h.order).abs(), 31))
+    let is_nearer = a <= b
+    let i: u64 = 3
+    if a != 0 && b != 0 {
+        i = 0
+        while i < 3 {
+            let (few, many) = (2i32, [3i32, 5, 7][i])
+            if (if is_nearer { a * many > b * few } else { a * few < b * many }) { break }
+            i += 1
+        }
+    }
+    let (more, less) = ([9i32, 11, 12, 13][i], [7i32, 5, 4, 3][i])
+    if is_nearer { (less, more) } else { (more, less) }
+}
+
+// --- Wedges -------------------------------------------------------------------------------------
+
+/// How a mask goes from 0 to 64 across its edge: for each second row of a steep one, for those between them, and for a straight one. What is
+/// before that is 0, and what is behind it 64.
+priv const WEDGE_EDGES: [[i16; 8]; 3] = [[1, 4, 11, 27, 46, 58, 62, 63], [1, 2, 6, 18, 37, 53, 60, 63], [0, 2, 7, 21, 43, 57, 62, 64]]
+
+/// `Wedge_Codebook`, for high blocks, for wide ones and for squares: the direction of the edge, and where it goes through, in eighths of the
+/// block. 0 is across and 1 down, and then come those of 27, 63, 117 and 153 degrees.
+priv const WEDGES: [[(u8, u8, u8); 16]; 3] = [
+    [(2, 4, 4), (3, 4, 4), (4, 4, 4), (5, 4, 4), (0, 4, 2), (0, 4, 4), (0, 4, 6), (1, 4, 4), (2, 4, 2), (2, 4, 6), (5, 4, 2), (5, 4, 6), (3, 2, 4), (3, 6, 4), (4, 2, 4), (4, 6, 4)],
+    [(2, 4, 4), (3, 4, 4), (4, 4, 4), (5, 4, 4), (1, 2, 4), (1, 4, 4), (1, 6, 4), (0, 4, 4), (2, 4, 2), (2, 4, 6), (5, 4, 2), (5, 4, 6), (3, 2, 4), (3, 6, 4), (4, 2, 4), (4, 6, 4)],
+    [(2, 4, 4), (3, 4, 4), (4, 4, 4), (5, 4, 4), (0, 4, 2), (0, 4, 6), (1, 2, 4), (1, 6, 4), (2, 4, 2), (2, 4, 6), (5, 4, 2), (5, 4, 6), (3, 2, 4), (3, 6, 4), (4, 2, 4), (4, 6, 4)],
+]
+
+/// `MasterMask`: a mask of 64 by 64 with its edge through the middle.
+@overflow(wrap)
+priv fn wedge_at(way: u8, y: i64, x: i64) -> i16 {
+    match way {
+        0 => wedge_edge(2, y - 28)
+        1 => wedge_edge(2, x - 28)
+        2 => wedge_at(3, x, y)
+        3 => wedge_edge((y & 1).to_u64(), x - 28 - 16 + (y + 1 >> 1))
+        4 => 64 - wedge_at(3, y, 63 - x)
+        _ => 64 - wedge_at(3, x, 63 - y)
+    }
+}
+
+@inline
+priv fn wedge_edge(kind: u64, i: i64) -> i16 { if i < 0 { 0 } else if i > 7 { 64 } else { WEDGE_EDGES[kind][i.to_u64()] } }
+
+/// How much the first of two counts on both sides of an edge through a block: clause 7.11.3.11.
+@overflow(wrap)
+priv fn wedge_mask(b: Av1Block, mut mask: [i16]) {
+    let (wide, high) = (1i64 << b.wide.to_i64(), 1i64 << b.high.to_i64())
+    let shape: u64 = if high > wide { 0 } else if wide > high { 1 } else { 2 }
+    let (way, x, y) = WEDGES[shape][b.wedge]
+    let (left, top) = (32 - (x.to_i64() * wide >> 3), 32 - (y.to_i64() * high >> 3))
+    // The side that counts more at the upper and the left edge is the second one.
+    let sum: i64 = 0
+    for i in 0..wide { sum += wedge_at(way, top, left + i).to_i64() }
+    for i in 1..high { sum += wedge_at(way, top + i, left).to_i64() }
+    let is_turned = (sum + (wide + high - 1) / 2) / (wide + high - 1) < 32
+    let as_is = is_turned == (b.sign == 1)
+    for i in 0..high {
+        for k in 0..wide {
+            let c = wedge_at(way, top + i, left + k)
+            mask[(i * 128 + k).to_u64()] = if as_is { c } else { 64 - c }
+        }
+    }
+}
