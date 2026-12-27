@@ -59,14 +59,14 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 29 MB | 481 MB |
-| Start, read a page, end | 53 ms | 277 ms |
-| Memory with one page open | 35 MB | 334 MB |
-| Read a website of 597 pages in 4 tabs | 11.3 s | 22.6 s |
-| Most memory for that | 755 MB | 1,787 MB |
-| Speedometer 3.1, more is better | 16.6 | 26.8 |
+| The program on the disk | 30 MB | 481 MB |
+| Start, read a page, end | 58 ms | 373 ms |
+| Memory with one page open | 38 MB | 334 MB |
+| Read a website of 597 pages in 4 tabs | 14.9 s | 32.9 s |
+| Most memory for that | 758 MB | 1,695 MB |
+| Speedometer 3.1, more is better | 12.2 | 19.8 |
 
-Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.4.0, the middle one of three runs. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 Twelve news sites in tabs of a window, each with a yes to its question about cookies, take 2.6 GB of memory and 55 seconds of processor time here, where ads are left out from the start, and 4.6 GB and 251 seconds in Chrome 159. With all their ads they take 7.5 GB and 190 seconds here, so then Chrome needs less memory.
 
@@ -91,6 +91,8 @@ Agents that looked for bugs hidden in three web apps found as many with `hemo mc
 </picture>
 
 An empty tab lists your bookmarks and where you often go, and after a start it can bring back the tabs of the last time. "Bookmarks" in the menu has all of them, and imports those of Chrome, Firefox and others. It is drawn by the window, so no website can open or read it. PDF files open like pages, with their contents, the page number and buttons to save and print at the top, and what you print shows as sheets first. Searches go to DuckDuckGo, or wherever you choose in the menu. There you can also have it offer words while you type, which is off at first: the search engine then hears what you type. What websites sent stays on the disk to have it at hand the next time, 256 MB at most, and goes with the history. A tab that you drag out of the strip gets a window of its own, or goes to the one where you let go of it. A private window (`hemo --private`) keeps nothing but downloads and bookmarks. As it starts, and every few hours, a window asks GitHub for the address of the newest release, without cookies. An empty tab and the menu say so if that is a newer version; "About" has a switch for it. "Update" there fetches it, puts it in the place of the old one and goes on with your tabs. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask, and the same button takes that back. A router or printer at home with a certificate of its own can be opened anyway, if you say so. Files and text from other programs can be dropped on pages, and the middle button pastes what was selected last. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself: under Wayland it is sharp at any scale, also when it moves to another screen, and draws its own frame where the desktop draws none; `HEMO_X11=1` takes the X server all the same. Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
+
+<a href="https://www.hemoglobin.io/#side"><img src="docs/assets/side.webp" alt="The Hemoglobin window with its tabs at the side: a favourite, a pinned tab and the tabs of today beside an article about salt marshes. At the bottom an agent that works at a tea shop asks: All filled in. Please check it, and pay. Below that are the buttons Not now and Show."></a>
 
 If you like your tabs at the side, one below the other, `Ctrl+Shift+S` puts them there, and so does "Tabs at the side" in the menu. The page is a sheet beside them then and has the whole height of the window. The same keys put the side away: it comes back over the page while the mouse is at the left edge. Its edge can be pulled to make it wider. Below your tabs it lists the agents that work in this browser, each with what it does right now, and one that needs you says so there. "Tabs on top" in the menu leads back.
 
