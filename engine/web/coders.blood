@@ -1,5 +1,5 @@
 /// Packs and unpacks pictures and sound for scripts: the classes of WebCodecs, which are in `script/coders.blood` and `script/stills.blood`.
-/// shortcut: only pictures are unpacked in another thread, the rest is done while the page waits; give packing them to one, too, once a page does that with large ones
+/// Pictures are unpacked by the thread that does it for films, and packed by the one that makes recordings. Sound is quick enough to do it here.
 namespace web
 
 /// In `js.Kind.Host`: one of these, by its number. When nobody has the object any more it is gone, whether a script closed it or not.
@@ -8,7 +8,8 @@ pub const CODER: u16 = 62
 pub struct Coders {
     readers: Vec<FilmReader> = []
     voices: Vec<(u32, VoiceReader)> = []
-    writers: Vec<(u32, FilmWriter)> = []
+    /// Their numbers in `page.Recordings`.
+    pub writers: Vec<u32> = []
     speakers: Vec<(u32, rtc.SoundOut)> = []
     books: Vec<(u32, ImageBook)> = []
 }
@@ -33,9 +34,6 @@ priv const BEFORE_ALL: i64 = -4_611_686_018_427_387_904
 /// An AudioDecoder. Without a voice, the first packet of AAC says what it is.
 priv struct VoiceReader { voice: Vec<media.Voice>, is_marked: bool }
 
-/// A VideoEncoder: one of these has one.
-priv struct FilmWriter { vp8: Vec<media.Vp8Writer>, h264: Vec<media.H264Writer> }
-
 /// An ImageDecoder: the file, and one that moves with the picture that it is at.
 priv struct ImageBook { file: Vec<u8>, book: Option<(paint.Flipbook, paint.Bitmap)>, at: u64 }
 
@@ -57,8 +55,8 @@ pub enum CoderHelper {
     /// is broken.
     MakeVoice
     ReadVoice
-    /// `(profile, level)` of H.264, or `(0)` for VP8: a coder. And `(coder, raw, width, height, bits, isKey, inPieces)`: `[bytes, isKey, setup]`. With `inPieces` units of H.264 have their length in front, and
-    /// `setup` is what files say before the first of them.
+    /// `(profile, level)` of H.264, or `(0)` for VP8: `[coder, number]`. And `(coder, raw, width, height, bits, isKey, inPieces)`: whether that can be. The hook `packed`
+    /// hears `(number, bytes, isKey, setup)` of it. With `inPieces` units of H.264 have their length in front, and `setup` is what files say before the first of them.
     MakeWriter
     WriteFilm
     /// `(channels)`: `[coder, what files say of it]`. And `(coder, numbers from -1 to 1 for each channel in turns, rate, bits a second)`: packets of Opus. Without numbers the
@@ -125,32 +123,17 @@ priv fn coder_help(mut p: page.Page, f: CoderHelper, a: js.Args) -> js.Value fai
         }
         .MakeWriter => {
             let level = js.to_uint32(mut p, p.vm.arg(a, 1))?
-            let w = FilmWriter { vp8: [], h264: [] }
-            if id != 0 {
-                let one = media.H264Writer.new()
-                one.profile = id
-                one.level = level
-                w.h264.push(move one)
-            } else { w.vp8.push(media.Vp8Writer.new()) }
             let (coder, number, _) = new_coder(mut p)
-            p.web.api.coders.writers.push((number, move w))
-            return coder
+            p.web.api.coders.writers.push(number)
+            p.tape(number, .Packs { profile: id, level })
+            return p.vm.new_array([coder, js.Value.int(number.to_u64())]).value()
         }
         .WriteFilm => {
             let (width, height, bits, is_key) = (js.to_uint32(mut p, p.vm.arg(a, 2))?, js.to_uint32(mut p, p.vm.arg(a, 3))?, js.to_number(mut p, p.vm.arg(a, 4))?, p.vm.to_bool(p.vm.arg(a, 5)))
             let in_pieces = p.vm.to_bool(p.vm.arg(a, 6))
-            let .Some(raw) = raw_of(mut p, p.vm.arg(a, 1).obj_or_none())? else { return js.UNDEFINED }
-            let i = p.web.api.coders.writers.find_index({ w => w.0 == id }) ?? return js.UNDEFINED
-            let picture = raw.picture(0.0)
-            if (picture.width, picture.height) != (width, height) { picture = picture.sized(width, height) }
-            let many = bits.clamp(100.0, 1.0e9).to_u64()
-            let made = if p.web.api.coders.writers[i].1.h264.is_empty() { p.web.api.coders.writers[i].1.vp8[0].write(picture, many, is_key) } else { p.web.api.coders.writers[i].1.h264[0].write(picture, many, is_key) }
-            let setup: Vec<u8> = []
-            if in_pieces {
-                if made.is_key { setup = rtc.avc_setup(made.data) }
-                made.data = rtc.with_lengths(made.data)
-            }
-            return p.vm.new_array([buffer_of(mut p, std.mem.take(mut made.data)), js.Value.bool(made.is_key), buffer_of(mut p, move setup)]).value()
+            let .Some(raw) = raw_of(mut p, p.vm.arg(a, 1).obj_or_none())? else { return js.Value.bool(false) }
+            p.tape(id, .One { raw: move raw, width, height, bits: bits.clamp(100.0, 1.0e9).to_u64(), is_key, in_pieces })
+            return js.Value.bool(true)
         }
         .MakeSpeaker => {
             let (coder, number, _) = new_coder(mut p)
@@ -198,7 +181,10 @@ priv fn new_coder(mut p: page.Page) -> (js.Value, u32, u32) {
 fn drop_coder(mut p: page.Page, id: u32) {
     if p.web.api.coders.readers.find_index({ r => r.id == id }) is .Some(i) && p.web.api.coders.readers.try_remove(i) is .Some(r) { p.forget_film(r.round) }
     p.web.api.coders.voices.retain { v => v.0 != id }
-    p.web.api.coders.writers.retain { w => w.0 != id }
+    if p.web.api.coders.writers.contains(id) {
+        p.web.api.coders.writers.retain { w => w != id }
+        p.near.drop_tape(id)
+    }
     p.web.api.coders.speakers.retain { s => s.0 != id }
     p.web.api.coders.books.retain { b => b.0 != id }
 }

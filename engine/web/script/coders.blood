@@ -274,6 +274,9 @@ const filmWriter = ({ codec, width, height, alpha, bitrateMode, scalabilityMode 
   const its = h264(codec)
   if (its && PROFILES.includes(its.profile) && !(width % 2) && !(height % 2) && Math.ceil(width / 16) * Math.ceil(height / 16) <= BLOCKS[its.level]) return its
 }
+// Those that wait for the other thread, by their numbers: they hear `(data, isKey, setup)`.
+const writers = new Map
+$.setHook($.hook('packed'), (number, ...news) => { writers.get(number)?.(...news) })
 const encodeOptions = dictionary('VideoEncoderEncodeOptions', [['keyFrame', truth, () => false]])
 class VideoEncoder extends EventTarget {
   #machine
@@ -282,10 +285,25 @@ class VideoEncoder extends EventTarget {
   constructor(init) {
     need(arguments, 1, 'construct \'VideoEncoder\'')
     super()
-    let coder = null, config, inPieces, said, last, pace
+    // `line`: of the pictures on their way what their VideoFrames said.
+    let coder = null, number, config, inPieces, said, last, pace, line = []
     const stop = () => {
       if (coder) $.dropCoder(coder)
       coder = null
+      line = []
+      writers.delete(number)
+    }
+    const hear = (data, isKey, setup) => {
+      const { timestamp, duration, now } = line.shift(), metadata = {}, mine = coder
+      if (!line.length) writers.delete(number)
+      // What it says is news with the first one, and whenever it is something else.
+      const text = [...Object.entries(now), ...Object.entries(now.colorSpace), ...new Uint8Array(setup)].join()
+      if (isKey && text !== said) {
+        metadata.decoderConfig = setup.byteLength ? { ...now, description: setup } : now
+        said = text
+      }
+      this.#machine.give(newChunk('Video', { data, type: isKey ? 'key' : 'delta', timestamp, duration }), metadata)
+      if (mine === coder) this.#machine.isDone(false)
     }
     this.#machine = newMachine(this, callbacks(init, 'VideoEncoder'), {
       start: now => {
@@ -294,7 +312,7 @@ class VideoEncoder extends EventTarget {
         config = now
         said = last = pace = undefined
         inPieces = how?.profile > 0 && now.avc?.format !== 'annexb'
-        coder = how ? $.makeWriter(how.profile, how.level) : null
+        ;[coder, number] = how ? $.makeWriter(how.profile, how.level) : [null]
         return coder
       },
       take: ([its, { keyFrame }]) => {
@@ -304,20 +322,13 @@ class VideoEncoder extends EventTarget {
         if (since > 0 && since < 1) pace = pace ? pace * 0.9 + since * 0.1 : since
         last = timestamp
         const bits = (bitrate ?? width * height * 3) * (framerate > 0 ? 1 / framerate : pace ?? 1 / 30)
-        const made = $.writeFilm(coder, rawOf({ ...its, rotation: 0, flip: false }), width, height, bits, keyFrame, inPieces)
-        if (!made) return null
-        const [data, isKey, setup] = made, metadata = {}, isPlain = colorSpace.matrix === 'rgb'
+        if (!$.writeFilm(coder, rawOf({ ...its, rotation: 0, flip: false }), width, height, bits, keyFrame, inPieces)) return null
         const now = {
           codec, codedWidth: width, codedHeight: height, ...displayWidth && displayHeight ? { displayAspectWidth: displayWidth, displayAspectHeight: displayHeight } : {},
-          colorSpace: isPlain ? { primaries: 'smpte170m', transfer: 'smpte170m', matrix: 'smpte170m', fullRange: false } : colorSpace.toJSON(), ...rotation ? { rotation } : {}, ...flip ? { flip } : {},
+          colorSpace: colorSpace.matrix === 'rgb' ? { primaries: 'smpte170m', transfer: 'smpte170m', matrix: 'smpte170m', fullRange: false } : colorSpace.toJSON(), ...rotation ? { rotation } : {}, ...flip ? { flip } : {},
         }
-        // What it says is news with the first one, and whenever it is something else.
-        const text = $.quote([...Object.entries(now), ...Object.entries(now.colorSpace), ...isKey ? [...new Uint8Array(setup)] : []].join())
-        if (isKey && text !== said || !said) {
-          metadata.decoderConfig = setup.byteLength ? { ...now, description: setup } : now
-          said = text
-        }
-        this.#machine.give(newChunk('Video', { data, type: isKey ? 'key' : 'delta', timestamp, duration }), metadata)
+        if (line.push({ timestamp, duration, now }) === 1) writers.set(number, hear)
+        return true
       },
       finish() {},
       stop,
