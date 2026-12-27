@@ -115,6 +115,8 @@ const wrongIn = (all, offer, before) => {
 // --- What pages see ------------------------------------------------------------------------------
 
 let last = 0
+// What there is less of when there is little room.
+const WISHES = ['balanced', 'maintain-framerate', 'maintain-resolution', 'maintain-framerate-and-resolution']
 class RTCRtpSender {
   #t
   constructor(key, t) {
@@ -128,6 +130,7 @@ class RTCRtpSender {
   getParameters() {
     const { sender, host } = this.#t
     const now = { transactionId: `${++last}`, encodings: sender.encodings.map(x => ({ ...x })), headerExtensions: sender.marks.map(([id, uri]) => ({ id, uri, encrypted: false })), rtcp: { cname: host.name, reducedSize: true }, codecs: sender.codecs.map(c => ({ payloadType: c.number, ...shown(this.#t.kind, c) })) }
+    if (sender.wish) now.degradationPreference = sender.wish
     if (sender.last) return copied(sender.last)
     sender.last = now
     // Whoever changes them has to do so now, and not after both sides have talked again.
@@ -138,9 +141,10 @@ class RTCRtpSender {
     const where = 'Failed to execute \'setParameters\' on \'RTCRtpSender\'', { sender, kind, isStopping } = this.#t
     try {
       need(arguments, 1, 'execute \'setParameters\' on \'RTCRtpSender\'')
-      const { encodings, transactionId, codecs, headerExtensions, rtcp } = options(parameters), old = sender.last
+      const { encodings, transactionId, codecs, headerExtensions, rtcp, degradationPreference: wish } = options(parameters), old = sender.last
       if (encodings === undefined || transactionId === undefined || codecs === undefined || headerExtensions === undefined || rtcp === undefined) throw new TypeError(`${where}: Required member is undefined.`)
       const all = readEncodings(encodings, kind)
+      if (wish !== undefined && !WISHES.includes(`${wish}`)) throw new TypeError(`${where}: The provided value '${wish}' is not a valid enum value of type RTCDegradationPreference.`)
       if (isStopping) $.fail('InvalidStateError', `${where}: The transceiver is stopped.`)
       if (!old) $.fail('InvalidStateError', `${where}: getParameters() needs to be called before setParameters().`)
       if (`${transactionId}` !== old.transactionId || all.length !== old.encodings.length || all.some((x, i) => x.rid !== old.encodings[i].rid) || !isLike(codecs, old.codecs) || !isLike(headerExtensions, old.headerExtensions) || !isLike(rtcp, old.rtcp)) $.fail('InvalidModificationError', `${where}: Read-only field modified in setParameters().`)
@@ -148,6 +152,7 @@ class RTCRtpSender {
       checkEncodings(all, where)
       return turn(() => {
         sender.last = null
+        sender.wish = wish
         // Both sides may have agreed on other sizes meanwhile.
         sender.encodings = sender.encodings.map((x, i) => (x.rid === undefined ? all[i]?.rid === undefined && all[i] : all.find(y => y.rid === x.rid)) || x)
         this.#t.tell()
@@ -436,6 +441,9 @@ const newMedia = host => {
     $.rtcFollow(host.id(), t.index, t.receiver.isFollowed)
   }
 
+  // A screen has to be read: better few pictures than small ones.
+  const keepsSize = ({ wish, track }) => wish ? wish.endsWith('resolution') : !!track && (track.contentHint ? track.contentHint !== 'motion' : 'displaySurface' in (sourceOf(track).settings?.() ?? {}))
+
   // Where what goes out comes from.
   const tellSender = t => {
     const { sender } = t
@@ -444,11 +452,12 @@ const newMedia = host => {
     if (t.index < 0 || t.isStopping || !host.id()) return
     const { track, encodings } = sender, goes = track && says(t.current) && encodings.some(x => x.active), from = track && sourceOf(track)
     if (t.kind === 'video') {
-      encodings.forEach(({ active, maxBitrate = Infinity, maxFramerate = Infinity, scaleResolutionDownBy = 1 }, i) => { $.rtcLimit(host.id(), t.index, i, active ? maxBitrate : 0, maxFramerate, scaleResolutionDownBy) })
+      const limit = () => encodings.forEach(({ active, maxBitrate = Infinity, maxFramerate = Infinity, scaleResolutionDownBy = 1 }, i) => { $.rtcLimit(host.id(), t.index, i, active ? maxBitrate : 0, maxFramerate, scaleResolutionDownBy, keepsSize(sender)) })
+      limit()
       if (!goes) return
-      const tell = isDark => { $.rtcShow(host.id(), t.index, from.feed, isDark) }
+      const tell = isDark => { $.rtcShow(host.id(), t.index, from.feed, isDark) }, off = [watch(track, tell), attend(track, limit)]
       tell(!track.enabled)
-      return sender.off = watch(track, tell)
+      return sender.off = () => { for (const f of off) f() }
     }
     if (!goes) return $.rtcEar(host.id(), t.index, 0, false)
     if (!from.ear) return sender.off = follow(track, (left, right, rate) => { $.rtcSay(host.id(), t.index, left, right, rate) })

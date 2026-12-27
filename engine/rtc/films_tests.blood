@@ -71,17 +71,35 @@ test "pictures get there, and those that got lost are asked for again" {
     }
 }
 
-test "whoever sends takes no more than there is room for, and what the page allows" {
+test "after a break in the network a whole picture comes at once, and nobody asks for all that was lost" {
     let p = cinema(0)
-    p.peers[0].streams.limit(0, 0, 200_000.0, 10.0, 2.0)
     for n in 0..90u32 {
+        p.loses = if n >= 30 && n < 60 { 100 } else { 0 }
         p.peers[0].show(0, scene(n, 320, 180), p.now)
         p.run(33.0)
+        if n == 60 { p.heard[1] = [] }
+    }
+    let there: view FilmIn = p.peers[1].streams.sections[0].comes[0].films[0]
+    assert there.askings.0 < 20 && there.askings.1 < 3 && there.keys == 2
+    assert p.heard[1].count({ x => x.starts_with("7: 320x180 ") }) > 24
+}
+
+test "whoever sends takes no more than there is room for, and what the page allows" {
+    let p = cinema(0)
+    // Twenty and ten of thirty in a second, half as wide and as high.
+    for (pace, least, most) in [(20.0f64, 57u64, 62u64), (10.0f64, 28u64, 32u64)] {
+        p.peers[0].streams.limit(0, 0, 200_000.0, pace, 2.0, false)
+        let before = p.peers[0].streams.sections[0].goes[0].films[0].pictures
+        for n in 0..90u32 {
+            p.peers[0].show(0, scene(n, 320, 180), p.now)
+            p.run(33.0)
+        }
+        let count = p.peers[0].streams.sections[0].goes[0].films[0].pictures - before
+        assert count >= least && count <= most
     }
     let g: view Goes = p.peers[0].streams.sections[0].goes[0]
-    // Every third picture, half as wide and as high.
-    assert g.films[0].pictures > 25 && g.films[0].pictures < 32 && g.films[0].size == (160, 90) && p.heard[1].any({ x => x.starts_with("7: 160x90 ") })
-    assert g.bytes < 200_000 / 8 * 3 * 2
+    assert g.films[0].size == (160, 90) && p.heard[1].any({ x => x.starts_with("7: 160x90 ") })
+    assert g.bytes < 200_000 / 8 * 6 * 2
     // A camera that is held sideways.
     p.peers[1].streams.sections[0].comes[0].films[0].turn = 1
     p.peers[0].show(0, scene(90, 320, 180), p.now + 100.0)
@@ -99,6 +117,32 @@ test "whoever sends takes no more than there is room for, and what the page allo
         if k % 10 == 9 { t.heed([((k + 1 - 9 + i).to_u16(), .Some(((now - 45.0 + i.to_f64() * 5.0 + 20.0 + (k - 9 + i).to_f64() * 2.0) * 4.0).to_i64())) for i in 0..10u64], 20.0, now) }
     }
     assert t.waits > MAY_WAIT && t.goal < 1_700_000.0 && t.goal >= LEAST_BITS
+    // The network is away for a second, and the other side says so afterwards. Soon there is as much as before.
+    t = Traffic.new()
+    t.goal = 2_000_000.0
+    for k in 0..800u64 {
+        let now = 1000.0 + k.to_f64() * 5.0
+        t.note(k + 1, 1200, now)
+        if k < 200 || k % 10 != 9 { continue }
+        t.heed([((i + 1).to_u16(), if i < 200 { Option<i64>.None } else { .Some(((1000.0 + i.to_f64() * 5.0 + 20.0) * 4.0).to_i64()) }) for i in (if k == 209 { 0u64 } else { k - 9 })..k + 1], 20.0, now)
+        if k == 209 { assert t.goal < 1_200_000.0 }
+    }
+    assert t.goal > 1_800_000.0
+}
+
+test "with little room a film gets smaller, and a screen has fewer pictures" {
+    for keeps_size in [false, true] {
+        let (p, r) = (cinema(0), std.rand.seeded(1))
+        p.peers[0].streams.limit(0, 0, 150_000.0, 30.0, 1.0, keeps_size)
+        for _ in 0..150u32 {
+            let s = scene(0, 320, 192)
+            for i in 0..s.y.len() { s.y[i] = r.below(256).to_u8() }
+            p.peers[0].show(0, move s, p.now)
+            p.run(33.0)
+        }
+        let f: view FilmOut = p.peers[0].streams.sections[0].goes[0].films[0]
+        assert (f.size == (320, 192)) == keeps_size && (f.pictures < 80) == keeps_size
+    }
 }
 
 test "a server gets the same pictures in several sizes, as many of them as there is room for" {
@@ -109,7 +153,7 @@ test "a server gets the same pictures in several sizes, as many of them as there
     let (names, sizes): (Vec<str>, Vec<Size>) = (["q", "h", "f"], [])
     for i in 0..3u64 { sizes.push(Size { name: names[i].clone(), source: 100 + i.to_u32(), again_source: 200 + i.to_u32() }) }
     p.peers[0].streams.set_plans([Plan { mid: "1", is_sound: false, takes: [], marks, sources: [], gives: .Some(Gives { coding, again: 97, keys: 0, marks, sizes }) }])
-    for i in 0..3u64 { p.peers[0].streams.limit(0, i, std.f64.INFINITY, std.f64.INFINITY, (4u32 >> i.to_u32()).to_f64()) }
+    for i in 0..3u64 { p.peers[0].streams.limit(0, i, std.f64.INFINITY, std.f64.INFINITY, (4u32 >> i.to_u32()).to_f64(), false) }
     // The other one takes each size for a section, by its name.
     let plans: Vec<Plan> = []
     for name in names { plans.push(Plan { mid: name.clone(), is_sound: false, takes: [coding, again], marks: Marks { mid: 6, loud: 0, order: 3, sent: 0, turn: 0, size: 0, again_size: 0 }, sources: [], gives: .None }) }
