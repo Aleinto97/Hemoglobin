@@ -13,7 +13,13 @@ struct Thing {
     /// An `NSDictionary` with its attributes, which counts as long as `Pane.stamp` is this.
     facts: u64
     stamp: u32
+    /// Where it was on the screen this many seconds after the start of the computer. Whoever asks for its place asks for its size next.
+    frame: Rect
+    framed_at: f64
 }
+
+/// So long that counts.
+priv const STILL: f64 = 0.1
 
 fn thing_in(x: Obj) -> Thing needs { Kit, std.Unsafe } { std.ffi.Ptr.from_raw<Thing>(room_of(x)).read() }
 priv fn keep_thing(x: Obj, t: Thing) needs { Kit, std.Unsafe } { std.ffi.MutPtr.from_raw<Thing>(room_of(x)).write(t) }
@@ -42,7 +48,7 @@ fn thing_for(view: Obj, p: desk.Place) -> Option<Obj> needs { Kit, std.Unsafe } 
     let known = get_one(all, c"objectForKey:", .Some(key))
     if known.is_some() { return known }
     let made = new(c"HemoThing")
-    keep_thing(made, Thing { view: view.raw, page: p.page, piece: p.piece, item: p.item, facts: 0, stamp: 0 })
+    keep_thing(made, Thing { view: view.raw, page: p.page, piece: p.piece, item: p.item, facts: 0, stamp: 0, frame: Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, framed_at: 0.0 })
     set2(all, c"setObject:forKey:", .Some(made), .Some(key))
     Kit.release(made)
     .Some(made)
@@ -159,15 +165,7 @@ priv fn from_fact(view: Obj, name: str, f: desk.Fact) -> Option<Obj> needs { Kit
         .Text(s) => if name.contains("AttributedString") { get(sure(get_one(alloc(c"NSAttributedString"), c"initWithString:", .Some(text(s)))), c"autorelease") } else { .Some(text(s)) }
         .Url(s) => get_one(class(c"NSURL"), c"URLWithString:", .Some(text(s)))
         .Span { at, length } => Kit.get_span(values, Kit.sel(c"valueWithRange:"), Span { at: at.to_u64(), length: length.to_u64() })
-        .Area { x, y, width, height } => {
-            let w = get(view, c"window")?
-            let r = Kit.rect_to(w, Kit.sel(c"convertRectToScreen:"), Rect { x: x.to_f64(), y: turned(view, (y + height).to_f64()), width: width.to_f64(), height: height.to_f64() })
-            match name {
-                "AXPosition" => Kit.get_image(values, Kit.sel(c"valueWithPoint:"), Point { x: r.x, y: r.y })
-                "AXSize" => Kit.get_image(values, Kit.sel(c"valueWithSize:"), Point { x: r.width, y: r.height })
-                _ => Kit.get_placed(values, Kit.sel(c"valueWithRect:"), r)
-            }
-        }
+        .Area { x, y, width, height } => Kit.get_placed(values, Kit.sel(c"valueWithRect:"), on_screen(view, x, y, width, height)?)
         .Thing(p) => thing_for(view, p)
         .Things(all) => .Some(array([y for p in all if thing_for(view, p) is .Some(y)]))
         .Mark(m) => new_mark(m)
@@ -176,6 +174,26 @@ priv fn from_fact(view: Obj, name: str, f: desk.Fact) -> Option<Obj> needs { Kit
             if make == 0 { .None } else { get(Pointer.new_marks(make, 0, new_mark(from)?, new_mark(to)?)?, c"autorelease") }
         }
     }
+}
+
+priv fn on_screen(view: Obj, x: f32, y: f32, width: f32, height: f32) -> Option<Rect> needs { Kit, std.Unsafe } {
+    .Some(Kit.rect_to(get(view, c"window")?, Kit.sel(c"convertRectToScreen:"), Rect { x: x.to_f64(), y: turned(view, (y + height).to_f64()), width: width.to_f64(), height: height.to_f64() }))
+}
+
+/// Where a thing is on the screen.
+priv fn frame_of(x: Obj, view: Obj) -> Option<Rect> needs { Kit, Pointer, std.Unsafe } {
+    let t = thing_in(x)
+    if seconds_on() < t.framed_at + STILL { return .Some(t.frame) }
+    for o in [x, view] { hold(o) }
+    for (_, f) in ask(view, t.place(), "AXFrame", []) {
+        let .Area { x: left, y, width, height } = f else { return .None }
+        let r = on_screen(view, left, y, width, height)?
+        // It may be gone since.
+        let now = thing_in(x)
+        if now.view != 0 { keep_thing(x, Thing { frame: r, framed_at: seconds_on(), ..now }) }
+        return .Some(r)
+    }
+    .None
 }
 
 priv fn is_a(x: Obj, name: std.ffi.CStr) -> bool needs { Kit } { Kit.flag_one(x, Kit.sel(c"isKindOfClass:"), .Some(class(name))) }
@@ -285,7 +303,10 @@ priv fn fact(me: Obj, _name: Sel, of: Option<Obj>) -> Option<Obj> {
         let (t, name) = (thing_in(me), words(of))
         let view = object(t.view)?
         if name is "AXWindow" | "AXTopLevelUIElement" { return get(view, c"window") }
-        if name is "AXPosition" | "AXSize" { return get_fact(me, view, "AXFrame", [], name) }
+        let values = class(c"NSValue")
+        if name == "AXPosition" && frame_of(me, view) is .Some(r) { return Kit.get_image(values, Kit.sel(c"valueWithPoint:"), Point { x: r.x, y: r.y }) }
+        if name == "AXSize" && frame_of(me, view) is .Some(r) { return Kit.get_image(values, Kit.sel(c"valueWithSize:"), Point { x: r.width, y: r.height }) }
+        if name == "AXFrame" && frame_of(me, view) is .Some(r) { return Kit.get_placed(values, Kit.sel(c"valueWithRect:"), r) }
         let facts = facts_of(me)?
         let value = get_one(facts, c"objectForKey:", of)
         let describe = Kit.dlsym(EVERYWHERE, c"NSAccessibilityRoleDescription")
