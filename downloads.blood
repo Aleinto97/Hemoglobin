@@ -99,9 +99,15 @@ pub fn Browser.stop_download(mut b: Browser, id: u32) needs { Machine } { if b.d
 /// Asks once more for a file that didn't come, or for the rest of it.
 pub fn Browser.retry_download(mut b: Browser, id: u32) needs { Machine } {
     let k = b.downloads.find_index({ d => d.id == id && d.can_retry() }) ?? return
+    if b.downloads[k].can_go_on() { return b.fetch_rest(k) }
+    let .Some(d) = b.downloads.try_remove(k) else { return }
+    if d.again is .Some(n) { b.fetch_file(d.tab, .None, d.name, n.clone()) }
+}
+
+/// Asks for the rest of a file.
+priv fn Browser.fetch_rest(mut b: Browser, k: u64) needs { Machine } {
     let .Some(d) = b.downloads.try_remove(k) else { return }
     let .Some(n) = d.again else { return }
-    if !d.can_go_on() { return b.fetch_file(d.tab, .None, d.name, n.clone()) }
     let number = b.take_number()
     b.net.navigate(number, .None, n.clone(), net.Who { extras: [("range", "bytes=${d.got}-"), ("if-range", d.mark.clone())], fresh: true, ..b.who_at(0) })
     b.downloads.push(Download { number, error: "", begun: wall_seconds(), had: d.got, ..d.clone() })
@@ -176,7 +182,12 @@ fn Browser.hear_download(mut b: Browser, number: u32, move m: page.In) needs { M
             if done { mark_foreign(b.downloads[k].part()) }
             if done { b.end_download(k, if (try std.sys.Fs.rename(b.downloads[k].part(), b.downloads[k].path)) is .Err(e) { e.kind.message() } else { "" }) }
         }
-        .Failed { message, .. } => b.end_download(k, message)
+        .Failed { message, .. } => {
+            // As long as each try brings some of it, nobody has to ask for the rest.
+            if b.downloads[k].mark == "" || b.downloads[k].again.is_none() || b.downloads[k].got <= b.downloads[k].had { return b.end_download(k, message) }
+            b.net.forget(number)
+            b.fetch_rest(k)
+        }
         _ => {}
     }
 }
