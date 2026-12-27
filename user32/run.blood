@@ -13,6 +13,9 @@ struct Head {
     first: u64
     /// The event by which the thread for beats hears that somebody wants one.
     wants_beat: u64
+    /// Our icon, and the notification that shows beside the clock, or 0.
+    icon: u64
+    notice: u32 = 0
 }
 
 /// The messages of our own threads: an order, whose place is in the second word, and a beat, whose time is there.
@@ -60,7 +63,7 @@ priv fn begin_all(sheet: u64) -> u32 needs { System } {
     let gets_only_messages: i32 = -3
     let hidden = user(c"CreateWindowExW", [0, lend_text(HIDDEN), 0, 0, 0, 0, 0, 0, n(gets_only_messages), 0, program, 0])
     if hidden == 0 { return 1 }
-    let head = Head { hidden, sheet, first: 0, wants_beat: Kit.CreateEventW(0, 0, 0, 0) }
+    let head = Head { hidden, sheet, first: 0, wants_beat: Kit.CreateEventW(0, 0, 0, 0), icon: icon(program, 11) }
     let _ = user(c"SetWindowLongPtrW", [hidden, n(OWN), lend(head)])
     tell(.Ready(about(0)))
     let (room, only_reserved) = (256u64 * 1024, 0x1_0000u32)
@@ -97,14 +100,15 @@ fn tell(news: desk.News) needs { Kit } {
     }
 }
 
-/// Reads so many bytes to that place, as soon as they are there.
-priv fn read_all(to: u64, bytes: u64) needs { Kit } {
+/// Reads so many bytes to that place, as soon as they are there. Answers false once the browser is gone.
+priv fn read_all(to: u64, bytes: u64) -> bool needs { Kit } {
     let (input, at): (u32, u64) = (0xFFFF_FFF6, 0)
     while at < bytes {
         let read: u32 = 0
-        if Kit.ReadFile(Kit.GetStdHandle(input), to + at, (bytes - at).to_u32(), mut read, 0) == 0 || read == 0 { Kit.ExitProcess(0) }
+        if Kit.ReadFile(Kit.GetStdHandle(input), to + at, (bytes - at).to_u32(), mut read, 0) == 0 || read == 0 { return false }
         at += read.to_u64()
     }
+    true
 }
 
 /// Hears the browser, in a thread of its own, and hands on each order as it is: its size, and then that many bytes.
@@ -115,15 +119,17 @@ priv fn listen(head: u64) -> u32 {
         let hidden = see<Head>(head).hidden
         while true {
             let size = lend(0u32)
-            read_all(size, 4)
+            if !read_all(size, 4) { break }
             let bytes = see<u32>(size).to_u64()
             Kit.free(size)
             let at = Kit.calloc(1, 4 + bytes)
             set(at, bytes.to_u32())
-            read_all(at + 4, bytes)
+            if !read_all(at + 4, bytes) { break }
             // There is room for ten thousand. A window that hangs for that long has other troubles.
             while low(user(c"PostMessageW", [hidden, ORDER.to_u64(), 0, at])) == 0 { Kit.Sleep(5) }
         }
+        end_notice(head, see<Head>(head).notice)
+        Kit.ExitProcess(0)
     } }
     0
 }
@@ -173,6 +179,8 @@ priv fn obey(head: u64, order: desk.Order) needs { System } {
         .Copy { text, html, image, secret } => return copy(see<Head>(head).hidden, text, html, image, secret)
         .Paste(id) => return paste(see<Head>(head).hidden, id)
         .Launch { what, with } => return launch(what, with)
+        .Notify { id, title, text, .. } => return notify(head, id, title, text)
+        .NotifyEnds(id) => return end_notice(head, id)
         .Close(id) | .Show(id) | .Beat(id) | .Leave(id) | .Zoom(id) | .Press(id) | .PutAway(id) | .Raise(id) | .Drag(id) => id
         .Title { id, .. } | .Least { id, .. } | .Begin { id, .. } | .Put { id, .. } | .Slide { id, .. } | .Cursor { id, .. } | .Caret { id, .. } | .Fill { id, .. } | .Move { id, .. } | .Hold { id, .. } | .Choose { id, .. } | .Menu { id, .. } | .Bar { id, .. } => id
         _ => return
@@ -263,6 +271,10 @@ priv fn on_order(w: u64, what: u32, a: u64, b: u64) -> u64 {
     provide { std.Unsafe } { provide { Kit, Pointer } {
         if what == ORDER {
             if order_at(b) is .Some(o) { obey(own(w), o) }
+            return 0
+        }
+        if what == NOTICE {
+            hear_notice(own(w), b & 0xFFFF)
             return 0
         }
         if what == BEAT {
