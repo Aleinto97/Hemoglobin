@@ -160,12 +160,18 @@ test "a page gets what was selected only for the middle button" {
 test "an error page asks once more for the same, whatever it says" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>
-            let id = b.open_tab("https://a.example/x?1", true)
-            let first = if b.tabs[0].going is .Some(g) { g.page } else { 0 }
-            b.arrive(first, .Failed { id: 0, message: "nobody there" })
-            assert b.tabs[0].is_failed() && b.tabs[0].live == first && b.tabs[0].going.is_none()
-            b.say(first, .Navigate(typed("file:///etc/passwd")))
-            assert b.tabs[0].going is .Some(g) && g.url == "https://a.example/x?1" && g.page != first && id == b.tabs[0].id
+            let address = "https://a.example/x?1#part"
+            // The second is what its own link says where the address has a fragment.
+            let words: [page.Out; 2] = [.Navigate(typed("file:///etc/passwd")), .History { url: address.clone(), state: .None, replace: true, key: "", id: "" }]
+            for said in words {
+                let id = b.open_tab(address, true)
+                let t = b.tab(id) ?? return
+                let first = if b.tabs[t].going is .Some(g) { g.page } else { 0 }
+                b.arrive(first, .Failed { id: 0, message: "nobody there" })
+                assert b.tabs[t].is_failed() && b.tabs[t].live == first && b.tabs[t].going.is_none()
+                b.say(first, said.clone())
+                assert b.tabs[t].going is .Some(g) && g.url == address && g.page != first && b.page(first).is_some()
+            }
         }
     } }
 }
@@ -264,9 +270,11 @@ test "a page, a frame of another website, and what they may do to each other" {
 
             // What comes into the frame next knows as well that nobody sees it.
             let next = b.pretend(.Child(top), 5, "https://b.example/next")
-            b.say(top, .ChildInput { id: 5, input: page.In.packed(.InView(false)) })
-            assert b.sent(frame).any({ m => m is .InView(false) }) && b.pages[b.page(next) ?? 0].out_of_view
+            b.say(top, .ChildInput { id: 5, input: page.In.packed(.InView(.None)) })
+            assert b.sent(frame).any({ m => m is .InView(.None) }) && b.pages[b.page(next) ?? 0].out_of_view
             b.drop_page(next)
+            b.say(frame, .MindsCover)
+            assert b.sent(top).any({ m => m is .ChildMinds(5) })
 
             // Who gives a frame what only the browser may is stopped, and everything in it.
             b.say(top, .ChildInput { id: 5, input: page.In.packed(.Told { id: 1, text: "x" }) })
@@ -573,6 +581,32 @@ test "a form that leads to the address of its own page makes an entry in the his
                 b.say(one, .Navigate(n.clone()))
                 assert b.tabs[b.tab(id) ?? 0].going is .Some(g) && g.how is .Push == adds
                 b.stop(id)
+            }
+        }
+    } }
+}
+
+test "a page that loads itself again sends its form again, but nowhere else" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let form: Option<(str, Vec<u8>)> = .Some(("text/plain", [1, 2]))
+            let (id, one) = b.pretend_tab("https://a.example/pay")
+            let t = b.tab(id) ?? 0
+            b.tabs[t].keep_form(form)
+            for (address, reload, want) in [("https://a.example/pay", true, true), ("https://b.example/", true, false), ("https://a.example/pay", false, false)] {
+                b.say(one, .Navigate(page.Navigation { reload, ..typed(address) }))
+                assert b.tabs[t].going is .Some(g) && (g.form == form) == want
+                b.stop(id)
+            }
+            // The same for a frame.
+            b.say(one, .Child(page.Child { id: 5, kind: .Frame, url: "https://a.example/bank", source: .None, module: false, sandbox: .None, name: "", view: DEFAULT_VIEW }))
+            let frame = b.pages[b.pages.find_index({ p => p.role == .Child(one) }) ?? 0].number
+            b.pages[b.page(frame) ?? 0].form = form.clone()
+            b.pages[b.page(frame) ?? 0].is_open = true
+            for (address, want) in [("https://b.example/", false), ("https://a.example/bank", true)] {
+                b.pages[b.page(frame) ?? 0].url = "https://a.example/bank"
+                b.move_frame(id, frame, frame, page.Navigation { reload: true, ..typed(address) })
+                assert b.pages.any({ p => p.role == .Child(one) && p.number != frame && p.url == address && p.form == form }) == want
             }
         }
     } }
@@ -1468,6 +1502,9 @@ test "a service worker comes, answers for the network, and makes way for the nex
                 assert told == [want.clone()]
                 b.say(runner, .Serve { id: ask, part: .Head(page.Head { referrer: .Some(secret.clone()), ..head.clone() }) })
                 assert b.sent(b.tabs[b.tab(away) ?? 0].live).any({ m => m is .Open(o) && o.referrer == want })
+                // The history keeps that for when it is loaded again.
+                b.reload(away)
+                assert b.sent(runner).any({ m => m is .Event { event: .Fetch { request, came: .Again, .. }, .. } && request.referrer == want })
                 b.close_tab(away)
             }
             // One for a frame has to keep to what itself and the page around it say.
@@ -1481,6 +1518,11 @@ test "a service worker comes, answers for the network, and makes way for the nex
                 let i = b.child(one, 5) ?? 0
                 assert b.pages[i].origin == "null" && b.pages[i].storage == "" && b.sent(b.pages[i].number).any({ m => m is .Head(h) && (h.status == 200) == (name == "content-security-policy") })
             }
+            // One whose documents fail may be broken, so the browser looks for another, but not twice at a time.
+            assert b.jobs.len() == 1 && b.jobs[0].kind is .Update && b.jobs[0].url == b.services[0].all[0].workers[0].files[0].url
+            let looks = b.jobs[0].runner
+            b.jobs = []
+            b.drop_page(looks)
             // The script of a Worker gives it no other origin, whatever a service worker says, and one of another website gives it none.
             let start = page.Child { id: 6, kind: .Worker, url: "https://a.example/w.js", source: .None, module: false, sandbox: .None, name: "", view: DEFAULT_VIEW }
             b.is_watched = true
@@ -2108,7 +2150,7 @@ test "where Google and Cloudflare find out who comes we say our own name and nob
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
             let own = b.net.agent_at("https://accounts.google.com", "/signin")
-            assert own.starts_with("Mozilla/5.0 (") && own.ends_with(") AppleWebKit/537.36 (KHTML, like Gecko) Hemoglobin/0.1 Safari/537.36") && !own.contains("Chrome")
+            assert own.starts_with("Mozilla/5.0 (") && own.ends_with(") AppleWebKit/537.36 (KHTML, like Gecko) Hemoglobin/$VERSION Safari/537.36") && !own.contains("Chrome")
             assert b.net.agent_at("https://www.google.co.uk", "/search") == own && b.net.agent_at("https://challenges.cloudflare.com", "/") == own
             for (origin, path) in [("https://www.google.com", "/travel/flights"), ("https://calendar.google.com", "/"), ("https://a.example", "/search")] { assert b.net.agent_at(origin, path) == USER_AGENT }
         }

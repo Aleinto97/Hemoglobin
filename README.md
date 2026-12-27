@@ -59,14 +59,14 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 29 MB | 481 MB |
-| Start, read a page, end | 53 ms | 277 ms |
-| Memory with one page open | 35 MB | 334 MB |
-| Read a website of 597 pages in 4 tabs | 11.3 s | 22.6 s |
-| Most memory for that | 755 MB | 1,787 MB |
-| Speedometer 3.1, more is better | 16.6 | 26.8 |
+| The program on the disk | 30 MB | 481 MB |
+| Start, read a page, end | 58 ms | 373 ms |
+| Memory with one page open | 38 MB | 334 MB |
+| Read a website of 597 pages in 4 tabs | 14.9 s | 32.9 s |
+| Most memory for that | 758 MB | 1,695 MB |
+| Speedometer 3.1, more is better | 12.2 | 19.8 |
 
-Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.4.0, the middle one of three runs. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 Twelve news sites in tabs of a window, each with a yes to its question about cookies, take 2.6 GB of memory and 55 seconds of processor time here, where ads are left out from the start, and 4.6 GB and 251 seconds in Chrome 159. With all their ads they take 7.5 GB and 190 seconds here, so then Chrome needs less memory.
 
@@ -92,17 +92,23 @@ Agents that looked for bugs hidden in three web apps found as many with `hemo mc
 
 An empty tab lists your bookmarks and where you often go, and after a start it can bring back the tabs of the last time. "Bookmarks" in the menu has all of them, and imports those of Chrome, Firefox and others. It is drawn by the window, so no website can open or read it. PDF files open like pages, with their contents, the page number and buttons to save and print at the top, and what you print shows as sheets first. Searches go to DuckDuckGo, or wherever you choose in the menu. There you can also have it offer words while you type, which is off at first: the search engine then hears what you type. What websites sent stays on the disk to have it at hand the next time, 256 MB at most, and goes with the history. A tab that you drag out of the strip gets a window of its own, or goes to the one where you let go of it. A private window (`hemo --private`) keeps nothing but downloads and bookmarks. As it starts, and every few hours, a window asks GitHub for the address of the newest release, without cookies. An empty tab and the menu say so if that is a newer version; "About" has a switch for it. "Update" there fetches it, puts it in the place of the old one and goes on with your tabs. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask, and the same button takes that back. A router or printer at home with a certificate of its own can be opened anyway, if you say so. Files and text from other programs can be dropped on pages, and the middle button pastes what was selected last. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself: under Wayland it is sharp at any scale, also when it moves to another screen, and draws its own frame where the desktop draws none; `HEMO_X11=1` takes the X server all the same. Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
 
+<a href="https://www.hemoglobin.io/#side"><img src="docs/assets/side.webp" alt="The Hemoglobin window with its tabs at the side: a favourite, a pinned tab and the tabs of today beside an article about salt marshes. At the bottom an agent that works at a tea shop asks: All filled in. Please check it, and pay. Below that are the buttons Not now and Show."></a>
+
 If you like your tabs at the side, one below the other, `Ctrl+Shift+S` puts them there, and so does "Tabs at the side" in the menu. The page is a sheet beside them then and has the whole height of the window. The same keys put the side away: it comes back over the page while the mouse is at the left edge. Its edge can be pulled to make it wider. Below your tabs it lists the agents that work in this browser, each with what it does right now, and one that needs you says so there. "Tabs on top" in the menu leads back.
 
 What you go back to every day can stay at the side. Drag a tab up there, or take "Pin" from its menu: favourites are icons in a row, and pinned tabs a list below them, with folders and with the names that you give them. `Ctrl+W` puts such a tab to rest. Its row stays and costs nothing, a click opens it again, and when it went elsewhere the arrow on the row leads back to its address. Below a thin line are the tabs of today, and "Clear" closes all of those; "Undo" brings them back. Favourites and pinned tabs are bookmarks, in two folders of these names, so "Bookmarks" in the menu has them, too.
 
 Work, home and a journey can each have a space: a name, a colour, pinned tabs and tabs of today of its own. The `+` at the bottom of the side makes one, and a dot stands there for each. Click on it, press `Ctrl+Alt+Left` or `Ctrl+Alt+Right`, or push the side with two fingers. A tab goes to another space from its menu, or when you let go of it on a dot. A space can keep its sign-ins to itself: websites don't know you there from the others, so you can be in two accounts of the same website at once. You choose that when you make it. Favourites are in all spaces.
 
+Two, three or four pages can stand side by side in one window. Drag a tab to the left or the right of the page, take "Side by side with this page" from its menu, or "Open link side by side" from that of a link. They are one row in the list, and come and go together. The one that you click in has a frame and the keyboard, and the line between two of them can be pulled. "Alone again" in the menu of the row takes one out. The tab of an agent can stand there as well: drag its row there, or take "Show beside this page" from its menu, and you read on while you see what it does.
+
+<img src="docs/assets/beside.webp" alt="The Hemoglobin window with two pages side by side: at the left an article of Wikipedia about tide pools, at the right the checkout of a tea shop, which an agent has filled in. At the bottom of the side it asks: All filled in. Please check it, and pay.">
+
 `Ctrl+T` doesn't open an empty tab there. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and what the browser can do, by its name: "Downloads", "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, and `Escape` leaves everything as it was.
 
 Your spaces, favourites, pinned tabs and folders from Arc can come along. An empty tab offers that where Arc has them, and so does "Import" in the list of bookmarks. On another computer take "From a file" there, and give it `StorableSidebar.json` from the folder `~/Library/Application Support/Arc` of your Mac. A space with a profile of its own keeps its sign-ins to itself here, too, but you sign in anew.
 
-A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that.
+A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that. There you can also have each of those open in a small window: look at it and close it, or "Move to my tabs" keeps it.
 
 On Linux a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it.
 
@@ -158,10 +164,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 
 A plugin is a folder in `~/.config/hemo/plugins`, on Windows in `%LOCALAPPDATA%\Hemoglobin\plugins`, with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
 
-Two to use and to learn from are in `plugin/examples`. `others` adds `hemo others`, which says whom pages asked besides their own website. `sponsors` jumps over the paid parts of films on YouTube that people have marked at [SponsorBlock](https://sponsor.ajay.app). Its server hears four letters of a hash that thousands of films have in common, not which film you watch. Copy a folder there, or try it with `--plugin`:
-
-    mkdir -p ~/.config/hemo/plugins/sponsors && cd ~/.config/hemo/plugins/sponsors
-    curl -fsSLO "https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/plugin/examples/sponsors/{plugin.json,page.js}"
+One to use and to learn from is `plugin/examples/others`: copied there, or with `--plugin`, it adds `hemo others`, which says whom pages asked besides their own website.
 
 ## How it is built
 
@@ -169,12 +172,13 @@ Two to use and to learn from are in `plugin/examples`. `others` adds `hemo other
 
 - **One process per document.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Workers and frames of other websites get processes of their own; frames of the same website share one, as their scripts reach into each other.
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
+- **What others keep in a page stays there.** A chat or a film from another website has cookies and storage for this one website only, so nobody can follow you with them from one website to the next.
 - **On a Mac the window is locked in, too.** It is in a process of its own, with much of the system's code around it. That process can't read your files or write any, reach the network, start programs or use the camera.
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
 - The interface of the window is itself a page, drawn by the engine.
-- The user agent is that of Chrome with `Hemoglobin/0.1` in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name. Nothing else pretends to be Chrome.
+- The user agent is that of Chrome with `Hemoglobin/` and its version in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name. Nothing else pretends to be Chrome.
 
 ## What it lacks
 
