@@ -56,8 +56,9 @@ pub struct Loader {
     before: dom.NodeId = dom.NONE
     makes: bool = false
     any_order: Vec<AsyncScript>
-    /// Since when there is a body.
+    /// Since when there is a body, and since when all of the document is there.
     opened: f64 = std.f64.INFINITY
+    over: f64 = std.f64.INFINITY
     /// Modules by kind and address, what each one needs, and who waits for a whole graph of them.
     modules: Map<str, ModuleState>
     needs: Map<u32, Vec<str>>
@@ -385,6 +386,7 @@ struct Manner {
     by_script: bool = false
     /// A stylesheet wants it, and no element.
     by_style: bool = false
+    from_set: bool = false
     /// The element that wants it.
     by: dom.NodeId = dom.NONE
     /// Which of `REFERRER_POLICIES` the element has.
@@ -396,7 +398,8 @@ struct Manner {
 /// What the `crossorigin` attribute of an element says.
 fn Page.manner_of(p: Page, n: dom.NodeId) -> Manner {
     // What a `use` takes from another file becomes part of the page, so that has to be the website's own.
-    if is_use(p.dom, n) { Manner { mode: .SameOrigin, by: n } } else { Manner { by: n, policy: referrer_policy_in(p.dom.attr_or_empty(n, "referrerpolicy")), ..manner_in(attr_of(p.dom, n, "crossorigin")) } }
+    if is_use(p.dom, n) { return Manner { mode: .SameOrigin, by: n } }
+    Manner { by: n, from_set: p.uses_srcset(n), policy: referrer_policy_in(p.dom.attr_or_empty(n, "referrerpolicy")), ..manner_in(attr_of(p.dom, n, "crossorigin")) }
 }
 
 fn is_use(d: dom.Dom, n: dom.NodeId) -> bool { d.nodes[n.i].space == .Svg && d.tag_name(n) == "use" }
@@ -519,6 +522,7 @@ fn Page.load(mut p: Page, wanted: str, purpose: Purpose, move what: What, how: M
     p.loader.loads.push(move load)
     p.out.push(.Fetch(Request {
         id, url: address.clone(), method: "GET", headers: [], body: [], purpose, mode: how.mode, credentials: how.credentials,
+        from_set: how.from_set,
         redirect: .Follow, cache: .Default, referrer, referrer_policy: REFERRER_POLICIES[policy].clone(), integrity: integrity.clone(), rules: p.rules_for(ask),
     }))
 }
@@ -562,7 +566,9 @@ fn Page.look_ahead(mut p: Page) {
         if !wanted { continue }
         let address = (f.attr(if purpose == .Style { "href" } else { "src" }) ?? "").trim()
         let u = if purpose == .Image {
-            let (source, _) = web.best_choice(mut p, dom.NONE, f.attr("srcset") ?? "", f.attr("sizes") ?? "", address) ?? continue
+            let sources = f.attr("srcset")
+            how.from_set = sources.is_some()
+            let (source, _) = web.best_choice(mut p, dom.NONE, sources ?? "", f.attr("sizes") ?? "", address) ?? continue
             if p.loader.pictures.contains(source) || source.starts_with("http:") && web.known_address(p).starts_with("https:") { continue }
             p.upgraded(source)
         } else {
@@ -921,6 +927,7 @@ fn Page.took_news(mut p: Page, by_parser: bool) {
 
 priv fn Page.document_over(mut p: Page) {
     p.loader.stage = .Late
+    p.loader.over = p.now
     p.ready = .Interactive
     web.note_moment(mut p, .Interactive)
     p.fire(dom.DOCUMENT, "readystatechange")
