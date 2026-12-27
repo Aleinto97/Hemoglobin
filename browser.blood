@@ -21,6 +21,8 @@ pub struct Options {
     pub window: bool = false
     /// The windows can show a film below a page: `Display.shows_below`.
     pub below: bool = false
+    /// `Display.takes_planes`
+    pub planes: bool = false
     /// Where cookies, storage and history are kept. Without a name nothing is.
     pub profile: str = ""
     /// A private window shows the bookmarks and settings of this profile, but keeps nothing there.
@@ -129,8 +131,13 @@ pub struct Browser {
     /// Permissions that test suites gave or refused: the user, the origin, the name and the state.
     grants: Vec<(u32, str, str, str)> = []
     vault: Vault = Vault {}
+    /// The way to the passkeys of this computer: `own_keys.blood`.
+    purse: Purse = Purse {}
     /// What pages want of passkeys and security keys: `credentials.blood`. And who answers in the place of a user: `driver/authenticators.blood`.
     ceremonies: Vec<Ceremony> = []
+    /// The security keys that are plugged in, as long as somebody needs one, and when to look for others: `keys.blood`.
+    key_lines: Vec<KeyLine> = []
+    keys_at: u64 = std.u64.MAX
     authenticators: Vec<driver.Authenticator> = []
     happened: Vec<driver.Event> = []
     /// Where requests that suites heard of began, and on which way: some end only after their page.
@@ -185,10 +192,11 @@ pub enum News {
     Choose { page: u32, top: u32, choose: page.Choose }
     /// The user is in a field of this page where they may sign in with one of these names: `pick_login`. Or they may take the password `made` there:
     /// `pick_new`. Or it is for something else, and they may take one of the `cards`: `pick_card`; each has the text for this field and those for others.
-    /// `top`: as above. `host`: that of a frame.
-    Logins { page: u32, top: u32, host: str, place: paint.Rect, names: Vec<str>, made: str, cards: Vec<(str, str)> }
-    /// Somebody needs the key for saved passwords: `give_key`.
+    /// `keys`: the names of passkeys, for `pick_passkey`. `top`: as above. `host`: that of a frame.
+    Logins { page: u32, top: u32, host: str, place: paint.Rect, keys: Vec<str>, names: Vec<str>, made: str, cards: Vec<(str, str)> }
+    /// Somebody needs the key for saved passwords and passkeys: `give_key`. Or wants to know whether this desktop has a keyring: `found_keyring`.
     WantsKey
+    LooksForKeyring
     /// The page wants the mouse for itself, or gives it back; `send` it `MouseTaken`.
     TakeMouse { page: u32, on: bool }
     /// How often the page has the text of `find`, and which of these places shows, from 1.
@@ -636,6 +644,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     if b.finder.fd >= 0 { all.push(Watch { fd: b.finder.fd }) }
     if b.driver is .Some(d) { all.push(Watch { fd: d.input }) }
     for w in b.captures.watches() { all.push(w) }
+    for fd in b.key_fds() { all.push(Watch { fd }) }
     b.watch(all)
     b.flush()
     let now = std.sys.Clock.now()
@@ -651,7 +660,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
         } else if e.token.raw >= WATCHED {
             let fd = (e.token.raw - WATCHED).to_i32()
             if b.hear_device(fd) { continue }
-            if fd == b.speaker.fd { b.feed_speaker() } else if b.hears_peer(fd) { b.hear_peer(fd) } else if fd == b.finder.fd { b.hear_names() } else if b.hears_guest(fd) { b.hear_guest(fd) } else if b.driver is .Some(d) && fd == d.input { driver.hear(mut b) } else { b.news.push(.Ready(fd)) }
+            if fd == b.speaker.fd { b.feed_speaker() } else if b.hears_peer(fd) { b.hear_peer(fd) } else if fd == b.finder.fd { b.hear_names() } else if b.hears_guest(fd) { b.hear_guest(fd) } else if b.key_fds().contains(fd) { b.hear_key(fd) } else if b.driver is .Some(d) && fd == d.input { driver.hear(mut b) } else { b.news.push(.Ready(fd)) }
         } else {
             b.hear_page((e.token.raw - PAGES).to_u32(), e)
         }
@@ -829,7 +838,7 @@ fn Browser.give_process(mut b: Browser, number: u32, picture: page.Picture) -> b
         return false
     }
     c.send(page.In.Start { view: b.pages[i].view, seed: seed(), picture, around: .None })
-    if b.pages[i].trays.room > 0 { c.send(page.In.Trays(TRAYS_ROOM)) }
+    if b.pages[i].trays.room > 0 { c.send(page.In.Trays { room: TRAYS_ROOM, planes: b.options.planes }) }
     b.pages[i].process = .Some(c)
     true
 }
@@ -1901,7 +1910,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
         scroll_y: if v is .Some(x) { x.scroll_y } else { 0.0 }, typed: move typed, user_agent: costume.user_agent.clone(), languages: costume.languages.clone(),
         zone_offset: zone_minutes(), zone_name: costume.zone_name.clone(), costume, scripts: b.scripts_for(address), trusted: false,
         waited: b.pages[i].waited(), came, place: b.place_in(t), name: b.pages[i].name.clone(), has_opener: b.tabs[t].opener.is_some(),
-        may_open: b.lets_pages_open(), has_keys: b.is_driven, driven: driver.words_for(b, number), controller: b.controller_state(b.pages[i].controller),
+        may_open: b.lets_pages_open(), has_keys: b.has_keys(), driven: driver.words_for(b, number), controller: b.controller_state(b.pages[i].controller),
         seen: if b.options.window && !b.is_driven && b.profile.folder != "" && b.tabs[t].user == 0 { .Some(b.profile.seen_from(origin)) } else { .None },
         sandbox: b.pages[i].sandbox.clone(), policies: b.pages[i].policies.clone(), isolated: b.pages[i].is_isolated,
     }))
