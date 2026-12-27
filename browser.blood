@@ -600,28 +600,29 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 }
                 let packs: std.tasks.Task<(), std.tasks.NoError> = fork { unpacker.run() }
                 let writes: std.tasks.Task<(), std.tasks.NoError> = fork { while writer.write_next() { bell.wake() } }
+                // Two of them, or a website would wait for its database as long as somebody's card is read.
                 let runs: std.tasks.Task<(), std.tasks.NoError> = fork { while chores.do_next() { bell.wake() } }
+                let runs_too: std.tasks.Task<(), std.tasks.NoError> = fork { while chores.do_next() { bell.wake() } }
                 b.start_plugins(b.options.plugins.clone())
                 body(mut b)
                 b.say_goodbye()
+                // For a moment nothing is in the place of a program that gets a newer one, so nobody ends then.
+                if b.newer.step == .Place { while move chores.done.recv_timeout(20 * SECOND) is .Ok(x) { if x is .Placed(_) { break } } }
                 b.net.stop()
                 unpacker.jobs.close()
                 std.tasks.scope_token().cancel()
-                let (ends_all, is_placing) = (b.ends_all, b.newer.step == .Place)
+                let ends_all = b.ends_all
                 b.close()
                 writer.jobs.close()
                 chores.jobs.close()
                 // A name server that doesn't answer holds whoever asks it for 20 seconds, and nobody can call them away. The user shouldn't wait for that.
-                if ends_all {
-                    // But for a moment nothing is in the place of a program that gets a newer one.
-                    if is_placing { while move chores.done.recv_timeout(20 * SECOND) is .Ok(x) { if x is .Placed(_) { break } } }
-                    std.sys.ProcSys._exit(0)
-                }
+                if ends_all { std.sys.ProcSys._exit(0) }
                 std.tasks.Task.join_ok(move hands)
                 std.tasks.Task.join_ok(move finder)
                 std.tasks.Task.join_ok(move packs)
                 std.tasks.Task.join_ok(move writes)
                 std.tasks.Task.join_ok(move runs)
+                std.tasks.Task.join_ok(move runs_too)
             }
             network.close()
             installed.release()
@@ -1449,6 +1450,7 @@ fn Browser.view_of(b: Browser, id: u32) -> page.View {
     let v = if b.tab(id) is .Some(t) { b.fronts[b.front_at(b.tabs[t].window)].view } else { b.view() }
     let zoom = if b.tab(id) is .Some(t) { b.tabs[t].zoom } else { 1.0 }
     if b.tab(id) is .Some(t) {
+        if b.night_for(t) is .Some(on) { v = page.View { dark: on, night: on, ..v } }
         let g = b.guise(t)
         if g.size is .Some((width, height)) { v = page.View { width, height, ..v } }
         v.scale = g.ratio ?? v.scale
