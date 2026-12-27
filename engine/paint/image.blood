@@ -175,6 +175,51 @@ pub fn Canvas.draw_tiled(mut c: Canvas, image: Bitmap, x: f32, y: f32, across: u
     }
 }
 
+/// Covers all that the clip shows with copies of a tile side by side, one of them at `to`. Answers whether it could: it only does that on a canvas that is upright. A row of the
+/// tile without anything in it takes no time, and those are most of them in a ground with dots.
+fn Canvas.pave(mut c: Canvas, tile: Bitmap, to: Rect, opacity: f32) -> bool {
+    let (w, h, area) = (tile.width.to_f32(), tile.height.to_f32(), c.now.clip)
+    let place = c.now.matrix.after(Matrix { a: to.w / w, d: to.h / h, e: to.x, f: to.y, ..IDENTITY })
+    let .Some(back) = place.inverse() else { return true }
+    if !place.is_upright() || !(place.a > 0.0 && place.d > 0.0) || c.on_paper() { return false }
+    if area.is_empty() { return true }
+    // The pixels of the tile, counted from one that lies before all of that.
+    let before = ((area.x0.to_f32() * back.a + back.e) / w).floor() - 1.0
+    let above = ((area.y0.to_f32() * back.d + back.f) / h).floor() - 1.0
+    let columns = windows(area.x0, area.width(), back.e - before * w, back.a, 0.0, FAR, false)
+    let rows = windows(area.y0, area.height(), back.f - above * h, back.d, 0.0, FAR, false)
+    // One row of them next to each other, which goes on with its first rows below the last.
+    let (n, across, wide) = (tile.height.to_u64(), tile.width.to_u64(), columns.high.to_u64())
+    if (n + rows.taps) * wide > MOST_PAVED { return false }
+    let strip = new_bitmap(wide.to_u32(), (n + rows.taps).to_u32())
+    let is_empty = [!tile.pixels.view_of()[y * across..(y + 1) * across].any({ p => p != 0 }) for y in 0..n]
+    for y in 0..n + rows.taps {
+        if is_empty[y % n] { continue }
+        let (x, from) = (0u64, tile.pixels.view_of()[y % n * across..(y % n + 1) * across])
+        while x < wide {
+            let some = std.num.min(across, wide - x)
+            let _ = std.slice.copy_from(mut strip.pixels.slice_mut(y * wide + x, y * wide + x + some), from[..some])
+            x += some
+        }
+    }
+    c.drawn = c.drawn.join(area)
+    make_room(mut c.room.colors, area.width())
+    let (sums, spans): (Vec<u32>, [Span; 1]) = ([], [Span { x: area.x0, len: area.width().to_u32(), cover: (opacity.max(0.0).min(1.0) * 255.0 + 0.5).to_u8() }])
+    for i in 0..area.height() {
+        let first = rows.first[i].to_u64() % n
+        rows.first[i] = first.to_u32()
+        let k: u64 = 0
+        while k < rows.taps && is_empty[(first + k) % n] { k += 1 }
+        if k == rows.taps { continue }
+        image_row(strip, columns, rows, i, mut sums, mut c.room.colors.slice_mut(0, area.width()))
+        put(mut c.bitmap, mut c.room.cover, current(c.masks, c.now), area.y0 + i.to_i32(), spans[..], .Row { colors: c.room.colors, x: area.x0 })
+    }
+    true
+}
+
+/// So many pixels may a row of tiles have.
+priv const MOST_PAVED: u64 = 1 << 24
+
 /// Which pixels of an image each pixel of the canvas averages along one axis, and how much of each.
 struct Windows {
     /// The one in the middle, and the first of the `taps` that count.
