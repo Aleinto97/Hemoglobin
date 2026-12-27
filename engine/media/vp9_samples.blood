@@ -14,16 +14,27 @@ pub struct Vp9Maker {
     priv slots: [u64; 8]
     /// How much larger the pictures are that this one is made from, 16384 times.
     priv scales: [(u64, u64); 3]
-    /// The columns of tiles of a picture that stands alone, by plane.
+    /// What threads make of a plane side by side: the columns of tiles of a picture that stands alone, and the parts whose edges are smoothed.
     priv strips: [Vec<Strip9>; 3]
+    /// What each of the latter tells the one on its right for each 64 rows, by plane: eight samples of each row, and when they are there.
+    priv told: [Vec<std.sync.Atomic<u64>>; 3]
+    priv is_told: [Vec<std.sync.Latch>; 3]
 }
 
-/// A plane of a column of tiles, with some room on the right.
+/// An upright strip of a plane, with some room beside it. `right` is the first column of blocks of 8x8 behind it.
 pub struct Strip9 {
-    priv column: u64
+    priv number: u64
+    priv left: u64
+    priv right: u64
     priv stride: u64
     priv bytes: Vec<u8>
 }
+
+/// The room on the left of a strip, and on both sides together. Samples are read by 32.
+priv const STRIP_LEFT: u64 = 16
+priv const STRIP_ROOM: u64 = 112
+/// How many blocks of 8x8 a strip has whose edges are smoothed.
+priv const STRIP_BLOCKS: u64 = 64
 
 /// Room to work.
 priv struct Bench9 {
@@ -35,28 +46,28 @@ priv const EMPTY_BENCH: Bench9 = Bench9 { levels: [0; 1024], room: [0; 8960] }
 
 priv const NO_SHOT: u64 = 0xFFFF_FFFF
 
-pub fn Vp9Maker.new(colours: bool) -> Vp9Maker { Vp9Maker { colours, now: Shot.new(0, 0, colours), kept: [], slots: [NO_SHOT; 8], scales: [(0, 0); 3], strips: [[], [], []] } }
+pub fn Vp9Maker.new(colours: bool) -> Vp9Maker { Vp9Maker { colours, now: Shot.new(0, 0, colours), kept: [], slots: [NO_SHOT; 8], scales: [(0, 0); 3], strips: [[], [], []], told: [[], [], []], is_told: [[], [], []] } }
 
 /// Makes a picture, or finds the one that it shows. It has to see all plans, in their order. Answers what is to be seen, with only
 /// its own planes.
 pub fn Vp9Maker.make(mut m: Vp9Maker, x: Vp9Plan) -> Option<Picture> {
     m.begin(x)
-    for p in planes_of(m.colours) {
-        let strips = m.lend_columns(x, p)
-        for t in mut strips { m.make_column(x, p, mut t) }
-        m.strips[p] = move strips
-        let Lent { plane, from, to, size } = m.lend(x, p)
-        let at = from
-        while at < to {
-            m.make_band(x, p, (at - from) / size, mut plane[at..at + size])
-            at += size
+    for late in [false, true] {
+        for p in planes_of(m.colours) {
+            let strips = m.lend_strips(x, p, late)
+            for t in mut strips { m.make_strip(x, p, late, mut t) }
+            m.strips[p] = move strips
+            let Lent { plane, from, to, size } = m.lend(x, p, late)
+            for k in 0..(to - from) / size { m.make_band(x, p, late, k, mut plane[from + k * size..from + k * size + size]) }
+            m.now.planes[p] = move plane
         }
-        m.now.planes[p] = move plane
+        if !late { m.mend(x) }
     }
-    m.finish(x)
+    m.finish(x, true)
 }
 
-/// Gets ready for a picture. After that its columns are made and given back, its planes are lent, all of their bands made, and it is finished.
+/// Gets ready for a picture. Then come two rounds, in the second of which (`late`) the edges are smoothed. In each of them every plane first has
+/// its strips lent, made and given back, and then its bands. After the first round comes `mend`, and after the second one `finish`.
 fn Vp9Maker.begin(mut m: Vp9Maker, x: Vp9Plan) {
     if x.again.is_some() { return }
     if m.now.wide != x.wide || m.now.high != x.high { m.now = Shot.new(x.wide, x.high, m.colours) }
@@ -68,28 +79,40 @@ fn Vp9Maker.begin(mut m: Vp9Maker, x: Vp9Plan) {
     }
 }
 
-/// The columns of tiles of a picture that stands alone, since they need nothing of each other. Others have none.
+/// The strips of a plane that can be made side by side. There are none in the first round if the picture needs others.
 @overflow(wrap)
-fn Vp9Maker.lend_columns(mut m: Vp9Maker, x: Vp9Plan, p: u64) -> Vec<Strip9> {
-    if x.again.is_some() || !x.is_alone { return [] }
-    let half: u64 = if p == 0 { 0 } else { 1 }
-    let old = std.mem.take(mut m.strips[p])
-    old.truncate(x.columns.len())
-    while old.len() < x.columns.len() { old.push(Strip9 { column: old.len(), stride: 0, bytes: [] }) }
-    for t in mut old {
-        t.stride = ((x.columns[t.column].1 - x.columns[t.column].0) * 8 >> half) + 96
-        let n = t.stride * ((x.high + 63 >> 6) * 64 >> half) + 64
-        if t.bytes.len() != n { t.bytes = Vec.filled(n, 0) }
+fn Vp9Maker.lend_strips(mut m: Vp9Maker, x: Vp9Plan, p: u64, late: bool) -> Vec<Strip9> {
+    if x.again.is_some() || !(if late { x.smooths } else { x.is_alone }) { return [] }
+    let (half, cols, rows) = (if p == 0 { 0u64 } else { 1 }, x.wide + 7 >> 3, x.high + 63 >> 6)
+    let count = if late { (cols + STRIP_BLOCKS - 1) / STRIP_BLOCKS } else { x.columns.len() }
+    let all = std.mem.take(mut m.strips[p])
+    all.truncate(count)
+    while all.len() < count { all.push(Strip9 { number: all.len(), left: 0, right: 0, stride: 0, bytes: [] }) }
+    for t in mut all {
+        let (left, right) = if late { (t.number * STRIP_BLOCKS, std.num.min((t.number + 1) * STRIP_BLOCKS, cols)) } else { x.columns[t.number] }
+        t.left = left
+        t.right = right
+        t.stride = ((right - left) * 8 >> half) + STRIP_ROOM
+        let n = t.stride * (rows * 64 >> half) + 64
+        if t.bytes.len() < n { t.bytes = Vec.filled(n, 0) }
     }
-    move old
+    if late {
+        let n = (count - 1) * rows
+        if m.told[p].len() < n * 64 { m.told[p] = Vec.zeroed_atomic_u64(n * 64) }
+        m.is_told[p] = []
+        for _ in 0..n { m.is_told[p].push(std.sync.Latch.new(1)) }
+    }
+    move all
 }
 
+/// Makes a strip.
 @overflow(wrap)
-fn Vp9Maker.make_column(m: Vp9Maker, x: Vp9Plan, p: u64, mut t: Strip9) {
+fn Vp9Maker.make_strip(m: Vp9Maker, x: Vp9Plan, p: u64, late: bool, mut t: Strip9) {
+    if late { return m.smooth_strip(x, p, mut t) }
     let bench = EMPTY_BENCH
-    let (c, left) = (t.column.to_u8(), x.columns[t.column].0 * 8 >> if p == 0 { 0 } else { 1 })
+    let (c, left) = (t.number.to_u8(), t.left * 8 >> if p == 0 { 0 } else { 1 })
     for j in x.blocks.view_of().partition_point({ b => b.column < c })..x.blocks.view_of().partition_point({ b => b.column <= c }) {
-        m.make_squares(x, x.blocks[j], p, mut t.bytes, (t.stride, 0 - left), mut bench)
+        m.make_squares(x, x.blocks[j], p, mut t.bytes, (t.stride, STRIP_LEFT - left), mut bench)
     }
 }
 
@@ -103,25 +126,24 @@ pub struct Lent {
 
 /// Gives a plane away for that.
 @overflow(wrap)
-fn Vp9Maker.lend(mut m: Vp9Maker, x: Vp9Plan, p: u64) -> Lent {
+fn Vp9Maker.lend(mut m: Vp9Maker, x: Vp9Plan, p: u64, late: bool) -> Lent {
     let (half, stride) = (if p == 0 { 0u64 } else { 1 }, m.now.stride(p))
     // Squares at the lower edge reach into the margin, but not beyond their 64 rows.
-    let (from, rows) = (BORDER * stride, if x.again.is_some() { 0 } else { (x.high + 63 >> 6) * 64 >> half })
+    let (from, rows) = (BORDER * stride, if x.again.is_some() || late && !x.smooths { 0 } else { (x.high + 63 >> 6) * 64 >> half })
     Lent { plane: std.mem.take(mut m.now.planes[p]), from, to: from + rows * stride, size: (64 >> half) * stride }
 }
 
-/// Makes a band: all in 64 rows of the picture that comes from other pictures. What is made of the samples around it has to wait for these. In a
-/// picture that stands alone all is there already.
+/// Makes a band: all in 64 rows of the picture that comes from other pictures, or from strips that were made before.
 @overflow(wrap)
-fn Vp9Maker.make_band(m: Vp9Maker, x: Vp9Plan, p: u64, k: u64, mut out: [u8]) {
+fn Vp9Maker.make_band(m: Vp9Maker, x: Vp9Plan, p: u64, late: bool, k: u64, mut out: [u8]) {
     let (half, stride) = (if p == 0 { 0u64 } else { 1 }, m.now.stride(p))
     let from = (BORDER + (k * 64 >> half)) * stride
-    if x.is_alone {
+    if late || x.is_alone {
         for t in m.strips[p] {
-            let (left, right) = (x.columns[t.column].0 * 8 >> half, x.columns[t.column].1 * 8 >> half)
+            let (left, n) = (t.left * 8 >> half, (t.right - t.left) * 8 >> half)
             for y in 0..64 >> half {
-                let (to, at) = (y * stride + BORDER, ((k * 64 >> half) + y) * t.stride)
-                std.slice.copy_from(mut out[to + left..to + right], t.bytes[at..at + right - left])
+                let (to, at) = (y * stride + BORDER + left, ((k * 64 >> half) + y) * t.stride + STRIP_LEFT)
+                std.slice.copy_from(mut out[to..to + n], t.bytes[at..at + n])
             }
         }
         return
@@ -138,17 +160,12 @@ fn Vp9Maker.make_band(m: Vp9Maker, x: Vp9Plan, p: u64, k: u64, mut out: [u8]) {
     }
 }
 
-/// Makes the rest of it.
+/// Makes the blocks that are made of the samples around them, in a picture whose other blocks came from other pictures.
 @overflow(wrap)
-fn Vp9Maker.finish(mut m: Vp9Maker, x: Vp9Plan) -> Option<Picture> {
-    if x.again is .Some(slot) {
-        let at = m.slots[slot]
-        return if at == NO_SHOT { .None } else { .Some(m.kept[at].show(x.time, m.colours)) }
-    }
+fn Vp9Maker.mend(mut m: Vp9Maker, x: Vp9Plan) {
+    if x.again.is_some() || x.is_alone { return }
     let bench = EMPTY_BENCH
     for p in planes_of(m.colours) {
-        // What stands alone was made in columns.
-        if x.is_alone { break }
         let (plane, stride) = (std.mem.take(mut m.now.planes[p]), m.now.stride(p))
         for j in 0..x.blocks.len() {
             let b: view Vp9Block = x.blocks[j]
@@ -162,9 +179,16 @@ fn Vp9Maker.finish(mut m: Vp9Maker, x: Vp9Plan) -> Option<Picture> {
         }
         m.now.planes[p] = move plane
     }
-    m.smooth_edges(x)
+}
+
+/// Answers the picture that is to be seen, if there is one and `wants` it.
+fn Vp9Maker.finish(mut m: Vp9Maker, x: Vp9Plan, wants: bool) -> Option<Picture> {
+    if x.again is .Some(slot) {
+        let at = m.slots[slot]
+        return if at == NO_SHOT || !wants { .None } else { .Some(m.kept[at].show(x.time, m.colours)) }
+    }
     m.now.add_margins(m.colours)
-    let out: Option<Picture> = if x.is_shown { .Some(m.now.show(x.time, m.colours)) } else { .None }
+    let out: Option<Picture> = if x.is_shown && wants { .Some(m.now.show(x.time, m.colours)) } else { .None }
     if x.refresh != 0 { m.keep(x.refresh) }
     out
 }
@@ -988,28 +1012,46 @@ priv struct Vp9Edges {
 
 priv const NO_EDGES: Vp9Edges = Vp9Edges { reach: [[0; 8]; 16], level: [[0; 8]; 8] }
 
-/// Smooths the edges between the blocks of the whole picture, in squares of 64 samples: clause 8.8.
+/// Smooths the edges between the blocks of a strip, in squares of 64 samples, row by row: clause 8.8. All strips can do that side by side:
+/// what is on the right of one changes nothing in it, and what is on its left only the edge between them, once that one is there.
 @overflow(wrap)
-priv fn Vp9Maker.smooth_edges(mut m: Vp9Maker, x: Vp9Plan) {
-    let row: u64 = 0
-    while row < x.high + 7 >> 3 {
-        let col: u64 = 0
-        while col < x.wide + 7 >> 3 {
-            for p in planes_of(m.colours) { m.smooth_square(x, p, row, col) }
+priv fn Vp9Maker.smooth_strip(m: Vp9Maker, x: Vp9Plan, p: u64, mut t: Strip9) {
+    let (half, rows, stride) = (if p == 0 { 0u64 } else { 1 }, x.high + 63 >> 6, t.stride)
+    let (side, wide, whole) = (64 >> half, (t.right - t.left) * 8 >> half, m.now.stride(p))
+    for y in 0..rows * side {
+        let at = m.now.place(p, t.left * 8 >> half, y) - STRIP_LEFT
+        std.slice.copy_from(mut t.bytes[y * stride..y * stride + wide + STRIP_LEFT * 2], m.now.planes[p][at..at + wide + STRIP_LEFT * 2])
+    }
+    for r in 0..rows {
+        let start = r * side * stride + STRIP_LEFT
+        if t.number > 0 {
+            let k = (t.number - 1) * rows + r
+            m.is_told[p][k].wait()
+            for y in 0..side { std.bytes.store_u64_le_slice(mut t.bytes, start + y * stride - 8, m.told[p][k * 64 + y].load(.Relaxed)) }
+        }
+        let col = t.left
+        while col < t.right {
+            smooth_square(x, p, r * 8, col, false, mut t.bytes, start + ((col - t.left) * 8 >> half), stride)
             col += 8
         }
-        row += 8
+        if t.right < x.wide + 7 >> 3 {
+            let k = t.number * rows + r
+            for y in 0..side { m.told[p][k * 64 + y].store(std.bytes.load_u64_le(t.bytes, start + y * stride + wide - 8), .Relaxed) }
+            m.is_told[p][k].count_down()
+            smooth_square(x, p, r * 8, t.right, true, mut t.bytes, start + wide, stride)
+        }
     }
 }
 
-/// Smooths one plane of a square: first all edges that go down, and then those that go across. It goes by parts of 8x8
-/// samples, which are blocks of 8x8 in brightness, and four of those in colours, where the first speaks for the others.
+/// Smooths one plane of a square, which begins at `at`: first all edges that go down, and then those that go across. With `only_left` only the
+/// one on its left. It goes by parts of 8x8 samples, which are blocks of 8x8 in brightness, and four of those in colours, where the first
+/// speaks for the others.
 @overflow(wrap)
-priv fn Vp9Maker.smooth_square(mut m: Vp9Maker, x: Vp9Plan, p: u64, row: u64, col: u64) {
+priv fn smooth_square(x: Vp9Plan, p: u64, row: u64, col: u64, only_left: bool, mut out: [u8], at: u64, stride: u64) {
     let (rows, cols) = (x.high + 7 >> 3, x.wide + 7 >> 3)
     let s: u64 = if p == 0 { 0 } else { 1 }
     let side: u64 = 8 >> s
-    let (tall, wide) = (std.num.min(rows - row + s >> s, side), std.num.min(cols - col + s >> s, side))
+    let (tall, wide) = (std.num.min(rows - row + s >> s, side), std.num.min(cols - col + s >> s, if only_left { 1 } else { side }))
     let (down, across) = (NO_EDGES, NO_EDGES)
     for i in 0..tall {
         for k in 0..wide {
@@ -1037,20 +1079,18 @@ priv fn Vp9Maker.smooth_square(mut m: Vp9Maker, x: Vp9Plan, p: u64, row: u64, co
             }
         }
     }
-    let stride = m.now.stride(p)
-    let start = m.now.place(p, col * 8 >> s, row * 8 >> s)
-    m.smooth_lines(p, start, stride, true, down, x.sharpness)
-    m.smooth_lines(p, start, stride, false, across, x.sharpness)
+    smooth_square_lines(mut out, at, stride, true, down, x.sharpness, if only_left { 1 } else { 16 })
+    if !only_left { smooth_square_lines(mut out, at, stride, false, across, x.sharpness, 16) }
 }
 
 @overflow(wrap)
-priv fn Vp9Maker.smooth_lines(mut m: Vp9Maker, p: u64, start: u64, stride: u64, down: bool, e: Vp9Edges, sharpness: u8) {
+priv fn smooth_square_lines(mut out: [u8], start: u64, stride: u64, down: bool, e: Vp9Edges, sharpness: u8, count: u64) {
     let (step, along) = if down { (1u64, stride) } else { (stride, 1u64) }
-    for i in 0..16u64 {
+    for i in 0..count {
         // Four parts at once.
         for k in 0..2u64 {
             let reach = std.bytes.load_u32_le(e.reach[i], k * 4)
-            if reach != 0 { smooth_vp9(mut m.now.planes[p], start + i * 4 * step + k * 32 * along, stride, down, reach, std.bytes.load_u32_le(e.level[i / 2], k * 4), sharpness) }
+            if reach != 0 { smooth_vp9(mut out, start + i * 4 * step + k * 32 * along, stride, down, reach, std.bytes.load_u32_le(e.level[i / 2], k * 4), sharpness) }
         }
     }
 }

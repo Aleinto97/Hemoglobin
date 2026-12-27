@@ -198,6 +198,8 @@ pub struct Job {
     pub round: u32
     pub makers: Vec<Maker>
     pub plan: Option<media.FilmPlan>
+    /// Somebody will see it.
+    pub wants: bool
     terms: FilmTerms
     turn: u8
     is_strange: bool
@@ -212,47 +214,49 @@ pub fn FilmOut.take(mut o: FilmOut, move x: Read) {
     if o.films.is_empty() { o.spares = [] }
 }
 
-/// The next picture. `None` when nothing waits.
-pub fn FilmOut.begin(mut o: FilmOut) -> Option<Job> {
+/// The next picture. `None` when nothing waits. `now` is on the page's clock.
+pub fn FilmOut.begin(mut o: FilmOut, now: f64) -> Option<Job> {
     let Read { round, begins, plan, is_strange, terms, .. } = o.waits.try_remove(0)?
     if begins is .Some(turn) {
         o.films.retain { f => f.round != round }
         o.films.push(Bench { round, turn, makers: [Maker { maker: media.FilmMaker.new(c), picture: .None } for c in [false, true]], showed: NEVER })
     }
     let i = o.films.find_index({ f => f.round == round })?
-    .Some(Job { round, makers: std.mem.take(mut o.films[i].makers), plan: move plan, terms: terms?, turn: o.films[i].turn, is_strange })
+    let terms = terms?
+    let is_late = terms.order == .CatchesUp || now > terms.late
+    // It is soonest on time again if few of those that are late are made ready to be seen.
+    let wants = terms.order != .Helps && !(is_late && now < o.films[i].showed + LATE_EVERY)
+    if wants && is_late { o.films[i].showed = now }
+    .Some(Job { round, makers: std.mem.take(mut o.films[i].makers), plan: move plan, wants, terms, turn: o.films[i].turn, is_strange })
 }
 
 /// See `media.FilmMaker`.
-pub fn Maker.lend_columns(mut m: Maker, plan: media.FilmPlan, step: u64, plane: u64) -> Vec<media.Strip9> { m.maker.lend_columns(plan, step, plane) }
+pub fn Maker.lend_strips(mut m: Maker, plan: media.FilmPlan, step: u64, late: bool, plane: u64) -> Vec<media.Strip9> { m.maker.lend_strips(plan, step, late, plane) }
 
-pub fn Maker.make_column(m: Maker, plan: media.FilmPlan, step: u64, plane: u64, mut t: media.Strip9) { m.maker.make_column(plan, step, plane, mut t) }
+pub fn Maker.make_strip(m: Maker, plan: media.FilmPlan, step: u64, late: bool, plane: u64, mut t: media.Strip9) { m.maker.make_strip(plan, step, late, plane, mut t) }
 
-pub fn Maker.take_columns(mut m: Maker, plane: u64, move all: Vec<media.Strip9>) { m.maker.take_columns(plane, move all) }
+pub fn Maker.take_strips(mut m: Maker, plane: u64, move all: Vec<media.Strip9>) { m.maker.take_strips(plane, move all) }
 
-pub fn Maker.lend(mut m: Maker, plan: media.FilmPlan, step: u64, plane: u64) -> Option<media.Lent> { m.maker.lend(plan, step, plane) }
+pub fn Maker.lend(mut m: Maker, plan: media.FilmPlan, step: u64, late: bool, plane: u64) -> Option<media.Lent> { m.maker.lend(plan, step, late, plane) }
 
-pub fn Maker.make_band(m: Maker, plan: media.FilmPlan, step: u64, plane: u64, band: u64, mut out: [u8]) { m.maker.make_band(plan, step, plane, band, mut out) }
+pub fn Maker.make_band(m: Maker, plan: media.FilmPlan, step: u64, late: bool, plane: u64, band: u64, mut out: [u8]) { m.maker.make_band(plan, step, late, plane, band, mut out) }
 
 pub fn Maker.give_back(mut m: Maker, plane: u64, move all: Vec<u8>) { m.maker.give_back(plane, move all) }
 
-pub fn Maker.finish(mut m: Maker, plan: media.FilmPlan, step: u64) { m.picture = m.maker.finish(plan, step, std.mem.replace(mut m.picture, .None)) }
+pub fn Maker.finish(mut m: Maker, plan: media.FilmPlan, step: u64, late: bool, wants: bool) {
+    m.picture = m.maker.finish(plan, step, late, wants, std.mem.replace(mut m.picture, .None))
+}
 
-/// Takes a job that is done at `now`, and answers what became of the sample. A picture still wants its pixels.
-pub fn FilmOut.end(mut o: FilmOut, move j: Job, now: f64) -> Unpacked {
-    let Job { round, makers, terms, turn, is_strange, .. } = move j
+/// Takes a job that is done, and answers what became of the sample. A picture still wants its pixels.
+pub fn FilmOut.end(mut o: FilmOut, move j: Job) -> Unpacked {
+    let Job { round, makers, wants, terms, turn, is_strange, .. } = move j
     let out = Unpacked { round, made: if is_strange { .Strange } else { .Nothing }, terms, turn }
     let i = o.films.find_index({ f => f.round == round }) ?? return out
     let (y, uv) = (std.mem.replace(mut makers[0].picture, .None), std.mem.replace(mut makers[1].picture, .None))
     o.films[i].makers = move makers
-    if move y is .Some(picture) && move uv is .Some(colours) {
+    if move y is .Some(picture) && move uv is .Some(colours) && wants {
         picture.join(move colours)
-        let is_late = terms.order == .CatchesUp || now > terms.late
-        // It is soonest on time again if few of those that are late get their pixels.
-        if terms.order != .Helps && !(is_late && now < o.films[i].showed + LATE_EVERY) {
-            if is_late { o.films[i].showed = now }
-            out.made = .Shot(FilmShot { picture: move picture, pixels: .None })
-        }
+        out.made = .Shot(FilmShot { picture: move picture, pixels: .None })
     }
     out
 }
