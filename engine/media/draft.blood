@@ -9,7 +9,26 @@ pub struct Written {
     pub is_key: bool
     /// How coarse it had to be, from 0 to 127. Above 100 a smaller picture would look better.
     pub coarse: u32
+    pub layer: Layer
 }
+
+/// The layer in time of a picture, 0 for the lowest, and how many there are. None goes by one of a higher layer, so whoever passes a film on can leave those out where
+/// there is no room for all.
+@derive(Copy, Eq)
+pub struct Layer {
+    pub id: u32 = 0
+    pub of: u32 = 1
+    /// It goes by the middle one of three, and not by the last one of the lowest.
+    pub is_second: bool = false
+}
+
+/// No other picture goes by it.
+pub fn Layer.is_free(l: Layer) -> bool { l.id > 0 && l.id + 1 == l.of }
+
+/// In which layers pictures are, in turns, for each number of layers.
+priv const LAYERS: [[u32; 4]; 3] = [[0; 4], [0, 1, 0, 1], [0, 2, 1, 2]]
+/// What part of the bits they get then. The lowest have to say the most, as theirs is the longest way, and all others gain when they are good.
+priv const LAYER_BITS: [[f64; 4]; 3] = [[1.0; 4], [1.3, 0.7, 1.3, 0.7], [1.9, 0.6, 0.9, 0.6]]
 
 /// A picture on its way to a writer.
 struct Draft {
@@ -18,10 +37,13 @@ struct Draft {
     high: u64
     cols: u64
     rows: u64
-    /// The picture in whole blocks, and the one before.
+    /// The picture in whole blocks, and the last one of the lowest layer before it.
     given: [Vec<u8>; 3]
     before: [Vec<u8>; 3]
     is_key: bool
+    /// The picture's place since the last key picture, and its layer.
+    turn: u64
+    layer: Layer
     /// Where each block was in the last picture, how much it differs from that, and from what was in its place.
     moves: Vec<Vp8Move>
     left_over: Vec<u32>
@@ -57,14 +79,21 @@ priv const UNSEEN: u32 = std.u32.MAX
 
 fn Draft.new() -> Draft {
     Draft {
-        wide: 0, high: 0, cols: 0, rows: 0, given: [[], [], []], before: [[], [], []], is_key: true, moves: [], left_over: [], still: [], coarse: 40, rests: [], fine: [], good: [], aim: FINEST, extra: 0.0, spare: 0.0,
+        wide: 0, high: 0, cols: 0, rows: 0, given: [[], [], []], before: [[], [], []], is_key: true, turn: 0, layer: Layer {}, moves: [], left_over: [], still: [], coarse: 40, rests: [], fine: [], good: [], aim: FINEST, extra: 0.0, spare: 0.0,
         takes: [1.0, 1.0], wants: 0.0, effort: 0.0, owed: 0.0,
     }
 }
 
-/// Takes a picture, in whole blocks. Answers whether it has another size than the last one.
+/// From the next picture on there are so many layers. That one is a key picture, if this is news.
+fn Draft.set_layers(mut w: Draft, count: u32) {
+    let of = std.num.clamp(count, 1, 3)
+    if of != w.layer.of { w.wide = 0 }
+    w.layer.of = of
+}
+
+/// Takes a picture, in whole blocks. Answers whether it has another size than the last one. Then it is a key picture in any case.
 @overflow(wrap)
-fn Draft.take_in(mut w: Draft, p: Picture) -> bool {
+fn Draft.take_in(mut w: Draft, p: Picture, is_key: bool) -> bool {
     let (wide, high) = (std.num.clamp(p.width, 1, VP8_SIDE).to_u64(), std.num.clamp(p.height, 1, VP8_SIDE).to_u64())
     let is_other = wide != w.wide || high != w.high
     if is_other {
@@ -84,10 +113,16 @@ fn Draft.take_in(mut w: Draft, p: Picture) -> bool {
         w.takes = [1.0, 1.0]
         w.owed = 0.0
     }
+    let was_lowest = w.layer.id == 0
+    w.is_key = is_other || is_key
+    w.turn = if w.is_key { 0 } else { w.turn + 1 & 3 }
+    w.layer = Layer { id: LAYERS[w.layer.of.to_u64() - 1][w.turn], of: w.layer.of, is_second: w.layer.of == 3 && w.turn == 3 }
     for i in 0..3u64 {
-        let old = std.mem.take(mut w.before[i])
-        if old.len() != w.given[i].len() { old = Vec.filled(w.given[i].len(), 0u8) }
-        w.before[i] = std.mem.replace(mut w.given[i], move old)
+        if was_lowest || is_other {
+            let old = std.mem.take(mut w.before[i])
+            if old.len() != w.given[i].len() { old = Vec.filled(w.given[i].len(), 0u8) }
+            w.before[i] = std.mem.replace(mut w.given[i], move old)
+        }
         let half = one_if(i > 0)
         let plane = if i == 0 { p.y.view_of() } else if i == 1 { p.u.view_of() } else { p.v.view_of() }
         let (across, down) = (wide + half >> half, high + half >> half)
@@ -105,7 +140,7 @@ fn Draft.take_in(mut w: Draft, p: Picture) -> bool {
 
 /// Chooses how coarse the picture gets, which should take about so many bits. A key picture takes more, and those behind it make up for that.
 fn Draft.begin(mut w: Draft, bits: u64) {
-    w.wants = bits.to_f64()
+    w.wants = bits.to_f64() * if w.is_key { 1.0 } else { LAYER_BITS[w.layer.of.to_u64() - 1][w.turn] }
     let (wants, kind) = (w.wants, one_if(w.is_key))
     let most = if w.is_key { wants * 6.0 } else { std.num.clamp(wants - w.owed / 8.0, wants / 3.0, wants * 1.2) }
     w.extra = if w.has_more() { (wants * FOR_RESTING).max(-w.owed / 2.0) } else { 0.0 }
@@ -125,6 +160,7 @@ fn Draft.may_mix(w: Draft) -> bool { !w.is_key && w.coarse > w.aim }
 
 /// What becomes of the next block.
 fn Draft.care(mut w: Draft, i: u64) -> Care {
+    if w.layer.id > 0 { return if w.rests[i] && w.fine[i] > 0 && w.may_mix() { .Stays } else { .Usual } }
     let (may_mix, was) = (w.may_mix(), if w.is_key { 0 } else { w.fine[i].to_u64() })
     let is_next = may_mix && w.rests[i] && (was == 0 || was > w.aim) && w.spare > 0.0
     w.fine[i] = if w.is_key || !w.rests[i] { 0 } else if is_next { w.aim.to_u8() } else if may_mix { was.to_u8() } else { w.coarse.to_u8() }
@@ -136,7 +172,7 @@ fn Draft.care(mut w: Draft, i: u64) -> Care {
 
 /// Whether blocks that rest could be better. Chooses how good they are to be now.
 priv fn Draft.has_more(mut w: Draft) -> bool {
-    if w.is_key { return false }
+    if w.is_key || w.layer.id > 0 { return false }
     let (new, old) = (0u64, 0u64)
     for i in 0..w.rests.len() { if w.rests[i] { if w.fine[i] == 0 { new += 1 } else if w.fine[i].to_u64() > w.aim { old += 1 } } }
     // After a change of the whole picture they begin once more.
@@ -200,7 +236,7 @@ fn Draft.look_around(mut w: Draft) {
     w.effort = sum.to_f64().max(256.0)
 }
 
-/// Looks where each block was in the last picture, the first one of which is at `first`, and how much all of them differ from that.
+/// Looks where each block was in the picture that this one goes by, the first one of which is at `first`, and how much all of them differ from that.
 @overflow(wrap)
 fn Draft.search(mut w: Draft, last: [u8], first: u64, stride: u64) {
     let (cols, wide) = (w.cols, w.cols * 16)
@@ -212,9 +248,10 @@ fn Draft.search(mut w: Draft, last: [u8], first: u64, stride: u64) {
             let (i, at, here) = (row * cols + col, first + row * 16 * stride + col * 16, row * 16 * wide + col * 16)
             let still = differs(w.given[0], here, wide, last, at, stride)
             let (best, least) = (VP8_STILL, still)
-            w.rests[i] = w.is_same(row, col)
+            // What goes by the middle picture rests only if that did, too.
+            w.rests[i] = (!w.layer.is_second || w.rests[i]) && w.is_same(row, col)
             // The edges of a film that ends there spoil it a little with each picture.
-            if !w.rests[i] { w.fine[i] = 0 } else if w.good[i] == UNSEEN { w.good[i] = still } else if still > w.good[i] / 4 * 5 + 64 && w.fine[i] > 0 { w.fine[i] = 127 }
+            if w.layer.id > 0 {} else if !w.rests[i] { w.fine[i] = 0 } else if w.good[i] == UNSEEN { w.good[i] = still } else if still > w.good[i] / 4 * 5 + 64 && w.fine[i] > 0 { w.fine[i] = 127 }
             // Less than that is only noise.
             if still > 384 && !w.rests[i] {
                 let up = if row > 0 { w.moves[i - cols] } else { VP8_STILL }
@@ -237,7 +274,7 @@ fn Draft.search(mut w: Draft, last: [u8], first: u64, stride: u64) {
     w.effort = sum.to_f64().max(256.0)
 }
 
-/// Whether a block is as it was given in the picture before.
+/// Whether a block is as it was given in the last picture of the lowest layer.
 @overflow(wrap)
 priv fn Draft.is_same(w: Draft, row: u64, col: u64) -> bool {
     let wide = w.cols * 16

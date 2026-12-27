@@ -3,7 +3,9 @@ namespace media
 // Writes VP8 (RFC 6386), quickly enough for a call: `vp8.blood` reads it. It takes what is left between a block and where that was in the last picture, and packs
 // it as coarse as the bits want it: `draft.blood`. The samples that a reader will have come from the same `Vp8Maker` as there.
 //
-// shortcut: blocks move as a whole, and only the last picture is looked at; halves, quarters and the golden picture would save some of the bits
+// The golden picture is the middle one of three layers in time, or else the last key picture.
+//
+// shortcut: blocks move as a whole, and only one picture is looked at; halves, quarters and the golden picture would save some of the bits
 
 /// How wide and high a VP8 picture can be.
 pub const VP8_SIDE: u32 = 0x3FFF
@@ -67,22 +69,34 @@ pub fn Vp8Writer.new() -> Vp8Writer {
 /// Writes a picture, which should take about so many bits. A key picture takes more, and those behind it make up for that. The first one is always one, and so is
 /// one of another size.
 pub fn Vp8Writer.write(mut w: Vp8Writer, p: Picture, bits: u64, is_key: bool) -> Written {
-    w.draft.is_key = w.draft.take_in(p) || is_key
+    let _ = w.draft.take_in(p, is_key)
     w.plan.wide = w.draft.wide
     w.plan.high = w.draft.high
     w.plan.cols = w.draft.cols
     w.plan.rows = w.draft.rows
     w.plan.is_key = w.draft.is_key
+    w.plan.is_last = w.draft.layer.id == 0
+    w.plan.golden = if w.plan.is_key || !w.plan.is_last && !w.draft.layer.is_free() { 3 } else { 0 }
+    w.plan.other = if w.plan.is_key { 3 } else { 0 }
     if w.plan.is_key { w.draft.look_around() } else {
-        let last: view Shot = w.light.kept[w.light.slots[0]]
+        let last: view Shot = w.light.kept[w.light.slots[one_if(w.draft.layer.is_second)]]
         w.draft.search(last.planes[0], last.place(0, 0, 0), last.stride(0))
     }
     w.draft.begin(bits)
     w.code()
+    // What a picture says of chances for the next ones is lost with it, so only those of the lowest layer do.
+    let chances = w.chances
     let data = w.pack()
+    if !w.plan.is_last { w.chances = chances }
     w.draft.end((data.len() * 8).to_f64())
-    Written { data, is_key: w.plan.is_key, coarse: w.draft.coarse.to_u32() }
+    Written { data, is_key: w.plan.is_key, coarse: w.draft.coarse.to_u32(), layer: w.draft.layer }
 }
+
+/// Goes over to so many layers in time, one to three.
+pub fn Vp8Writer.set_layers(mut w: Vp8Writer, count: u32) { w.draft.set_layers(count) }
+
+/// The picture that the one at hand goes by, as blocks say it: the last one, or the golden one.
+priv fn Vp8Writer.ref(w: Vp8Writer) -> u8 { if w.draft.layer.is_second { 2 } else { 1 } }
 
 priv fn steps_for(q: u64) -> [[Vp8Step; 2]; 3] {
     let (first, others) = (VP8_FIRST_STEPS[q].to_i32(), VP8_STEPS[q].to_i32())
@@ -99,8 +113,6 @@ priv const VP8_BY_MODE: [i32; 4] = [4, -12, 2, 4]
 /// Decides how each block is made, packs what its guess lacks, and makes the picture as a reader will have it.
 @overflow(wrap)
 priv fn Vp8Writer.code(mut w: Vp8Writer) {
-    w.plan.golden = if w.plan.is_key { 3 } else { 0 }
-    w.plan.other = w.plan.golden
     w.plan.blocks.clear()
     w.plan.modes.clear()
     w.ends.clear()
@@ -114,7 +126,7 @@ priv fn Vp8Writer.code(mut w: Vp8Writer) {
         for col in 0..w.plan.cols {
             w.ends.push([0; 25])
             let (i, before) = (w.plan.blocks.len(), w.levels.len())
-            let (b, care) = (Vp8Block { ref: 1, mode: VP8_STAYS, ..VP8_NOBODY }, w.draft.care(i))
+            let (b, care) = (Vp8Block { ref: w.ref(), mode: VP8_STAYS, ..VP8_NOBODY }, w.draft.care(i))
             if care != .Usual { w.is_mixed = true }
             if care == .Stays {
                 w.light.compensate_vp8(w.plan, b, row, col)
@@ -173,11 +185,12 @@ priv fn way_to(tree: [i8], value: u8) -> ([u8; 10], u64) {
     (way, n)
 }
 
-/// How a block comes from the last picture, and what that costs: how much it differs, and the bits to say so.
+/// How a block comes from the picture that this one goes by, and what that costs: how much it differs, and the bits to say so.
 @overflow(wrap)
 priv fn Vp8Writer.choose_move(w: Vp8Writer, row: u64, col: u64) -> (Vp8Block, u32) {
-    let (new, last): (Vp8Move, view Shot) = (w.draft.moves[row * w.plan.cols + col], w.light.kept[w.light.slots[0]])
-    let (found, chances) = near_moves(w.plan, row, col, 1, [false; 4])
+    let ref = w.ref()
+    let (new, last): (Vp8Move, view Shot) = (w.draft.moves[row * w.plan.cols + col], w.light.kept[w.light.slots[ref.to_u64() - 1]])
+    let (found, chances) = near_moves(w.plan, row, col, ref, [false; 4])
     let (best, least, before) = (VP8_NOBODY, std.u32.MAX, 0u32)
     for (mode, by, chance) in [(VP8_STAYS, VP8_STILL, chances[0]), (VP8_NEAREST, found[1], chances[1]), (VP8_NEAR, found[2], chances[2]), (VP8_NEW, new, chances[3])] {
         let d = w.draft.differs_at(last.planes[0], last.place(0, 0, 0), last.stride(0), row, col, by)
@@ -188,7 +201,7 @@ priv fn Vp8Writer.choose_move(w: Vp8Writer, row: u64, col: u64) -> (Vp8Block, u3
         let cost = d + bits * (w.steps[0][1].size / 8).to_u32()
         if cost >= least { continue }
         least = cost
-        best = Vp8Block { ref: 1, mode, by, ..VP8_NOBODY }
+        best = Vp8Block { ref, mode, by, ..VP8_NOBODY }
     }
     (best, least)
 }
@@ -678,7 +691,7 @@ priv fn Vp8Writer.pack(mut w: Vp8Writer) -> Vec<u8> {
     }
     let out = BoolsOut.new()
     w.say_head(mut out, filled, intra, if tells { .Some(restless) } else { .None }, heads.counts, body.counts)
-    w.told = if w.is_mixed { move own_steps } else { [] }
+    if !w.is_mixed { w.told = [] } else if w.plan.is_last { w.told = move own_steps }
     let (moves, levels) = (w.chances.moves, w.chances.levels)
     pour(heads.all, levels, moves, mut out)
     let first = out.finish()
@@ -706,9 +719,10 @@ priv fn pour(bits: Vec<u16>, levels: [[u8; 11]; 96], moves: [[u8; 19]; 2], mut t
 /// How a block is made: what `Vp8.read_block` and `Vp8.read_motion` read.
 priv fn Vp8Writer.say_mode(w: Vp8Writer, mut to: Vp8Bits, b: Vp8Block, row: u64, col: u64) {
     if b.ref > 0 {
-        let (found, chances) = near_moves(w.plan, row, col, 1, [false; 4])
-        // It comes from the last picture.
-        to.fixed(false, 255)
+        let (found, chances) = near_moves(w.plan, row, col, b.ref, [false; 4])
+        // It comes from the last picture, or from the golden one. All blocks of a picture do the same.
+        to.fixed(b.ref > 1, if b.ref > 1 { 1 } else { 255 })
+        if b.ref > 1 { to.fixed(false, 255) }
         to.tree(VP8_MOTIONS, b.mode, chances)
         if b.mode == VP8_NEW {
             to.change(0, b.by.y - found[0].y)
@@ -772,11 +786,11 @@ priv fn Vp8Writer.say_head(mut w: Vp8Writer, mut to: BoolsOut, filled: u8, intra
     to.number(0, 2)
     to.number(w.draft.coarse, 7)
     to.number(0, 5)
-    // The golden picture and the other one stay the last key picture, and count the same way round.
-    if !is_key { to.number(0, 8) }
+    // The other picture stays the last key picture, and so does the golden one, unless this takes its place. All count the same way round.
+    if is_key {} else if w.plan.golden == 3 { to.number(0x20, 6) } else { to.number(0, 8) }
     // The chances are for the next pictures as well, and those are made from this one.
-    to.number(1, 1)
-    if !is_key { to.number(1, 1) }
+    to.number(one_if(w.plan.is_last), 1)
+    if !is_key { to.number(one_if(w.plan.is_last), 1) }
     for i in 0..VP8_OF_MOVES {
         let (a, b) = (i / 11, i % 11)
         let (old, change) = (w.chances.levels[a][b], VP8_LEVEL_CHANGES[a][b])
@@ -791,8 +805,8 @@ priv fn Vp8Writer.say_head(mut w: Vp8Writer, mut to: BoolsOut, filled: u8, intra
     to.number(filled.to_u64(), 8)
     if is_key { return }
     to.number(intra.to_u64(), 8)
+    to.number(if w.draft.layer.is_second { 1 } else { 255 }, 8)
     to.number(255, 8)
-    to.number(128, 8)
     to.number(0, 2)
     for i in 0..38u64 {
         let (a, b, n) = (i / 19, i % 19, of_moves[VP8_OF_MOVES + i])

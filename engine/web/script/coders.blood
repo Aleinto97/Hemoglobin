@@ -3,7 +3,7 @@ namespace web
 /// The four classes of WebCodecs that pack and unpack pictures and sound: https://www.w3.org/TR/webcodecs/. `coders.blood` does the work, and `isConfigSupported` says
 /// what of that there is.
 pub const SOURCE_CODERS: str = r##"
-const { Map, Object, Math, ArrayBuffer, Uint8Array, Float32Array, RegExp, TypeError, options, word, dictionary, double, need, resolved, rejected, isDetached } = $.use('base')
+const { Map, Object, Math, ArrayBuffer, Uint8Array, RegExp, TypeError, options, word, dictionary, double, need, resolved, rejected, isDetached } = $.use('base')
 const { Event, EventTarget, fire, handlers, report } = $.use('events')
 const { VideoColorSpace, newFrame, newSound, newChunk, insideFrame, insideSound, insideChunk, fromPlanes, rawOf, SOUNDS, u32, u64, bytes, colorInit, truth, oneOf, copyOf } = $.use('frames')
 const { parseInt } = globalThis
@@ -278,12 +278,12 @@ const writeFilmConfig = configOf('VideoEncoderConfig', [
 // How pictures are packed as somebody wants it, or nothing if they can't be.
 const PROFILES = [0x42, 0x4d, 0x64]
 const filmWriter = ({ codec, width, height, alpha, bitrateMode, scalabilityMode = 'L1T1' }) => {
-  if (alpha === 'keep' || bitrateMode === 'quantizer' || scalabilityMode !== 'L1T1' || width > 16383 || height > 16383) return
+  if (alpha === 'keep' || bitrateMode === 'quantizer' || !/^L1T[123]$/.test(scalabilityMode) || width > 16383 || height > 16383) return
   if (codec === 'vp8') return { profile: 0, level: 0 }
   const its = h264(codec)
   if (its && PROFILES.includes(its.profile) && !(width % 2) && !(height % 2) && Math.ceil(width / 16) * Math.ceil(height / 16) <= BLOCKS[its.level]) return its
 }
-// Those that wait for the other thread, by their numbers: they hear `(data, isKey, setup)`.
+// Those that wait for the other thread, by their numbers: they hear `(data, isKey, setup, layer)`.
 const writers = new Map
 $.setHook($.hook('packed'), (number, ...news) => { writers.get(number)?.(...news) })
 const encodeOptions = dictionary('VideoEncoderEncodeOptions', [['keyFrame', truth, () => false]])
@@ -302,8 +302,8 @@ class VideoEncoder extends EventTarget {
       line = []
       writers.delete(number)
     }
-    const hear = (data, isKey, setup) => {
-      const { timestamp, duration, now } = line.shift(), metadata = {}, mine = coder
+    const hear = (data, isKey, setup, temporalLayerId) => {
+      const { timestamp, duration, now } = line.shift(), metadata = config.scalabilityMode === undefined ? {} : { svc: { temporalLayerId } }, mine = coder
       if (!line.length) writers.delete(number)
       // What it says is news with the first one, and whenever it is something else.
       const text = [...Object.entries(now), ...Object.entries(now.colorSpace), ...new Uint8Array(setup)].join()
@@ -321,7 +321,7 @@ class VideoEncoder extends EventTarget {
         config = now
         said = last = pace = undefined
         inPieces = how?.profile > 0 && now.avc?.format !== 'annexb'
-        ;[coder, number] = how ? $.makeWriter(how.profile, how.level) : [null]
+        ;[coder, number] = how ? $.makeWriter(how.profile, how.level, now.scalabilityMode?.[3]) : [null]
         return coder
       },
       take: ([its, { keyFrame }]) => {
@@ -395,22 +395,30 @@ class AudioDecoder extends EventTarget {
   constructor(init) {
     need(arguments, 1, 'construct \'AudioDecoder\'')
     super()
-    let coder = null, config, skips = 0
+    // `isOver`: it begins anew with the next one. `before`: the time of the last one.
+    let coder = null, config, skips = 0, isOver = false, before
     const stop = () => {
       if (coder) $.dropCoder(coder)
       coder = null
     }
+    const start = now => {
+      const how = soundCodec(now)
+      stop()
+      config = now
+      isOver = false
+      before = undefined
+      // The start of Opus only gets the rest going.
+      skips = now.codec === 'opus' && now.description && how[1].length > 11 && isText(how[1], 'OpusHead') ? how[1][10] | how[1][11] << 8 : 0
+      coder = how ? $.makeVoice(how[0], how[1], now.sampleRate, now.numberOfChannels) : null
+      return coder
+    }
     this.#machine = newMachine(this, callbacks(init, 'AudioDecoder'), {
-      start: now => {
-        const how = soundCodec(now)
-        stop()
-        config = now
-        // The start of Opus only gets the rest going.
-        skips = now.codec === 'opus' && now.description && how[1].length > 11 && isText(how[1], 'OpusHead') ? how[1][10] | how[1][11] << 8 : 0
-        coder = how ? $.makeVoice(how[0], how[1], now.sampleRate, now.numberOfChannels) : null
-        return coder
-      },
-      take: ({ data, timestamp }) => {
+      start,
+      take: chunk => {
+        if (isOver) start(config)
+        // The sound of Vorbis comes with the next one.
+        const { data } = chunk, timestamp = config.codec === 'vorbis' ? before ?? chunk.timestamp : chunk.timestamp
+        before = chunk.timestamp
         // As Chrome has it, channels come in turns with Opus, and one after the other with others.
         const isOpus = config.codec === 'opus', made = $.readVoice(coder, data, !isOpus)
         if (!made) return null
@@ -420,7 +428,7 @@ class AudioDecoder extends EventTarget {
         skips = timestamp > 0 ? 0 : skips - cut
         if (frames) this.#machine.give(newSound({ data: cut ? numbers.slice(cut * channels * 4) : numbers, format: isOpus ? 'f32' : 'f32-planar', channels, frames, rate, timestamp: timestamp + Math.round(cut * 1e6 / rate) }))
       },
-      finish() {},
+      finish: () => { isOver = true },
       stop,
     })
   }
@@ -478,9 +486,9 @@ class AudioEncoder extends EventTarget {
       coder = null
       some = []
     }
-    const write = (numbers, rate = config.sampleRate) => {
+    const write = numbers => {
       const { sampleRate, numberOfChannels, codec, bitrate = 64000 * numberOfChannels } = config
-      for (const one of $.writeSound(coder, numbers, rate, bitrate)) {
+      for (const one of $.writeSound(coder, numbers, sampleRate, bitrate, per)) {
         if (some.push(one) < per) continue
         const data = per > 1 ? $.joinOpus(some.splice(0)) : some.pop()
         const metadata = isTold ? {} : { decoderConfig: { codec, sampleRate, numberOfChannels, description: copyOf(head) } }, mine = coder
@@ -509,7 +517,6 @@ class AudioEncoder extends EventTarget {
       },
       finish: () => {
         if (coder) write(undefined)
-        while (coder && some.length) write(new Float32Array(960 * config.numberOfChannels), 48000)
         since = undefined
       },
       stop,

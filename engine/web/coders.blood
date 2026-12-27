@@ -55,12 +55,12 @@ pub enum CoderHelper {
     /// The channels come in turns, or one after the other.
     MakeVoice
     ReadVoice
-    /// `(profile, level)` of H.264, or `(0)` for VP8: `[coder, number]`. And `(coder, raw, width, height, bits, isKey, inPieces)`: whether that can be. The hook `packed`
-    /// hears `(number, bytes, isKey, setup)` of it. With `inPieces` units of H.264 have their length in front, and `setup` is what files say before the first of them.
+    /// `(profile, level, layers)` of H.264, or with 0 for both of VP8: `[coder, number]`. And `(coder, raw, width, height, bits, isKey, inPieces)`: whether that can be. The hook `packed`
+    /// hears `(number, bytes, isKey, setup, layer)` of it. With `inPieces` units of H.264 have their length in front, and `setup` is what files say before the first of them.
     MakeWriter
     WriteFilm
-    /// `(channels)`: `[coder, what files say of it]`. And `(coder, numbers from -1 to 1 for each channel in turns, rate, bits a second)`: packets of Opus. Without numbers the
-    /// rest, with silence behind it.
+    /// `(channels)`: `[coder, what files say of it]`. And `(coder, numbers from -1 to 1 for each channel in turns, rate, bits a second, per)`: packets of Opus. Without numbers
+    /// the rest, with silence behind it, so that there are `per` packets in all, or that times something.
     MakeSpeaker
     WriteSound
     /// `(packets)`: one that lasts as long as all of them.
@@ -92,7 +92,10 @@ priv fn coder_help(mut p: page.Page, f: CoderHelper, a: js.Args) -> js.Value fai
             let (serial, bytes) = (js.to_number(mut p, p.vm.arg(a, 1))?, need_bytes(mut p, p.vm.arg(a, 2))?)
             let i = p.web.api.coders.readers.find_index({ r => r.id == id }) ?? return js.UNDEFINED
             let track = std.mem.replace(mut p.web.api.coders.readers[i].track, .None)
-            if p.web.api.coders.readers[i].has_marks { bytes = rtc.with_lengths(bytes) }
+            if p.web.api.coders.readers[i].has_marks {
+                // Without a picture in it, it is broken, like a unit that isn't as long as it says.
+                bytes = if rtc.marked_units(bytes).any({ u => bytes[u.0] & 31 is 1 | 5 }) { rtc.with_lengths(bytes) } else { [0, 0, 0, 1] }
+            }
             p.unpack_one(p.web.api.coders.readers[i].round, move track, serial, move bytes)
         }
         .LastOnes => {
@@ -124,10 +127,10 @@ priv fn coder_help(mut p: page.Page, f: CoderHelper, a: js.Args) -> js.Value fai
             return p.vm.new_array([buffer_of(mut p, numbers), js.Value.int(channels.to_u64()), js.Value.int(rate.to_u64())]).value()
         }
         .MakeWriter => {
-            let level = js.to_uint32(mut p, p.vm.arg(a, 1))?
+            let (level, layers) = (js.to_uint32(mut p, p.vm.arg(a, 1))?, js.to_uint32(mut p, p.vm.arg(a, 2))?)
             let (coder, number, _) = new_coder(mut p)
             p.web.api.coders.writers.push(number)
-            p.tape(number, .Packs { profile: id, level })
+            p.tape(number, .Packs { profile: id, level, layers })
             return p.vm.new_array([coder, js.Value.int(number.to_u64())]).value()
         }
         .WriteFilm => {
@@ -145,8 +148,9 @@ priv fn coder_help(mut p: page.Page, f: CoderHelper, a: js.Args) -> js.Value fai
         }
         .WriteSound => {
             let (some, rate, bits) = (floats_in(p, p.vm.arg(a, 1)), js.to_uint32(mut p, p.vm.arg(a, 2))?, js.to_uint32(mut p, p.vm.arg(a, 3))?)
+            let per = js.to_uint32(mut p, p.vm.arg(a, 4))?.to_u64()
             let i = p.web.api.coders.speakers.find_index({ s => s.0 == id }) ?? return js.UNDEFINED
-            let (made, all) = (if p.vm.arg(a, 1).is_undefined() { p.web.api.coders.speakers[i].1.finish(bits.to_u64()) } else { p.web.api.coders.speakers[i].1.push(some, std.num.clamp(rate, 3000, 768_000), bits.to_u64()) }, Vec<js.Value>.new())
+            let (made, all) = (if p.vm.arg(a, 1).is_undefined() { p.web.api.coders.speakers[i].1.finish(bits.to_u64(), per) } else { p.web.api.coders.speakers[i].1.push(some, std.num.clamp(rate, 3000, 768_000), bits.to_u64()) }, Vec<js.Value>.new())
             for (_, data) in move made { all.push(buffer_of(mut p, move data)) }
             return p.vm.new_array(move all).value()
         }

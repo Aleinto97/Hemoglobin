@@ -47,13 +47,20 @@ pub struct FilmWriter { vp8: Vec<media.Vp8Writer>, h264: Vec<media.H264Writer> }
 
 fn FilmWriter.new(packing: Packing) -> FilmWriter { if packing == .H264 { FilmWriter { vp8: [], h264: [media.H264Writer.new()] } } else { FilmWriter { vp8: [media.Vp8Writer.new()], h264: [] } } }
 
-/// One of H.264 in this profile, for readers of this level, or of VP8 without a profile.
-pub fn FilmWriter.of(profile: u32, level: u32) -> FilmWriter {
-    if profile == 0 { return FilmWriter.new(.Vp8) }
-    let one = media.H264Writer.new()
-    one.profile = profile
-    one.level = level
-    FilmWriter { vp8: [], h264: [one] }
+/// One of H.264 in this profile, for readers of this level, or of VP8 without a profile, in so many layers in time.
+pub fn FilmWriter.of(profile: u32, level: u32, layers: u32) -> FilmWriter {
+    let w = FilmWriter.new(if profile == 0 { .Vp8 } else { .H264 })
+    for x in mut w.h264 {
+        x.profile = profile
+        x.level = level
+    }
+    w.set_layers(layers)
+    w
+}
+
+fn FilmWriter.set_layers(mut w: FilmWriter, count: u32) {
+    for x in mut w.vp8 { x.set_layers(count) }
+    for x in mut w.h264 { x.set_layers(count) }
 }
 
 pub fn FilmWriter.write(mut w: FilmWriter, p: media.Picture, bits: u64, is_key: bool) -> media.Written { if w.h264.is_empty() { w.vp8[0].write(p, bits, is_key) } else { w.h264[0].write(p, bits, is_key) } }
@@ -247,6 +254,9 @@ struct FilmOut {
     due: f64
     pace: f64
     count: u32
+    /// How many layers in time the page wants, and how many pictures there were in the lowest.
+    layers: u32
+    lowest: u32
     /// Packets that went, by their numbers beyond 65535: whether they are the last of a picture, their time, and what is in them.
     kept: std.VecDeque<(u64, bool, u32, Vec<u8>)>
     again_number: u64
@@ -277,7 +287,7 @@ struct FilmOut {
 
 fn FilmOut.new(packing: Packing, number: u64) -> FilmOut {
     FilmOut {
-        packing, writer: [FilmWriter.new(packing)], is_away: false, next: .None, wants_key: false, taken: 0.0, due: 0.0, pace: 33.0, count: 0, kept: std.VecDeque.new(), again_number: number, sides: 16, rough: 0, calm: 0, most_bits: MOST_BITS, most_pace: 0.0,
+        packing, writer: [FilmWriter.new(packing)], is_away: false, next: .None, wants_key: false, taken: 0.0, due: 0.0, pace: 33.0, count: 0, layers: 1, lowest: 0, kept: std.VecDeque.new(), again_number: number, sides: 16, rough: 0, calm: 0, most_bits: MOST_BITS, most_pace: 0.0,
         smaller: 1.0, keeps_size: false, rest: 0.0, reads: Reads {}, is_on: false, given: 0.0, size: (0, 0), pictures: 0, keys: 0, shown: Pace.new(), askings: (0, 0),
     }
 }
@@ -300,7 +310,10 @@ fn FilmOut.show(mut f: FilmOut, move p: media.Picture, section: u64, source: u32
     f.is_away = true
     let time = ((now * 90.0).to_u64() & 0xFFFFFFFF).to_u32()
     let (writer, bits, is_key) = (std.mem.take(mut f.writer), (bits.min(f.most_bits) * f.pace / 1000.0).to_u64(), std.mem.replace(mut f.wants_key, false))
-    for w in mut writer { for h in mut w.h264 { h.level = reads.level } }
+    for w in mut writer {
+        w.set_layers(f.layers)
+        for h in mut w.h264 { h.level = reads.level }
+    }
     .Some(Work { section, source, writer: move writer, packing: f.packing, picture: .Some(move p), size, bits, is_key, time })
 }
 
@@ -327,7 +340,8 @@ fn FilmOut.next_one(mut f: FilmOut, section: u64, source: u32, now: f64) -> Opti
     if f.is_on { f.show(move p, section, source, bits, now) } else { .None }
 }
 
-fn FilmOut.limit(mut f: FilmOut, bits: f64, pace: f64, smaller: f64, keeps_size: bool) {
+fn FilmOut.limit(mut f: FilmOut, bits: f64, pace: f64, smaller: f64, keeps_size: bool, layers: u32) {
+    f.layers = layers
     f.most_bits = if bits > 0.0 { bits.clamp(LEAST_BITS, MOST_BITS) } else { 0.0 }
     // With none at all, the next picture stands still.
     f.most_pace = 1000.0 / pace.max(0.0001)
@@ -352,9 +366,10 @@ fn FilmOut.kept_one(f: FilmOut, number: u64) -> Option<(bool, u32, Vec<u8>)> {
 priv fn side_of(side: u32, part: f64) -> u32 { if part >= 1.0 { side } else { std.num.max(((side.to_f64() * part / 2.0).round().to_u32()) * 2, 16) } }
 
 /// What goes into the packets of a picture.
-fn FilmOut.split(mut f: FilmOut, data: [u8]) -> Vec<Vec<u8>> {
+fn FilmOut.split(mut f: FilmOut, data: [u8], layer: media.Layer) -> Vec<Vec<u8>> {
     f.count += 1
-    if f.packing == .H264 { split_h264(data, PIECE_OF_PICTURE) } else { split_vp8(data, f.count, PIECE_OF_PICTURE) }
+    if layer.id == 0 { f.lowest += 1 }
+    if f.packing == .H264 { split_h264(data, PIECE_OF_PICTURE) } else { split_vp8(data, f.count, f.lowest, layer, PIECE_OF_PICTURE) }
 }
 
 /// The writer is back, with a picture.
