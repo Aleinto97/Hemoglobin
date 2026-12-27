@@ -1,6 +1,6 @@
 # Hemoglobin
 
-A web browser written from scratch in [Blood](https://blood-lang.org), for Linux and macOS, and so far without a window for Windows. The command is `hemo`. It has to be small, secure, easy to build on, and as good for agents that test web apps as for people. Language docs: `blood guide list`, and the `references/` in the `share/skill` folder of the toolchain.
+A web browser written from scratch in [Blood](https://blood-lang.org), for Linux, macOS and Windows. The command is `hemo`. It has to be small, secure, easy to build on, and as good for agents that test web apps as for people. Language docs: `blood guide list`, and the `references/` in the `share/skill` folder of the toolchain.
 
 ## Rules
 
@@ -30,6 +30,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 | `engine/page/` | `page` | One page as a whole, its event loop, and the protocol with the browser |
 | `access/` | `hemo.access` | The window and its pages for screen readers, over D-Bus |
 | `cocoa/` | `cocoa` | The windows on macOS: AppKit, in a process of its own that decides nothing. `window/desk.blood` does |
+| `user32/` | `user32` | The same on Windows: USER32 and its neighbours |
 | `desk/` | `desk` | What the two of them say to each other |
 | everything else | `hemo` | The browser process: network, storage, window, agents, one process per page |
 
@@ -48,6 +49,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 - A `for` only lends its elements. What a struct, a pair or a list keeps of one needs `.clone()`, or a loop over something that is given away: `for x in move files()`, `for (name, n) in move std.mem.take(mut waiting)`. A list that is written out in the loop can't be.
 - A function that can run a script, and that scripts can reach, takes no default values: `pace: Pace`, not `pace: Pace = .Now`. A thousand such functions call each other, and Blood 0.0.24 begins their ownership check anew for every function that it only finds behind one with default values. With 21 of those a first `blood check` took 9 minutes instead of 2. `BLOOD_QUERY_PROFILE=1 blood check` tells: `access ring` has about three times as many `attempts` as `done`, and far more if there is a new one.
 - `priv fn Type.method` is visible in its own file only. A free `priv fn` is visible in the whole namespace of the package.
+- `second_class_closure` in a function that stores no closure: it has a whole page as a local of its own (`for a in mut pages`) and a closure as well, and the compiler looks at 4,096 types at the most. Go by index there.
 - Function pointers can't declare `fails`, and calls through them confuse the ownership checker. Use a `Copy` enum and a `match`.
 - `m.get_view(k)` gives `Option<view V>`; for small values `m.get_cloned(k) ?? fallback` is simpler.
 - In a condition, a closure needs parentheses: `if xs.any({ x => x > 0 })`.

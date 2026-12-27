@@ -139,16 +139,32 @@ fn Lab.run(mut l: Lab, ms: f64) {
 fn Lab.unpack(mut l: Lab) -> bool {
     let hands = std.mem.replace(mut l.hands, .None)
     let .Some(u) = move hands else { return false }
-    for x in move std.mem.take(mut l.p.near.packed) { u.take(move x) }
+    for x in move std.mem.take(mut l.p.near.packed) { u.reads.take(move x) }
     let made: Option<Unpacked> = .None
-    // The first job of a film only reads.
     while made.is_none() {
-        let next = u.begin(l.now)
-        let .Some(job) = move next else { break }
+        let read = u.reads.next(l.now)
+        let .Some(some) = move read else { break }
+        u.makes.take(move some)
+        let next = u.makes.begin(l.now)
+        let .Some(job) = move next else { continue }
         let plan = std.mem.replace(mut job.plan, .None)
-        for w in mut job.workers { w.work(plan) }
-        job.plan = move plan
-        made = u.end(move job)
+        if plan is .Some(x) {
+            for step in 0..x.steps() { for late in [false, true] { for m in mut job.makers {
+                for plane in 0..3u64 {
+                    let strips = m.lend_strips(x, step, late, plane)
+                    for t in mut strips { m.make_strip(x, step, late, plane, mut t) }
+                    m.take_strips(plane, move strips)
+                    let lent = m.lend(x, step, late, plane)
+                    let .Some(some) = move lent else { continue }
+                    let media.Lent { plane: all, from, to, size } = move some
+                    for k in 0..(to - from) / size { m.make_band(x, step, late, plane, k, mut all[from + k * size..from + k * size + size]) }
+                    m.give_back(plane, move all)
+                }
+                m.finish(x, step, late, job.wants)
+            } } }
+        }
+        if move plan is .Some(x) { u.reads.take_back(job.round, move x) }
+        made = .Some(u.makes.end(move job))
     }
     l.hands = .Some(move u)
     let .Some(x) = move made else { return false }
@@ -170,7 +186,11 @@ fn Lab.open_near(mut l: Lab, by: u32, c: Child, is_tab: bool) {
     l.p.hear(.Start { view: c.view, seed: [4, 5, 6], picture: .Frames, around: .Some((by, c.id)) }, l.now)
     let (kind, ancestors): (PageKind, Vec<str>) = if is_tab { (.Page, []) } else { (.Frame, ["https://a.example"]) }
     l.p.hear(.Open(Opening { url: c.url.clone(), ancestors, origin: "https://a.example", referrer: "https://a.example/", kind, has_opener: is_tab, name: c.name.clone(), ..Opening.blank() }), l.now)
-    if c.source is .Some(m) { l.files.push((c.url.clone(), std.text.from_utf8_lossy(m.data))) }
+    if c.source is .Some(m) {
+        // All of them are about:srcdoc.
+        l.files.retain({ f => f.0 != c.url })
+        l.files.push((c.url.clone(), std.text.from_utf8_lossy(m.data)))
+    }
     l.answer(Request {
         id: 0, url: c.url.clone(), method: "GET", headers: [], body: [], purpose: .Document, mode: .Navigate, credentials: .Include,
         redirect: .Follow, cache: .Default, referrer: "", referrer_policy: "", integrity: "",
@@ -288,7 +308,8 @@ fn Lab.hear(mut l: Lab) {
             .Frames(all) => l.said.push("frames ${std.text.join(["${f.0} ${f.1}" for f in all], ", ")}")
             .Dialog { message, .. } => l.said.push("dialog $message")
             .Aims(a) => l.said.push("aims ${a.x.to_i32()} ${a.y.to_i32()} ${a.width.to_i32()} ${a.height.to_i32()}")
-            .Menu(menu) => l.said.push("menu ${menu.link} ${menu.selected}")
+            .Menu(menu) => l.said.push("menu ${menu.link} ${menu.selected}${if menu.wrong == "" { "" } else { ", wrong" }}")
+            .Spell { language, words } => l.said.push("spell $language ${std.text.join(words, " ")}")
             .Pick { accept, .. } => l.said.push("pick $accept")
             .Save { name, data, .. } => {
                 l.said.push("save $name ${data.len()}")
@@ -1861,6 +1882,17 @@ test "a script stands still until the system has looked for every font it measur
     assert l.log() == "true\ntrue\ntrue" && l.p.fonts.awaited == 0
 }
 
+test "the interface doesn't stand still for long when the system has yet to look for its fonts" {
+    for (trusted, want) in [(true, "true"), (false, "")] {
+        let l = lab_of([("https://a.example/", "<p id=p style=\"font: 20px One\">text</p><script>console.log(p.offsetWidth > 0)</script>")], Opening { trusted, ..Opening.blank() })
+        l.keeps_fonts = true
+        l.run(200.0)
+        assert l.log() == ""
+        l.run(400.0)
+        assert l.log() == want
+    }
+}
+
 test "each script says that it is loaded before the next one runs" {
     let l = lab_with([
         ("https://a.example/", r##"<script>
@@ -2605,6 +2637,12 @@ priv fn Lab.shift(mut l: Lab, x: i32, y: i32, but: Vec<Patch>) {
     } }
 }
 
+/// Shows the page in a window on a screen with few pixels, which letters are made for.
+priv fn Lab.put_on_screen(mut l: Lab) {
+    l.p.hear(.Resize(View { sharp: true, stripes: .Rgb, ..l.p.view }), l.now)
+    l.run(100.0)
+}
+
 /// Takes over what the page painted.
 priv fn Lab.take(mut l: Lab, x: u32, y: u32, width: u32, height: u32) {
     let b: view paint.Bitmap = l.p.of_number(0).picture()
@@ -2641,6 +2679,18 @@ fn Lab.painted(mut l: Lab) -> u64 {
     out
 }
 
+test "pages and boxes end where their heights say, which are whole pixels" {
+    let l = played("<!DOCTYPE html><style>body { margin: 0 } #s { overflow: auto; margin-top: 900px } #b { width: 9px }</style><div id=s><div id=b></div></div>")
+    let out = l.eval("""
+        [[724.5, 100], [724.6, 100.4], [724.4, 100.4], [724.3, 100.5], [100.9, 100.4], [100.4, 100]].map(([high, shown]) => {
+            b.style.height = high + 'px'; s.style.height = shown + 'px'; s.scrollTop = 9999; scrollTo(0, 9999)
+            const e = document.documentElement
+            return [s.scrollTop, s.scrollHeight - s.clientHeight - s.scrollTop, e.scrollHeight - innerHeight - scrollY, (b.getBoundingClientRect().bottom - s.getBoundingClientRect().bottom).toFixed(1)].join(' ')
+        }).join()
+        """)
+    assert out == "\"625 0 0 -0.5,625 0 0 -0.8,624 0 0 0.0,623 0 0 0.8,1 0 0 -0.5,0 0 0 0.4\""
+}
+
 test "a picture painted in parts is the same as a new one" {
     let l = played("""
         <!DOCTYPE html><style>
@@ -2655,6 +2705,8 @@ test "a picture painted in parts is the same as a new one" {
         </script>
         """)
     assert l.wrong_pixels() == 0 && l.painted() > 400_000
+    l.put_on_screen()
+    assert l.wrong_pixels() == 0 && l.painted() > 0
     let mouse = Mouse { kind: .Move, x: 0.0, y: 0.0, button: 0, buttons: 0, clicks: 0, mods: 0 }
     let few: u64 = 0
     for k in 0..60u32 {
@@ -2687,6 +2739,7 @@ test "a picture painted in parts is the same as a new one" {
 test "random pages scroll in parts as if all of them were painted anew" {
     for seed in 1..25u64 {
         let l = played("${layout.random_page(seed)}<style>body { min-height: 2000px }</style>")
+        if seed % 2 == 0 { l.put_on_screen() }
         for k in 0..8u64 {
             let at = seed * 37 + k * 101
             l.p.hear(.Wheel { x: (at * 7 % 800).to_f32(), y: (at % 600).to_f32(), dx: 0.0, dy: [130.0f32, 40.0, -70.0, 300.0][(seed + k) % 4], mods: if k % 3 == 0 { 0 } else { NOTCH } }, l.now)
@@ -2709,6 +2762,7 @@ priv fn painted_in_parts(from: u64, to: u64) -> u64 {
     let few: u64 = 0
     for seed in from..to {
         let l = played(layout.random_page(seed, true))
+        if seed % 2 == 0 { l.put_on_screen() }
         let _ = l.eval("var all = [...document.body.querySelectorAll('*')], at = k => all[k % all.length], words = e => [...e.childNodes].find(n => n.nodeType === 3 && n.data.trim())")
         l.said.clear()
         for k in 0..12u64 {
@@ -5008,4 +5062,21 @@ test "left and top of what is placed in a grid count from its area" {
 test "automatic margins read back as the room they have, also of captions and where lines run down" {
     let l = played("<style>table { width: 300px; height: 200px } caption, p { width: 120px; height: 50px; margin: auto }</style><table><caption id=a></caption><tr><td></table><table style='writing-mode: vertical-lr'><caption id=b></caption><tr><td></table><div style='writing-mode: vertical-rl; height: 90px'><p id=c></p></div>")
     assert l.eval("[a, b, c].map(e => getComputedStyle(e).margin).join()") == "\"0px 90px,75px 0px,20px 0px\""
+}
+
+test "a snapshot says what a person typed, and not an agent or a script" {
+    let l = lab("<label>Name <input id=a></label><label>Code <input id=b></label><script>b.value = 'x'</script>")
+    l.run(300.0)
+    assert l.eval("a.focus()") == "undefined"
+    for key in ["4", "7"] { l.p.hear(.Key(KeyPress { down: true, key: key.clone(), code: "", text: key.clone(), mods: 0, repeat: false }), l.now) }
+    l.run(100.0)
+    let said = l.ask(.Snapshot { target: "" })
+    assert said.contains("= \"47\"$BY_HAND") && said.contains("= \"x\"") && !said.contains("\"x\"$BY_HAND")
+    // Whoever writes something else there did it then.
+    assert l.ask(.Fill { target: "#a", text: "Ada" }).contains("= \"Ada\"") && !l.ask(.Snapshot { target: "" }).contains(BY_HAND)
+    l.p.hear(.Paste(Clip { text: "y" }), l.now)
+    l.run(100.0)
+    assert l.ask(.Snapshot { target: "" }).contains(BY_HAND)
+    let _ = l.eval("a.value = 'z'")
+    assert !l.ask(.Snapshot { target: "" }).contains(BY_HAND)
 }
