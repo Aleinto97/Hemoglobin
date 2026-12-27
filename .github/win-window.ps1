@@ -132,6 +132,12 @@ if (part Others) {
     $was = [Hands]::Title(); Start-Process .\hemo.exe 'http://127.0.0.1:8765/second.html' -NoNewWindow; hands wait 1500; "a link from another program: $([Hands]::Title())"; hands key ctrl+w wait 500
     Start-Process notepad; hands wait 2000; shot notepad; Start-Process .\hemo.exe 'http://127.0.0.1:8765/second.html' -NoNewWindow; hands wait 1500; shot 'before-notepad'; Get-Process notepad | Stop-Process; hands key ctrl+w wait 500
 }
+if (part Print) {
+    # A printer that writes into a file.
+    $printed = 'C:\Users\Public\printed.pdf'
+    Add-PrinterPort $printed; Add-Printer 'Into a file' -DriverName 'Microsoft Print To PDF' -PortName $printed; (New-Object -ComObject WScript.Network).SetDefaultPrinter('Into a file')
+    hands key ctrl+p wait 3000; shot 'before-print'; hands key enter wait 5000; shot printed; "printed: $((Get-Item $printed).Length) bytes"; Copy-Item $printed out
+}
 if (part Window) {
     $was = place
     hands down 500 18 drag 530 48 up 530 48 wait 500; "moved by 30, 30 from $was`: $(place)"
