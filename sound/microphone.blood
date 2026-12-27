@@ -1,8 +1,8 @@
 /// The microphone, for pages that the user lets hear it. It comes from the server that has the speaker as well, over a connection of its own, which is
-/// there only as long as somebody listens: so the desktop shows the microphone as in use exactly then.
+/// there only as long as somebody listens: so the desktop shows the microphone as in use exactly then. On Windows a thread of ours, `capture.blood`, says the same.
 namespace hemo.sound
 
-// shortcut: only PulseAudio and PipeWire; macOS and Windows have ways of their own, add them beside `queue.blood` and `device.blood`
+// shortcut: only PulseAudio, PipeWire and Windows; macOS has a way of its own, add it beside `queue.blood`
 
 /// Frames a second, each with one sample of 16 bits.
 pub const EAR_RATE: u32 = 48_000
@@ -20,6 +20,8 @@ priv const SOURCE_LIST: u32 = 24
 priv const SUBSCRIBE: u32 = 35
 priv const EAR_KILLED: u64 = 65
 priv const SOMETHING_NEW: u64 = 66
+/// The error of a server that doesn't let us.
+const NO_ACCESS: u32 = 1
 
 pub struct Microphone {
     /// Its connection. It has nothing to say.
@@ -29,6 +31,8 @@ pub struct Microphone {
     stream: Option<u32> = .None
     others: Option<u32> = .None
     heard: Vec<u8> = []
+    /// The error for a page that still waits for it when it ends.
+    pub why: str = "NotReadableError"
     has_begun: bool = false
     played: Vec<u8> = []
     /// So many bytes of that were missing when their time came: they are of no use any more.
@@ -40,12 +44,16 @@ pub struct Microphone {
 }
 
 /// Listens to the source that the server knows by this name, or to the one that the user prefers. What comes is for `work`.
-pub fn Microphone.open(source: str) -> Option<Microphone> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+pub fn Microphone.open(source: str) -> Option<Microphone> needs { std.sys.Env, std.sys.Fs, std.os.Libc, hemo.Win32 } {
+    if std.os.target() is .Windows { return .Some(Microphone { line: new_ear(source)?, source: source.clone() }) }
     if !(std.os.target() is .Linux) { return .None }
     let line = call_server()?
     line.flush()
     .Some(Microphone { line, source: source.clone() })
 }
+
+/// Whether it works. The servers of Linux say so within a moment, and nobody waits for that.
+pub fn Microphone.is_open(m: Microphone) -> bool { std.os.linux() || m.stream.is_some() }
 
 pub fn Microphone.fd(m: Microphone) -> i32 { m.line.fd }
 
@@ -74,7 +82,9 @@ priv fn ear_wanted(source: str, number: u32) -> Tags {
 
 /// Hears the server. Answers false once the microphone is gone: then the caller forgets `fd`, and calls `close`.
 pub fn Microphone.work(mut m: Microphone) -> bool needs { std.os.Libc } {
-    if !m.line.receive() || !m.listen() { return false }
+    // The last that it said may be why.
+    let is_there = m.line.receive()
+    if !m.listen() || !is_there { return false }
     m.line.flush()
     true
 }
@@ -94,7 +104,11 @@ priv fn Microphone.listen(mut m: Microphone) -> bool {
                 // There are no loudspeakers, or not any more.
                 (ERROR, 3) => { m.others = .None }
                 (EAR_KILLED, _) if m.others == .Some(stream) => { m.others = .None }
-                (ERROR, _) | (EAR_KILLED, _) => return false
+                (ERROR, _) => {
+                    if stream == NO_ACCESS { m.why = "NotAllowedError" }
+                    return false
+                }
+                (EAR_KILLED, _) => return false
                 // Before that PipeWire knows of no microphone.
                 (REPLY, 1) => {
                     m.line.say(ear_wanted(m.source, 2))
@@ -118,14 +132,26 @@ priv fn Microphone.listen(mut m: Microphone) -> bool {
             m.heard.push_bytes(m.line.inbox.view_range(20, 20 + size))
             // Whoever was late hears what is said now.
             if m.heard.len() > MOST_HEARD { m.heard = m.heard[m.heard.len() - MOST_HEARD..].to_vec() }
-        } else if m.others == .Some(channel) {
-            let old = std.num.min(m.missed, size)
-            m.missed -= old
-            m.played.push_bytes(m.line.inbox.view_range(20 + old, 20 + size))
-            if m.played.len() > MOST_HEARD { m.played = m.played[m.played.len() - MOST_HEARD..].to_vec() }
-        }
+        } else if m.others == .Some(channel) { m.overhear(m.line.inbox.view_range(20, 20 + size).to_vec()) }
         m.line.inbox.consume(20 + size)
     }
+}
+
+/// What the loudspeakers play meanwhile. The servers of Linux say that, and elsewhere it is what we play ourselves.
+// shortcut: on Windows and Macs what other programs play stays in; listen to the output itself there once somebody plays music during a call
+pub fn Microphone.overhear(mut m: Microphone, sound: Vec<u8>) {
+    if m.others.is_none() { m.others = .Some(0) }
+    let old = std.num.min(m.missed, sound.len())
+    m.missed -= old
+    m.played.push_bytes(sound[old..])
+    if m.played.len() > MOST_HEARD { m.played = m.played[m.played.len() - MOST_HEARD..].to_vec() }
+}
+
+/// They are silent from now on.
+pub fn Microphone.overhear_nothing(mut m: Microphone) {
+    m.others = .None
+    m.missed = 0
+    m.played.clear()
 }
 
 /// Listens to what these loudspeakers play, and no longer to others.
@@ -189,7 +215,8 @@ pub struct Sources {
     pub all: Option<Vec<Source>> = .None
 }
 
-pub fn Sources.ask() -> Option<Sources> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+pub fn Sources.ask() -> Option<Sources> needs { std.sys.Env, std.sys.Fs, std.os.Libc, hemo.Win32 } {
+    if std.os.target() is .Windows { return .Some(Sources { line: Speaker { fd: hemo.new_worker(hemo.Win32.ears()) catch { std.sys.IoError { .. } => return .None }, ..Speaker.new() } }) }
     if !(std.os.target() is .Linux) { return .None }
     let line = call_server()?
     line.flush()
@@ -200,6 +227,11 @@ pub fn Sources.fd(s: Sources) -> i32 { s.line.fd }
 
 /// Hears the server. Answers false when there is nothing more to come.
 pub fn Sources.work(mut s: Sources) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows {
+        if s.line.receive() { return true }
+        s.all = .Some(told_ears(s.line.inbox.view_of()))
+        return false
+    }
     if !s.line.receive() || !s.listen() { return false }
     s.line.flush()
     s.all.is_none()
@@ -284,7 +316,12 @@ test "a microphone gives what the server sends for its stream, in pieces of 10 m
     let gone = Tags { out: std.bytes.Bytes.new() }
     for n in [EAR_KILLED.to_u32(), NONE, 5] { gone.number(n) }
     m.line.inbox.push_bytes(packet(NONE, gone.out.view_of()))
-    assert !m.listen()
+    assert !m.listen() && m.why == "NotReadableError"
+    let refused = Tags.new(ERROR.to_u32(), 2)
+    refused.number(NO_ACCESS)
+    m.line.inbox = std.bytes.Bytes.new()
+    m.line.inbox.push_bytes(packet(NONE, refused.out.view_of()))
+    assert !m.listen() && m.why == "NotAllowedError"
 }
 
 test "what the loudspeakers play meanwhile goes along with what a microphone hears, from the same moment on" {
@@ -324,6 +361,12 @@ test "what the loudspeakers play meanwhile goes along with what a microphone hea
     m.line.outbox.clear()
     m.line.inbox.push_bytes(info("headset"))
     assert m.listen() && m.line.outbox.is_empty()
+    // Where no server says so, it is what we play, until that is over.
+    let m = Microphone { line: Speaker { fd: 0, ..Speaker.new() }, stream: .Some(1), has_begun: true, heard: Vec.filled(1920, 7u8) }
+    m.overhear(Vec.filled(960, 9u8))
+    assert m.taken().len() == 960 && m.taken().is_empty()
+    m.overhear_nothing()
+    assert m.taken().len() == 960
 }
 
 /// A source in the answer of a server.
