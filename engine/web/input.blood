@@ -112,6 +112,12 @@ priv fn forget_nodes(mut p: page.Page) {
     if is_gone(d, p.web.input.picking.from.node) || is_gone(d, p.web.input.picking.to.node) { p.web.input.picking = Picking {} }
     p.web.input.closers = [n for n in p.web.input.closers if !is_gone(d, n)]
     if is_gone(d, p.web.input.rolling.0) { p.web.input.rolling.0 = dom.NONE }
+    if is_gone(d, p.web.logins.typed) { p.web.logins.typed = dom.NONE }
+    if is_gone(d, p.web.logins.name) { p.web.logins.name = dom.NONE }
+    p.web.logins.passwords.retain { n => !is_gone(d, n) }
+    p.web.logins.given.retain { n => !is_gone(d, n) }
+    if is_gone(d, p.web.cards.typed) { p.web.cards.typed = dom.NONE }
+    p.web.cards.fields.retain { x => !is_gone(d, x.0) }
     p.web.glides.all.retain({ g => !is_gone(d, g.node) })
     p.web.input.backs = p.web.input.backs.filter { k, n => !is_gone(d, dom.NodeId { i: k }) && !is_gone(d, n) }
     p.web.input.undo.retain { k, _ => !is_gone(d, dom.NodeId { i: k }) }
@@ -161,7 +167,7 @@ pub enum InputHelper {
     /// An array of the files that are over the page or dropped on it.
     HeldFiles
     /// `(input, isDrop)`: puts them into a field, or the first of them when it takes only one. For an agent that would be a
-    /// mistake.
+    /// mistake. Answers whether any fits.
     PutFiles
     /// `(pointerId)`: fails unless it is the mouse.
     CheckPointer
@@ -376,7 +382,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             p.held.retain { x => x != old }
             p.held.push(n)
             follow_pick(mut p, n)
-            p.out.push(.Pick { many: p.dom.has_attr(n, "multiple"), accept: p.dom.attr_or_empty(n, "accept") })
+            p.out.push(.Pick { many: p.dom.has_attr(n, "multiple"), accept: p.dom.attr_or_empty(n, "accept"), folder: p.dom.has_attr(n, "webkitdirectory") })
             // For agents, who see no window to choose files in.
             add_note(mut p, "${describe(p, n)} asks for files: \"upload\" gives it some.")
             js.UNDEFINED
@@ -394,7 +400,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         }
         .TakePicked => {
             let field = std.mem.replace(mut p.web.input.asks, dom.NONE)
-            let files = std.mem.take(mut p.web.input.uploads)
+            let files = files_for(p, field, std.mem.take(mut p.web.input.uploads))
             if field.is_none() { return js.NULL }
             p.held.retain { x => x != field }
             let v = wrap(mut p, field)
@@ -407,13 +413,14 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             p.vm.new_array(move out).value()
         }
         .PutFiles => {
-            let files = std.mem.take(mut p.web.input.uploads)
-            if files.len() > 1 && !p.dom.has_attr(n, "multiple") {
+            let files = files_for(p, n, std.mem.take(mut p.web.input.uploads))
+            if files.is_empty() { return js.FALSE }
+            if files.len() > 1 && !p.dom.has_attr(n, "multiple") && !p.dom.has_attr(n, "webkitdirectory") {
                 if !p.vm.to_bool(p.vm.arg(a, 1)) { fail refuse(mut p, n, "takes only one file") }
                 files.truncate(1)
             }
             set_uploads(mut p, n, files)
-            js.UNDEFINED
+            js.TRUE
         }
         .CheckPointer => {
             if js.to_int32(mut p, p.vm.arg(a, 0))? != 1 { fail dom_error(mut p, "NotFoundError", "No active pointer with the given id is found.") }
@@ -1229,6 +1236,13 @@ priv fn ask_choice(mut p: page.Page, n: dom.NodeId) {
     }))
 }
 
+/// What a file field takes of these: what is in folders only if it is a field for that.
+priv fn files_for(p: page.Page, n: dom.NodeId, move files: Vec<page.Upload>) -> Vec<page.Upload> {
+    let is_whole = n.is_some() && p.dom.has_attr(n, "webkitdirectory")
+    files.retain({ f => if is_whole { !f.name.ends_with("/") } else { !f.name.contains("/") } })
+    files
+}
+
 priv fn set_uploads(mut p: page.Page, n: dom.NodeId, files: Vec<page.Upload>) {
     p.dom.set_files(n, [dom.File { name: x.name.clone(), media_type: x.media_type.clone(), data: x.data.clone() } for x in files])
 }
@@ -1251,14 +1265,8 @@ priv fn show_focus(mut p: page.Page, on: bool) {
 }
 
 priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool) {
-    if n.is_some() && p.dom.is_tag(n, .Input) && p.dom.input_type(n) == .Password {
-        p.web.logins.typed = n
-        keep_logins(mut p)
-    }
-    if n.is_some() && contact_kind(p.dom, n).is_some() {
-        p.web.cards.typed = n
-        if !p.held.contains(n) { p.held.push(n) }
-    }
+    if n.is_some() && p.dom.is_tag(n, .Input) && p.dom.input_type(n) == .Password { p.web.logins.typed = n }
+    if n.is_some() && contact_kind(p.dom, n).is_some() { p.web.cards.typed = n }
     let old = std.mem.replace(mut p.dom.focus, n)
     show_focus(mut p, visible)
     let lead = lead_of(p, n)
@@ -1748,6 +1756,9 @@ priv fn key_code(key: str, code: str) -> u64 {
         }
     }
 }
+
+/// Whether a click on it is the way to its value.
+pub fn is_field(p: page.Page, n: dom.NodeId) -> bool { !(field_kind(p, n) is "" | "button" | "link") }
 
 priv fn field_kind(p: page.Page, n: dom.NodeId) -> str {
     if n.is_none() || !p.dom.is_element(n) || p.dom.is_disabled(n) { return "" }
