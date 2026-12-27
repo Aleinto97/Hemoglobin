@@ -70,6 +70,7 @@ struct State {
     /// The certificates we trust. The first secure connection loads them. And those that count besides what the system has.
     roots: Option<std.sync.Shared<tls.TrustStore>> = .None
     own_roots: Vec<Vec<u8>> = []
+    others: Vec<Vec<u8>> = []
     /// Certificates that other ones named, by address, and those that a host forgets: `issuers.blood`.
     issuers: Vec<(str, Vec<u8>)> = []
     completed: Vec<(str, Completed)> = []
@@ -1072,7 +1073,8 @@ fn Net.keep_conn(n: Net, move c: Conn) needs { Outside } {
 
 fn Net.trusted_here(n: Net) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
     let store = tls.TrustStore.system() catch { _ => fail .Failed("this system has no list of trusted certificates (package ca-certificates)") }
-    for der in std.sync.Shared.with_mutex(n.state, { mut s => s.own_roots.clone() }) { store.insert_der(der) ?? () }
+    let (own, others) = std.sync.Shared.with_mutex(n.state, { mut s => (s.own_roots.clone(), s.others.clone()) })
+    for all in [own, others] { for der in all { store.insert_der(der) ?? () } }
     store
 }
 
@@ -1080,6 +1082,13 @@ fn Net.trusted_here(n: Net) -> tls.TrustStore needs { std.sys.TlsRoots } fails {
 pub fn Net.trust_file(n: Net, text: str) {
     let all = [url.base64(piece[..piece.find("-----END") ?? 0]) ?? [] for piece in text.split("-----BEGIN CERTIFICATE-----")]
     std.sync.Shared.with_mutex(n.state, { mut s => s.own_roots = all.clone() })
+}
+
+/// Trusts these, too, and no longer those that somebody said this of before: what the user of a Mac or their company has in the Keychain.
+pub fn Net.trust(n: Net, all: Vec<Vec<u8>>) {
+    if std.sync.Shared.with_mutex(n.state, { mut s => std.mem.replace(mut s.others, all.clone()) == all }) { return }
+    let old = std.sync.Shared.with_mutex(n.state, { mut s => std.mem.replace(mut s.roots, .None) })
+    if move old is .Some(r) { r.release() }
 }
 
 /// The certificates we trust.

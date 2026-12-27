@@ -1,0 +1,53 @@
+/// Whom people on this Mac trust besides those that Apple does. A company puts its own certificate into the Keychain, and so do the proxy that it sees through and tools for
+/// developers. macOS keeps beside each for what that counts: https://developer.apple.com/documentation/security/certificate-key-and-trust-services
+namespace cocoa
+
+/// `kSecTrustSettingsDomainUser` and `kSecTrustSettingsDomainAdmin`: for this user, who has the last word, and for all.
+priv const OF_WHOM: [u32; 2] = [0, 1]
+/// `SecTrustSettingsResult`: as a root, as one although it isn't, and never.
+priv const AS_ROOT: u64 = 1
+priv const LIKE_ROOT: u64 = 2
+priv const NEVER: u64 = 3
+
+/// `News.Trusts`
+fn trusted() -> Vec<Vec<u8>> needs { Kit, Pointer, std.Unsafe } {
+    let (now, out, known): (i32, Vec<Vec<u8>>, Vec<Vec<u8>>) = (2, [], [])
+    let library = Kit.dlopen(c"/System/Library/Frameworks/Security.framework/Security", now)
+    let (all_of_them, rules_for, bytes) = (Kit.dlsym(library, c"SecTrustSettingsCopyCertificates"), Kit.dlsym(library, c"SecTrustSettingsCopyTrustSettings"), Kit.dlsym(library, c"SecCertificateCopyData"))
+    if all_of_them == 0 || rules_for == 0 || bytes == 0 { return out }
+    for whose in OF_WHOM {
+        let list: u64 = 0
+        if Pointer.copy_all(all_of_them, whose, mut list) != 0 { continue }
+        for x in all_of(object(list)) {
+            let (rules, data) = (0u64, object(Pointer.call(bytes, x.raw, 0, 0, 0)))
+            let der = bytes_of(data)
+            if data is .Some(d) { Kit.release(d) }
+            if der.is_empty() || known.contains(der) || Pointer.copy_for(rules_for, x, whose, mut rules) != 0 { continue }
+            known.push(der.clone())
+            if counts_for_servers(all_of(object(rules))) { out.push(der) }
+            if object(rules) is .Some(r) { Kit.release(r) }
+        }
+        if object(list) is .Some(l) { Kit.release(l) }
+    }
+    out
+}
+
+/// Without any rule it counts for all. Those for a single website or a single program are for neither here.
+priv fn counts_for_servers(rules: [Obj]) -> bool needs { Kit, Pointer, std.Unsafe } {
+    let (yes, about) = (rules.is_empty(), Kit.dlsym(EVERYWHERE, c"SecPolicyCopyProperties"))
+    for r in rules {
+        if rule(r, "PolicyString").is_some() || rule(r, "Application").is_some() { continue }
+        if rule(r, "Policy") is .Some(p) {
+            let more = object(if about == 0 { 0 } else { Pointer.call(about, p.raw, 0, 0, 0) })
+            let kind = words(get_one(more ?? continue, c"objectForKey:", constant(c"kSecPolicyOid")))
+            if more is .Some(m) { Kit.release(m) }
+            if kind != words(constant(c"kSecPolicyAppleSSL")) { continue }
+        }
+        let says = if rule(r, "Result") is .Some(n) { number(n, c"unsignedIntValue") & 0xFFFF_FFFF } else { AS_ROOT }
+        if says == NEVER { return false }
+        yes = yes || says is AS_ROOT | LIKE_ROOT
+    }
+    yes
+}
+
+priv fn rule(r: Obj, name: str) -> Option<Obj> needs { Kit } { get_one(r, c"objectForKey:", .Some(text("kSecTrustSettings$name"))) }
