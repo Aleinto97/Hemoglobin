@@ -13,6 +13,7 @@ priv struct Desktop {
     choosers: hemo.window.Choosers = hemo.window.Choosers {}
     /// What it shows for pages.
     notices: hemo.window.Notices = hemo.window.Notices {}
+    remote: hemo.window.Remote = hemo.window.Remote {}
     /// Where it keeps the key of the saved passwords.
     keyring: hemo.window.Keyring = hemo.window.Keyring {}
     /// Windows that the browser has and nobody sees yet.
@@ -235,6 +236,7 @@ pub fn open(move options: hemo.Options, addresses: [str]) -> bool
             if d.wishes.fd() >= 0 { watches.push(hemo.Watch { fd: d.wishes.fd(), write: d.wishes.flush() }) }
             if d.keyring.fd() >= 0 { watches.push(hemo.Watch { fd: d.keyring.fd(), write: d.keyring.flush() }) }
             if d.notices.bus.fd >= 0 { watches.push(hemo.Watch { fd: d.notices.bus.fd, write: d.notices.bus.flush() }) }
+            if d.remote.bus.fd >= 0 { watches.push(hemo.Watch { fd: d.remote.bus.fd, write: d.remote.bus.flush() }) }
             for fd in d.choosers.fds() { watches.push(hemo.Watch { fd }) }
             if ends >= 0 { watches.push(hemo.Watch { fd: ends }) }
             let due = d.display.due
@@ -248,6 +250,7 @@ pub fn open(move options: hemo.Options, addresses: [str]) -> bool
             for n in move news { pass(mut shells, mut d, mut b, move n) }
             if std.sys.Clock.now() >= d.display.due { read(mut shells, mut d, mut b) }
             for s in mut shells { s.work(mut d, mut b) }
+            d.remote.show(if b.media() is .Some((_, m)) { .Some(m.clone()) } else { .None })
             let awake = shells.find_index({ s => !s.done && b.keeps_awake(s.id) })
             if !d.display.stay_awake(if awake is .Some(i) { .Some(shells[i].w) } else { .None }) { d.wishes.stay_awake(awake.is_some()) }
             if std.mem.take(mut d.let_go) is .Some((x, y)) { drop_tab(mut shells, mut d, mut b, x, y) }
@@ -371,6 +374,7 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
     match n {
         .Ready(fd) => {
             if fd == d.notices.bus.fd { return hear_notices(mut shells, mut d, mut b) }
+            if fd == d.remote.bus.fd { return hear_remote(shells, mut d, mut b) }
             if fd == d.wishes.fd() {
                 if !d.wishes.read() {
                     b.unwatch(fd)
@@ -1603,6 +1607,24 @@ priv fn hear_notice(shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, num
         d.display.raise(shells[i].w, std.mem.take(mut d.notices.token))
     }
     b.notified(number, id, what)
+}
+
+/// Somebody pressed a key of the keyboard or a button of the desktop for what plays.
+priv fn hear_remote(shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
+    let pressed = d.remote.read() ?? {
+        b.unwatch(d.remote.bus.fd)
+        return d.remote.close()
+    }
+    for x in pressed {
+        let (number, _) = b.media() ?? return
+        match x {
+            .Key(key) => b.send(number, .MediaKey(key))
+            .Raise => if b.top_of(number) is .Some((_, tab)) && shells.find_index({ s => s.id == b.window_of(number) }) is .Some(i) {
+                b.select(tab)
+                d.display.raise(shells[i].w, "")
+            }
+        }
+    }
 }
 
 priv fn Shell.obey_method(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, n: hemo.window.MethodNews) needs { Desk } {
