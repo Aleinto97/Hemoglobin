@@ -148,7 +148,15 @@ priv fn place(m: Matrix, points: Vec<f32>, i: u64) -> (f32, f32) {
 /// Into how many lines to cut a curve whose worst corner is `bend` pixels sharp.
 priv fn pieces(bend: f32) -> u32 { (bend / TOLERANCE).sqrt().max(1.0).min(200.0).ceil().to_u32() }
 
+/// Whether a curve between these heights is above or below all that matters, also with its points `moved_out`.
+@inline(always)
+priv fn Raster.misses(r: Raster, a: f32, c: f32, d: f32, b: f32) -> bool {
+    let (top, bottom) = (r.y.to_f32() - 1.0, r.y.to_f32() + r.height.to_f32() + 1.0)
+    a < top && c < top && d < top && b < top || a > bottom && c > bottom && d > bottom && b > bottom
+}
+
 priv fn Raster.add_quad(mut r: Raster, a: (f32, f32), c: (f32, f32), b: (f32, f32)) {
+    if r.misses(a.1, c.1, c.1, b.1) { return }
     let n = pieces(hypot(a.0 - 2.0 * c.0 + b.0, a.1 - 2.0 * c.1 + b.1) * 0.25)
     let step = 1.0 / n.to_f32()
     let x = moved_out([a.0, 2.0 * (c.0 - a.0), a.0 - 2.0 * c.0 + b.0, 0.0], step)
@@ -156,6 +164,7 @@ priv fn Raster.add_quad(mut r: Raster, a: (f32, f32), c: (f32, f32), b: (f32, f3
 }
 
 priv fn Raster.add_cubic(mut r: Raster, a: (f32, f32), c: (f32, f32), d: (f32, f32), b: (f32, f32)) {
+    if r.misses(a.1, c.1, d.1, b.1) { return }
     let n = pieces(cubic_bend(a, c, d, b))
     let step = 1.0 / n.to_f32()
     let x = moved_out(cubic(a.0, c.0, d.0, b.0), step)
@@ -380,8 +389,8 @@ priv struct Crossing {
 }
 
 /// Puts one colour on the next row of the shape, if only a few edges go through that, as with lines and circles: eight pixels at a time around them, without spans.
-/// Otherwise that is still to be done by `next_row`. It fills as `.NonZero` does.
-fn Raster.put_few(mut r: Raster, mut to: Bitmap, color: u32) -> bool {
+/// Otherwise that is still to be done by `next_row`, and so are rows where `mask` cuts something off. It fills as `.NonZero` does.
+fn Raster.put_few(mut r: Raster, mut to: Bitmap, color: u32, mask: Option<view Mask>) -> bool {
     let y = r.at
     if y >= r.end || y < r.same_until || r.crisp || r.edges.len() >= MAX_EDGES || r.crossed > MAX_CROSSED { return false }
     r.take_in(y)
@@ -403,6 +412,16 @@ fn Raster.put_few(mut r: Raster, mut to: Bitmap, color: u32) -> bool {
     }
     // Where all go straight down, `next_row` does many rows at once.
     if !slanted { return false }
+    let width = r.width.to_u64()
+    if mask is .Some(m) {
+        let (open, hi, sum) = (m.open[(r.y + y.to_i32() - m.area.y0).to_u64()], 0.0f32, 0.0f32)
+        for k in 0..n {
+            hi = hi.max(all[k].hi)
+            sum += all[k].turn
+        }
+        let end = if share(sum, .NonZero) == 0 { pixel_at(hi + 1.0, width) } else { width }
+        if r.x + pixel_at(all[0].lo, width).to_i32() < open.0 || r.x + end.to_i32() > open.1 { return false }
+    }
     r.at += 1
     let i: u64 = 0
     while i < r.active.len() {
@@ -411,7 +430,7 @@ fn Raster.put_few(mut r: Raster, mut to: Bitmap, color: u32) -> bool {
             r.active.truncate(r.active.len() - 1)
         }
     }
-    let (width, from) = (r.width.to_u64(), (r.y + y.to_i32()).to_u64() * to.width.to_u64() + r.x.to_u64())
+    let from = (r.y + y.to_i32()).to_u64() * to.width.to_u64() + r.x.to_u64()
     let row = to.pixels.slice_mut(from, from + width)
     let x = pixel_at(all[0].lo, width)
     while x < width {
