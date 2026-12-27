@@ -39,6 +39,8 @@ pub struct Player {
     awaits: bool = false
     /// Nothing comes from it any more.
     is_gone: bool = false
+    /// The time that its last picture had when it came, by the clock of whoever sent it.
+    pub came: f64 = 0.0
 
     // --- The time
     /// Where it is at `since`, in seconds. The first is that of the film, the second that of the page.
@@ -81,6 +83,9 @@ pub struct Player {
     shown: f64
     /// Something else shows in its place, such as its poster.
     pub is_covered: bool
+    /// The feeds that get its pictures as well, whether anybody sees them or not, and the time of the last one that they got.
+    pub feeds: Vec<u32> = []
+    fed: f64 = NEVER
     pub frames: u32
     pub dropped: u32
 
@@ -215,10 +220,12 @@ pub fn Page.open_reels(mut p: Page, n: dom.NodeId, is_live: bool, awaits: bool) 
     p.films.players.push(move x)
 }
 
-/// The next picture of a stream, which is due at once. One that stands still goes on showing its last.
+/// The next picture of a stream, which is due at once. One that stands still keeps its last, also for scripts that draw it.
 pub fn Page.live_picture(mut p: Page, n: dom.NodeId, move picture: media.Picture) {
     let i = p.films.of(n) ?? return
+    if !p.films.players[i].wants && !p.films.players[i].shots.is_empty() { return }
     let size = (picture.width, picture.height)
+    p.films.players[i].came = picture.time
     picture.time = p.films.players[i].now(p.now)
     p.films.players[i].shots = [FilmShot { picture: move picture, pixels: .None }]
     p.films.players[i].awaits = false
@@ -413,7 +420,7 @@ fn Page.film_step(mut p: Page) -> bool {
         if p.load_film(i) { return true }
         p.time_film(i)
         p.count_below(i)
-        if p.films.players[i].trouble == "" && (p.unpack_ahead(i) || p.speak(i)) { return true }
+        if p.films.players[i].trouble == "" && (p.unpack_ahead(i) || p.speak(i)) || p.give_picture(i) { return true }
         if p.tell_film(i) { return true }
         p.films.players[i].rests = p.rests_until(i)
         let x: view Player = p.films.players[i]
@@ -443,6 +450,7 @@ priv fn Page.rests_until(p: Page, i: u64) -> f64 {
         let next = strip.place(x.heard + 0.0005)
         if next < strip.samples.len() { at = at.min(x.comes_to(strip.samples[next].time - SOUND_AHEAD * x.rate, p.now)) }
     }
+    if !x.feeds.is_empty() && x.shots.find_index({ s => s.picture.time > now + EARLY }) is .Some(k) { at = at.min(x.comes_to(x.shots[k].picture.time - EARLY, p.now)) }
     // Where it has as many pictures as it may, there is room once one of them shows.
     let now = x.now(p.step_at(p.now))
     if p.is_watched(i) && p.lacks_shots(i, now) && p.next_sample(i, now, std.f64.INFINITY) is .Some((r, k, _)) {
@@ -714,9 +722,9 @@ fn Page.is_in_sight(p: Page, i: u64) -> bool {
 }
 
 /// Whether a script reads them, such as one that draws a film on a canvas.
-fn Player.is_read(x: Player, now: f64) -> bool { now < x.read_at + READS }
+fn Player.is_read(x: Player, now: f64) -> bool { !x.feeds.is_empty() || now < x.read_at + READS }
 
-fn Page.is_watched(p: Page, i: u64) -> bool { !p.hidden && (p.is_in_sight(i) || p.films.players[i].is_read(p.now)) }
+fn Page.is_watched(p: Page, i: u64) -> bool { !p.films.players[i].feeds.is_empty() || !p.hidden && (p.is_in_sight(i) || p.films.players[i].is_read(p.now)) }
 
 /// Unpacks one of the next pictures, or has it unpacked, unless there are enough.
 priv fn Page.unpack_ahead(mut p: Page, i: u64) -> bool {
@@ -962,9 +970,30 @@ pub fn Page.film_shot(p: Page, i: u64) -> Option<view media.Sample> from { p } {
 
 /// The time of the picture that shows, or if nobody sees the film, of the one that would. Less than 0 for none.
 pub fn Page.film_moment(p: Page, i: u64) -> f64 {
-    if p.is_aside(i) { return p.films.players[i].shown }
+    let x: view Player = p.films.players[i]
+    // A stream has only one, which scripts can draw before anybody paints it.
+    if x.is_live { return if x.shots.is_empty() { -1.0 } else { x.shots[0].picture.time } }
+    if p.is_aside(i) { return x.shown }
     if p.film_shot(i) is .Some(s) { s.time } else { -1.0 }
 }
+
+/// Gives the picture that is due to the streams that have what this film shows. `false` if they had it already.
+priv fn Page.give_picture(mut p: Page, i: u64) -> bool {
+    let x: view Player = p.films.players[i]
+    if x.feeds.is_empty() || x.is_secret { return false }
+    let now = x.now(p.now) + EARLY
+    let next = x.shots.find_index({ s => s.picture.time > now }) ?? x.shots.len()
+    // Those that were made before anybody read them have only what shows.
+    if next == 0 || x.shots[next - 1].picture.time == x.fed || x.shots[next - 1].picture.y.is_empty() { return false }
+    let (picture, feeds) = (x.shots[next - 1].picture.clone(), x.feeds.clone())
+    let (turn, _) = p.film_shape(i, picture.width, picture.height)
+    p.films.players[i].fed = picture.time
+    if turn != 0 { picture = picture.turned(turn) }
+    for f in feeds { web.show_feed(mut p, f, picture.clone()) }
+    true
+}
+
+pub fn Page.has_sound(p: Page, i: u64) -> bool { p.reel_with(i, false).is_some() }
 
 /// What a film shows at this moment, for a script that draws it.
 pub fn Page.film_still(mut p: Page, n: dom.NodeId) -> Option<paint.Bitmap> {
