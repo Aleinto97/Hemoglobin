@@ -55,11 +55,15 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
     let unpacked: std.sync.Channel<Option<page.Unpacked>> = std.sync.Channel.new(0)
     let desk: std.sync.Channel<page.Unpacker> = std.sync.Channel.new(0)
     let _ = desk.try_send(page.Unpacker {})
+    // Rows of WebGL that wait for somebody to paint them, those that are done, and a word from whoever did that at the end.
+    let (waiting, painted): (std.sync.Channel<gl.Share>, std.sync.Channel<gl.Share>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
+    let idle: std.sync.Channel<()> = std.sync.Channel.new(0)
+    p.near.easel = gl.new_easel(waiting, painted)
     // On Windows a thread reads what the browser says and brings it here, and a piece without anything is the bell.
     let door: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(4)
     let events: Vec<std.sys.PollEvent> = []
     scope {
-        let (hands, readers): (Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear())
+        let (hands, painters, readers): (Vec<Hand>, Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear(), Vec.new_linear())
         if std.os.target() is .Windows {
             let task: std.tasks.Task<(), std.tasks.NoError> = fork { read_browser(door) }
             readers.push_linear(Hand { task: move task })
@@ -97,16 +101,27 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
                 let task: std.tasks.Task<(), std.tasks.NoError> = fork { unpack_films(packed, unpacked, desk, bell, door, ahead) }
                 hands.push_linear(Hand { task: move task })
             }
+            if idle.try_recv().is_ok() { if move (try painters.pop_linear()).ok() is .Some(h) { h.join() } }
+            if std.mem.replace(mut p.near.wants_painters, false) && painters.len_linear() == 0 {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { paint_scenes(waiting, painted, idle, bell, door) }
+                painters.push_linear(Hand { task: move task })
+            }
         }
+        waiting.close()
         // That thread may wait for a browser that says nonsense, and there is nothing left to do.
         if std.os.target() is .Windows { std.sys.Process.exit(0) }
         for h in move hands { h.join() }
+        for h in move painters { h.join() }
         for r in move readers { r.join() }
     }
     packed.release()
     unpacked.release()
     desk.release()
     door.release()
+    idle.release()
+    gl.drop_easel(p.near.easel)
+    waiting.close_drain({ move s => s.release() })
+    painted.close_drain({ move s => s.release() })
     if move bell is .Some(b) { b.release() }
 }
 
@@ -258,6 +273,13 @@ priv fn share<T: std.Portable>(mut items: [T], size: u64, many: bool, f: |u64, m
     if many { return std.tasks.par_for_chunks_mut(mut items, size, f) }
     let n = items.len
     for k in 0..(n + size - 1) / size { f(k, mut items[k * size..std.num.min(k * size + size, n)]) }
+}
+
+/// Helps with WebGL in other threads, until nothing came for a tenth of a second.
+priv fn paint_scenes(waiting: std.sync.Channel<gl.Share>, painted: std.sync.Channel<gl.Share>, idle: std.sync.Channel<()>, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>) needs { std.tasks.Tasks } {
+    std.tasks.parallel_for(MOST_HANDS - 2, { _ => gl.help(waiting, painted, SECOND / 10) })
+    let _ = idle.try_send(())
+    ring(bell, door)
 }
 
 /// Milliseconds since 1970.
