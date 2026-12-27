@@ -21,12 +21,18 @@ addEventListener('mousemove', e => { if (document.pointerLockElement) say(`${e.m
 </script>
 PAGE
 echo '<!doctype html><title>Second</title><h1>Second</h1>' > site/second.html
-python3 -m http.server 8765 --bind 127.0.0.1 --directory site > /dev/null 2>&1 &
+python3 -c '
+import functools, http.server, socketserver
+class Here(http.server.ThreadingHTTPServer):
+    # Without looking for the name of this computer: macOS 26 asks over our window whether Python may look around in the network.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", 8765
+Here(("127.0.0.1", 8765), functools.partial(http.server.SimpleHTTPRequestHandler, directory="site")).serve_forever()' > /dev/null 2>&1 &
 server=$!
 # The next script wants the same port.
 trap 'kill $server; wait $server; pkill hemo; cp ~/Library/Logs/DiagnosticReports/*hemo* out/ 2>/dev/null' EXIT
-# Now and then it takes a minute until anybody gets through to it on macOS 26 and later.
-for i in $(seq 90); do curl -s -m 2 -o /dev/null http://127.0.0.1:8765/ && break; sleep 1; done; [ $i = 1 ] || echo "the website answered after $i tries"
+for i in $(seq 90); do curl -s -m 2 -o /dev/null http://127.0.0.1:8765/ && break; sleep 0.5; done; [ $i -lt 9 ] || echo "the website answered after $i tries"
 n=0
 shot() { n=$((n + 1)); screencapture -C -x ${2:-} "out/$(printf %02d $n)-$1.png" || echo "no picture of $1"; }
 hands() { osascript -l JavaScript .github/mac-hands.js "$@"; }
