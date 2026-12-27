@@ -6,8 +6,9 @@ pub struct Wishes {
     priv bus: Bus
     /// The number of the call for the first of `WISHES`, once they were asked for. The others follow.
     priv asked: u32 = 0
-    /// What it answered to each, or has told since.
+    /// What it answered to each, or has told since, and how many of them it answered or refused to.
     priv told: [Option<u32>; 6] = [.None; 6]
+    priv answered: u64 = 0
     /// Elsewhere what is about GTK says nothing about the desktop.
     priv is_gnome: bool = false
     /// The screen shall stay on. The call that asked for it, until the answer comes: a number by which we can take it back.
@@ -30,10 +31,30 @@ const WISHES: [(str, str); 6] = [
     ("org.gnome.desktop.interface", "font-hinting"),
 ]
 
-/// Connects to the desktop, if that has a bus.
-pub fn Wishes.open() -> Wishes needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+/// So many nanoseconds the desktop has to answer at the start.
+priv const FOR_ANSWERS: u64 = 100_000_000
+
+/// Connects to the desktop, if that has a bus, and hears the answers, so that the first picture is as the user wants it. That comes before
+/// `leave_no_dump`: the portal looks at the process that asks, and later may no longer. What changes afterwards it tells all the same.
+pub fn Wishes.open() -> Wishes needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Poll, std.sys.Clock } {
     let address = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/bus"
-    Wishes { bus: Bus.open(address), is_gnome: (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").contains("GNOME") }
+    let w = Wishes { bus: Bus.open(address), is_gnome: (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").contains("GNOME") }
+    if w.bus.fd < 0 { return w }
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return w }
+    std.sys.Poll.register(mut poll, w.bus.fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return w }
+    let (events, until): (Vec<std.sys.PollEvent>, u64) = ([], std.sys.Clock.now() + FOR_ANSWERS)
+    while w.answered < WISHES.len() {
+        let _ = w.flush()
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(until - now)) ?? 0
+        if !w.read() {
+            w.close()
+            break
+        }
+    }
+    w
 }
 
 pub fn Wishes.none() -> Wishes { Wishes { bus: Bus.new(-1) } }
@@ -106,7 +127,10 @@ fn Wishes.hear(mut w: Wishes, letters: [Letter]) {
             w.awake_by = 0
             if x.kind == ANSWERED { w.awake = word_at(x.body, 0); w.see_to_screen() }
         }
-        if x.kind == ANSWERED && x.answers >= w.asked && x.answers - w.asked < WISHES.len().to_u32() { w.told[x.answers - w.asked] = number_in(x.body, 0) }
+        if (x.kind == ANSWERED || x.kind == FAILED) && x.answers >= w.asked && x.answers - w.asked < WISHES.len().to_u32() {
+            w.answered += 1
+            if x.kind == ANSWERED { w.told[x.answers - w.asked] = number_in(x.body, 0) }
+        }
         if x.kind != SIGNAL || x.name != "SettingChanged" { continue }
         // The namespace, the name, and the value.
         let second = aligned(word_at(x.body, 0).to_u64() + 5, 4)
