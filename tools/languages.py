@@ -26,7 +26,7 @@ ZONES = {'Europe_Central': 'Central European', 'Europe_Eastern': 'Eastern Europe
 EUROPEAN = {'Central European': 'CET/CEST', 'Eastern European': 'EET/EEST', 'Western European': 'WET/WEST'}
 # What things are called in each language, if that isn't as in English: all regions that `engine/js/display_names.blood` knows, and of the rest what pages
 # show most. Money also has the currencies of the places where a language is at home.
-SPOKEN = LANGUAGES + '''af am az be bn bs cy en eo eu ga gl gu hy ka kk km kn ku ky la lb lo mk ml mn mr mt my ne pa ps si so sq sw ta te ur uz yi zu fil
+SPOKEN = LANGUAGES + '''af am az be bn bs cy en eo eu ga gl gu hy ka kk km kn ku ky la lb lo mk ml mn mr mt my ne pa ps si so sq sw ta te ur uz yi yue zu fil
 en-US en-GB en-AU en-CA es-MX es-ES es-419 pt-BR pt-PT fr-CA fr-CH de-AT de-CH zh-Hans zh-Hant nl-BE ar-001 fa-AF'''.split()
 WRITTEN = 'Arab Cyrl Hans Hant Latn'.split()
 MONEY = 'AUD CAD CHF CNY DKK EUR GBP JPY NOK PLN SEK USD'.split()
