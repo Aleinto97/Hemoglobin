@@ -78,6 +78,7 @@ pub struct Browser {
     /// Where the list of fonts comes from.
     installed: view std.sync.Channel<Vec<FontFile>>
     unpacker: view Unpacker
+    writer: view Writer
     languages: Vec<str>
     zone_name: str
     runs: Vec<Run>
@@ -576,14 +577,14 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             }
             let installed: std.sync.Channel<Vec<FontFile>> = std.sync.Channel.new(1)
             let (folders, list) = (font_folders(), "${cache_folder()}/fonts")
-            let (host, unpacker) = (Host { listener: options.listener }, Unpacker.new())
+            let (host, unpacker, writer) = (Host { listener: options.listener }, Unpacker.new(), Writer.new())
             let driver = std.mem.replace(mut options.driver, .None)
             let (is_driven, is_watched) = (driver.is_some(), driver is .Some(d) && d.talk.is_on)
             let all_shown = driver is .Some(d) && d.shows_all
             let closed = if options.window && !is_driven { profile.past_tabs() } else { [] }
             let grants = if options.window && !is_driven && profile.folder != "" { grants_in(profile.folder) } else { [] }
             let b = Browser {
-                tabs: [], fronts: [Front { id: 1, view: options.view, is_behind: !options.window }], last: 1, options: move options, poll: move poll, net: network, installed: installed, unpacker: unpacker, pages: [], news: [], watched: [],
+                tabs: [], fronts: [Front { id: 1, view: options.view, is_behind: !options.window }], last: 1, options: move options, poll: move poll, net: network, installed: installed, unpacker: unpacker, writer: writer, pages: [], news: [], watched: [],
                 profile: move profile, languages: move languages, zone_name: system_zone(), runs: [], agents: [Agent {}], host,
                 speaker: sound.Speaker.new(), databases: Databases {}, secret: seed(), driver: move driver, is_driven, is_watched, all_shown, users: [(ANYBODY, Guise {}), (0, Guise {})], closed: move closed, grants: move grants,
             }
@@ -594,6 +595,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                     bell.wake()
                 }
                 let packs: std.tasks.Task<(), std.tasks.NoError> = fork { unpacker.run() }
+                let writes: std.tasks.Task<(), std.tasks.NoError> = fork { while writer.write_next() { bell.wake() } }
                 b.start_plugins(b.options.plugins.clone())
                 body(mut b)
                 b.say_goodbye()
@@ -602,16 +604,20 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 std.tasks.scope_token().cancel()
                 let ends_all = b.ends_all
                 b.close()
+                writer.jobs.close()
                 // A name server that doesn't answer holds whoever asks it for 20 seconds, and nobody can call them away. The user shouldn't wait for that.
                 if ends_all { std.sys.ProcSys._exit(0) }
                 std.tasks.Task.join_ok(move hands)
                 std.tasks.Task.join_ok(move finder)
                 std.tasks.Task.join_ok(move packs)
+                std.tasks.Task.join_ok(move writes)
             }
             network.close()
             installed.release()
             unpacker.jobs.release()
             unpacker.done.release()
+            writer.jobs.release()
+            writer.done.release()
             bell.release()
         }
     }
@@ -1749,6 +1755,7 @@ fn Browser.go_to(mut b: Browser, id: u32, to: u64, asked: bool = false) needs { 
 
 priv fn Browser.hear_network(mut b: Browser) needs { Machine } {
     b.take_fonts()
+    b.hear_written()
     let all = b.net.take()
     for (user, origin) in b.net.take_clearings() { b.forget_storage(.Of(if user == 0 { origin.clone() } else { "$user $origin" })) }
     // Of what is in there, somebody has seen the start.
