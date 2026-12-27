@@ -158,11 +158,16 @@ enum Work {
 }
 
 /// A host that wants `https:` only (`Strict-Transport-Security`).
-struct Strict {
-    host: str
-    below: bool
-    until: i64
+@derive(bind.Pack)
+pub struct Strict {
+    pub host: str
+    pub below: bool
+    /// When it asked and when that ends, in seconds since 1970.
+    pub since: i64
+    pub until: i64
 }
+
+priv const MAX_STRICT: u64 = 2000
 
 /// A request in the log of a page.
 @derive(Eq, Show)
@@ -850,10 +855,11 @@ fn Net.take_cookies(n: Net, q: Quest, a: Answer, now: i64) {
 }
 
 /// Takes in `Strict-Transport-Security`.
-fn Net.take_strictness(n: Net, host: str, a: Answer, now: i64) {
+fn Net.take_strictness(n: Net, u: url.Url, a: Answer, now: i64, space: Space) {
     // Only the first field counts, not a comma-separated list (RFC 6797, 8.1).
     let i = a.headers.find_index({ h => h.0 == "strict-transport-security" }) ?? return
-    if http.parse_ip(bare_host(host)).is_some() || is_here(host) { return }
+    let host = u.host ?? return
+    if !can_be_strict(host) || n.let_in_at(u).is_some() { return }
     let age: Option<i64> = .None
     let below = false
     for part in a.headers[i].1.split(";") {
@@ -866,14 +872,35 @@ fn Net.take_strictness(n: Net, host: str, a: Answer, now: i64) {
     }
     let seconds = std.num.clamp(age ?? return, 0, 730 * 86400)
     std.sync.Shared.with_mutex(n.state, { mut s =>
+        if space is .Local && s.trusts_here { return }
         s.strict.retain({ x => x.host != host && x.until > now })
-        if s.strict.len() < 2000 { s.strict.push(Strict { host: host.clone(), below, until: now + seconds }) }
+        if seconds > 0 && s.strict.len() < MAX_STRICT { s.strict.push(Strict { host: host.clone(), below, since: now, until: now + seconds }) }
     })
+}
+
+priv fn can_be_strict(host: str) -> bool { !host.is_empty() && host.len() <= 254 && http.parse_ip(bare_host(host)).is_none() && !is_here(host) }
+
+/// Even a private window respects what the profile knows.
+pub fn Net.load_strict(n: Net, hosts: [Strict]) needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.strict = [x.clone() for x in hosts[..std.num.min(MAX_STRICT, hosts.len())] if x.until > now && can_be_strict(x.host)]
+    })
+}
+
+pub fn Net.strict_hosts(n: Net) -> Vec<Strict> needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s => [x.clone() for x in s.strict if x.until > now] })
+}
+
+/// When the user clears what sites keep.
+pub fn Net.clear_strict(n: Net, host: str, since: i64 = 0) {
+    std.sync.Shared.with_mutex(n.state, { mut s => s.strict.retain({ x => x.since < since || host != "" && !is_within(x.host, host) }) })
 }
 
 fn Net.is_strict(n: Net, host: str) -> bool needs { std.sys.Clock } {
     let now = wall_seconds()
-    std.sync.Shared.with_mutex(n.state, { mut s => s.strict.any({ x => x.until > now && (x.host == host || x.below && host.ends_with(".${x.host}")) }) })
+    std.sync.Shared.with_mutex(n.state, { mut s => s.strict.any({ x => x.until > now && (if x.below { is_within(host, x.host) } else { host == x.host }) }) })
 }
 
 fn Net.remembered(n: Net, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.find(owner, address, sent) }) }
