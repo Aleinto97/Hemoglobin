@@ -717,6 +717,52 @@ test "a font that a script added goes by what the script changes about it, with 
     assert l.eval("[fonts.check('20px Two Words'), fonts.check('20px Nobody')].join()") == "\"false,true\""
 }
 
+test "the page forgets the fonts of rules it no longer has" {
+    let l = played(r##"<body><script>
+        function change(i) {
+            const s = document.createElement('style')
+            s.textContent = '@font-face{font-family: f' + i + '; src: url(/f)}'
+            document.body.append(s)
+            if (document.fonts.size !== 1) console.log('missing')
+            s.remove()
+            if (document.fonts.size) console.log('extra')
+        }
+        change(0)
+        </script>"##)
+    js.collect(mut l.p)
+    let before = l.p.vm.objs.len() - l.p.vm.free_objs.len()
+    let _ = l.eval("for (let i = 1; i <= 20; i++) change(i)")
+    js.collect(mut l.p)
+    assert l.log() == ""
+    assert l.p.vm.objs.len() - l.p.vm.free_objs.len() < before + 10
+}
+
+test "the hidden sheet forgets the fonts that scripts took out" {
+    let l = played(r##"<body><script>
+        const kept = new FontFace('Kept', 'local(test)')
+        document.fonts.add(kept)
+        for (let i = 0; i < 10; i++) {
+            const other = new FontFace('Other' + i, 'local(test)')
+            document.fonts.add(other)
+            document.fonts.delete(other)
+        }
+        console.log(document.fonts.has(kept), document.fonts.size)
+        </script>"##)
+    assert l.log() == "true 1"
+    let k: view css.Cascade = l.p.css.cascade
+    assert k.owned.len() == 1 && k.sheets[k.owned[0].sheet].rules.len() == 1
+}
+
+test "only fonts that someone keeps wait to be added to the document" {
+    let file = std.enc.base64_str(layout.even_font(500, 900), .Standard)
+    let l = played("<body><script>const load = name => new FontFace(name, 'url(data:font/ttf;base64,$file)').load(); const held = load('Held'); for (let i = 0; i < 10; i++) load('Other' + i)</script>")
+    js.collect(mut l.p)
+    let _ = l.eval("held.then(face => { document.fonts.add(face); console.log(document.fonts.has(face), face.status) })")
+    l.run(100.0)
+    assert l.log() == "true loaded"
+    assert l.p.fonts.declared().len() == 1
+}
+
 test "a font that isn't one of the document's yet can be loaded already" {
     let l = played(r##"<script>
         const say = (...x) => console.log(x.join(' ')), { fonts } = document
@@ -1873,6 +1919,23 @@ test "scripts in no order come before one that the document waits for if they we
     assert l.log() == "any\nnext"
 }
 
+test "scripts in no order that were there before the end of the document come before those that waited for it" {
+    let l = lab_with([
+        ("https://a.example/", "<script defer src=big.js></script><script async src=https://b.example/far.js></script><script async src=small.js></script><script src=held.js></script><p>text"),
+        ("https://a.example/big.js", "console.log('big')"), ("https://a.example/held.js", "console.log('held')"), ("https://a.example/small.js", "console.log('small')"), ("https://b.example/far.js", "console.log('far')"),
+    ])
+    l.holds = true
+    l.run(10.0)
+    let all = std.mem.take(mut l.waiting)
+    for name in ["far.js", "big.js", "small.js", "held.js"] {
+        for r in all { if r.url.ends_with(name) { l.answer(r.clone()) } }
+        l.run(10.0)
+    }
+    l.run(100.0)
+    // Scripts of the page's own server count on that order, as it is in Chrome.
+    assert l.log() == "held\nsmall\nbig\nfar"
+}
+
 test "scripts in no order don't wait for what holds up the body longer than they took" {
     let l = lab_with([
         ("https://a.example/", "<style>@font-face { font-family: One; src: url(one.woff) } p { font-family: One }</style><script async src=any.js></script><script src=held.js></script><body><p>text<script src=slow.js></script>"),
@@ -2380,6 +2443,7 @@ test "an important picture starts with the script before it, and only once" {
     l.run(1000.0)
     assert [r.url.clone() for r in l.waiting] == ["https://a.example/wait.js", "https://a.example/one.svg"]
     assert l.waiting[1].mode == .Cors && l.waiting[1].referrer_policy == "no-referrer"
+    assert l.waiting[1].from_set
     for r in std.mem.take(mut l.waiting) { l.answer(r) }
     l.run(1000.0)
     assert !l.waiting.any({ r => r.url.ends_with(".svg") })
@@ -3893,6 +3957,14 @@ test "who has the focus already keeps it, and nothing scrolls" {
     assert l.eval("h.focus(); scrollTo(0, 0); h.focus(); [scrollY, heard, document.activeElement.id].join()") == "\"0,2,h\""
 }
 
+test "cancelling callbacks removes them from the current frame as well as the next" {
+    let l = played("<body>")
+    l.p.screen.calls.push(web.Frame { id: 100, call: js.UNDEFINED })
+    l.p.web.api.frames.push(web.Frame { id: 101, call: js.UNDEFINED })
+    let _ = l.eval("for (let i = 0; i < 200; i++) cancelAnimationFrame(i)")
+    assert l.p.screen.calls.is_empty() && l.p.web.api.frames.is_empty()
+}
+
 test "a sheet that a script fills one by one stays small, and goes when nobody has it" {
     let l = played("<div id=a>x</div><div id=b>y</div>")
     let sheets = l.p.css.cascade.sheets.filter({ s => !s.texts.is_empty() }).len()
@@ -4469,6 +4541,16 @@ test "downloads leave the page where it is" {
     assert l.click("#c").contains("Left for https://b.example/c")
     l.p.hear(.Stay, l.now)
     assert !l.click("#a").contains("Left for")
+}
+
+test "downloads made by a page get an ending only if the name lacks one" {
+    let l = played("<a id=a download=chart>a</a><a id=b download=notes href='data:text/plain,abc'>b</a><a id=c download=notes.md href='data:text/plain,abc'>c</a><script>a.href = URL.createObjectURL(new Blob(['<svg/>'], { type: 'image/svg+xml' }))</script>")
+    let _ = l.click("#a")
+    assert l.said.contains("save chart.svg 6")
+    let _ = l.click("#b")
+    assert l.said.contains("save notes.txt 3")
+    let _ = l.click("#c")
+    assert l.said.contains("save notes.md 3")
 }
 
 test "a page comes under a mouse that rests" {
