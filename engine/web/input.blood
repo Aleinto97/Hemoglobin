@@ -985,6 +985,16 @@ priv fn chain(d: dom.Dom, n: dom.NodeId) -> Vec<dom.NodeId> {
     out
 }
 
+/// `n` and everything that takes it along when it scrolls, the innermost first.
+priv fn carriers(p: page.Page, n: dom.NodeId) -> Vec<dom.NodeId> {
+    let (out, at): (Vec<dom.NodeId>, dom.NodeId) = ([], if n.is_none() || p.dom.is_element(n) { n } else { shown_in(p.dom, n) })
+    while at.is_some() {
+        out.push(at)
+        at = carrier(p, at) ?? break
+    }
+    out
+}
+
 /// The innermost element that both `a` and `b` are or show in.
 priv fn common(d: dom.Dom, a: dom.NodeId, b: dom.NodeId) -> dom.NodeId {
     if a.is_none() || b.is_none() || !d.is_connected(a) || !d.is_connected(b) { return dom.NONE }
@@ -1543,9 +1553,7 @@ priv fn scroll_from(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32, hand: Tur
 
 priv fn scroll_axis(mut p: page.Page, n: dom.NodeId, distance: f32, across: bool, hand: Turner, held: dom.NodeId) -> dom.NodeId {
     let page = page_scroller(p.dom)
-    let around: Vec<dom.NodeId> = if held.is_some() { [held] } else { chain(p.dom, n) }
-    // What is fixed lies on the page, whatever else is around it.
-    if around.find_index({ x => p.css.style(x).position == .Fixed }) is .Some(i) { around.truncate(i + 1) }
+    let around: Vec<dom.NodeId> = if held.is_some() { [held] } else { carriers(p, n) }
     if held.is_none() && !around.contains(page) { around.push(page) }
     for x in around {
         let by = if hand == .Page { distance * page_step(p, x, across) } else { distance }
@@ -1589,22 +1597,20 @@ priv fn drag_scroller(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32, zooms: 
     let page = page_scroller(p.dom)
     let across = dx.abs() > dy.abs()
     let by = if across { dx } else { dy }
-    let (is_near, is_out) = (!zooms, false)
+    // What doesn't take it along can only say what a touch means.
+    let (is_near, takers) = (!zooms, carriers(p, n))
     for x in chain(p.dom, n) {
         let s: view css.Style = p.css.style(x)
         if is_near && !css.lets_pan(s.touch, across, by > 0.0) { return dom.NONE }
         if x == page { break }
         let how = if across { s.overflow_x } else { s.overflow_y }
-        let is_fixed = s.position == .Fixed
         is_near = is_near && (layout.speaks_for_page(p.dom, p.css, x) || !(how is .Scroll | .Auto))
-        if !is_out && user_scrolls(p, x, across) && box_of(p, x).is_some() {
+        if !takers.contains(x) { continue }
+        if user_scrolls(p, x, across) && box_of(p, x).is_some() {
             let now = one_of(across, scroll_of(p.dom, x))
             if held_scroll(p, x, now + by, across) != now { return x }
         }
-        if !is_out && keeps_scrolling(p, x, across) { return x }
-        // What is around it can't scroll it, only say what a touch means.
-        is_out = is_out || is_fixed
-        if is_out && !is_near { break }
+        if keeps_scrolling(p, x, across) { return x }
     }
     let now = one_of(across, scroll_of(p.dom, p.dom.html()))
     let goes_on = user_scrolls(p, page, across) && held_scroll(p, page, now + by, across) != now
