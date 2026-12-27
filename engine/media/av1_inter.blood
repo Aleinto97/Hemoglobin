@@ -124,38 +124,182 @@ priv fn fetch(m: Av1Maker, x: Av1Plan, t: Av1Tile, b: Av1Block, which: u64, p: u
     let (x0, y0) = ((pos_x >> 4) - 3, (pos_y >> 4) - 3)
     // Where each row that is needed begins, in the other picture itself, or in `around` if it goes beyond the edges on the sides.
     let rows = [0u64; 136]
-    let is_inside = x0 >= 0 && x0 + wide.to_i64() + 8 <= last_x.to_i64()
+    let is_inside = x0 >= 0 && x0 + wide.to_i64() + 7 <= last_x.to_i64()
     for i in 0..high + 7 {
         let row = s.row(p, std.num.clamp(y0 + i.to_i64(), 0, last_y.to_i64() - 1).to_u64())
         rows[i] = if is_inside { row + x0.to_u64() } else { i * FAR_ROWS }
         if !is_inside { for k in 0..wide + 7 { half.around[i * FAR_ROWS + k] = s.data[row + std.num.clamp(x0 + k.to_i64(), 0, last_x.to_i64() - 1).to_u64()] } }
     }
     let d = if is_inside { s.data.view_of() } else { half.around.view_of() }
-    move_samples(d, rows, wide, high, FINE_TAPS[taps_x + (pos_x & 15).to_u64()], FINE_TAPS[taps_y + (pos_y & 15).to_u64()], (pos_x & 15 != 0, pos_y & 15 != 0), (shift, after), has_two, x.q.depth.to_i32(), mut half.between, mut out, at, stride)
+    move_samples(d, rows, wide, high, FINE_TAPS[taps_x + (pos_x & 15).to_u64()], FINE_TAPS[taps_y + (pos_y & 15).to_u64()], (pos_x & 15 != 0, pos_y & 15 != 0), (shift, after), has_two, x.q.depth.to_i32(), mut out, at, stride)
 }
 
-/// Clause 7.11.3.4 for a picture of the same size.
+/// Clause 7.11.3.4 for a picture of the same size. Samples come by 16, or fewer for narrow blocks.
 @overflow(wrap)
 priv fn move_samples(
-    d: [i16], rows: [u64; 136], wide: u64, high: u64, across: [i16; 8], down: [i16; 8], is_between: (bool, bool), shifts: (i32, i32), has_two: bool, depth: i32, mut between: [i16], mut out: [i16], at: u64, stride: u64,
+    d: [i16], rows: [u64; 136], wide: u64, high: u64, across: [i16; 8], down: [i16; 8], is_between: (bool, bool), shifts: (i32, i32), has_two: bool, depth: i32, mut out: [i16], at: u64, stride: u64,
+) {
+    if !is_between.0 && !is_between.1 {
+        // As they are, or times 16 (4 with 12 bits).
+        let more = (7 - shifts.0).to_i16()
+        for i in 0..high {
+            let (from, to) = (rows[i + 3] + 3, at + i * stride)
+            if !has_two {
+                copy_sixteens(mut out[to..to + wide], d[from..from + std.num.max(wide, 16)])
+                continue
+            }
+            let k: u64 = 0
+            while k < wide {
+                put_moved((std.simd.i16x16.load_slice(d, from + k) << more) - many(BIAS), mut out, to + k, wide - k)
+                k += 16
+            }
+        }
+        return
+    }
+    // How many pairs of taps there are but for zeros on both sides.
+    let pairs = std.num.max(if is_between.0 { pairs_of(across) } else { 0 }, if is_between.1 { pairs_of(down) } else { 0 })
+    match pairs {
+        4 => move_between(d, rows, wide, high, across, down, is_between, shifts, has_two, depth, 4, mut out, at, stride)
+        3 => move_between(d, rows, wide, high, across, down, is_between, shifts, has_two, depth, 3, mut out, at, stride)
+        _ => move_between(d, rows, wide, high, across, down, is_between, shifts, has_two, depth, 2, mut out, at, stride)
+    }
+}
+
+@inline
+priv fn pairs_of(taps: [i16; 8]) -> u64 { if taps[0] != 0 || taps[7] != 0 { 4 } else if taps[1] != 0 || taps[6] != 0 { 3 } else { 2 } }
+
+/// Copies a row. There are at least 16 samples in `from`.
+@inline(always)
+@overflow(wrap)
+priv fn copy_sixteens(mut to: [i16], from: [i16]) {
+    let (n, k) = (to.len, 0u64)
+    while k + 16 <= n {
+        std.simd.i16x16.load_slice(from, k).store_slice(mut to, k)
+        k += 16
+    }
+    if n < 16 { put_moved(std.simd.i16x16.load_slice(from, 0), mut to, 0, n) }
+}
+
+/// Where samples come from between those of the other picture. `pairs` is always the same number for a caller, so that this is made for each of them.
+@inline(always)
+@overflow(wrap)
+priv fn move_between(
+    d: [i16], rows: [u64; 136], wide: u64, high: u64, across: [i16; 8], down: [i16; 8], is_between: (bool, bool), shifts: (i32, i32), has_two: bool, depth: i32, pairs: u64, mut out: [i16], at: u64, stride: u64,
 ) {
     let (shift, after) = shifts
-    let most = (1i32 << depth) - 1
-    for i in 0..high + 7 {
-        for k in 0..wide {
-            let sum: i32 = 0
-            for j in 0..8u64 { sum += across[j].to_i32() * d[rows[i] + k + j].to_i32() }
-            between[i * 128 + k] = (sum + (1 << (shift - 1)) >> shift).to_i16()
+    let most = std.simd.i16x16.splat(((1i32 << depth) - 1).to_i16())
+    let first = 4 - pairs
+    let (tx, ty) = (all_taps(across, first), all_taps(down, first))
+    // Two guesses are put out lower, and one within what samples can be.
+    let (lower, least, highest) = if has_two { (many(BIAS), many(-32768), many(32767)) } else { (many(0), many(0), most) }
+    let round = all8(1 << (shift - 1))
+    if !is_between.1 {
+        let more = if has_two { 0i32 } else { after - 7 }
+        let half = many(if more == 0 { 0 } else { 1 << (more - 1) })
+        for i in 0..high {
+            let k: u64 = 0
+            while k < wide {
+                let from = rows[i + 3] + k + first
+                let x = (across_sixteen(d[from..from + 24], tx, pairs, round, shift) + half >> more.to_i16()) - lower
+                put_moved(x.max(least).min(highest), mut out, at + i * stride + k, wide - k)
+                k += 16
+            }
         }
+        return
     }
-    for i in 0..high {
-        for k in 0..wide {
-            let sum: i32 = 0
-            for j in 0..8u64 { sum += down[j].to_i32() * between[(i + j) * 128 + k].to_i32() }
-            let c = sum + (1 << (after - 1)) >> after
-            out[at + i * stride + k] = (if has_two { c - BIAS } else { std.num.clamp(c, 0, most) }).to_i16()
+    // What isn't between two samples across needn't be made larger first.
+    let less = if is_between.0 { after } else if has_two { shift } else { after - 7 + shift }
+    let half = all8((1 << (less - 1)) - if has_two { BIAS << less } else { 0 })
+    let nothing = many(0)
+    let (even, odd) = ([nothing; 136], [nothing; 136])
+    let k: u64 = 0
+    while k < wide {
+        // One column of 16 after the other. Each two rows are put beside each other once, and used several times.
+        let last = nothing
+        for i in 0..high + pairs * 2 - 1 {
+            let from = rows[i + first] + k
+            let x = if is_between.0 { across_sixteen(d[from + first..from + first + 24], tx, pairs, round, shift) } else { std.simd.i16x16.load_slice(d, from + 3) }
+            if i > 0 {
+                let (a, b) = in_pairs(last, x)
+                even[i - 1] = a
+                odd[i - 1] = b
+            }
+            last = x
         }
+        for i in 0..high {
+            let (a, b) = (half, half)
+            for j in 0..pairs {
+                a = a + even[i + j * 2].madd(ty[j])
+                b = b + odd[i + j * 2].madd(ty[j])
+            }
+            put_moved(in_turns(a >> less, b >> less).max(least).min(highest), mut out, at + i * stride + k, wide - k)
+        }
+        k += 16
     }
+}
+
+/// Puts out 16 samples, or as many as there are to the edge of the block: 8, 4 or 2.
+@inline(always)
+@overflow(wrap)
+priv fn put_moved(x: simd<i16, 16>, mut out: [i16], to: u64, left: u64) {
+    if left >= 16 { return x.store_slice(mut out, to) }
+    let all = x.to_array()
+    if left == 8 { return std.simd.i16x8.load_slice(all, 0).store_slice(mut out, to) }
+    for i in 0..left { out[to + i] = all[i] }
+}
+
+/// 16 samples between those of a row, which has 24.
+@inline(always)
+@overflow(wrap)
+priv fn across_sixteen(d: [i16], taps: [simd<i16, 16>; 4], pairs: u64, round: simd<i32, 8>, shift: i32) -> simd<i16, 16> {
+    // Two taps at a time, for each second sample and for those between them.
+    let (a, b) = (round, round)
+    for j in 0..pairs {
+        a = a + std.simd.i16x16.load_slice(d, j * 2).madd(taps[j])
+        b = b + std.simd.i16x16.load_slice(d, j * 2 + 1).madd(taps[j])
+    }
+    in_turns(a >> shift, b >> shift)
+}
+
+/// Pairs of taps from the first one that counts, each for all lanes.
+@inline(always)
+@overflow(wrap)
+priv fn all_taps(taps: [i16; 8], first: u64) -> [simd<i16, 16>; 4] {
+    let out = [many(0); 4]
+    for j in 0..4 - first { out[j] = both_taps(taps, first + j * 2) }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn both_taps(taps: [i16; 8], i: u64) -> simd<i16, 16> { as_sixteen(all8(taps[i].to_u16().to_i32() | taps[i + 1].to_i32() << 16)) }
+
+/// Eight pairs of numbers as sixteen, and the other way round.
+@inline(always)
+priv fn as_sixteen(x: simd<i32, 8>) -> simd<i16, 16> {
+    let all = [0u8; 32]
+    x.store(mut all, 0)
+    std.simd.i16x16.load(all, 0)
+}
+
+@inline(always)
+priv fn as_eight(x: simd<i16, 16>) -> simd<i32, 8> {
+    let all = [0u8; 32]
+    x.store(mut all, 0)
+    std.simd.i32x8.load(all, 0)
+}
+
+/// The numbers of two lists in turns, of which only the lower half counts.
+@inline(always)
+@overflow(wrap)
+priv fn in_turns(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> { as_sixteen(a & all8(0xFFFF) | b << 16) }
+
+/// Of two rows the numbers at even places beside each other, and those at odd ones.
+@inline(always)
+@overflow(wrap)
+priv fn in_pairs(a: simd<i16, 16>, b: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let (x, y) = (as_eight(a), as_eight(b))
+    (as_sixteen(x & all8(0xFFFF) | y << 16), as_sixteen(x >> 16 & all8(0xFFFF) | y & all8(-65536)))
 }
 
 /// `InterRound0` and `InterRound1`
@@ -235,7 +379,7 @@ priv fn Band1.overlap(mut g: Band1, m: Av1Maker, x: Av1Plan, t: Av1Tile, b: Av1B
                 fetch(m, x, t, Av1Block { motion: 0, mode: MV_NEAR, ..c }, 0, p, (i * 4 >> sx, row * 4 >> sy), (w, h), false, mut g.room.halfway, mut g.room.guesses[0], 0, 128)
                 for y in 0..h {
                     let much = OVERLAPS[h - 2 + y].to_i32()
-                    for k in 0..w { g.planes[p][at + y * stride + k] = (much * g.planes[p][at + y * stride + k].to_i32() + (64 - much) * g.room.guesses[0][y * 128 + k].to_i32() + 32 >> 6).to_i16() }
+                    g.overlap_row(p, at + y * stride, y, w, many(much), many(much))
                 }
             }
             i += step
@@ -251,14 +395,24 @@ priv fn Band1.overlap(mut g: Band1, m: Av1Maker, x: Av1Plan, t: Av1Tile, b: Av1B
             let (w, h) = (std.num.min(wide >> 1, 32 >> sx), std.num.min(high, step * 4 >> sy))
             let at = g.place(p, col * 4 >> sx, i * 4 >> sy)
             fetch(m, x, t, Av1Block { motion: 0, mode: MV_NEAR, ..c }, 0, p, (col * 4 >> sx, i * 4 >> sy), (w, h), false, mut g.room.halfway, mut g.room.guesses[0], 0, 128)
-            for y in 0..h {
-                for k in 0..w {
-                    let much = OVERLAPS[w - 2 + k].to_i32()
-                    g.planes[p][at + y * stride + k] = (much * g.planes[p][at + y * stride + k].to_i32() + (64 - much) * g.room.guesses[0][y * 128 + k].to_i32() + 32 >> 6).to_i16()
-                }
-            }
+            let line = [64i16; 32]
+            for k in 0..w { line[k] = OVERLAPS[w - 2 + k] }
+            let (near, far) = (std.simd.i16x16.load_slice(line, 0), std.simd.i16x16.load_slice(line, 16))
+            for y in 0..h { g.overlap_row(p, at + y * stride, y, w, near, far) }
         }
         i += step
+    }
+}
+
+/// Mixes a row of up to 64 samples with one of `guesses[0]`: `much` is how much each of the first 16 counts, and `rest` those behind them.
+@inline(always)
+@overflow(wrap)
+priv fn Band1.overlap_row(mut g: Band1, p: u64, at: u64, y: u64, wide: u64, much: simd<i16, 16>, rest: simd<i16, 16>) {
+    let k: u64 = 0
+    while k < wide {
+        let m = if k == 0 { much } else { rest }
+        put_moved(mixed(std.simd.i16x16.load_slice(g.planes[p], at + k), std.simd.i16x16.load_slice(g.room.guesses[0], y * 128 + k), m, many(64) - m, all8(32), 6), mut g.planes[p], at + k, wide - k)
+        k += 16
     }
 }
 
@@ -266,23 +420,42 @@ priv fn Band1.overlap(mut g: Band1, m: Av1Maker, x: Av1Plan, t: Av1Tile, b: Av1B
 @overflow(wrap)
 priv fn Band1.mix_edges(mut g: Band1, b: Av1Block, p: u64, half: (u64, u64), at: u64, wide: u64, high: u64) {
     if b.mix == MIX_WEDGE && p == 0 { wedge_mask(b, mut g.room.mask) }
+    if b.mix == MIX_WEDGE && p == 1 { halve_mask(mut g.room.mask, half, wide, high) }
     let (stride, step) = (g.strides[p], 128 / std.num.max(wide, high))
+    let line = [0i16; 32]
+    if b.mix != MIX_WEDGE { for k in 0..std.num.max(wide, high) { line[k] = if b.mixed_mode == 0 { 32 } else { FADING[k * step].to_i16() } } }
     for y in 0..high {
-        for k in 0..wide {
-            let much = if b.mix == MIX_WEDGE { mask_at(g.room.mask, half, y, k) } else if b.mixed_mode == 0 { 32 } else { FADING[(if b.mixed_mode == 1 { y } else if b.mixed_mode == 2 { k } else { std.num.min(y, k) }) * step].to_i32() }
-            g.planes[p][at + y * stride + k] = (much * g.planes[p][at + y * stride + k].to_i32() + (64 - much) * g.room.guesses[0][y * 128 + k].to_i32() + 32 >> 6).to_i16()
+        let k: u64 = 0
+        while k < wide {
+            let much = if b.mix == MIX_WEDGE { std.simd.i16x16.load_slice(g.room.mask, y * 128 + k) } else {
+                let here = many(line[std.num.min(y, 31)].to_i32())
+                if b.mixed_mode == 1 { here } else if b.mixed_mode == 3 { std.simd.i16x16.load_slice(line, k).max(here) } else { std.simd.i16x16.load_slice(line, k) }
+            }
+            let to = at + y * stride + k
+            put_moved(mixed(std.simd.i16x16.load_slice(g.planes[p], to), std.simd.i16x16.load_slice(g.room.guesses[0], y * 128 + k), much, many(64) - much, all8(32), 6), mut g.planes[p], to, wide - k)
+            k += 16
         }
     }
 }
 
-/// The mask for a sample of a plane, which may be the mean of several.
+/// `a * x + b * y` for each of 16, with something added and then shifted.
 @inline(always)
 @overflow(wrap)
-priv fn mask_at(mask: [i16], half: (u64, u64), y: u64, x: u64) -> i32 {
-    let at = (y << half.1) * 128 + (x << half.0)
-    if half.0 == 0 { return mask[at].to_i32() }
-    if half.1 == 0 { return mask[at].to_i32() + mask[at + 1].to_i32() + 1 >> 1 }
-    mask[at].to_i32() + mask[at + 1].to_i32() + mask[at + 128].to_i32() + mask[at + 129].to_i32() + 2 >> 2
+priv fn mixed(a: simd<i16, 16>, b: simd<i16, 16>, x: simd<i16, 16>, y: simd<i16, 16>, more: simd<i32, 8>, shift: i32) -> simd<i16, 16> {
+    let ((e, f), (g, h)) = (in_pairs(a, b), in_pairs(x, y))
+    in_turns(e.madd(g) + more >> shift, f.madd(h) + more >> shift)
+}
+
+/// Makes the mask as large as a plane of colours, which are to have the mean of several numbers.
+@overflow(wrap)
+priv fn halve_mask(mut mask: [i16], half: (u64, u64), wide: u64, high: u64) {
+    if half.0 == 0 { return }
+    for y in 0..high {
+        for k in 0..wide {
+            let at = (y << half.1) * 128 + k * 2
+            mask[y * 128 + k] = if half.1 == 0 { mask[at] + mask[at + 1] + 1 >> 1 } else { mask[at] + mask[at + 1] + mask[at + 128] + mask[at + 129] + 2 >> 2 }
+        }
+    }
 }
 
 /// Mixes two guesses: evenly, by how far away their pictures are, or by a mask.
@@ -290,36 +463,38 @@ priv fn mask_at(mask: [i16], half: (u64, u64), y: u64, x: u64) -> i32 {
 priv fn Band1.mix_two(mut g: Band1, x: Av1Plan, b: Av1Block, p: u64, at: u64, wide: u64, high: u64) {
     let stride = g.strides[p]
     let more = if x.q.depth == 12 { 2i32 } else { 4 }
-    let most = (1i32 << x.q.depth.to_i32()) - 1
-    if b.mix is MIX_EVEN | MIX_DISTANCE {
-        let (first, second) = if b.mix == MIX_EVEN { (8i32, 8i32) } else { shares_of(x, b.refs) }
-        for y in 0..high {
-            for k in 0..wide {
-                let sum = first * (g.room.guesses[0][y * 128 + k].to_i32() + BIAS) + second * (g.room.guesses[1][y * 128 + k].to_i32() + BIAS)
-                g.planes[p][at + y * stride + k] = std.num.clamp(sum + (8 << more) >> 4 + more, 0, most).to_i16()
-            }
-        }
-        return
-    }
-    if p == 0 {
+    let (most, none) = (many((1i32 << x.q.depth.to_i32()) - 1), many(0))
+    let is_masked = b.mix is MIX_WEDGE | MIX_DIFFERENCE
+    if is_masked && p == 0 {
         if b.mix == MIX_WEDGE { wedge_mask(b, mut g.room.mask) } else {
             // The more they differ, the more the first counts: clause 7.11.3.12.
-            let shift = x.q.depth.to_i32() - 8 + more
+            let shift = x.q.depth.to_i16() - 8 + more.to_i16()
             for y in 0..high {
-                for k in 0..wide {
-                    let far = (g.room.guesses[0][y * 128 + k].to_i32() - g.room.guesses[1][y * 128 + k].to_i32()).abs() + (1 << (shift - 1)) >> shift
-                    let much = std.num.min(38 + far / 16, 64)
-                    g.room.mask[y * 128 + k] = (if b.sign == 1 { 64 - much } else { much }).to_i16()
+                let k: u64 = 0
+                while k < wide {
+                    let (first, second) = (std.simd.i16x16.load_slice(g.room.guesses[0], y * 128 + k), std.simd.i16x16.load_slice(g.room.guesses[1], y * 128 + k))
+                    let far = std.simd.i16x16.sat_add(std.simd.i16x16.sat_sub(first.max(second), first.min(second)), many(1 << (shift - 1).to_i32())) >> shift
+                    let much = ((far >> 4) + many(38)).min(many(64))
+                    (if b.sign == 1 { many(64) - much } else { much }).store_slice(mut g.room.mask, y * 128 + k)
+                    k += 16
                 }
             }
         }
     }
-    let half = x.q.halves(p)
+    if is_masked && p == 1 { halve_mask(mut g.room.mask, x.q.halves(1), wide, high) }
+    let (one, two) = if b.mix == MIX_DISTANCE { shares_of(x, b.refs) } else { (8i32, 8i32) }
+    let (evenly, by_share, by_mask) = (many(2 * BIAS + (1 << more)), all8(16 * BIAS + (8 << more)), all8(64 * BIAS + (32 << more)))
     for y in 0..high {
-        for k in 0..wide {
-            let much = mask_at(g.room.mask, half, y, k)
-            let sum = much * (g.room.guesses[0][y * 128 + k].to_i32() + BIAS) + (64 - much) * (g.room.guesses[1][y * 128 + k].to_i32() + BIAS)
-            g.planes[p][at + y * stride + k] = std.num.clamp(sum + (32 << more) >> 6 + more, 0, most).to_i16()
+        let k: u64 = 0
+        while k < wide {
+            let (first, second) = (std.simd.i16x16.load_slice(g.room.guesses[0], y * 128 + k), std.simd.i16x16.load_slice(g.room.guesses[1], y * 128 + k))
+            // What is too large for 16 bits is more than any sample can be, too.
+            let c = if b.mix == MIX_EVEN { std.simd.i16x16.sat_add(std.simd.i16x16.sat_add(first, second), evenly) >> (more + 1).to_i16() } else if is_masked {
+                let much = std.simd.i16x16.load_slice(g.room.mask, y * 128 + k)
+                mixed(first, second, much, many(64) - much, by_mask, 6 + more)
+            } else { mixed(first, second, many(one), many(two), by_share, 4 + more) }
+            put_moved(c.max(none).min(most), mut g.planes[p], at + y * stride + k, wide - k)
+            k += 16
         }
     }
 }

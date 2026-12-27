@@ -19,113 +19,179 @@ fn Band1.smooth_first(mut g: Band1, x: Av1Plan) { for p in 0..x.q.planes { if x.
 
 @overflow(wrap)
 priv fn Band1.smooth_rows(mut g: Band1, x: Av1Plan, p: u64, is_down: bool, from: u64, to: u64) {
-    let (long, stride, shift) = (g.longs[p], g.strides[p], (x.q.depth - 8).to_i32())
-    let (step, along) = if is_down { (1u64, stride) } else { (stride, 1u64) }
-    for y in from..to {
-        for k in 0..long {
-            let e = if is_down { g.down[p][y * long + k] } else { g.across[p][y * long + k] }
-            if e == 0 { continue }
-            let level = (e & 63).to_i32()
-            let limit = level >> if x.h.sharpness > 4 { 2 } else if x.h.sharpness > 0 { 1 } else { 0 }
-            if x.h.sharpness > 0 { limit = std.num.min(limit, 9 - x.h.sharpness) }
-            limit = std.num.max(limit, 1)
-            let how = Edge { limit, both: 2 * (level + 2) + limit, sharp: level >> 4, size: (e >> 8).to_u64(), is_colour: p > 0, shift }
-            let start = (HEAD + y * 4) * stride + SIDE + k * 4
-            for i in 0..4u64 { smooth(mut g.planes[p], start + i * along, step, how) }
-        }
-    }
-}
-
-/// How an edge is smoothed.
-@derive(Copy)
-priv struct Edge {
-    /// `limit`, `blimit` and `thresh`
-    limit: i32
-    both: i32
-    sharp: i32
-    /// How far it may reach, as a power of 2.
-    size: u64
-    is_colour: bool
-    /// How many bits more than 8 samples have.
-    shift: i32
-}
-
-/// Smooths four samples on one side of an edge and four on the other, or up to seven: clause 7.14.6. `at` is the first one behind it.
-@inline
-@overflow(wrap)
-priv fn smooth(mut d: [i16], at: u64, step: u64, e: Edge) {
-    let (p1, p0, q0, q1) = (beyond(d, at, step, -2), beyond(d, at, step, -1), beyond(d, at, step, 0), beyond(d, at, step, 1))
-    let limit = e.limit << e.shift
-    if (p1 - p0).abs() > limit || (q1 - q0).abs() > limit || (p0 - q0).abs() * 2 + (p1 - q1).abs() / 2 > e.both << e.shift { return }
-    let (p2, q2) = if e.size > 2 { (beyond(d, at, step, -3), beyond(d, at, step, 2)) } else { (0i32, 0i32) }
-    let flat = 1i32 << e.shift
-    let is_flat = false
-    if e.size > 2 {
-        if (p2 - p1).abs() > limit || (q2 - q1).abs() > limit { return }
-        is_flat = (p1 - p0).abs() <= flat && (q1 - q0).abs() <= flat && (p2 - p0).abs() <= flat && (q2 - q0).abs() <= flat
-    }
-    let (p3, q3) = if e.size > 2 && !e.is_colour { (beyond(d, at, step, -4), beyond(d, at, step, 3)) } else { (0i32, 0i32) }
-    if e.size > 2 && !e.is_colour {
-        if (p3 - p2).abs() > limit || (q3 - q2).abs() > limit { return }
-        is_flat = is_flat && (p3 - p0).abs() <= flat && (q3 - q0).abs() <= flat
-    }
-    if !is_flat {
-        // The narrow one changes one sample on each side, or two where there is no sharp edge beside it.
-        let (low, high) = (-(128i32 << e.shift), (128i32 << e.shift) - 1)
-        let is_sharp = (p1 - p0).abs() > e.sharp << e.shift || (q1 - q0).abs() > e.sharp << e.shift
-        let by = std.num.clamp((if is_sharp { std.num.clamp(p1 - q1, low, high) } else { 0 }) + 3 * (q0 - p0), low, high)
-        let (a, b) = (std.num.min(by + 4, high) >> 3, std.num.min(by + 3, high) >> 3)
-        let most = (256i32 << e.shift) - 1
-        put_beyond(mut d, at, step, 0, std.num.clamp(q0 - a, 0, most))
-        put_beyond(mut d, at, step, -1, std.num.clamp(p0 + b, 0, most))
-        if !is_sharp {
-            let half = a + 1 >> 1
-            put_beyond(mut d, at, step, 1, std.num.clamp(q1 - half, 0, most))
-            put_beyond(mut d, at, step, -2, std.num.clamp(p1 + half, 0, most))
-        }
-        return
-    }
-    if e.is_colour {
-        put_beyond(mut d, at, step, -2, p2 * 3 + p1 * 2 + p0 * 2 + q0 + 4 >> 3)
-        put_beyond(mut d, at, step, -1, p2 + p1 * 2 + p0 * 2 + q0 * 2 + q1 + 4 >> 3)
-        put_beyond(mut d, at, step, 0, p1 + p0 * 2 + q0 * 2 + q1 * 2 + q2 + 4 >> 3)
-        put_beyond(mut d, at, step, 1, p0 + q0 * 2 + q1 * 2 + q2 * 3 + 4 >> 3)
-        return
-    }
-    if e.size == 4 {
-        let near: [i32; 14] = [0; 14]
-        for i in 0..14 { near[i] = beyond(d, at, step, i.to_i64() - 7) }
-        let (is_wide, i) = (true, 0u64)
-        while i < 3 {
-            is_wide = is_wide && (near[i] - p0).abs() <= flat && (near[13 - i] - q0).abs() <= flat
-            i += 1
-        }
-        if is_wide {
-            // Each is the mean of 13 around it, of which the three in the middle count twice. What is further out is like the last.
-            for i in 1..13i64 {
-                let sum: i32 = 8
-                for j in -6..7i64 { sum += near[std.num.clamp(i + j, 0, 13).to_u64()] * if j >= -1 && j <= 1 { 2 } else { 1 } }
-                put_beyond(mut d, at, step, i - 7, sum >> 4)
+    let (long, stride) = (g.longs[p], g.strides[p])
+    // Four parts of an edge at a time, which are 16 samples: each has a strength and a reach of its own.
+    let (step_y, step_k, next) = if is_down { (4u64, 1u64, long) } else { (1u64, 4u64, 1u64) }
+    let y = from
+    while y < to {
+        let k: u64 = 0
+        while k < long {
+            let e = if is_down { g.down[p].view_of() } else { g.across[p].view_of() }
+            let at = y * long + k
+            let four = [e[at], e[at + next], e[at + next * 2], e[at + next * 3]]
+            if four[0] | four[1] | four[2] | four[3] != 0 {
+                let lanes = [0u8; 32]
+                for i in 0..4u64 { std.bytes.store_u64_le_slice(mut lanes, i * 8, four[i].to_u64() * 0x1_0001_0001_0001) }
+                smooth_edge16(mut g.planes[p], (HEAD + y * 4) * stride + SIDE + k * 4, stride, is_down, std.simd.i16x16.load(lanes, 0), x.h.sharpness, (x.q.depth - 8).to_i32(), p > 0)
             }
-            return
+            k += step_k
         }
+        y += step_y
     }
-    put_beyond(mut d, at, step, -3, p3 * 3 + p2 * 2 + p1 + p0 + q0 + 4 >> 3)
-    put_beyond(mut d, at, step, -2, p3 * 2 + p2 + p1 * 2 + p0 + q0 + q1 + 4 >> 3)
-    put_beyond(mut d, at, step, -1, p3 + p2 + p1 + p0 * 2 + q0 + q1 + q2 + 4 >> 3)
-    put_beyond(mut d, at, step, 0, p2 + p1 + p0 + q0 * 2 + q1 + q2 + q3 + 4 >> 3)
-    put_beyond(mut d, at, step, 1, p1 + p0 + q0 + q1 * 2 + q2 + q3 * 2 + 4 >> 3)
-    put_beyond(mut d, at, step, 2, p0 + q0 + q1 + q2 * 2 + q3 * 3 + 4 >> 3)
 }
 
-/// The sample that is `i` behind an edge, or before it.
+/// Smooths 16 lines of samples across an edge, of which the first sample behind it is at `at`: clause 7.14.6. `how` has the strength for each of them, and
+/// 256 times how far it may reach.
+@overflow(wrap)
+priv fn smooth_edge16(mut d: [i16], at: u64, stride: u64, is_down: bool, how: simd<i16, 16>, sharpness: i32, shift: i32, is_colour: bool) {
+    let (level, size, deep) = (how & many(63), how >> 8, shift.to_i16())
+    // `limit`, `blimit` and `thresh`: clause 7.14.6.2.
+    let limit = level >> (if sharpness > 4 { 2 } else if sharpness > 0 { 1 } else { 0 })
+    if sharpness > 0 { limit = limit.min(many(9 - sharpness)) }
+    limit = limit.max(many(1))
+    let whole = level + level + many(4) + limit << deep
+    limit = limit << deep
+    let near = if is_down { columns16(d, at - 4, stride) } else { rows16(d, at - stride * 4, stride) }
+    let (p3, p2, p1, p0) = (near[0], near[1], near[2], near[3])
+    let (q0, q1, q2, q3) = (near[4], near[5], near[6], near[7])
+    let (none, one, middle) = (many(0), many(1 << shift), apart(p0, q0))
+    let rough = apart(p1, p0).max(apart(q1, q0))
+    let steps = apart(p2, p1).max(apart(q2, q1))
+    let uneven = rough.max(apart(p2, p0)).max(apart(q2, q0))
+    if !is_colour {
+        steps = steps.max(apart(p3, p2)).max(apart(q3, q2))
+        uneven = uneven.max(apart(p3, p0)).max(apart(q3, q0))
+    }
+    let is_far = size > many(2)
+    let there = (level > none) & (rough <= limit) & (middle + middle + (apart(p1, q1) >> 1) <= whole) & (std.simd.i16x16.select(is_far, steps, none) <= limit)
+    if !there.any() { return }
+    // The narrow one changes one sample on each side, or two where there is no sharp edge beside it.
+    let (low, high, most) = (many(-(128 << shift)), many((128 << shift) - 1), many((256 << shift) - 1))
+    let is_sharp = rough > level >> 4 << deep
+    let step = q0 - p0
+    let by = (std.simd.i16x16.select(is_sharp, (p1 - q1).max(low).min(high), none) + step + step + step).max(low).min(high)
+    by = std.simd.i16x16.select(there, by, none)
+    let (a, b) = ((by + many(4)).min(high) >> 3, (by + many(3)).min(high) >> 3)
+    let half = std.simd.i16x16.select(is_sharp, none, a + many(1) >> 1)
+    let out = [p3, p2, (p1 + half).max(none).min(most), (p0 + b).max(none).min(most), (q0 - a).max(none).min(most), (q1 - half).max(none).min(most), q2, q3]
+    // Where it is flat already, it gets smoother.
+    let flat = there & is_far & (uneven <= one)
+    if flat.any() {
+        if is_colour {
+            let sum = p2 + p1 + p0 + q0 + many(4)
+            out[2] = std.simd.i16x16.select(flat, sum + p2 + p2 + p1 + p0 >> 3, out[2])
+            out[3] = std.simd.i16x16.select(flat, sum + p1 + p0 + q0 + q1 >> 3, out[3])
+            sum = p0 + q0 + q1 + q2 + many(4)
+            out[4] = std.simd.i16x16.select(flat, sum + p1 + p0 + q0 + q1 >> 3, out[4])
+            out[5] = std.simd.i16x16.select(flat, sum + q0 + q1 + q2 + q2 >> 3, out[5])
+        } else {
+            let smoother = mean_of_eight(near)
+            for i in 0..6 { out[i + 1] = std.simd.i16x16.select(flat, smoother[i], out[i + 1]) }
+            let deeper = flat & (size > many(3))
+            if deeper.any() {
+                let (front, back) = if is_down { (columns16(d, at - 8, stride), columns16(d, at, stride)) } else { (rows16(d, at - stride * 8, stride), rows16(d, at, stride)) }
+                let far = apart(front[1], p0).max(apart(front[2], p0)).max(apart(front[3], p0)).max(apart(back[4], q0)).max(apart(back[5], q0)).max(apart(back[6], q0))
+                deeper = deeper & (far <= one)
+                if deeper.any() {
+                    let wide = mean_of_thirteen(front, back)
+                    for i in 0..4 {
+                        front[i + 4] = out[i]
+                        back[i] = out[i + 4]
+                    }
+                    for i in 0..6 {
+                        front[i + 2] = std.simd.i16x16.select(deeper, wide[i], front[i + 2])
+                        back[i] = std.simd.i16x16.select(deeper, wide[i + 6], back[i])
+                    }
+                    if is_down {
+                        put_columns16(mut d, at - 8, stride, front)
+                        put_columns16(mut d, at, stride, back)
+                    } else {
+                        for i in 2..8 { front[i].store_slice(mut d, at - (8 - i) * stride) }
+                        for i in 0..6 { back[i].store_slice(mut d, at + i * stride) }
+                    }
+                    return
+                }
+            }
+        }
+    }
+    if is_down { put_columns16(mut d, at - 4, stride, out) } else { for i in 1..7 { out[i].store_slice(mut d, at + i * stride - 4 * stride) } }
+}
+
+/// The six samples on each side of an edge as the mean of 13 around each, of which the three in the middle count twice. What is further out is like the last.
+/// `front` has eight samples before the edge, and `back` eight behind it.
+@overflow(wrap)
+priv fn mean_of_thirteen(front: [simd<i16, 16>; 8], back: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 12] {
+    let x = [many(0); 14]
+    for i in 0..7 {
+        x[i] = front[i + 1]
+        x[i + 7] = back[i]
+    }
+    let six = x[0] + x[0] + x[0]
+    let sum = six + six + x[0] + x[1] + x[1] + x[2] + x[2] + x[3] + x[4] + x[5] + x[6] + x[7] + many(8)
+    let out = [many(0); 12]
+    for i in 1..13 {
+        // With 12 bits the sum takes the place of the sign, too.
+        out[i - 1] = sum >> 4 & many(4095)
+        if i < 12 { sum = sum - x[if i > 6 { i - 6 } else { 0 }] + x[if i < 6 { i + 7 } else { 13 }] - x[i - 1] + x[i + 2] }
+    }
+    out
+}
+
+/// Eight rows of 16 samples.
 @inline(always)
 @overflow(wrap)
-priv fn beyond(d: [i16], at: u64, step: u64, i: i64) -> i32 { d[(at.to_i64() + i * step.to_i64()).to_u64()].to_i32() }
+priv fn rows16(d: [i16], at: u64, stride: u64) -> [simd<i16, 16>; 8] {
+    let x = [many(0); 8]
+    for i in 0..8 { x[i] = std.simd.i16x16.load_slice(d, at + i * stride) }
+    x
+}
+
+/// Eight columns of 16 samples.
+@inline(always)
+@overflow(wrap)
+priv fn columns16(d: [i16], at: u64, stride: u64) -> [simd<i16, 16>; 8] {
+    let x = [many(0); 8]
+    for i in 0..8 {
+        let both = [0u8; 32]
+        std.simd.i16x8.load_slice(d, at + i * stride).store(mut both, 0)
+        std.simd.i16x8.load_slice(d, at + (i + 8) * stride).store(mut both, 16)
+        x[i] = std.simd.i16x16.load(both, 0)
+    }
+    weave16(weave16(weave16(x)))
+}
 
 @inline(always)
 @overflow(wrap)
-priv fn put_beyond(mut d: [i16], at: u64, step: u64, i: i64, x: i32) { d[(at.to_i64() + i * step.to_i64()).to_u64()] = x.to_i16() }
+priv fn put_columns16(mut d: [i16], at: u64, stride: u64, x: [simd<i16, 16>; 8]) {
+    let x = weave16(weave16(weave16(x)))
+    for i in 0..8 {
+        let both = [0u8; 32]
+        x[i].store(mut both, 0)
+        std.simd.i16x8.load(both, 0).store_slice(mut d, at + i * stride)
+        std.simd.i16x8.load(both, 16).store_slice(mut d, at + (i + 8) * stride)
+    }
+}
+
+/// Eight rows of eight numbers each become columns when this is done three times; twice at once, since each half is for itself.
+@inline(always)
+priv fn weave16(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    [
+        woven16(v[0], v[4], 0), woven16(v[0], v[4], 8), woven16(v[1], v[5], 0), woven16(v[1], v[5], 8), woven16(v[2], v[6], 0), woven16(v[2], v[6], 8), woven16(v[3], v[7], 0), woven16(v[3], v[7], 8),
+    ]
+}
+
+/// Four numbers of each half of `a` and of `b` in turns: the first four, or the last ones if `from` is 8.
+@inline(always)
+priv fn woven16(a: simd<i16, 16>, b: simd<i16, 16>, from: u8) -> simd<i16, 16> {
+    let (x, y) = ([0u8; 32], [0u8; 32])
+    a.store(mut x, 0)
+    b.store(mut y, 0)
+    let twice = std.simd.u8x32.from_array([0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7, 0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7]) + all32(from)
+    let second = std.simd.u8x32.from_array([0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1]) > all32(0)
+    let out = [0u8; 32]
+    std.simd.u8x32.select(second, std.simd.u8x32.swizzle(std.simd.u8x32.load(y, 0), twice), std.simd.u8x32.swizzle(std.simd.u8x32.load(x, 0), twice)).store(mut out, 0)
+    std.simd.i16x16.load(out, 0)
+}
 
 // --- Rings --------------------------------------------------------------------------------------
 
