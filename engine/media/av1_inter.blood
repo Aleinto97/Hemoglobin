@@ -15,6 +15,22 @@ struct MoveRoom {
 struct Halfway {
     around: Vec<i16>
     between: Vec<i16>
+    /// Where each row that is needed begins.
+    rows: Vec<u64>
+    /// Each two rows beside each other, 16 samples of both.
+    pairs: Vec<i16>
+}
+
+/// How a block moves between two samples: its size, the taps both ways and whether they are needed, how many pairs of them count, and how the
+/// sums become smaller. If `has_two`, it is for `MoveRoom.guesses`.
+struct Trip {
+    wide: u64
+    high: u64
+    across: [i16; 8]
+    down: [i16; 8]
+    is_between: (bool, bool)
+    shifts: (i32, i32)
+    depth: u64
 }
 
 /// Twice as high as a block and a few more: that much of another picture can be needed.
@@ -24,7 +40,7 @@ priv const BIAS: i32 = 8192
 
 fn MoveRoom.new() -> MoveRoom {
     MoveRoom {
-        guesses: [Vec.filled(128 * 129, 0), Vec.filled(128 * 129, 0)], halfway: Halfway { around: Vec.filled(FAR_ROWS * FAR_ROWS, 0), between: Vec.filled(FAR_ROWS * 128 + 16, 0) }, mask: Vec.filled(128 * 129, 0),
+        guesses: [Vec.filled(128 * 129, 0), Vec.filled(128 * 129, 0)], halfway: Halfway { around: Vec.filled(FAR_ROWS * FAR_ROWS, 0), between: Vec.filled(FAR_ROWS * 128 + 16, 0), rows: Vec.filled(136, 0), pairs: Vec.filled(136 * 32, 0) }, mask: Vec.filled(128 * 129, 0),
     }
 }
 
@@ -42,16 +58,16 @@ fn Band1.move_block<T: Dot + std.Copy>(mut g: Band1, m: Maker1<T>, x: Av1Plan, t
             let (back_x, back_y) = (if wide < 4 { 1u64 } else { 0 }, if high < 4 { 1u64 } else { 0 })
             let is_mixed = false
             for i in 0..back_y + 1 { for k in 0..back_x + 1 { if t.block_at(row - back_y + i, col - back_x + k).refs[0] == 0 { is_mixed = true } } }
-            if is_mixed { fetch(m, x, t, b, 0, p, (left, top), (std.num.max(wide, 4), std.num.max(high, 4)), false, mut g.room.halfway, mut d, at, stride) } else {
+            if is_mixed { bring(m, x, t, b, p, (left, top), (std.num.max(wide, 4), std.num.max(high, 4)), mut g.room.halfway, mut d, at, stride) } else {
                 for i in 0..back_y + 1 { for k in 0..back_x + 1 {
                     let c = t.block_at(row - back_y + i, col - back_x + k)
-                    fetch(m, x, t, c, 0, p, (left + k * wide, top + i * high), (wide, high), false, mut g.room.halfway, mut d, at + i * high * stride + k * wide, stride)
+                    bring(m, x, t, c, p, (left + k * wide, top + i * high), (wide, high), mut g.room.halfway, mut d, at + i * high * stride + k * wide, stride)
                 } }
             }
             continue
         }
         if b.refs[1] == 0 && !b.is_mixed {
-            fetch(m, x, t, b, 0, p, (left, top), (wide, high), false, mut g.room.halfway, mut d, at, stride)
+            bring(m, x, t, b, p, (left, top), (wide, high), mut g.room.halfway, mut d, at, stride)
             if b.motion == 1 { g.overlap(m, x, t, b, p, wide, high, mut d) }
             continue
         }
@@ -70,6 +86,27 @@ fn Band1.move_block<T: Dot + std.Copy>(mut g: Band1, m: Maker1<T>, x: Av1Plan, t
         for i in 0..2u64 { fetch(m, x, t, b, i, p, (left, top), (wide, high), true, mut g.room.halfway, mut g.room.guesses[i], 0, 128) }
         g.mix_two(x, b, p, at, wide, high, mut d)
     }
+}
+
+/// Takes the samples of a block of a plane from one other picture. Most of a film stands still or moves by whole samples: such rows are copied.
+@overflow(wrap)
+priv fn bring<T: Dot + std.Copy>(m: Maker1<T>, x: Av1Plan, t: Av1Tile, b: Av1Block, p: u64, place: (u64, u64), size: (u64, u64), mut half: Halfway, mut d: [T], at: u64, stride: u64) {
+    let (from, by, (sx, sy)) = (b.refs[0].to_u64(), b.moves[0], x.q.halves(p))
+    let is_whole = by.x & (8 << sx.to_i16()) - 1 == 0 && by.y & (8 << sy.to_i16()) - 1 == 0 && x.h.scales[from] == (1 << 14, 1 << 14)
+    let is_warped = b.motion == 2 || b.mode is MV_GLOBAL | MV_BOTH_GLOBAL && m.warps[from].is_some()
+    if is_whole && !is_warped && m.refs[from] != NO_PICTURE {
+        let s: view Shot1<T> = m.kept[m.refs[from]]
+        let ((last_x, last_y), (wide, high)) = (s.plane(p), size)
+        let (x0, y0) = (place.0.to_i64() + (by.x >> 3 + sx.to_i16()).to_i64(), place.1.to_i64() + (by.y >> 3 + sy.to_i16()).to_i64())
+        if x0 >= 0 && x0 + wide.to_i64() <= last_x.to_i64() {
+            for i in 0..high {
+                let (row, to) = (s.row(p, std.num.clamp(y0 + i.to_i64(), 0, last_y.to_i64() - 1).to_u64()) + x0.to_u64(), at + i * stride)
+                std.slice.copy_from(mut d[to..to + wide], s.data[row..row + wide])
+            }
+            return
+        }
+    }
+    fetch(m, x, t, b, 0, p, place, size, false, mut half, mut d, at, stride)
 }
 
 /// Takes the samples of a block of a plane from where one of its motions goes, and puts them at `at`: clauses 7.11.3.3 to 7.11.3.5. If `has_two` they are
@@ -95,21 +132,20 @@ priv fn fetch<T: Dot + std.Copy, O: Dot + std.Copy>(
     // In 16ths of a sample.
     let (pos_x, pos_y) = ((place.0 << 4).to_i64() + (2 * by.x.to_i64() >> sx.to_i64()), (place.1 << 4).to_i64() + (2 * by.y.to_i64() >> sy.to_i64()))
     let (x0, y0) = ((pos_x >> 4) - 3, (pos_y >> 4) - 3)
-    let (across, down): (view [i16; 8], view [i16; 8]) = (FINE_TAPS[taps_x + (pos_x & 15).to_u64()], FINE_TAPS[taps_y + (pos_y & 15).to_u64()])
     let is_between = (pos_x & 15 != 0, pos_y & 15 != 0)
-    // Where each row that is needed begins, in the other picture itself, or in `around` if it goes beyond the edges on the sides.
-    let rows = [0u64; 136]
+    let trip = Trip { wide, high, across: FINE_TAPS[taps_x + (pos_x & 15).to_u64()], down: FINE_TAPS[taps_y + (pos_y & 15).to_u64()], is_between, shifts: shifts_for(x.q.depth, has_two), depth: x.q.depth }
     let (first, end) = if is_between.1 { (0u64, high + 7) } else { (3u64, high + 3) }
+    // They are in the other picture itself, or in `around` if they go beyond the edges on the sides.
     if x0 >= 0 && x0 + wide.to_i64() + 7 <= last_x.to_i64() {
-        for i in first..end { rows[i] = s.row(p, std.num.clamp(y0 + i.to_i64(), 0, last_y.to_i64() - 1).to_u64()) + x0.to_u64() }
-        return move_samples(s.data, rows, wide, high, across, down, is_between, shifts_for(x.q.depth, has_two), has_two, x.q.depth.to_i32(), mut out, at, stride)
+        for i in first..end { half.rows[i] = s.row(p, std.num.clamp(y0 + i.to_i64(), 0, last_y.to_i64() - 1).to_u64()) + x0.to_u64() }
+        return move_samples(s.data, half.rows, trip, has_two, mut half.pairs, mut out, at, stride)
     }
     for i in first..end {
         let row = s.row(p, std.num.clamp(y0 + i.to_i64(), 0, last_y.to_i64() - 1).to_u64())
-        rows[i] = i * FAR_ROWS
+        half.rows[i] = i * FAR_ROWS
         for k in 0..wide + 7 { half.around[i * FAR_ROWS + k] = dot_at(s.data, row + std.num.clamp(x0 + k.to_i64(), 0, last_x.to_i64() - 1).to_u64()).to_i16() }
     }
-    move_samples(half.around, rows, wide, high, across, down, is_between, shifts_for(x.q.depth, has_two), has_two, x.q.depth.to_i32(), mut out, at, stride)
+    move_samples(half.around, half.rows, trip, has_two, mut half.pairs, mut out, at, stride)
 }
 
 /// The same from a picture of another size.
@@ -146,44 +182,43 @@ priv fn fetch_scaled<T: Dot + std.Copy, O: Dot + std.Copy>(
 }
 
 /// Clause 7.11.3.4 for a picture of the same size. Samples come by 16, or fewer for narrow blocks.
-@overflow(wrap)
-priv fn move_samples<T: Dot + std.Copy, O: Dot + std.Copy>(
-    d: [T], rows: [u64; 136], wide: u64, high: u64, across: [i16; 8], down: [i16; 8], is_between: (bool, bool), shifts: (i32, i32), has_two: bool, depth: i32, mut out: [O], at: u64, stride: u64,
-) {
-    if !is_between.0 && !is_between.1 {
-        // As they are, or times 16 (4 with 12 bits).
-        let more = (7 - shifts.0).to_i16()
-        for i in 0..high {
-            let (from, to) = (rows[i + 3] + 3, at + i * stride)
-            let k: u64 = 0
-            while k < wide {
-                let x = dots16(d, from + k)
-                put_dots(mut out, to + k, if has_two { (x << more) - many(BIAS) } else { x }, wide - k)
-                k += 16
-            }
-        }
-        return
-    }
+priv fn move_samples<T: Dot + std.Copy, O: Dot + std.Copy>(d: [T], rows: [u64], trip: Trip, has_two: bool, mut two: [i16], mut out: [O], at: u64, stride: u64) {
+    if !trip.is_between.0 && !trip.is_between.1 { return move_whole(d, rows, trip, has_two, mut out, at, stride) }
     // How many pairs of taps there are but for zeros on both sides.
-    let pairs = std.num.max(if is_between.0 { pairs_of(across) } else { 0 }, if is_between.1 { pairs_of(down) } else { 0 })
-    match pairs {
-        4 => move_between(d, rows, wide, high, across, down, is_between, shifts, has_two, depth, 4, mut out, at, stride)
-        3 => move_between(d, rows, wide, high, across, down, is_between, shifts, has_two, depth, 3, mut out, at, stride)
-        _ => move_between(d, rows, wide, high, across, down, is_between, shifts, has_two, depth, 2, mut out, at, stride)
+    let pairs = std.num.max(if trip.is_between.0 { pairs_of(trip.across) } else { 0 }, if trip.is_between.1 { pairs_of(trip.down) } else { 0 })
+    match (pairs, has_two) {
+        (4, true) => move_between(d, rows, trip, true, 4, mut two, mut out, at, stride)
+        (4, false) => move_between(d, rows, trip, false, 4, mut two, mut out, at, stride)
+        (3, true) => move_between(d, rows, trip, true, 3, mut two, mut out, at, stride)
+        (3, false) => move_between(d, rows, trip, false, 3, mut two, mut out, at, stride)
+        (_, true) => move_between(d, rows, trip, true, 2, mut two, mut out, at, stride)
+        _ => move_between(d, rows, trip, false, 2, mut two, mut out, at, stride)
+    }
+}
+
+/// The samples as they are, or if there are two, times 16 (4 with 12 bits).
+@inline(never)
+@overflow(wrap)
+priv fn move_whole<T: Dot + std.Copy, O: Dot + std.Copy>(d: [T], rows: [u64], trip: Trip, has_two: bool, mut out: [O], at: u64, stride: u64) {
+    let (wide, more, lower) = (trip.wide, if has_two { (7 - trip.shifts.0).to_i16() } else { 0 }, if has_two { many(BIAS) } else { many(0) })
+    for i in 0..trip.high {
+        let (from, to, k) = (rows[i + 3] + 3, at + i * stride, 0u64)
+        while k < wide {
+            put_dots(mut out, to + k, (dots16(d, from + k) << more) - lower, wide - k)
+            k += 16
+        }
     }
 }
 
 @inline
 priv fn pairs_of(taps: [i16; 8]) -> u64 { if taps[0] != 0 || taps[7] != 0 { 4 } else if taps[1] != 0 || taps[6] != 0 { 3 } else { 2 } }
 
-/// Where samples come from between those of the other picture. `pairs` is always the same number for a caller, so that this is made for each of them.
+/// Where samples come from between those of the other picture. `has_two` and `pairs` are always the same for a caller, so that this is made for each of them.
 @inline(always)
 @overflow(wrap)
-priv fn move_between<T: Dot + std.Copy, O: Dot + std.Copy>(
-    d: [T], rows: [u64; 136], wide: u64, high: u64, across: [i16; 8], down: [i16; 8], is_between: (bool, bool), shifts: (i32, i32), has_two: bool, depth: i32, pairs: u64, mut out: [O], at: u64, stride: u64,
-) {
-    let (shift, after) = shifts
-    let most = std.simd.i16x16.splat(((1i32 << depth) - 1).to_i16())
+priv fn move_between<T: Dot + std.Copy, O: Dot + std.Copy>(d: [T], rows: [u64], trip: Trip, has_two: bool, pairs: u64, mut two: [i16], mut out: [O], at: u64, stride: u64) {
+    let Trip { wide, high, across, down, is_between, shifts: (shift, after), depth } = trip
+    let most = many(Dot.most<O>(depth))
     let first = 4 - pairs
     let (tx, ty) = (all_taps(across, first), all_taps(down, first))
     // Two guesses are put out lower, and one within what samples can be.
@@ -206,27 +241,25 @@ priv fn move_between<T: Dot + std.Copy, O: Dot + std.Copy>(
     // What isn't between two samples across needn't be made larger first.
     let less = if is_between.0 { after } else if has_two { shift } else { after - 7 + shift }
     let half = all8((1 << (less - 1)) - if has_two { BIAS << less } else { 0 })
-    let nothing = many(0)
-    let (even, odd) = ([nothing; 136], [nothing; 136])
     let k: u64 = 0
     while k < wide {
         // One column of 16 after the other. Each two rows are put beside each other once, and used several times.
-        let last = nothing
+        let last = many(0)
         for i in 0..high + pairs * 2 - 1 {
             let from = rows[i + first] + k
             let x = if is_between.0 { across_sixteen(d[from + first..from + first + 24], tx, pairs, round, shift) } else { dots16(d, from + 3) }
             if i > 0 {
                 let (a, b) = in_pairs(last, x)
-                even[i - 1] = a
-                odd[i - 1] = b
+                a.store_slice(mut two, i * 32 - 32)
+                b.store_slice(mut two, i * 32 - 16)
             }
             last = x
         }
         for i in 0..high {
             let (a, b) = (half, half)
             for j in 0..pairs {
-                a = a + even[i + j * 2].madd(ty[j])
-                b = b + odd[i + j * 2].madd(ty[j])
+                a = a + std.simd.i16x16.load_slice(two, i * 32 + j * 64).madd(ty[j])
+                b = b + std.simd.i16x16.load_slice(two, i * 32 + j * 64 + 16).madd(ty[j])
             }
             put_dots(mut out, at + i * stride + k, in_turns(a >> less, b >> less).max(least).min(highest), wide - k)
         }
@@ -310,34 +343,36 @@ priv fn warp_block<T: Dot + std.Copy, O: Dot + std.Copy>(s: Shot1<T>, p: u64, pl
     let (wide, high) = s.plane(p)
     let (last_x, last_y) = (wide.to_i64() - 1, high.to_i64() - 1)
     let (shift, after) = shifts_for(s.q.depth, has_two)
-    let most = (1i32 << s.q.depth.to_i32()) - 1
+    let most = Dot.most<O>(s.q.depth)
     for i8 in 0..size.1 / 8 {
         for j8 in 0..size.0 / 8 {
             let (from_x, from_y) = ((place.0 + j8 * 8 + 4 << sx).to_i64(), (place.1 + i8 * 8 + 4 << sy).to_i64())
             let x4 = w.by[2].to_i64() * from_x + w.by[3].to_i64() * from_y + w.by[0].to_i64() >> sx.to_i64()
             let y4 = w.by[4].to_i64() * from_x + w.by[5].to_i64() * from_y + w.by[1].to_i64() >> sy.to_i64()
             let (part_x, part_y) = ((x4 & 65535).to_i32(), (y4 & 65535).to_i32())
+            let x0 = (x4 >> 16) - 7
+            // What the rows become goes down here, so that both ways take eight that are beside each other.
             for i in 0..15u64 {
-                let row = s.row(p, std.num.clamp((y4 >> 16) + i.to_i64() - 7, 0, last_y).to_u64())
-                for k in 0..8u64 {
-                    let tap: view [i16; 8] = WARP_TAPS[(part_x + w.alpha * (k.to_i32() - 4) + w.beta * (i.to_i32() - 7) + 512 >> 10).to_u64() + 64]
-                    let sum: i32 = 0
-                    for j in 0..8u64 { sum += tap[j].to_i32() * dot_at(s.data, row + std.num.clamp((x4 >> 16) + (k + j).to_i64() - 7, 0, last_x).to_u64()) }
-                    half.between[i * 128 + k] = (sum + (1 << (shift - 1)) >> shift).to_i16()
-                }
+                let (row, line) = (s.row(p, std.num.clamp((y4 >> 16) + i.to_i64() - 7, 0, last_y).to_u64()), [0i16; 16])
+                if x0 >= 0 && x0 + 16 <= last_x { line = dots16(s.data, row + x0.to_u64()).to_array() } else { for k in 0..15u64 { line[k] = dot_at(s.data, row + std.num.clamp(x0 + k.to_i64(), 0, last_x).to_u64()).to_i16() } }
+                let turn = part_x + w.beta * (i.to_i32() - 7) + 512
+                for k in 0..8u64 { half.between[k * 16 + i] = (eight_taps(line, k, turn + w.alpha * (k.to_i32() - 4)) + (1 << (shift - 1)) >> shift).to_i16() }
             }
             for i in 0..8u64 {
+                let turn = part_y + w.delta * (i.to_i32() - 4) + 512
                 for k in 0..8u64 {
-                    let tap: view [i16; 8] = WARP_TAPS[(part_y + w.gamma * (k.to_i32() - 4) + w.delta * (i.to_i32() - 4) + 512 >> 10).to_u64() + 64]
-                    let sum: i32 = 0
-                    for j in 0..8u64 { sum += tap[j].to_i32() * half.between[(i + j) * 128 + k].to_i32() }
-                    let c = sum + (1 << (after - 1)) >> after
+                    let c = eight_taps(half.between[k * 16..k * 16 + 16], i, turn + w.gamma * (k.to_i32() - 4)) + (1 << (after - 1)) >> after
                     put_dot(mut out, at + (i8 * 8 + i) * stride + j8 * 8 + k, if has_two { c - BIAS } else { std.num.clamp(c, 0, most) })
                 }
             }
         }
     }
 }
+
+/// Eight numbers of a row from `at` on, each times its tap for this part of a sample.
+@inline(always)
+@overflow(wrap)
+priv fn eight_taps(row: [i16], at: u64, turn: i32) -> i32 { std.simd.i16x8.load_slice(row, at).madd(std.simd.i16x8.load_slice(WARP_TAPS[(turn >> 10).to_u64() + 64], 0)).reduce_add() }
 
 // --- Several guesses ----------------------------------------------------------------------------
 
@@ -449,7 +484,7 @@ priv fn halve_mask(mut mask: [i16], half: (u64, u64), wide: u64, high: u64) {
 priv fn Band1.mix_two<T: Dot + std.Copy>(mut g: Band1, x: Av1Plan, b: Av1Block, p: u64, at: u64, wide: u64, high: u64, mut d: [T]) {
     let stride = g.strides[p]
     let more = if x.q.depth == 12 { 2i32 } else { 4 }
-    let (most, none) = (many((1i32 << x.q.depth.to_i32()) - 1), many(0))
+    let (most, none) = (many(Dot.most<T>(x.q.depth)), many(0))
     let is_masked = b.mix is MIX_WEDGE | MIX_DIFFERENCE
     if is_masked && p == 0 {
         if b.mix == MIX_WEDGE { wedge_mask(b, mut g.room.mask) } else {
@@ -468,14 +503,26 @@ priv fn Band1.mix_two<T: Dot + std.Copy>(mut g: Band1, x: Av1Plan, b: Av1Block, 
         }
     }
     if is_masked && p == 1 { halve_mask(mut g.room.mask, x.q.halves(1), wide, high) }
+    if b.mix == MIX_EVEN {
+        let half = many(2 * BIAS + (1 << more))
+        for y in 0..high {
+            let (a, b, k) = (g.room.guesses[0][y * 128..y * 128 + 128], g.room.guesses[1][y * 128..y * 128 + 128], 0u64)
+            while k < wide {
+                // What is too large for 16 bits is more than any sample can be, too.
+                let c = std.simd.i16x16.sat_add(std.simd.i16x16.sat_add(std.simd.i16x16.load_slice(a, k), std.simd.i16x16.load_slice(b, k)), half) >> (more + 1).to_i16()
+                put_dots(mut d, at + y * stride + k, c.max(none).min(most), wide - k)
+                k += 16
+            }
+        }
+        return
+    }
     let (one, two) = if b.mix == MIX_DISTANCE { shares_of(x, b.refs) } else { (8i32, 8i32) }
-    let (evenly, by_share, by_mask) = (many(2 * BIAS + (1 << more)), all8(16 * BIAS + (8 << more)), all8(64 * BIAS + (32 << more)))
+    let (by_share, by_mask) = (all8(16 * BIAS + (8 << more)), all8(64 * BIAS + (32 << more)))
     for y in 0..high {
         let k: u64 = 0
         while k < wide {
             let (first, second) = (std.simd.i16x16.load_slice(g.room.guesses[0], y * 128 + k), std.simd.i16x16.load_slice(g.room.guesses[1], y * 128 + k))
-            // What is too large for 16 bits is more than any sample can be, too.
-            let c = if b.mix == MIX_EVEN { std.simd.i16x16.sat_add(std.simd.i16x16.sat_add(first, second), evenly) >> (more + 1).to_i16() } else if is_masked {
+            let c = if is_masked {
                 let much = std.simd.i16x16.load_slice(g.room.mask, y * 128 + k)
                 mixed(first, second, much, many(64) - much, by_mask, 6 + more)
             } else { mixed(first, second, many(one), many(two), by_share, 4 + more) }

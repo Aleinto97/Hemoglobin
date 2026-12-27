@@ -14,10 +14,14 @@ pub trait Dot {
     fn put_eight(mut d: [Self], at: u64, v: simd<i16, 8>);
     fn whole(x: Self) -> i32;
     fn of(x: i32) -> Self;
+    /// The highest sample with so many bits.
+    fn most(depth: u64) -> i32;
     /// Eight bytes at once, and how many samples these are.
     fn word(d: [Self], at: u64) -> u64;
     fn put_word(mut d: [Self], at: u64, n: u64);
     fn per_word() -> u64;
+    /// Puts samples out as bytes, without so many of their lowest bits.
+    fn lower(d: [Self], down: i16, mut out: [u8]);
     /// See `Maker1.make_chunk`.
     fn make_chunk(m: Av1Maker, x: Av1Plan, k: u64, mut d: [Self], mut g: Band1);
 }
@@ -44,11 +48,14 @@ impl Dot for u8 {
     @inline(always)
     fn of(x: i32) -> u8 { x.to_u8() }
     @inline(always)
+    fn most(depth: u64) -> i32 { 255 }
+    @inline(always)
     fn word(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
     @inline(always)
     fn put_word(mut d: [u8], at: u64, n: u64) { std.bytes.store_u64_le_slice(mut d, at, n) }
     @inline(always)
     fn per_word() -> u64 { 8 }
+    fn lower(d: [u8], down: i16, mut out: [u8]) { let _ = std.slice.copy_from(mut out, d) }
     fn make_chunk(m: Av1Maker, x: Av1Plan, k: u64, mut d: [u8], mut g: Band1) { m.small.make_chunk(x, k, mut d, mut g) }
 }
 
@@ -66,6 +73,8 @@ impl Dot for i16 {
     @inline(always)
     fn of(x: i32) -> i16 { x.to_i16() }
     @inline(always)
+    fn most(depth: u64) -> i32 { (1i32 << depth.to_i32()) - 1 }
+    @inline(always)
     fn word(d: [i16], at: u64) -> u64 { d[at].to_u16().to_u64() | d[at + 1].to_u16().to_u64() << 16 | d[at + 2].to_u16().to_u64() << 32 | d[at + 3].to_u16().to_u64() << 48 }
     @inline(always)
     fn put_word(mut d: [i16], at: u64, n: u64) {
@@ -76,6 +85,15 @@ impl Dot for i16 {
     }
     @inline(always)
     fn per_word() -> u64 { 4 }
+    @overflow(wrap)
+    fn lower(d: [i16], down: i16, mut out: [u8]) {
+        let half = many(if down == 0 { 0 } else { 1i32 << (down - 1).to_i32() })
+        let k: u64 = 0
+        while k < d.len {
+            put_dots(mut out, k, (cut_off(d, k) + half >> down).min(many(255)), d.len - k)
+            k += 16
+        }
+    }
     fn make_chunk(m: Av1Maker, x: Av1Plan, k: u64, mut d: [i16], mut g: Band1) { m.large.make_chunk(x, k, mut d, mut g) }
 }
 
@@ -424,24 +442,21 @@ priv fn Maker1.make_rows<T: Dot + std.Copy>(m: Maker1<T>, p: u64, from: u64, mut
     let s = m.shot(m.seen)
     if p >= s.q.planes { return }
     let (wide, down) = (s.plane(p).0, (s.q.depth - 8).to_i16())
-    let half = many(if down == 0 { 0 } else { 1i32 << (down - 1).to_i32() })
     for y in 0..out.len / wide {
-        let k: u64 = 0
-        while k < wide {
-            let x = if m.grained is .Some(g) { cut_off(g.planes[p].data, (from + y) * wide + k, wide - k) } else { dots16(s.data, s.row(p, from + y) + k) }
-            put_dots(mut out, y * wide + k, if down == 0 { x } else { (x + half >> down).min(many(255)) }, wide - k)
-            k += 16
+        if m.grained is .Some(g) { Dot.lower<i16>(g.planes[p].data[(from + y) * wide..(from + y + 1) * wide], down, mut out[y * wide..(y + 1) * wide]) } else {
+            let at = s.row(p, from + y)
+            Dot.lower<T>(s.data[at..at + wide], down, mut out[y * wide..(y + 1) * wide])
         }
     }
 }
 
-/// 16 numbers, of which only the first `left` are sure to be there.
+/// 16 numbers, or as many as there are and zeros.
 @inline(always)
 @overflow(wrap)
-priv fn cut_off(d: [i16], at: u64, left: u64) -> simd<i16, 16> {
-    if left >= 16 { return std.simd.i16x16.load_slice(d, at) }
+priv fn cut_off(d: [i16], at: u64) -> simd<i16, 16> {
+    if d.len - at >= 16 { return std.simd.i16x16.load_slice(d, at) }
     let all = [0i16; 16]
-    for i in 0..left { all[i] = d[at + i] }
+    for i in 0..d.len - at { all[i] = d[at + i] }
     std.simd.i16x16.from_array(all)
 }
 
