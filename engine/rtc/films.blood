@@ -99,8 +99,11 @@ fn FilmIn.new(packing: Packing) -> FilmIn {
 
 /// A packet, or nothing but its number.
 fn FilmIn.hear(mut f: FilmIn, number: u64, time: u32, is_last: bool, body: [u8], now: f64) {
+    let was_quiet = now > f.came + TOO_LATE
     f.came = now
     f.parts.take(number, time, is_last, body)
+    // The network was away: nobody has all that any more, and a whole picture is here sooner.
+    if was_quiet && !f.parts.missing().is_empty() { f.parts.skip() }
     while f.parts.next() is .Some(p) {
         f.pictures += 1
         f.pace.note(now)
@@ -192,20 +195,26 @@ struct FilmOut {
     next: Option<(media.Picture, f64)>
     /// The other side needs a whole one.
     wants_key: bool
-    /// When the last one was taken, and how much time there is between two, on average.
+    /// When the last one was taken, when the next one is due, and how much time there is between two, on average.
     taken: f64
+    due: f64
     pace: f64
     count: u32
     /// Packets that went, by their numbers beyond 65535: whether they are the last of a picture, their time, and what is in them.
     kept: std.VecDeque<(u64, bool, u32, Vec<u8>)>
     again_number: u64
-    /// Of how many parts of the picture's sides only this many go: sixteenths, by how few bits there are. And for how many pictures that was right.
+    /// Of how many parts of the picture's sides only this many go: sixteenths, by how few bits there are. For how many pictures that was far too much, and for how many
+    /// there was room for more.
     sides: u32
+    rough: u32
     calm: u32
     /// What the page wants at most: bits and pictures a second, and by how much smaller the picture is at least.
     most_bits: f64
     most_pace: f64
     smaller: f64
+    /// It is a screen, which somebody has to read: with too few bits it gets fewer pictures instead of smaller ones, and there are so many milliseconds between them then.
+    keeps_size: bool
+    rest: f64
     /// There were enough bits for it the last time.
     is_on: bool
     /// How large the last one was, how many there were, how many of them whole, how many go in a second, and how often packets and whole ones were asked for.
@@ -218,21 +227,24 @@ struct FilmOut {
 
 fn FilmOut.new(number: u64) -> FilmOut {
     FilmOut {
-        writer: [media.Vp8Writer.new()], is_away: false, next: .None, wants_key: false, taken: 0.0, pace: 33.0, count: 0, kept: std.VecDeque.new(), again_number: number, sides: 16, calm: 0, most_bits: MOST_BITS, most_pace: 0.0,
-        smaller: 1.0, is_on: false, size: (0, 0), pictures: 0, keys: 0, shown: Pace.new(), askings: (0, 0),
+        writer: [media.Vp8Writer.new()], is_away: false, next: .None, wants_key: false, taken: 0.0, due: 0.0, pace: 33.0, count: 0, kept: std.VecDeque.new(), again_number: number, sides: 16, rough: 0, calm: 0, most_bits: MOST_BITS, most_pace: 0.0,
+        smaller: 1.0, keeps_size: false, rest: 0.0, is_on: false, size: (0, 0), pictures: 0, keys: 0, shown: Pace.new(), askings: (0, 0),
     }
 }
 
 /// Takes a picture. It is written now, or once the one before is. `bits`: so many there are in a second.
 fn FilmOut.show(mut f: FilmOut, move p: media.Picture, section: u64, source: u32, bits: f64, now: f64) -> Option<Work> {
-    // A bit earlier than wanted is fine, as cameras aren't exact.
-    if now - f.taken < f.most_pace * 0.9 || p.width == 0 || p.height == 0 { return .None }
+    // A bit earlier than wanted is fine, as cameras aren't exact. So is one that makes up for another that was late: of thirty in a second, twenty go.
+    let pace = f.most_pace.max(f.rest)
+    let due = f.due.min(f.taken + pace)
+    if now < due - pace * 0.1 || p.width == 0 || p.height == 0 { return .None }
     if f.is_away {
         f.next = .Some((move p, bits))
         return .None
     }
     if f.taken > 0.0 { f.pace += ((now - f.taken).clamp(5.0, 1000.0) - f.pace) * 0.1 }
     f.taken = now
+    f.due = (due + pace).max(now - pace)
     f.shown.note(now)
     f.is_away = true
     // Even sides, and nothing larger than what it is.
@@ -249,11 +261,13 @@ fn FilmOut.next_one(mut f: FilmOut, section: u64, source: u32, now: f64) -> Opti
     if f.is_on { f.show(move p, section, source, bits, now) } else { .None }
 }
 
-fn FilmOut.limit(mut f: FilmOut, bits: f64, pace: f64, smaller: f64) {
+fn FilmOut.limit(mut f: FilmOut, bits: f64, pace: f64, smaller: f64, keeps_size: bool) {
     f.most_bits = if bits > 0.0 { bits.clamp(LEAST_BITS, MOST_BITS) } else { 0.0 }
     // With none at all, the next picture stands still.
     f.most_pace = 1000.0 / pace.max(0.0001)
     f.smaller = smaller.max(1.0)
+    if keeps_size { f.sides = 16 } else { f.rest = 0.0 }
+    f.keeps_size = keeps_size
 }
 
 /// Keeps a packet for whoever asks for it again.
@@ -280,12 +294,14 @@ fn FilmOut.done(mut f: FilmOut, move writer: Vec<media.Vp8Writer>, made: media.W
     if made.is_key { f.keys += 1 }
     f.count += 1
     // Too few bits for so many samples look worse than fewer samples.
-    f.calm = if made.coarse > 100 { std.num.min(f.calm, 1000) + 1100 } else if made.coarse < 45 { if f.calm > 1000 { 0 } else { f.calm + 1 } } else { 0 }
-    if f.calm > 1000 + 8 * 1100 && f.sides > 4 {
-        f.sides -= if f.sides > 12 { 4 } else { 2 }
-        f.calm = 0
-    } else if f.calm > 90 && f.calm < 1000 && f.sides < 16 {
-        f.sides += 2
+    f.rough = if made.coarse > 100 { f.rough + 1 } else { f.rough.saturating_sub(1) }
+    f.calm = if made.coarse < 64 { f.calm + 1 } else { 0 }
+    if f.rough > 8 {
+        if f.keeps_size { f.rest = (f.rest.max(f.pace) * 1.5).min(200.0) } else if f.sides > 4 { f.sides -= if f.sides > 12 { 4 } else { 2 } }
+        f.rough = 0
+    } else if f.calm > 90 {
+        f.sides = std.num.min(f.sides + 2, 16)
+        f.rest = if f.rest > 50.0 { f.rest / 1.5 } else { 0.0 }
         f.calm = 0
     }
     split_vp8(made.data, f.count, PIECE_OF_PICTURE)
@@ -307,8 +323,8 @@ struct Traffic {
     pub waits: f64
     until: f64
     changed: f64
-    /// There was too much once, so from there on it goes slowly.
-    was_full: bool
+    /// How much went when there was too much the last time. Up to near there it goes quickly, and from there on slowly.
+    full: f64
     /// There is another size of the pictures, but not enough for it.
     waits_for_more: bool
 }
@@ -316,7 +332,7 @@ struct Traffic {
 /// Milliseconds that packets may wait.
 priv const MAY_WAIT: f64 = 40.0
 
-fn Traffic.new() -> Traffic { Traffic { goal: FIRST_BITS, most: std.f64.INFINITY, sent: std.VecDeque.new(), got: std.VecDeque.new(), quickest: [], waits: 0.0, until: 0.0, changed: 0.0, was_full: false, waits_for_more: false } }
+fn Traffic.new() -> Traffic { Traffic { goal: FIRST_BITS, most: std.f64.INFINITY, sent: std.VecDeque.new(), got: std.VecDeque.new(), quickest: [], waits: 0.0, until: 0.0, changed: 0.0, full: std.f64.INFINITY, waits_for_more: false } }
 
 fn Traffic.note(mut t: Traffic, place: u64, size: u64, now: f64) {
     if t.sent.len() > 5000 { let _ = t.sent.pop_front() }
@@ -365,13 +381,15 @@ fn Traffic.steer(mut t: Traffic, flows: f64, lost: f64, round: f64, now: f64) {
     t.changed = now
     if now < t.until { return }
     if t.waits > MAY_WAIT || lost > 0.1 {
+        // Where most is lost the network was away. That says nothing about how much it takes.
+        if lost < 0.5 { t.full = if t.waits > MAY_WAIT { flows } else { t.goal } }
         t.goal = (if t.waits > MAY_WAIT { flows * 0.85 } else { t.goal * (1.0 - lost / 2.0) }).min(t.goal)
-        t.was_full = true
         t.until = now + round + 300.0
     } else if t.waits < MAY_WAIT / 2.0 && lost < 0.03 {
         // Nobody knows more about the network than what went over it. Where that isn't enough for the next size of the pictures, only trying helps.
         let most = if t.waits_for_more { std.f64.INFINITY } else { flows * 1.6 + 100_000.0 }
-        t.goal = (t.goal * (1.0 + (if t.was_full { 0.08 } else { 0.6 }) * time)).min(most.max(t.goal))
+        let is_near = t.goal > t.full * 0.8 && t.goal < t.full * 1.4
+        t.goal = (t.goal * (1.0 + (if is_near { 0.08 } else { 0.6 }) * time)).min(most.max(t.goal))
     }
     t.goal = t.goal.min(t.most).clamp(LEAST_BITS, MOST_BITS)
 }

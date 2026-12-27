@@ -101,6 +101,8 @@ pub struct Drawing {
     pub paths: js.Pool<paint.Path>
     /// ImageBitmaps, and the images of patterns.
     pub bitmaps: js.Pool<paint.Bitmap>
+    /// The one of these that was a passing picture last, and how many builtins waited for scripts then.
+    passing: Option<(u32, u32)> = .None
     /// The colours of ImageBitmaps that a script wants without their alpha in them, by the numbers above.
     pub plain: Map<u32, Vec<u32>>
     /// WebGL contexts, one in each or none: `gl.blood`.
@@ -299,6 +301,7 @@ priv fn release_drawing(mut p: page.Page, class: u16, id: u32) {
         BITMAP => {
             p.web.api.drawing.bitmaps.remove(id)
             let _ = p.web.api.drawing.plain.remove(id)
+            if p.web.api.drawing.passing is .Some((last, _)) && last == id { p.web.api.drawing.passing = .None }
         }
         SCENE => {
             let n = if p.web.api.drawing.scenes.cells[id].is_empty() { dom.NONE } else { p.web.api.drawing.scenes.cells[id][0].node }
@@ -1527,12 +1530,19 @@ priv fn picture_of(mut p: page.Page, v: js.Value) -> Option<Picture> {
     }
 }
 
-/// A picture that nobody keeps.
+/// A picture that nobody keeps. It takes the place of the one before, unless the builtin that wanted that still waits for a script: who
+/// draws a film sixty times a second would leave as many large pictures to the collector.
 priv fn passing_picture(mut p: page.Page, move b: Option<paint.Bitmap>) -> Picture {
     let .Some(x) = move b else { return .Missing }
+    if p.web.api.drawing.passing is .Some((last, waited)) && p.vm.exec.nesting <= waited {
+        p.web.api.drawing.bitmaps.cells[last] = move x
+        let _ = p.web.api.drawing.plain.remove(last)
+        return .Bitmap(last)
+    }
     p.vm.debt += x.pixels.len() * 4
     let id = p.web.api.drawing.bitmaps.add(move x)
     let _ = p.vm.add_obj(js.NO_OBJECT, .Host { class: BITMAP, id }, 0)
+    p.web.api.drawing.passing = .Some((id, p.vm.exec.nesting))
     .Bitmap(id)
 }
 

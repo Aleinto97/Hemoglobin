@@ -38,7 +38,7 @@ class MediaStreamTrack extends EventTarget {
   #ears = new Set
   #eyes = new Set
   #friends = new Set
-  contentHint = ''
+  #hint = ''
   constructor(key, kind, from, id) {
     illegal(key)
     super()
@@ -56,12 +56,21 @@ class MediaStreamTrack extends EventTarget {
     this.#isOn = !!on
     for (const [f] of [...this.#friends]) f()
   }
+  // What matters most to whoever sends it.
+  get contentHint() { return this.#hint }
+  set contentHint(hint) {
+    hint = `${hint}`
+    if (hint === this.#hint || hint && !(this.#kind === 'audio' ? ['speech', 'speech-recognition', 'music'] : ['motion', 'detail', 'text']).includes(hint)) return
+    this.#hint = hint
+    for (const [f] of [...this.#friends]) f()
+  }
   get muted() { return !!this.#from.muted }
   get readyState() { return this.#hasEnded ? 'ended' : 'live' }
   stop() { this.#end() }
   clone() {
     const copy = newTrack(this.#kind, this.#from)
     copy.#isOn = this.#isOn
+    copy.#hint = this.#hint
     copy.#limits = this.#limits
     copy.#hasEnded = this.#hasEnded
     if (copy.#hasEnded) this.#from.tracks.delete(copy)
@@ -270,15 +279,23 @@ class MediaStreamAudioSourceNode extends AudioNode {
     super(KEY, context, { kind: FILM, inputs: 0 })
     this.#stream = stream
     keep(this)
-    let next = 0
+    let next = 0, least = Infinity, since = 0, skips = 0
     follow(track, (left, right, rate) => {
-      const now = context.currentTime
+      const now = context.currentTime, takes = left.length / rate
+      // One that stands still would have all of it afterwards.
+      if (context.state !== 'running') return
       // It begins, or was left behind.
       if (next < now) next = now + LATE
-      // A context that stands still would have all of it afterwards.
-      if (next > now + 0.5) return
+      // After a moment in which the page was busy it comes in a heap, and all that follows would be late for good. So what was never needed in a second goes.
+      least = Math.min(least, next - now)
+      if (now > since + 1) {
+        skips = least > 2 * LATE ? least - LATE : 0
+        least = Infinity
+        since = now
+      }
+      if (skips > 0) return skips -= takes
       $.soundPour(hostOf(this), next, rate, left, right)
-      next += left.length / rate
+      next += takes
     })
   }
   get mediaStream() { return this.#stream }
