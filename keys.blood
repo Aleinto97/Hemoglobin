@@ -37,8 +37,11 @@ pub struct KeySheet {
     pub asks_pin: bool = false
     pub is_new_pin: bool = false
     pub least: u32 = 4
-    /// The accounts that the key has for this website.
+    /// The accounts that the key has for this website, or before the user touched one those that this computer has a passkey for. Or it can keep the
+    /// new one.
     pub names: Vec<str> = []
+    pub is_own: bool = false
+    pub saves: bool = false
     /// It goes on when the user tries once more.
     pub is_stuck: bool = false
 }
@@ -67,16 +70,23 @@ priv fn is_security_key(d: [u8]) -> bool {
     false
 }
 
-/// Whether pages can ask for keys at all: suites bring their own, and in a window somebody can plug one in.
-fn Browser.has_keys(b: Browser) -> bool { b.is_driven || b.options.window && std.os.linux() }
+/// Whether pages can ask for keys at all: suites bring their own, and in a window there is somebody who has some.
+fn Browser.has_keys(b: Browser) -> bool { b.is_driven || b.options.window && !std.os.windows() }
 
 /// The wish that the window asks the user about.
-priv fn Browser.asked_wish(b: Browser) -> Option<u64> { b.ceremonies.find_index({ c => !(c.wish.mediation is .Conditional) }) }
+fn Browser.asked_wish(b: Browser) -> Option<u64> { b.ceremonies.find_index({ c => c.is_modal() }) }
+
+/// The same as long as a security key could do it.
+fn Browser.wish_for_keys(b: Browser) -> Option<u64> {
+    let k = b.asked_wish()?
+    let c: view Ceremony = b.ceremonies[k]
+    if std.os.linux() && c.step is .No && !c.wish.is_immediate && !(c.wish.new is .Some(n) && n.attachment == "platform") { .Some(k) } else { .None }
+}
 
 /// Looks after the security keys: those that came, and those that nobody needs any more.
 fn Browser.tend_keys(mut b: Browser, now: u64) needs { Machine } {
     if b.is_driven || b.keys_at > now && b.key_lines.is_empty() { return }
-    let wish = b.asked_wish()
+    let wish = b.wish_for_keys()
     let number = if wish is .Some(k) { b.ceremonies[k].number } else { 0 }
     let i: u64 = 0
     while i < b.key_lines.len() {
@@ -208,6 +218,20 @@ fn Browser.obey_key(mut b: Browser, path: str, move n: fido.News) needs { Machin
 /// What the user can do for a wish.
 priv fn Browser.touch_for(b: Browser, k: u64) -> str { if b.ceremonies[k].wish.new.is_some() { "Touch your security key to register it." } else { "Touch your security key to sign in." } }
 
+/// The same with so many security keys there, of which so many are `ready`, and with what this computer has itself.
+priv fn Browser.advice(b: Browser, k: u64, all: u64, ready: u64) -> str {
+    let c: view Ceremony = b.ceremonies[k]
+    let (may_plug, choose) = (b.wish_for_keys().is_some(), "ouch the security key that you want to use.")
+    let how = if !may_plug || all > 0 && ready == 0 { "" } else if all > 1 { "t$choose" } else if all == 1 { "touch your security key." } else { "plug in your security key." }
+    if c.can_keep { return if how == "" { "Save it on this computer?" } else { "Save it on this computer, or $how" } }
+    if !c.own.is_empty() { return if how == "" { "" } else { "Or $how" } }
+    if all > 0 { return if ready == 0 { "One moment…" } else if all > 1 { "T$choose" } else { b.touch_for(k) } }
+    if c.sheet.is_stuck { return "" }
+    if c.wish.new.is_none() && b.may_use_own(c.page) { return "There is no passkey for ${c.rp} on this computer.${if may_plug { " If it is on a security key, plug that in." } else { "" }}" }
+    if may_plug { return "Plug in your security key." }
+    if b.profile.folder == "" { "A private window keeps no passkeys." } else if !b.has_keyring() { "This desktop has no keyring, and without one no passkey can stay on this computer." } else { "${c.rp} wants a kind of passkey that Hemoglobin can't make." }
+}
+
 /// Has a security key do what the page wants, in place of the one that was to do it before.
 priv fn Browser.choose_key(mut b: Browser, k: u64, i: u64) needs { Machine } {
     let (path, was) = (b.key_lines[i].path.clone(), b.ceremonies[k].chosen.clone())
@@ -257,22 +281,22 @@ priv fn Browser.lose_key(mut b: Browser, k: u64, i: u64, why: fido.Why) needs { 
     } }
 }
 
-/// Has the only key do it, or all blink until the user touches the one that they mean. And says so in the window.
+/// Has the only key do it, or all blink until the user touches the one that they mean, also instead of what this computer has. And says so in the window.
 fn Browser.say_what_to_do(mut b: Browser) needs { Machine } {
     let k = b.asked_wish() ?? return
-    let number = b.ceremonies[k].number
+    b.news.push(.Tabs)
+    if b.ceremonies[k].step != .No { return }
+    let (number, has_own) = (b.ceremonies[k].number, b.ceremonies[k].can_keep || !b.ceremonies[k].own.is_empty())
     let all = [i for i in 0..b.key_lines.len() if b.key_lines[i].wish == number && b.key_lines[i].process.is_some() && b.key_lines[i].ends_by == std.u64.MAX]
     let here = [i for i in all if b.key_lines[i].is_here]
-    if b.ceremonies[k].chosen == "" && here.len() == 1 && all.len() == 1 && !b.key_lines[here[0]].is_blinking { b.choose_key(k, here[0]) } else {
+    if b.ceremonies[k].chosen == "" && here.len() == 1 && all.len() == 1 && !has_own && !b.key_lines[here[0]].is_blinking { b.choose_key(k, here[0]) } else {
         for i in here {
             if b.key_lines[i].is_blinking || b.key_lines[i].path == b.ceremonies[k].chosen { continue }
             b.key_lines[i].is_blinking = true
             b.tell_key(i, .Blink)
         }
     }
-    let say = if b.ceremonies[k].chosen != "" { b.ceremonies[k].sheet.say.clone() } else if all.len() > 1 { "Touch the security key that you want to use." } else if !here.is_empty() { b.touch_for(k) } else if !all.is_empty() { "One moment…" } else if b.ceremonies[k].sheet.is_stuck { "" } else { "Plug in your security key." }
-    if say != b.ceremonies[k].sheet.say { b.ceremonies[k].sheet.say = say }
-    b.news.push(.Tabs)
+    if b.ceremonies[k].chosen == "" { b.ceremonies[k].sheet.say = b.advice(k, all.len(), here.len()) }
 }
 
 /// What a key said, if it is what the page asked for and nothing else. A key could sign for another website, or claim that it saw the user.
@@ -317,30 +341,45 @@ priv fn Browser.proof_of(b: Browser, c: Ceremony, n: fido.News) -> Option<page.P
 pub fn Browser.key_sheet(b: Browser, tab: u32) -> Option<KeySheet> {
     let c: view Ceremony = b.ceremonies[b.asked_wish()?]
     let (top, id) = b.top_of(c.page)?
-    if id != tab || b.is_driven { return .None }
+    // Pages that want no question hear of that alone if there is nothing here.
+    if id != tab || b.is_driven || c.wish.is_immediate && c.own.is_empty() { return .None }
     let (own, outer) = (b.pages[b.page(c.page)?].origin.clone(), b.pages[b.page(top)?].origin.clone())
     let (name, tells) = if c.wish.new is .Some(n) { (one_line(cut(if n.name == "" { n.shown.clone() } else { n.name.clone() }, MOST_NAME)), n.attests) } else { ("", false) }
-    .Some(KeySheet { id: c.number, rp: c.rp.clone(), is_new: c.wish.new.is_some(), name, tells, by_user: c.by_user, asker: if own == outer { "" } else { host_in(own) }, ..c.sheet.clone() })
+    let is_open = c.step is .No && c.chosen == ""
+    let is_own = is_open && !c.own.is_empty()
+    .Some(KeySheet {
+        id: c.number, rp: c.rp.clone(), is_new: c.wish.new.is_some(), name, tells, by_user: c.by_user, asker: if own == outer { "" } else { host_in(own) },
+        names: if is_own { [x.1.clone() for x in c.own] } else { c.sheet.names.clone() }, is_own, saves: is_open && c.can_keep, ..c.sheet.clone()
+    })
 }
 
-/// The user answers in the window: `pin` with a text, `take` with the place of an account, `again`, or `close`.
+/// The user answers in the window: `pin` with a text, `take` with the place of an account on a security key and `own` with one of this computer,
+/// `save` for a new one here, `again`, or `close`.
 pub fn Browser.answer_key(mut b: Browser, tab: u32, what: str, text: str) needs { Machine } {
     let k = b.asked_wish() ?? return
     if !(b.top_of(b.ceremonies[k].page) is .Some((_, id)) && id == tab) { return }
     let i = b.key_lines.find_index({ l => l.path == b.ceremonies[k].chosen && l.process.is_some() })
+    let (is_open, row) = (b.ceremonies[k].step is .No && b.ceremonies[k].chosen == "", std.num.parse_u64(text) ?? std.u64.MAX)
     match what {
+        "save" => if is_open && b.ceremonies[k].can_keep { b.choose_own(k, []) }
+        "own" => if is_open && row < b.ceremonies[k].own.len() { b.choose_own(k, b.ceremonies[k].own[row].0.clone()) }
+        "pin" if b.ceremonies[k].step is .Pin | .NewPin => b.hear_own_pin(k, cut(text, 200))
         "pin" => if i is .Some(i) && b.ceremonies[k].sheet.asks_pin {
             b.ceremonies[k].sheet = KeySheet { say: "One moment…" }
             b.tell_key(i, .Pin(cut(text, 63)))
         }
-        "take" => if i is .Some(i) && (std.num.parse_u64(text) ?? std.u64.MAX) < b.ceremonies[k].sheet.names.len() { b.tell_key(i, .Take((std.num.parse_u64(text) ?? 0).to_u32())) }
+        "take" => if i is .Some(i) && row < b.ceremonies[k].sheet.names.len() { b.tell_key(i, .Take(row.to_u32())) }
         "again" => {
             b.ceremonies[k].sheet = KeySheet {}
             b.ceremonies[k].is_known = false
             b.key_lines.retain({ l => l.process.is_some() })
             b.keys_at = 0
         }
-        "close" => return b.end_ceremony(k, if b.ceremonies[k].is_known { already_known() } else { not_allowed(NOT_NOW).answer() })
+        "close" => {
+            // They said no, so the click that led here allows no other question.
+            if b.page(b.ceremonies[k].page) is .Some(p) { b.pages[p].touched = 0 }
+            return b.leave_ceremony(k, if b.ceremonies[k].is_known { already_known() } else { not_allowed(NOT_NOW).answer() })
+        }
         _ => {}
     }
     b.news.push(.Tabs)

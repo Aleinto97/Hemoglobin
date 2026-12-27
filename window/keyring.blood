@@ -21,7 +21,7 @@ pub struct Keyring {
 }
 
 @derive(Copy, Eq)
-enum KeyStep { Session, Search, Default, Collection, Unlock, Prompt, Secret, Create }
+enum KeyStep { Session, Search, Default, Collection, Unlock, Prompt, Secret, Create, Runs, Starts }
 
 priv const SECRETS: str = "org.freedesktop.secrets"
 priv const SECRET: str = "org.freedesktop.Secret"
@@ -40,6 +40,19 @@ pub fn Keyring.ask(mut k: Keyring, fresh: [u8]) needs { std.sys.Env, std.sys.Fs,
     v.of("s")
     v.text("")
     k.call = k.bus.call(SECRETS, "/org/freedesktop/secrets", "$SECRET.Service", "OpenSession", "sv", v.bytes)
+}
+
+/// Only finds out whether there is a keyring, or one that starts when somebody needs it: then `read` has something. That opens nothing and asks nobody.
+pub fn Keyring.look(mut k: Keyring) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    k = Keyring { bus: Bus.open(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/bus") }
+    let v = Values.new()
+    v.text(SECRETS)
+    k.ask_bus(.Runs, "NameHasOwner", "s", v)
+}
+
+priv fn Keyring.ask_bus(mut k: Keyring, step: KeyStep, name: str, kinds: str, v: Values) {
+    k.step = step
+    k.call = k.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", name, kinds, v.bytes)
 }
 
 /// What to watch for it.
@@ -126,6 +139,15 @@ fn Keyring.hear(mut k: Keyring, l: Letter) -> Option<Vec<u8>> {
             g.at = g.list(1)
             let end = g.list(1)
             return .Some(bytes_in(std.text.from_utf8_lossy(g.body.view_of()[std.num.min(g.at, end)..end])))
+        }
+        .Runs => {
+            if g.word() != 0 { return .Some([1]) }
+            k.ask_bus(.Starts, "ListActivatableNames", "", Values.new())
+        }
+        .Starts => {
+            let end = g.list(4)
+            while g.at < end { if g.text() == SECRETS { return .Some([1]) } }
+            return .Some([])
         }
         .Prompt => {}
     }
