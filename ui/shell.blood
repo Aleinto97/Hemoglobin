@@ -56,6 +56,8 @@ priv struct Shell {
     page_full: bool = false
     /// Until then the next picture may wait for all that belongs in there: `waits_for_rest`.
     whole_by: u64
+    /// And until then what was in the place of the page stays there while the tab that somebody went to has nothing to show: `lacks_page`.
+    page_by: u64 = 0
     /// The interface didn't paint since its bar has another height.
     lacks_bar: bool = false
     /// Agents test in here, whatever lies over the window.
@@ -243,6 +245,8 @@ const NO_BEAT: u64 = 50_000_000
 /// For so long the window may take to show itself, and then to show itself in another size, or another tab.
 const FOR_BAR: u64 = 1_000_000_000
 const FOR_SIZE: u64 = 100_000_000
+/// For so long the page of a tab may take that never showed until now, before its place is empty.
+const FOR_PAGE: u64 = 400_000_000
 
 /// For so long the mouse stays the user's.
 const FREE: u64 = 1_250_000_000
@@ -451,7 +455,7 @@ priv fn Shell.close(move s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
 priv fn Shell.due(s: Shell, d: Desktop, b: hemo.Browser) -> u64 needs { std.sys.Clock } {
     let answer_due = if s.offered.is_empty() { std.u64.MAX } else { s.offered_at + THINKING }
     let beat_due = if s.asked_at == 0 { std.u64.MAX } else { s.asked_at + NO_BEAT }
-    let whole_due = if s.waits_for_rest(d, b) { s.whole_by } else { std.u64.MAX }
+    let whole_due = if s.lacks_page(d, b) { s.page_by } else if s.waits_for_rest(d, b) { s.whole_by } else { std.u64.MAX }
     let hope_due = if s.hope is .Some((_, at)) { at } else { std.u64.MAX }
     let due = s.access.due()
     for at in [s.hint_at, answer_due, beat_due, whole_due, hope_due] { due = std.num.min(due, at) }
@@ -714,7 +718,10 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
     if b.tabs[i].page != s.shown || is_empty != s.is_empty {
         s.leave_draft(mut d)
         // What shows now stays until there is something of the other tab, or a white page would flash.
-        if s.shown != 0 { s.whole_by = std.sys.Clock.now() + FOR_SIZE }
+        if s.shown != 0 {
+            s.whole_by = std.sys.Clock.now() + FOR_SIZE
+            s.page_by = std.sys.Clock.now() + FOR_PAGE
+        }
         // What the last page said about the place under the mouse goes with it.
         if !s.over_face { s.note_hint(mut b, "") }
         s.shown = b.tabs[i].page
@@ -1548,6 +1555,8 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
         .Resized { width, height } => if width != s.width || height != s.height {
             s.width = width
             s.height = height
+            // Nothing of the last picture is in one of another size.
+            s.page_by = 0
             s.take_size(d, mut b)
             s.note_shape(mut d, b)
         }
@@ -2230,9 +2239,10 @@ priv fn Shell.page_spot(s: Shell, d: Desktop, b: hemo.Browser) -> Option<(u32, P
 
 /// Draws what changed, unless the display is still busy with the last time.
 priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
-    if d.display.is_hidden(s.w) || s.waits_for_rest(d, b) { return s.let_paint(mut b) }
+    let is_late = s.lacks_page(d, b)
+    if d.display.is_hidden(s.w) || !is_late && s.waits_for_rest(d, b) { return s.let_paint(mut b) }
     if d.display.busy(s.w) { return }
-    let film = s.film_spot(d, b)
+    let film = if is_late { s.film } else { s.film_spot(d, b) }
     if film != s.film {
         if film is .Some((_, spot)) {
             s.soil(Part.of(spot.seen.x0, spot.seen.y0, 1, 1))
@@ -2251,7 +2261,7 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
         d.display.place_film(s.w, if film is .Some((_, spot)) { .Some(spot) } else { .None })
         if b.film(s.shown) is .Some(x) { d.display.show_film(s.w, x) }
     }
-    let through = s.page_spot(d, b)
+    let through = if is_late { s.through } else { s.page_spot(d, b) }
     let (hole, was): (Option<Part>, Option<Part>) = (if through is .Some((_, at)) { .Some(at) } else { .None }, if s.through is .Some((_, at)) { .Some(at) } else { .None })
     if hole != was {
         s.slid = .None
@@ -2261,6 +2271,12 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
     if through is .Some((page, at)) { if b.sheet_picture(page) is .Some(x) { d.display.show_page(s.w, x, at) } } else { d.display.end_page(s.w) }
     let (sheet, ground) = (s.sheet(d), if s.look.dark { GROUND[1] } else { GROUND[0] })
     let parts = std.mem.take(mut s.soiled)
+    if is_late {
+        // The name of the tab and the bar are there right away, and the rest is drawn once there is something.
+        s.slid = .None
+        for p in parts { if p.of_both(sheet) is .Some(x) { s.soil(x) } }
+        parts = sheet.taken_from(parts)
+    }
     let has_edge = s.has_edge(d)
     // Only as long as the page waits for this drawing it is still.
     let is_sure = s.ahead.contains(s.shown)
@@ -2294,6 +2310,11 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
         s.read = s.shown
     }
     s.let_paint(mut b)
+}
+
+/// Whether the tab that somebody went to has no picture yet, in a window that is as large as before.
+priv fn Shell.lacks_page(s: Shell, d: Desktop, b: hemo.Browser) -> bool needs { std.sys.Clock } {
+    !s.is_empty && s.shown != 0 && !b.has_picture(s.shown) && std.sys.Clock.now() < s.page_by && !d.display.is_unseen(s.w)
 }
 
 /// Whether the next picture better waits, since what shows meanwhile is whole and this one wouldn't be: at first the window comes together
