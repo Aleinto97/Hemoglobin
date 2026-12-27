@@ -106,9 +106,11 @@ priv struct Vp9Block {
     /// `sub_modes`, and motion for each quarter in eighths of a sample, by picture.
     modes: [u8; 4]
     moves: [[Move; 4]; 2]
+    /// Where its coefficients begin, by plane.
+    numbers: [u32; 3]
 }
 
-priv const NOBODY: Vp9Block = Vp9Block { row: 0, col: 0, is_first: false, size: 0, squares: 0, mode: 0, colour_mode: 0, filter: 3, segment: 0, level: 0, skip: false, refs: [0; 2], modes: [0; 4], moves: [[STILL; 4]; 2] }
+priv const NOBODY: Vp9Block = Vp9Block { row: 0, col: 0, is_first: false, size: 0, squares: 0, mode: 0, colour_mode: 0, filter: 3, segment: 0, level: 0, skip: false, refs: [0; 2], modes: [0; 4], moves: [[STILL; 4]; 2], numbers: [0; 3] }
 
 /// How many blocks of 8x8 a size has next to each other, and below each other.
 @inline
@@ -141,6 +143,7 @@ fn colour_squares(size: u64, squares: u64) -> u64 { if size < 3 { 0 } else { std
 fn Vp9.read_tile(mut v: Vp9, top: u64, bottom: u64) fails { Broken } {
     let row = top
     while row < bottom {
+        v.bands.push(((row >> 3).to_u32(), v.blocks.len().to_u32()))
         v.left_partition = [0; 8]
         v.left_guess = [0; 8]
         v.left_filled = [[0; 24]; 3]
@@ -215,17 +218,16 @@ priv fn Vp9.read_block(mut v: Vp9, row: u64, col: u64, size: u64) fails { Broken
     b.colour_mode = if v.head.is_intra { v.read_still(row, col, mut b, n) } else { v.read_moving(row, col, mut b, n)? }
     for r in b.refs { if r > 0 && !v.fits[r.to_u64() - 1] { fail Broken { why: "a picture made from one of a very different size" } } }
     b.level = v.levels[b.segment.to_u64()][b.refs[0].to_u64()][one_if(b.mode is 10 | 11 | 13)]
+    for p in 0..3 { b.numbers[p] = v.numbers[p].len().to_u32() }
     let index = v.blocks.len()
     v.blocks.push(b)
     let (wide, tall) = (std.num.min(across8(size), v.cols - col), std.num.min(down8(size), v.rows - row))
     for y in 0..tall { for x in 0..wide { v.grid[at + y * v.cols + x] = index.to_u32() } }
-    let before = (v.levels_y.len(), v.levels_uv.len())
     let any = v.read_squares(row, col, b)
     // A block without any is as good as one that said so.
     if b.refs[0] > 0 && size >= 3 && !any {
         v.blocks[index].skip = true
-        v.levels_y.truncate(before.0)
-        v.levels_uv.truncate(before.1)
+        for p in 0..3 { v.numbers[p].truncate(b.numbers[p].to_u64()) }
     }
 }
 
@@ -772,9 +774,7 @@ priv fn Vp9.read_squares(mut v: Vp9, row: u64, col: u64, b: Vp9Block) -> bool {
             while x < std.num.min(wide, most_x) {
                 let order: view Vec<Step> = v.orders[squares * 4 + square_kind(b, p, squares, y * 2 + x, v.head.is_lossless)]
                 let filled = context_of(v.above_filled[p], x4 + x, step) + context_of(v.left_filled[p], side + y, step)
-                let has = if p == 0 {
-                    read_levels(mut v.bools, v.bytes, v.chances.levels, set, mut v.counts.more, mut v.counts.levels, order, squares, filled, steps, mut v.cache, mut v.levels_y)
-                } else { read_levels(mut v.bools, v.bytes, v.chances.levels, set, mut v.counts.more, mut v.counts.levels, order, squares, filled, steps, mut v.cache, mut v.levels_uv) }
+                let has = read_levels(mut v.bools, v.bytes, v.chances.levels, set, mut v.counts.more, mut v.counts.levels, order, squares, filled, steps, mut v.cache, mut v.numbers[p])
                 any = any || has
                 // Whether there are any, but not for those beyond the edge.
                 for i in 0..step {

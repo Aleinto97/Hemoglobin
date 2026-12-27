@@ -12,44 +12,119 @@ pub struct Vp9Maker {
     /// Pictures that others are made from, and by slot which of them it is, or `NO_SHOT`.
     priv kept: Vec<Shot>
     priv slots: [u64; 8]
-    // Room to work.
-    priv levels: Vec<i32>
-    priv room: Vec<u8>
+    /// How much larger the pictures are that this one is made from, 16384 times.
+    priv scales: [(u64, u64); 3]
 }
+
+/// Room to work.
+priv struct Bench9 {
+    levels: [i32; 1024]
+    room: [u8; 8960]
+}
+
+priv const EMPTY_BENCH: Bench9 = Bench9 { levels: [0; 1024], room: [0; 8960] }
 
 priv const NO_SHOT: u64 = 0xFFFF_FFFF
 
-pub fn Vp9Maker.new(colours: bool) -> Vp9Maker { Vp9Maker { colours, now: Shot.new(0, 0, colours), kept: [], slots: [NO_SHOT; 8], levels: Vec.filled(1024, 0), room: Vec.filled(64 * 140, 0) } }
+pub fn Vp9Maker.new(colours: bool) -> Vp9Maker { Vp9Maker { colours, now: Shot.new(0, 0, colours), kept: [], slots: [NO_SHOT; 8], scales: [(0, 0); 3] } }
 
 /// Makes a picture, or finds the one that it shows. It has to see all plans, in their order. Answers what is to be seen, with only
 /// its own planes.
-@overflow(wrap)
 pub fn Vp9Maker.make(mut m: Vp9Maker, x: Vp9Plan) -> Option<Picture> {
+    m.begin(x)
+    for p in planes_of(m.colours) {
+        let Lent { plane, from, to, size } = m.lend(x, p)
+        let at = from
+        while at < to {
+            m.make_band(x, p, (at - from) / size, mut plane[at..at + size])
+            at += size
+        }
+        m.now.planes[p] = move plane
+    }
+    m.finish(x)
+}
+
+/// Gets ready for a picture. After that its planes are lent, all of their bands made, and it is finished.
+fn Vp9Maker.begin(mut m: Vp9Maker, x: Vp9Plan) {
+    if x.again.is_some() { return }
+    if m.now.wide != x.wide || m.now.high != x.high { m.now = Shot.new(x.wide, x.high, m.colours) }
+    m.now.is_full = x.is_full
+    m.now.matrix = x.matrix
+    for i in 0..3 {
+        let at = m.slots[x.refs[i]]
+        m.scales[i] = if at == NO_SHOT { (0, 0) } else { scale_of((m.kept[at].wide, m.kept[at].high), (x.wide, x.high)) }
+    }
+}
+
+/// A plane, of which the bytes from `from` to `to` are made in bands of `size`, one after the other or by many threads at once.
+pub struct Lent {
+    pub plane: Vec<u8>
+    pub from: u64
+    pub to: u64
+    pub size: u64
+}
+
+/// Gives a plane away for that.
+@overflow(wrap)
+fn Vp9Maker.lend(mut m: Vp9Maker, x: Vp9Plan, p: u64) -> Lent {
+    let (half, stride) = (if p == 0 { 0u64 } else { 1 }, m.now.stride(p))
+    // Squares at the lower edge reach into the margin, but not beyond their 64 rows.
+    let (from, rows) = (BORDER * stride, if x.again.is_some() { 0 } else { (x.high + 63 >> 6) * 64 >> half })
+    Lent { plane: std.mem.take(mut m.now.planes[p]), from, to: from + rows * stride, size: (64 >> half) * stride }
+}
+
+/// Makes a band: all in 64 rows of the picture that comes from other pictures. What is made of the samples around it has to wait for these.
+@overflow(wrap)
+fn Vp9Maker.make_band(m: Vp9Maker, x: Vp9Plan, p: u64, k: u64, mut out: [u8]) {
+    let from = (BORDER + (k * 64 >> if p == 0 { 0 } else { 1 })) * m.now.stride(p)
+    let bench = EMPTY_BENCH
+    for i in 0..x.bands.len() {
+        if x.bands[i].0.to_u64() != k { continue }
+        for j in x.bands[i].1.to_u64()..if i + 1 < x.bands.len() { x.bands[i + 1].1.to_u64() } else { x.blocks.len() } {
+            let b: view Vp9Block = x.blocks[j]
+            if b.refs[0] == 0 { continue }
+            m.compensate(x, b, p, mut out, from, mut bench.room)
+            if !b.skip { m.make_squares(x, b, p, mut out, from, mut bench) }
+        }
+    }
+}
+
+/// Makes the rest of it.
+@overflow(wrap)
+fn Vp9Maker.finish(mut m: Vp9Maker, x: Vp9Plan) -> Option<Picture> {
     if x.again is .Some(slot) {
         let at = m.slots[slot]
         return if at == NO_SHOT { .None } else { .Some(m.kept[at].show(x.time, m.colours)) }
     }
-    if m.now.wide != x.wide || m.now.high != x.high { m.now = Shot.new(x.wide, x.high, m.colours) }
-    m.now.is_full = x.is_full
-    m.now.matrix = x.matrix
-    // How much larger the pictures are that this one is made from, 16384 times.
-    let scales = [(0u64, 0u64); 3]
-    for i in 0..3 {
-        let at = m.slots[x.refs[i]]
-        if at != NO_SHOT { scales[i] = scale_of((m.kept[at].wide, m.kept[at].high), (x.wide, x.high)) }
-    }
-    let levels: [i32] = if m.colours { x.levels_uv.view_of() } else { x.levels_y.view_of() }
-    let at: u64 = 0
-    for i in 0..x.blocks.len() {
-        let b: view Vp9Block = x.blocks[i]
-        if b.refs[0] > 0 { m.compensate(x, b, scales) }
-        at = m.make_squares(x, b, levels, at)
+    let bench = EMPTY_BENCH
+    let is_mixed = x.blocks.any({ b => b.refs[0] > 0 })
+    for p in planes_of(m.colours) {
+        let plane = std.mem.take(mut m.now.planes[p])
+        for j in 0..x.blocks.len() {
+            let b: view Vp9Block = x.blocks[j]
+            if b.refs[0] > 0 { continue }
+            // Samples come by 16, and what is to the right of it can be there already.
+            let (at, tall) = m.right_of(x, b, p)
+            let beside = [std.simd.u8x16.splat(0); 64]
+            if is_mixed { for y in 0..tall { beside[y] = std.simd.u8x16.load(plane, at + y * m.now.stride(p)) } }
+            m.make_squares(x, b, p, mut plane, 0, mut bench)
+            if is_mixed { for y in 0..tall { beside[y].store(mut plane, at + y * m.now.stride(p)) } }
+        }
+        m.now.planes[p] = move plane
     }
     m.smooth_edges(x)
     m.now.add_margins(m.colours)
     let out: Option<Picture> = if x.is_shown { .Some(m.now.show(x.time, m.colours)) } else { .None }
     if x.refresh != 0 { m.keep(x.refresh) }
     out
+}
+
+/// The place to the right of the first row of a block, and how many rows it has in the picture.
+@overflow(wrap)
+priv fn Vp9Maker.right_of(m: Vp9Maker, x: Vp9Plan, b: Vp9Block, p: u64) -> (u64, u64) {
+    let half: u64 = if p == 0 { 0 } else { 1 }
+    let (row, col, size) = (b.row.to_u64(), b.col.to_u64(), b.size.to_u64())
+    (m.now.place(p, (col + across8(size)) * 8 >> half, row * 8 >> half), std.num.min(down8(size), (x.high + 7 >> 3) - row) * 8 >> half)
 }
 
 /// Keeps the picture for those that come: clause 8.10.
@@ -64,47 +139,43 @@ priv fn Vp9Maker.keep(mut m: Vp9Maker, which: u32) {
     for i in 0..8 { m.slots[i] = if left[i] == NO_SHOT && which >> i.to_u32() & 1 != 0 { at } else { left[i] } }
 }
 
-/// Makes the squares of a block: the guess, if it isn't taken from other pictures, and what the coefficients add. These begin at `at`
-/// in `levels`. Answers where the next ones do.
+/// Makes the squares of a block in one plane: the guess, if it isn't taken from other pictures, and what the coefficients add. `out` is that
+/// plane from the byte `from` on.
 @overflow(wrap)
-priv fn Vp9Maker.make_squares(mut m: Vp9Maker, x: Vp9Plan, b: Vp9Block, levels: [i32], at: u64) -> u64 {
-    let (moves, next) = (b.refs[0] > 0, at)
-    if moves && b.skip { return at }
+priv fn Vp9Maker.make_squares(m: Vp9Maker, x: Vp9Plan, b: Vp9Block, p: u64, mut out: [u8], from: u64, mut bench: Bench9) {
     let (row, col, size) = (b.row.to_u64(), b.col.to_u64(), b.size.to_u64())
-    for p in planes_of(m.colours) {
-        let s: u64 = if p == 0 { 0 } else { 1 }
-        let squares = if p == 0 { b.squares.to_u64() } else { colour_squares(size, b.squares.to_u64()) }
-        // All in units of four samples, as in `Vp9.read_squares`.
-        let (x4, y4) = (col * 2 >> s, row * 2 >> s)
-        let (wide, tall) = (across8(size) * 2 >> s, down8(size) * 2 >> s)
-        let (most_x, most_y) = (((x.wide + 7 >> 3) * 2 >> s) - x4, ((x.high + 7 >> 3) * 2 >> s) - y4)
-        let step: u64 = 1 << squares
-        let stride = m.now.stride(p)
-        let i: u64 = 0
-        while i < std.num.min(tall, most_y) {
-            let k: u64 = 0
-            while k < std.num.min(wide, most_x) {
-                let to = m.now.place(p, (x4 + k) * 4, (y4 + i) * 4)
-                if !moves {
-                    let mode = if p > 0 { b.colour_mode } else if size < 3 { b.modes[i * 2 + k] } else { b.mode }
-                    let around = Around { left: !b.is_first || k > 0, up: row > 0 || i > 0, right: k + step < wide, wide: (most_x - k) * 4, high: (most_y - i) * 4 }
-                    guess_vp9(mut m.now.planes[p], to, stride, 4 << squares, mode, around)
-                }
-                if !b.skip {
-                    let (count, spread) = ((levels[next] & 0xFFFF).to_u64(), (levels[next] >> 16).to_u64())
-                    next += 1
-                    for _ in 0..count {
-                        m.levels[(levels[next] & 1023).to_u64()] = levels[next + 1]
-                        next += 2
-                    }
-                    if count > 0 { add_square(mut m.now.planes[p], to, stride, mut m.levels, squares, if x.is_lossless { 4 } else { square_kind(b, p, squares, i * 2 + k, false) }, spread, mut m.room) }
-                }
-                k += step
+    let (moves, numbers, next) = (b.refs[0] > 0, x.numbers[p].view_of(), b.numbers[p].to_u64())
+    let s: u64 = if p == 0 { 0 } else { 1 }
+    let squares = if p == 0 { b.squares.to_u64() } else { colour_squares(size, b.squares.to_u64()) }
+    // All in units of four samples, as in `Vp9.read_squares`.
+    let (x4, y4) = (col * 2 >> s, row * 2 >> s)
+    let (wide, tall) = (across8(size) * 2 >> s, down8(size) * 2 >> s)
+    let (most_x, most_y) = (((x.wide + 7 >> 3) * 2 >> s) - x4, ((x.high + 7 >> 3) * 2 >> s) - y4)
+    let step: u64 = 1 << squares
+    let stride = m.now.stride(p)
+    let i: u64 = 0
+    while i < std.num.min(tall, most_y) {
+        let k: u64 = 0
+        while k < std.num.min(wide, most_x) {
+            let to = m.now.place(p, (x4 + k) * 4, (y4 + i) * 4) - from
+            if !moves {
+                let mode = if p > 0 { b.colour_mode } else if size < 3 { b.modes[i * 2 + k] } else { b.mode }
+                let around = Around { left: !b.is_first || k > 0, up: row > 0 || i > 0, right: k + step < wide, wide: (most_x - k) * 4, high: (most_y - i) * 4 }
+                guess_vp9(mut out, to, stride, 4 << squares, mode, around)
             }
-            i += step
+            if !b.skip {
+                let (count, spread) = ((numbers[next] & 0xFFFF).to_u64(), (numbers[next] >> 16).to_u64())
+                next += 1
+                for _ in 0..count {
+                    bench.levels[(numbers[next] & 1023).to_u64()] = numbers[next + 1]
+                    next += 2
+                }
+                if count > 0 { add_square(mut out, to, stride, mut bench.levels, squares, if x.is_lossless { 4 } else { square_kind(b, p, squares, i * 2 + k, false) }, spread, mut bench.room) }
+            }
+            k += step
         }
+        i += step
     }
-    next
 }
 
 /// Replicates the edges into the margins.
@@ -151,46 +222,44 @@ priv fn Shot.cut_out(s: Shot, p: u64) -> Vec<u8> {
 
 // --- From other pictures ------------------------------------------------------------------------
 
-/// Takes the samples of a block from the one or two pictures it points into: clause 8.5.2.
+/// Takes the samples of a block in one plane from the one or two pictures it points into: clause 8.5.2.
 @overflow(wrap)
-priv fn Vp9Maker.compensate(mut m: Vp9Maker, x: Vp9Plan, b: Vp9Block, scales: [(u64, u64); 3]) {
+priv fn Vp9Maker.compensate(m: Vp9Maker, x: Vp9Plan, b: Vp9Block, p: u64, mut out: [u8], from: u64, mut room: [u8]) {
     let (row, col, size) = (b.row.to_u64(), b.col.to_u64(), b.size.to_u64())
     let small = size < 3
     let count: u64 = if b.refs[1] > 0 { 2 } else { 1 }
     // The reader has made sure that they are there.
-    for i in 0..count { if scales[b.refs[i].to_u64() - 1].0 == 0 { return } }
-    for p in planes_of(m.colours) {
-        let s: u64 = if p == 0 { 0 } else { 1 }
-        let (left, top) = (col * 8 >> s, row * 8 >> s)
-        let (wide, tall) = (across8(size) * 8 >> s, down8(size) * 8 >> s)
-        // Motion ends a bit outside of the picture, where all looks like its edge.
-        let (most_x, most_y) = (((x.wide + 7 >> 3) * 8 >> s).to_i64(), ((x.high + 7 >> 3) * 8 >> s).to_i64())
-        let low = (-(left + wide + 4).to_i64() * 16, -(top + tall + 4).to_i64() * 16)
-        let high = ((most_x - left.to_i64() + 4) * 16 - 16, (most_y - top.to_i64() + 4) * 16 - 16)
-        let stride = m.now.stride(p)
-        // Small blocks have a motion for each quarter, of which colours take the mean. Each has to be ready before the next one, since
-        // samples come by 16.
-        let parts: u64 = if small && p == 0 { 4 } else { 1 }
-        for k in 0..parts {
-            let (left, top) = (left + k % 2 * 4, top + k / 2 * 4)
-            // Nobody sees what is beyond the edge.
-            let w = std.num.min(if parts == 4 { 4 } else { wide }, most_x.to_u64() - left)
-            let h = std.num.min(if parts == 4 { 4 } else { tall }, most_y.to_u64() - top)
-            let to = m.now.place(p, left, top)
-            for i in 0..count {
-                let r = b.refs[i].to_u64() - 1
-                let (from, (scale_x, scale_y)) = (m.slots[x.refs[r]], scales[r])
-                let by = if small && p > 0 { mean_move(b.moves[i]) } else { b.moves[i][if small { k } else { 3 }] }
-                let mx = std.num.clamp(by.x.to_i64() * 2 >> s.to_i64(), low.0, high.0)
-                let my = std.num.clamp(by.y.to_i64() * 2 >> s.to_i64(), low.1, high.1)
-                if scale_x == SAME && scale_y == SAME {
-                    let at = to + ((my >> 4) * stride.to_i64() + (mx >> 4)).to_u64()
-                    moved(m.kept[from].planes[p], stride, at, (mx & 15).to_u64(), (my & 15).to_u64(), b.filter.to_u64(), w, h, mut m.now.planes[p], to, i > 0, mut m.room)
-                } else {
-                    let start = (scaled_place(left, s, scale_x, mx), scaled_place(top, s, scale_y, my))
-                    let step = (16 * scale_x >> 14, 16 * scale_y >> 14)
-                    stretched(m.kept[from], p, start, step, b.filter.to_u64(), w, h, mut m.now.planes[p], to, stride, i > 0, mut m.room)
-                }
+    for i in 0..count { if m.scales[b.refs[i].to_u64() - 1].0 == 0 { return } }
+    let s: u64 = if p == 0 { 0 } else { 1 }
+    let (left, top) = (col * 8 >> s, row * 8 >> s)
+    let (wide, tall) = (across8(size) * 8 >> s, down8(size) * 8 >> s)
+    // Motion ends a bit outside of the picture, where all looks like its edge.
+    let (most_x, most_y) = (((x.wide + 7 >> 3) * 8 >> s).to_i64(), ((x.high + 7 >> 3) * 8 >> s).to_i64())
+    let low = (-(left + wide + 4).to_i64() * 16, -(top + tall + 4).to_i64() * 16)
+    let high = ((most_x - left.to_i64() + 4) * 16 - 16, (most_y - top.to_i64() + 4) * 16 - 16)
+    let stride = m.now.stride(p)
+    // Small blocks have a motion for each quarter, of which colours take the mean. Each has to be ready before the next one, since
+    // samples come by 16.
+    let parts: u64 = if small && p == 0 { 4 } else { 1 }
+    for k in 0..parts {
+        let (left, top) = (left + k % 2 * 4, top + k / 2 * 4)
+        // Nobody sees what is beyond the edge.
+        let w = std.num.min(if parts == 4 { 4 } else { wide }, most_x.to_u64() - left)
+        let h = std.num.min(if parts == 4 { 4 } else { tall }, most_y.to_u64() - top)
+        let to = m.now.place(p, left, top)
+        for i in 0..count {
+            let r = b.refs[i].to_u64() - 1
+            let (other, (scale_x, scale_y)) = (m.slots[x.refs[r]], m.scales[r])
+            let by = if small && p > 0 { mean_move(b.moves[i]) } else { b.moves[i][if small { k } else { 3 }] }
+            let mx = std.num.clamp(by.x.to_i64() * 2 >> s.to_i64(), low.0, high.0)
+            let my = std.num.clamp(by.y.to_i64() * 2 >> s.to_i64(), low.1, high.1)
+            if scale_x == SAME && scale_y == SAME {
+                let at = to + ((my >> 4) * stride.to_i64() + (mx >> 4)).to_u64()
+                moved(m.kept[other].planes[p], stride, at, (mx & 15).to_u64(), (my & 15).to_u64(), b.filter.to_u64(), w, h, mut out, to - from, i > 0, mut room)
+            } else {
+                let start = (scaled_place(left, s, scale_x, mx), scaled_place(top, s, scale_y, my))
+                let step = (16 * scale_x >> 14, 16 * scale_y >> 14)
+                stretched(m.kept[other], p, start, step, b.filter.to_u64(), w, h, mut out, to - from, stride, i > 0, mut room)
             }
         }
     }
