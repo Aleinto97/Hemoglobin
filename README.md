@@ -58,12 +58,12 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 30 MB | 481 MB |
-| Start, read a page, end | 89 ms | 424 ms |
-| Memory with one page open | 37 MB | 333 MB |
-| Read a website of 597 pages in 4 tabs | 15.0 s | 37.8 s |
-| Most memory for that | 593 MB | 1,744 MB |
-| Speedometer 3.1, more is better | 10.2 | 17.6 |
+| The program on the disk | 29 MB | 481 MB |
+| Start, read a page, end | 53 ms | 277 ms |
+| Memory with one page open | 35 MB | 334 MB |
+| Read a website of 597 pages in 4 tabs | 11.3 s | 22.6 s |
+| Most memory for that | 755 MB | 1,787 MB |
+| Speedometer 3.1, more is better | 16.6 | 26.8 |
 
 Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT, and with many large websites at once: twelve news sites in tabs took 2.0 GB here and 1.5 GB there.
 
