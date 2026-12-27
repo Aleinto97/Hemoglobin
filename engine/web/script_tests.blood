@@ -82,7 +82,8 @@ priv fn Stage.turn(mut s: Stage, end: f64) -> bool {
         s.pass(s.p.vm.now + 16.0)
         let time = js.Value.num(s.p.vm.now - s.p.started)
         s.p.web.api.wakes = false
-        for f in take_frames(mut s.p) { if !is_canceled(s.p, f) { s.call(f.call, js.UNDEFINED, [time]) } }
+        s.p.screen.calls = take_frames(mut s.p)
+        while s.p.screen.calls.try_remove(0) is .Some(f) { s.call(f.call, js.UNDEFINED, [time]) }
         return true
     }
     if due > end { return false }
@@ -377,6 +378,78 @@ test "WebSocket and EventSource" {
         s.addEventListener('own', e => { console.log(e.data); if (++n === 2) s.close() })
         s.onerror = () => console.log('again', s.readyState)
     "##) == "['first\\nlines', '7']\nsecond\nagain 0\n['first\\nlines', '7']\nsecond"
+}
+
+test "a signal keeps only followers with something to do" {
+    let s = Stage.new("<body>")
+    s.run("""
+        const c = new AbortController()
+        AbortSignal.any([c.signal]).onabort = () => console.log('heard')
+        function follow() { return new Request('/x', { signal: c.signal }) }
+        follow()
+        """)
+    js.collect(mut s.p)
+    let before = s.p.vm.objs.len() - s.p.vm.free_objs.len()
+    s.run("for (let i = 0; i < 50; i++) follow()")
+    js.collect(mut s.p)
+    assert s.p.vm.objs.len() - s.p.vm.free_objs.len() < before + 10
+    s.run("c.abort()")
+    assert s.said == ["heard"]
+}
+
+test "the priority of a task keeps only followers with listeners" {
+    let s = Stage.new("<body>")
+    s.run("""
+        const c = new TaskController()
+        function follow() { return TaskSignal.any([], { priority: c.signal }) }
+        follow().onprioritychange = e => console.log(e.target.priority)
+        """)
+    js.collect(mut s.p)
+    let before = s.p.vm.objs.len() - s.p.vm.free_objs.len()
+    s.run("for (let i = 0; i < 50; i++) follow()")
+    js.collect(mut s.p)
+    assert s.p.vm.objs.len() - s.p.vm.free_objs.len() < before + 10
+    s.run("c.setPriority('background')")
+    assert s.said == ["background"]
+}
+
+test "only channels with listeners stay open on their own" {
+    let s = Stage.new("<body>")
+    s.run("new BroadcastChannel('news').onmessage = e => console.log(e.data)")
+    js.collect(mut s.p)
+    let before = s.p.vm.objs.len() - s.p.vm.free_objs.len()
+    s.run("for (let i = 0; i < 50; i++) new BroadcastChannel('news')")
+    js.collect(mut s.p)
+    assert s.p.vm.objs.len() - s.p.vm.free_objs.len() < before + 10
+    s.run("new BroadcastChannel('news').postMessage('heard')")
+    assert s.said == ["heard"]
+}
+
+test "the WebGL context keeps only the objects it still uses" {
+    let s = Stage.new("<body>")
+    s.run("""
+        const g = document.createElement('canvas').getContext('webgl')
+        for (let i = 0; i < 10; i++) {
+            g.deleteTexture(g.createTexture())
+            g.createBuffer()
+            g.bindTexture(g.TEXTURE_2D, g.createTexture())
+        }
+        g.getParameter(g.TEXTURE_BINDING_2D).mine = 42
+        """)
+    js.collect(mut s.p)
+    assert s.p.web.api.drawing.scenes.cells.any({ all => !all.is_empty() && all[0].things.len() == 1 })
+    s.run("console.log(g.getParameter(g.TEXTURE_BINDING_2D).mine)")
+    assert s.said == ["42"]
+}
+
+test "the names of closed channels go with them" {
+    let s = Stage.new("<body>")
+    s.run("function use(name) { const c = new BroadcastChannel(name); c.close(); c.close() }; use('a')")
+    js.collect(mut s.p)
+    let before = s.p.vm.objs.len() - s.p.vm.free_objs.len()
+    s.run("for (let i = 0; i < 100; i++) use(i)")
+    js.collect(mut s.p)
+    assert s.said.is_empty() && s.p.vm.objs.len() - s.p.vm.free_objs.len() < before + 10
 }
 
 test "messages, copies and channels" {
@@ -938,6 +1011,55 @@ test "names with line breaks in a Sanitizer cannot make rules of their own" {
         div.setHTML('<p id=1 onclick="ran=1">t</p>', { sanitizer: s })
         console.log(div.innerHTML)
     "##) == "<p id=\"1\">t</p>"
+}
+
+test "remembering fields does not keep old forms alive" {
+    let s = Stage.new("<body>")
+    for _ in 0..10 {
+        s.run("document.body.innerHTML = '<form><input type=email><input type=password></form>'; document.querySelector('input').focus()")
+        offer_fields(mut s.p, .None)
+        s.run("document.querySelector('[type=password]').focus()")
+        let _ = login_texts(mut s.p, "name", "text")
+    }
+    js.collect(mut s.p)
+    assert s.p.dom.nodes.filter({ n => n.tag == .Input }).len() == 2
+    assert s.p.web.logins.given.len() == 2 && s.p.web.cards.fields.len() == 1
+}
+
+test "a signal does not keep the elements its listeners were on" {
+    let s = Stage.new("<body>")
+    s.run("""
+        const c = new AbortController()
+        function listen() {
+            const el = document.createElement('p')
+            el.addEventListener('x', () => console.log(el.id), { signal: c.signal })
+            return el
+        }
+        const kept = listen()
+        for (let i = 0; i < 10; i++) listen()
+        """)
+    js.collect(mut s.p)
+    assert s.p.dom.nodes.filter({ n => n.tag == .P }).len() == 1
+    s.run("kept.id = 'still here'; kept.dispatchEvent(new Event('x')); c.abort(); kept.dispatchEvent(new Event('x'))")
+    assert s.said == ["still here"]
+}
+
+test "a mutation observer can go with the last element that it watches" {
+    let s = Stage.new("<body>")
+    s.run("""
+        function watch() {
+            const el = document.createElement('p')
+            new MutationObserver(() => console.log(el.id)).observe(el, { attributes: true })
+            return el
+        }
+        const kept = watch()
+        for (let i = 0; i < 10; i++) watch()
+        0
+        """)
+    js.collect(mut s.p)
+    assert s.p.web.watchers.len() == 1
+    s.run("kept.id = 'still here'")
+    assert s.said == ["still here"]
 }
 
 test "observers and forms" {
