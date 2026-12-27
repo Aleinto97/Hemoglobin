@@ -26,8 +26,12 @@ pub struct Page {
     pub ready: Ready
     /// The classic script that runs now: `document.currentScript`.
     pub script: dom.NodeId
-    /// The tab is in the background.
+    /// The tab is in the background, and since when.
     pub hidden: bool
+    hidden_at: f64 = 0.0
+    /// It is in a frame of another website, or in one of those in there, and nothing of that is in the view of the page around it: `In.InView`.
+    /// A frame of the same website goes on wherever it is, as in other browsers, for it may do the work of that page.
+    out_of_view: bool = false
     /// The window has the keyboard.
     pub focused: bool
     /// `document.designMode` is on.
@@ -250,7 +254,7 @@ fn Page.take_styles(mut p: Page) {
     p.css.page = own[..own.find("#") ?? own.len()].clone()
     if !p.dom.seen.is_empty() { p.dom.home = (try url.parse(p.css.base, .None)).ok() }
     p.css.parses = p.loader.parsing != .Idle && p.loader.stage is .Parsing | .Late
-    p.css.frames = !p.css.still && !p.rests()
+    p.css.frames = !p.css.still && !p.is_unseen()
     p.take_fonts()
     p.effect = std.num.max(p.effect, p.css.update(mut p.dom, mut p.fonts, p.viewport()))
     p.styled = p.dom.version
@@ -259,7 +263,11 @@ fn Page.take_styles(mut p: Page) {
 }
 
 /// What moves goes on from frame to frame. Whoever asks in between gets what the last one had.
-pub fn Page.tick_styles(mut p: Page) { if p.since >= p.screen.ticked + p.frame_time() { p.css.now = p.shared_time(p.since) } }
+pub fn Page.tick_styles(mut p: Page) {
+    if p.since >= p.screen.ticked + p.frame_time() { p.css.now = p.shared_time(p.since) }
+    // A script wants to know all of it.
+    if !p.vm.exec.frames.is_empty() { p.css.overlooks = false }
+}
 
 /// How long the page is there, as exact as scripts can see it, so that what they work out with it comes out even.
 fn Page.shared_time(p: Page, now: f64) -> f64 { ((now - p.started) * 10.0).floor() / 10.0 }
@@ -290,6 +298,14 @@ pub fn Page.update_layout(mut p: Page) {
     if p.paper.is_none() { web.hold_scrolls(mut p) }
     if !p.dom.reveals.is_empty() { web.show_chosen(mut p) }
     if std.mem.replace(mut p.adrift, false) && p.tree.lost_anchor(p.dom, p.css) { p.lay_out() }
+}
+
+/// The same for an observer, which comes right after the layout of a frame: what moves out of sight can stay as it was.
+pub fn Page.look_at_layout(mut p: Page) {
+    let was = std.mem.replace(mut p.css.overlooks, p.screen.picture != .None)
+    let is_done = p.is_laid_out()
+    p.css.overlooks = was
+    if !is_done { p.update_layout() }
 }
 
 /// Whether somebody reads or searches the page as a whole, so that nothing in it may be left out because it is far from the view.
@@ -329,6 +345,7 @@ priv fn Page.place_boxes(mut p: Page) {
     }
     p.effect = .None
     p.css.rewritten.clear()
+    p.css.restyled.clear()
     p.css.cascade.redrawn.clear()
     p.css.reordered.clear()
     p.laid_out = (p.dom.version, p.fonts.version)
@@ -345,6 +362,7 @@ priv fn Page.lay_out(mut p: Page) {
     if sees { for b in std.mem.take(mut p.screen.parts.boxes) { p.screen.parts.nodes.push(p.tree.element_of(b)) } }
     let news = p.tree.update(mut p.memory, mut p.dom, p.css, mut p.fonts, p.images, view, sees)
     p.screen.moved = true
+    p.screen.fresh = true
     if p.is_covered() { p.screen.parts.areas.push(p.tree.page_area()) } else if sees && move news is .Some(x) {
         p.screen.parts.areas.append_move(x.areas)
         p.screen.parts.nodes.append_move(x.nodes)
