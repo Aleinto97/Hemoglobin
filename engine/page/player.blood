@@ -983,20 +983,26 @@ priv fn Page.give_picture(mut p: Page, i: u64) -> bool {
     if x.feeds.is_empty() || x.is_secret { return false }
     let now = x.now(p.now) + EARLY
     let next = x.shots.find_index({ s => s.picture.time > now }) ?? x.shots.len()
-    // Those that were made before anybody read them have only what shows.
-    if next == 0 || x.shots[next - 1].picture.time == x.fed || x.shots[next - 1].picture.y.is_empty() { return false }
-    let (picture, feeds) = (x.shots[next - 1].picture.clone(), x.feeds.clone())
-    let (turn, _) = p.film_shape(i, picture.width, picture.height)
+    if next == 0 || x.shots[next - 1].picture.time == x.fed { return false }
+    let (picture, feeds, node) = (x.shots[next - 1].picture.clone(), x.feeds.clone(), x.node)
+    if picture.y.is_empty() {
+        // Those that were made before anybody read them have only what shows. Others follow, unless it stands still.
+        if x.moves { return false }
+        let b = p.film_still(node) ?? return false
+        picture = media.Picture.of_pixels(b.pixels, b.width, b.height, picture.time)
+    } else {
+        let (turn, _) = p.film_shape(i, picture.width, picture.height)
+        if turn != 0 { picture = picture.turned(turn) }
+    }
     p.films.players[i].fed = picture.time
-    if turn != 0 { picture = picture.turned(turn) }
     for f in feeds { web.show_feed(mut p, f, picture.clone()) }
     true
 }
 
 pub fn Page.has_sound(p: Page, i: u64) -> bool { p.reel_with(i, false).is_some() }
 
-/// What a film shows at this moment, for a script that draws it.
-pub fn Page.film_still(mut p: Page, n: dom.NodeId) -> Option<paint.Bitmap> {
+/// A script reads a film. Answers its number, and which picture it shows at this moment.
+priv fn Page.read_film(mut p: Page, n: dom.NodeId) -> Option<(u64, u64)> {
     let i = p.films.of(n)?
     let now = p.films.players[i].now(p.now)
     p.hurry(i, now)
@@ -1004,7 +1010,23 @@ pub fn Page.film_still(mut p: Page, n: dom.NodeId) -> Option<paint.Bitmap> {
     p.films.players[i].rests = 0.0
     let x: view Player = p.films.players[i]
     let last = x.shots.find_index({ s => s.picture.time > now + 0.002 }) ?? x.shots.len()
-    let k = if last > 0 { last - 1 } else { 0 }
+    .Some((i, last.saturating_sub(1)))
+}
+
+/// What a film shows at this moment, as it was unpacked. Nothing while only the pixels of that are left, or if no script may see it.
+pub fn Page.film_planes(mut p: Page, n: dom.NodeId) -> Option<media.Picture> {
+    let (i, k) = p.read_film(n)?
+    let x: view Player = p.films.players[i]
+    if x.is_secret || k >= x.shots.len() || x.shots[k].picture.y.is_empty() { return .None }
+    let s: view media.Picture = x.shots[k].picture
+    let (turn, _) = p.film_shape(i, s.width, s.height)
+    .Some(if turn == 0 { s.to_owned() } else { s.turned(turn) })
+}
+
+/// The same as pixels, for a script that draws it.
+pub fn Page.film_still(mut p: Page, n: dom.NodeId) -> Option<paint.Bitmap> {
+    let (i, k) = p.read_film(n)?
+    let x: view Player = p.films.players[i]
     let (w, h) = p.images.films.get_cloned(n.i)?
     let b = if k < x.shots.len() && !x.shots[k].picture.y.is_empty() {
         let s: view media.Picture = x.shots[k].picture
