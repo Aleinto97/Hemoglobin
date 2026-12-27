@@ -7,6 +7,7 @@ namespace hemo
 /// console without end can't fill it.
 const NEW_CONSOLE: u8 = 1
 const NEW_NETWORK: u8 = 2
+const NEW_TREE: u8 = 4
 
 /// What somebody looks for in a tab, as text for the panel, is no longer than that.
 const MOST_TOOLS_TEXT: u64 = 16 * 1024 * 1024
@@ -65,7 +66,7 @@ pub fn Browser.keep_tools_place(b: Browser, text: str) needs { std.sys.Fs } { if
 fn Browser.stir(mut b: Browser, t: u64, what: u8) {
     if b.tabs[t].awaits & what == 0 { return }
     b.tabs[t].awaits &= ~what
-    b.tell_tools(t, match what { NEW_CONSOLE => "console", NEW_NETWORK => "network", _ => "" })
+    b.tell_tools(t, match what { NEW_CONSOLE => "console", NEW_NETWORK => "network", NEW_TREE => "tree", _ => "" })
 }
 
 /// Another document is in the tab, which the panel hears in any case.
@@ -97,18 +98,38 @@ priv fn Browser.ask_tools(mut b: Browser, run: u32, name: str, p: Params) needs 
             b.tabs[t].awaits |= NEW_NETWORK
             return b.told(run, "{\"result\":${b.requests_data(t, p.count("from").to_u64())}}")
         }
-        "eval" => {
+        "eval" | "html" | "styles" => {
             let number = b.page_in(b.tabs[t].live, p.text("frame") ?? "")
             let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
-            let ask: page.ToolsAsk = if p.text("script") is .Some(script) { .Run(script) } else { .Inside { object: p.count("object"), from: p.count("from") } }
+            let ask = p.tools_ask(name)
             // What somebody types there they do themselves.
             if ask is .Run(_) { b.pages[i].touched = std.sys.Clock.now() }
+            if ask is .Rows { .. } { b.tabs[t].awaits |= NEW_TREE }
+            if ask is .Pick { .. } { b.tabs[t].picked_in = number }
             b.tools_asked.push(ToolsQuestion { id: run, page: number })
             b.pages[i].send(.Tools { id: run, ask })
         }
         _ => fail Wrong { why: unknown(name) }
     }
 }
+
+/// What a page has to be asked for such a command.
+priv fn Params.tools_ask(p: Params, name: str) -> page.ToolsAsk {
+    let node = p.text("node") ?? ""
+    if name == "styles" { return .Styles(node) }
+    if name == "eval" { return if p.text("script") is .Some(script) { .Run(script) } else { .Inside { object: p.count("object"), from: p.count("from") } } }
+    match p.text("do") ?? "" {
+        "open" if p.text("child").is_some() => .OpenFrame(p.count("child"))
+        "open" | "close" => .Open { node, on: p.text("do") == .Some("open"), deep: p.flag("deep") }
+        "pick" => .Pick { node, outer: p.flag("outer") }
+        "find" => .Find { text: p.text("text") ?? "", back: p.flag("back") }
+        "at" => .At { x: p.place("x"), y: p.place("y") }
+        "where" => if p.text("child").is_some() { .WhereFrame(p.count("child")) } else { .Where(node) }
+        _ => .Rows { from: p.count("from"), many: p.count("many") }
+    }
+}
+
+priv fn Params.place(p: Params, name: str) -> f32 { if p.all.get_view(name) is .Some(v) { (v.as_f64() ?? 0.0).to_f32() } else { 0.0 } }
 
 /// A whole number, or 0.
 priv fn Params.count(p: Params, name: str) -> u32 { if p.all.get_view(name) is .Some(v) { (v.as_u64() ?? 0).to_u32() } else { 0 } }
@@ -123,6 +144,10 @@ priv fn Browser.page_in(b: Browser, number: u32, way: str) -> u32 {
 
 /// A page answers the panel.
 fn Browser.hear_tools(mut b: Browser, number: u32, id: u32, text: str) {
+    if id == 0 {
+        if b.top_of(number) is .Some((_, tab)) && b.tab(tab) is .Some(t) { b.stir(t, NEW_TREE) }
+        return
+    }
     let k = b.tools_asked.find_index({ q => q.id == id && q.page == number }) ?? return
     let _ = b.tools_asked.try_remove(k)
     b.told(id, if text.len() > MOST_TOOLS_TEXT { "{\"error\":\"This is too much to show\"}" } else { "{\"result\":${in_quotes(text)}}" })

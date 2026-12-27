@@ -111,3 +111,69 @@ pub fn insides_told(mut p: page.Page, o: js.Object, from: u64) -> str {
 }
 
 priv fn row_told(mut p: page.Page, name: str, v: Option<js.Value>, is_dim: bool) -> str { "[${json(shortened(name, MOST_LINE))},${if v is .Some(x) { value_told(mut p, x) } else { "null" }},$is_dim]" }
+
+// --- The page ----------------------------------------------------------------------------------
+
+/// What is at a point of the view, as JSON: the `node`, or the `frame` with the point in its own view.
+pub fn thing_at(mut p: page.Page, x: f32, y: f32) -> str {
+    let (n, _) = element_at(mut p, x, y)
+    let .Some(id) = p.frame_in(n) else { return "{\"node\":${json(node_called(p, n))}}" }
+    let (px, py, _) = frame_point(mut p, n, x, y)
+    "{\"frame\":$id,\"x\":${numeral(px)},\"y\":${numeral(py)}}"
+}
+
+/// What the panel calls a node: `reference` without its signs.
+pub fn node_called(p: page.Page, n: dom.NodeId) -> str { "${n.i}.${p.dom.nodes[n.i].turn}" }
+
+/// `div#a.card.big`: what a selector would call an element.
+pub fn name_of(p: page.Page, n: dom.NodeId) -> str {
+    let (name, id, classes) = (p.dom.tag_name(n), p.dom.attr_or_empty(n, "id"), p.dom.attr_or_empty(n, "class").split_whitespace())
+    if id != "" { name.push("#$id") }
+    for c in classes[..std.num.min(classes.len(), 4)] { name.push(".$c") }
+    shortened(name, 100)
+}
+
+/// JSON knows no number that isn't finite.
+priv fn numeral(x: f32) -> str { if x.is_finite() { js.number_text((x.to_f64() * 100.0).round() / 100.0) } else { "0" } }
+
+priv fn points_told(all: Vec<(f32, f32)>) -> str { "[${std.text.join(["[${numeral(x.0)},${numeral(x.1)}]" for x in all], ",")}]" }
+
+/// Where an element is in the view, as JSON: its `name` and size, and the corners of what its margin, its border, its padding and its content reach to.
+/// One on several lines has only the corners of each `piece`, and one that nobody sees has none.
+pub fn place_told(mut p: page.Page, n: dom.NodeId) -> str {
+    // For a text the element around it.
+    let at = if p.dom.is_element(n) { n } else { p.dom.parent_element(n) }
+    if at.is_none() { return "{}" }
+    let head = "{\"name\":${json(name_of(p, at))}"
+    let .Some(x) = boxed(mut p, at) else { return "$head}" }
+    let b = box_of(p, at)
+    if b.is_none() || x.pieces > 1 {
+        let (left, top) = view_place(p)
+        let all = [points_told([(r.x - left, r.y - top), (r.x + r.w - left, r.y - top), (r.x + r.w - left, r.y + r.h - top), (r.x - left, r.y + r.h - top)]) for r in rects(mut p, at)]
+        return "$head,\"width\":${numeral(x.area.w)},\"height\":${numeral(x.area.h)},\"pieces\":[${std.text.join(all[..std.num.min(all.len(), 200)].to_vec(), ",")}]}"
+    }
+    // The tree has its sizes as they are with `zoom`.
+    let z = zoom_of(p, at)
+    let (w, h) = (x.width + x.padding.left + x.padding.right + x.border.left + x.border.right, x.height + x.padding.top + x.padding.bottom + x.border.top + x.border.bottom)
+    let out: Vec<str> = []
+    let e = css.Edges { top: -x.margin.top, right: -x.margin.right, bottom: -x.margin.bottom, left: -x.margin.left }
+    let none = css.Edges { top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32 }
+    for more in [none, css.Edges { top: x.margin.top, right: x.margin.right, bottom: x.margin.bottom, left: x.margin.left }, x.border, x.padding] {
+        e = css.Edges { top: e.top + more.top, right: e.right + more.right, bottom: e.bottom + more.bottom, left: e.left + more.left }
+        let corners: Vec<(f32, f32)> = [(e.left * z, e.top * z), ((w - e.right) * z, e.top * z), ((w - e.right) * z, (h - e.bottom) * z), (e.left * z, (h - e.bottom) * z)]
+        out.push(points_told(p.tree.points_of(p.dom, p.css, b, corners)))
+    }
+    "$head,\"width\":${numeral(w)},\"height\":${numeral(h)},\"sides\":[${std.text.join(out, ",")}]}"
+}
+
+/// Where the view of a frame has its corner, and where a step to the right and one down lead from there.
+pub fn frame_told(mut p: page.Page, id: u32) -> str {
+    let n = p.node_of_child(id) ?? return "[]"
+    p.update_layout()
+    let b = box_of(p, n)
+    if b.is_none() { return "[]" }
+    let (z, border, padding) = (p.css.style(n).zoom, p.tree.boxes[b.i].border, p.tree.boxes[b.i].padding)
+    let (x, y) = (border.left + padding.left, border.top + padding.top)
+    // Of a hundred steps the rounding doesn't show.
+    points_told(p.tree.points_of(p.dom, p.css, b, [(x, y), (x + 100.0 * z, y), (x, y + 100.0 * z)]))
+}

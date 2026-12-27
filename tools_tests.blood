@@ -85,3 +85,49 @@ test "what came back is told as text or as a picture, whatever it says it is" {
     assert body_data("image/png", .Some(b"ab".to_vec())) == "{\"picture\":\"data:image/png;base64,YWI=\"}" && body_data("font/woff2", .Some(b"ab".to_vec())).contains("2 B of font/woff2")
     assert body_data("image/\" onload=\"x", .Some(b"ab".to_vec())).contains("without a type") && body_data("text/plain", .None).contains("too long")
 }
+
+test "what the user picks is there for an agent in the same tab, in whatever frame that is" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            b.options.only_opens = true
+            let (id, top) = b.pretend_tab("https://a.example/")
+            let (frame, face) = (b.pretend(.Child(top), 3, "https://a.example/in"), b.pretend(.Interface(b.tabs[0].window), 0, "about:interface"))
+            b.open_tools(id, true)
+            b.let_in(id, "https://a.example", true)
+            let _ = b.sent(frame)
+            assert b.tools_say(face, "html", "\"tab\":$id,\"frame\":\"3\",\"do\":\"pick\",\"node\":\"5.0\"") == ""
+            let asked = b.sent(frame)
+            assert asked.len() == 1 && asked[0] is .Tools { ask: .Pick { node, outer: false }, .. } && node == "5.0"
+            for (name, params, is_there) in [("click", "{\"target\":\"picked\"}", true), ("styles", "{\"target\":\"picked\"}", true), ("eval", "{\"script\":\"$0.id\"}", true), ("eval", "{\"script\":\"1\"}", false), ("click", "{\"target\":\"p\"}", false)] {
+                let _ = (b.sent(frame), b.sent(top))
+                b.begin_joined(b.take_number(), Step { name: name.clone(), params: params.clone() })
+                assert (b.sent(frame).any({ m => m is .Do { .. } }), b.sent(top).any({ m => m is .Do { .. } })) == (is_there, !is_there)
+                b.refuse_joined("")
+            }
+            // Both pages know something that was picked, and the last one counts.
+            b.news = []
+            b.begin_joined(b.take_number(), Step { name: "snapshot", params: "{}" })
+            let run = b.host.joined.run
+            for (n, name) in [(top, "Old"), (frame, "Pay")] { b.say(n, .Reply { id: run, reply: .Shows(page.Sight { lines: "main", meant: ["", "", "", "button \"$name\" \u{2}5.0\u{2}"] }) }) }
+            let heard = [a.text.clone() for n in b.news if n is .Answer(a)]
+            assert heard.len() == 1 && heard[0].ends_with("\n\nThe user picked button \"Pay\" e1: that is `picked` as a target, and $0 in eval") && !heard[0].contains("Old")
+            // The tools hear once that a document is another, and not again before they asked for its rows.
+            let _ = b.tools_say(face, "html", "\"tab\":$id,\"from\":0,\"many\":9")
+            let _ = b.sent(face)
+            for n in [top, frame, top] { b.say(n, .Tools { id: 0, text: "tree" }) }
+            assert b.told_to(face) == "{\"name\":\"tools\",\"data\":{\"tab\":$id,\"new\":\"tree\",\"url\":\"https://a.example/\"}}"
+            // What else they ask for goes to the page as it is.
+            for (params, want) in [
+                ("\"do\":\"open\",\"node\":\"1.0\",\"deep\":true", 0u64), ("\"do\":\"close\",\"node\":\"1.0\"", 1), ("\"do\":\"open\",\"child\":3", 2), ("\"do\":\"at\",\"x\":1.5,\"y\":2", 3),
+                ("\"do\":\"where\",\"child\":3", 4), ("\"do\":\"where\",\"node\":\"1.0\"", 5), ("\"do\":\"find\",\"text\":\"a\",\"back\":true", 6), ("\"from\":4,\"many\":5", 7),
+            ] {
+                let _ = (b.sent(top), b.tools_say(face, "html", "\"tab\":$id,$params"))
+                let all = b.sent(top)
+                assert all.len() == 1
+                let .Tools { ask, .. } = all[0] else { return }
+                let k = match ask { .Open { on: true, deep: true, .. } => 0u64, .Open { on: false, deep: false, .. } => 1, .OpenFrame(3) => 2, .At { x, y } if x == 1.5 && y == 2.0 => 3, .WhereFrame(3) => 4, .Where("1.0") => 5, .Find { text: "a", back: true } => 6, .Rows { from: 4, many: 5 } => 7, _ => 9 }
+                assert k == want
+            }
+        }
+    } }
+}
