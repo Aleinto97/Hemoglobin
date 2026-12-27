@@ -5,6 +5,8 @@ namespace cocoa
 @derive(Copy)
 struct Pane {
     id: u32
+    /// Its browser: `Line.number`.
+    line: u32
     /// The memory that the browser puts its pixels into.
     sheet: u64
     /// It is on the screen.
@@ -81,20 +83,30 @@ fn view_of(window: Obj) -> Option<Obj> needs { Kit } {
     if Kit.class_of(view) == Kit.class(c"HemoView") { .Some(view) } else { .None }
 }
 
-/// The window that the browser calls so, and its view.
-fn find(id: u32) -> Option<(Obj, Obj)> needs { Kit, std.Unsafe } {
-    for w in all_of(get(app(), c"windows")) { if view_of(w) is .Some(view) && pane(view).id == id { return .Some((w, view)) } }
+/// The window that a browser calls so, and its view.
+fn find(line: u32, id: u32) -> Option<(Obj, Obj)> needs { Kit, std.Unsafe } {
+    for w in all_of(get(app(), c"windows")) { if view_of(w) is .Some(view) && pane(view).id == id && pane(view).line == line { return .Some((w, view)) } }
     .None
 }
 
-fn has_window() -> bool needs { Kit, std.Unsafe } { all_of(get(app(), c"windows")).any({ w => view_of(w) is .Some(view) && pane(view).id != 0 }) }
+fn has_window() -> bool needs { Kit, std.Unsafe } { window_in_front().is_some() }
+
+/// The view of the window that the menu bar is about: the one that the user is in, or was last.
+fn window_in_front() -> Option<Obj> needs { Kit, std.Unsafe } {
+    let all: Vec<Obj> = if get(app(), c"mainWindow") is .Some(w) { [w] } else { [] }
+    for name in [c"orderedWindows", c"windows"] { all.append_move(all_of(get(app(), name))) }
+    for w in all { if view_of(w) is .Some(view) && pane(view).id != 0 { return .Some(view) } }
+    .None
+}
 
 /// Opens a window. Our own bar lies below its buttons, and all of it is ours to draw.
-fn open_window(id: u32, title: str, width: f32, height: f32, dark: bool, sheet: u64) needs { Kit, std.Unsafe } {
+fn open_window(l: Line, id: u32, title: str, width: f32, height: f32, dark: bool) needs { Kit, std.Unsafe } {
     let place = Rect { x: 0.0, y: 0.0, width: width.to_f64(), height: height.to_f64() }
     let (has_title_and_buttons, whole, buffered) = (1u64 | 2 | 4 | 8, 1u64 << 15, 2u64)
     let w = sure(Kit.get_window(alloc(c"NSWindow"), Kit.sel(c"initWithContentRect:styleMask:backing:defer:"), place, has_title_and_buttons | whole, buffered, false))
     set_flag(w, c"setReleasedWhenClosed:", false)
+    // The browser brings its windows back itself, and nobody writes down what a private one was called.
+    set_flag(w, c"setRestorable:", false)
     set(w, c"setTitle:", .Some(text(title)))
     let hidden: u64 = 1
     set_number(w, c"setTitleVisibility:", hidden)
@@ -116,7 +128,7 @@ fn open_window(id: u32, title: str, width: f32, height: f32, dark: bool, sheet: 
     if dark { set(w, c"setAppearance:", get_one(class(c"NSAppearance"), c"appearanceNamed:", .Some(text("NSAppearanceNameDarkAqua")))) }
 
     let view = sure(Kit.get_placed(alloc(c"HemoView"), Kit.sel(c"initWithFrame:"), place))
-    keep(view, Pane { id, sheet, scale: 1.0, ..pane(view) })
+    keep(view, Pane { id, line: l.number, sheet: l.sheet, scale: 1.0, ..pane(view) })
     let layer = new(c"CALayer")
     // While somebody pulls the window larger, what shows stays where it is.
     set(layer, c"setContentsGravity:", .Some(text("topLeft")))
@@ -203,7 +215,7 @@ fn about(window: Option<Obj>, view: Option<Obj>) -> desk.About needs { Kit } {
 /// How a view or the whole program looks.
 priv fn is_dark(x: Obj) -> bool needs { Kit } { words(get(get(x, c"effectiveAppearance") ?? return false, c"name")).contains("Dark") }
 
-fn tell_about(w: Obj, view: Obj) needs { Kit, std.Unsafe } { tell(.Is { id: pane(view).id, about: about(.Some(w), .Some(view)) }) }
+fn tell_about(w: Obj, view: Obj) needs { Kit, std.Unsafe } { tell(pane(view).line, .Is { id: pane(view).id, about: about(.Some(w), .Some(view)) }) }
 
 // --- Pictures -----------------------------------------------------------------------------------
 
@@ -312,7 +324,7 @@ fn show(w: Obj, view: Obj) needs { Kit, std.Unsafe } {
     p.is_making = false
     let is_new = !std.mem.replace(mut p.is_out, true)
     keep(view, p)
-    tell(.Shown(p.id))
+    tell(p.line, .Shown(p.id))
     if is_new { bring(w) }
 }
 

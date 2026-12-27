@@ -25,6 +25,25 @@ out/Hemoglobin.app/Contents/MacOS/hemo http://127.0.0.1:8765/second.html; sleep 
 hands click $(at 20 18) wait 1500 key 12 cmd wait 2500; echo "so many are left after Command+Q without a window: $(pgrep hemo | wc -l)"
 open out/Hemoglobin.app; sleep 5; count 'and once more'; shot 'last-time'
 
+echo '--- Private windows are one app with the others'
+echo '<!doctype html><script>document.title = document.cookie || "no cookie"; document.cookie = "seen=1"</script>' > site/cookie.html
+apps() { echo "in the Dock: $(events 'get name of every process whose background only is false')"; }
+go() { hands key 37 cmd wait 300 type "$1" key 36 wait 1200; }
+go http://127.0.0.1:8765/cookie.html; hands key 15 cmd wait 800; title 'the cookie of a page'
+hands key 45 cmd shift wait 3500; count 'after Shift+Command+N'; shot private; apps; ps -axo pid,ppid,command | grep '[h]emo'
+go http://127.0.0.1:8765/cookie.html; title 'the same page in private'; for menu in File Window; do echo "$menu: $(offers $menu)"; done
+hands key 50 cmd wait 600; title 'the other window'; hands key 50 cmd wait 600; title 'and back'
+hands key 45 cmd wait 2500; count 'after Command+N in a private window'; shot three; hands key 13 cmd wait 1200
+open -b io.hemoglobin.hemo http://127.0.0.1:8765/second.html; sleep 2; count 'after a link from elsewhere'
+hands key 45 cmd shift wait 3500; count 'with one more private window'; pkill -9 -n -f -- --guest; sleep 1; count 'after that crashed'
+out/Hemoglobin.app/Contents/MacOS/hemo --private http://127.0.0.1:8765/cookie.html; sleep 3; count 'after hemo --private'; title 'a third browser'
+costs; hands key 12 cmd wait 3000; echo "so many are left after Command+Q: $(pgrep hemo | wc -l)"; ps -axo pid,ppid,command | grep '[h]emo'
+out/Hemoglobin.app/Contents/MacOS/hemo --private http://127.0.0.1:8765/cookie.html & sleep 5; count 'hemo --private alone'; apps; shot 'private-alone'
+hands key 45 cmd wait 2500; count 'and Command+N'; apps
+pkill -9 -f 'running/[0-9]*/hemo --private'; sleep 1; count 'when the browser of the app crashed'; hands key 45 cmd wait 5000; count 'and Command+N'; apps; shot 'after-a-crash'
+pkill hemo; sleep 1
+
 echo '--- The end'
+open out/Hemoglobin.app; sleep 4
 hands key 12 cmd wait 2500; echo "so many are left: $(pgrep hemo | wc -l)"
 rm -r out/Hemoglobin.app

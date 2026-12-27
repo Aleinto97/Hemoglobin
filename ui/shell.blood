@@ -24,8 +24,9 @@ priv struct Desktop {
     let_go: Option<(f32, f32)> = .None
     /// The right of the next window to come to the front.
     token: str = ""
-    /// The app goes on without any window, as they do on a Mac.
+    /// The app goes on without any window, as they do on a Mac. Or it is that of another browser, and this one only has a private window there.
     stays: bool = false
+    is_guest: bool = false
     /// What the user picked in the menu bar without one, for the next.
     first: str = ""
     /// The browser ends, and why, if the display went away.
@@ -216,25 +217,34 @@ pub fn open(move options: hemo.Options, addresses: [str]) -> bool
     needs { Desk, std.tasks.Tasks }
     fails { hemo.window.NoDisplay, std.sys.IoError } {
     let (has_agents, is_private) = (!options.only_opens, options.private_of != "")
-    let d = Desktop { display: hemo.window.Display.open()?, wishes: hemo.window.Wishes.none(), stays: std.os.macos() && !has_agents && !is_private }
+    let d = Desktop { display: hemo.window.Display.open(options.is_guest)?, wishes: hemo.window.Wishes.none(), stays: std.os.macos() && !has_agents && !is_private, is_guest: options.is_guest }
     d.display.is_private = is_private
     if !has_agents { d.last = hemo.last_shape(options) }
-    let shells: Vec<Shell> = [open_shell(mut d, has_agents, .None)]
-    // Whoever started us may have given us the right to be in front.
-    let token = hemo.start_token()
-    if token != "" { d.display.raise(shells[0].w, token) }
-    d.wishes = hemo.window.Wishes.open()
-    shells[0].find_method(d)
-    options.view = shells[0].page_view(d)
+    let shells: Vec<Shell> = []
+    let private = options.starts_private.clone()
+    if private.is_none() {
+        shells.push(open_shell(mut d, has_agents, .None))
+        // Whoever started us may have given us the right to be in front.
+        let token = hemo.start_token()
+        if token != "" { d.display.raise(shells[0].w, token) }
+        d.wishes = hemo.window.Wishes.open()
+        shells[0].find_method(d)
+        options.view = shells[0].page_view(d)
+    }
     let (again, goes_on) = (options.again, false)
     // Whoever ends the session says so with a signal, and what the user did last is still to be saved.
     let signals = std.sys.Signals.open([.Term, .Hup, .Int])?
     let ends = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     let ended = try { hemo.with_browser(move options) { mut b =>
-        shells[0].begin(mut d, mut b, b.front())
-        for a in addresses { let _ = b.open_tab(a, true) }
-        if b.tabs.is_empty() { shells[0].act(mut d, mut b, "new tab") }
-        if again { shells[0].reopen(mut b) }
+        if private is .Some(addresses) {
+            b.close_front(b.front())
+            open_private(mut d, b, addresses)
+        } else {
+            shells[0].begin(mut d, mut b, b.front())
+            for a in addresses { let _ = b.open_tab(a, true) }
+            if b.tabs.is_empty() { shells[0].act(mut d, mut b, "new tab") }
+            if again { shells[0].reopen(mut b) }
+        }
         b.look_for_newer()
         read(mut shells, mut d, mut b)
         while !d.done {
@@ -278,6 +288,9 @@ pub fn open(move options: hemo.Options, addresses: [str]) -> bool
     if d.lost != "" { fail hemo.window.NoDisplay { why: d.lost.clone() } }
     goes_on
 }
+
+/// Opens a private window. On a Mac that is one app with the others.
+priv fn open_private(mut d: Desktop, b: hemo.Browser, addresses: [str] = []) needs { Desk } { if d.stays { d.display.start_guest(b.private_words(addresses)) } else { b.open_private() } }
 
 /// Opens a window, where `size` is for its page. Without one it is as the last one was, but not over all of the screen if it `is_apart`. It has
 /// nothing in it yet.
@@ -410,6 +423,7 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
         }
         .Quit => { d.done = true; return }
         .Opens(id) => return d.wanted.push(id)
+        .Private(addresses) => return open_private(mut d, b, addresses)
         .Ends(id) => { for s in mut shells { if s.id == id { s.done = true } }; return }
         .Raise(token) if d.wanted.contains(b.front()) => { d.token = token.clone(); return }
         _ => {}
@@ -1065,6 +1079,7 @@ priv fn Shell.read_files(mut s: Shell, mut b: hemo.Browser, paths: [str]) -> Vec
 /// Does what a shortcut or a menu says.
 priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) needs { Desk } {
     let tab = b.active_in(s.id)
+    if d.is_guest && (what is "new window" | "private window") { return d.display.pass_on_pick(what) }
     if what == "new window" { return b.open_window("about:blank") }
     if what == "new tab" || what == "address" {
         // Without the toolbar there is nothing to type into.
@@ -1082,7 +1097,7 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
     let strip = [t.id for t in b.tabs if t.window == s.id]
     let (at, n) = (strip.find_index({ id => id == tab }) ?? 0, strip.len())
     match what {
-        "private window" => b.open_private()
+        "private window" => open_private(mut d, b)
         "reopen" => b.reopen()
         "bookmark" => b.star(tab)
         "downloads" | "history" | "clear" | "engine" | "about" => {
@@ -1196,14 +1211,16 @@ priv fn act_alone(mut d: Desktop, mut b: hemo.Browser, e: hemo.window.EventKind)
     let .Picked(what) = e else { return }
     let is_loading = b.downloads.any({ x => x.is_running() })
     match what {
-        "private window" => b.open_private()
+        "private window" => open_private(mut d, b)
         "reopen" if b.can_reopen() => b.reopen()
-        // With files on their way the next window says so.
         "quit" if !is_loading => b.ask_to_end()
-        _ => {
-            if !(what is "new window" | "new tab" | "address" | "website" | "report") { d.first = what.clone() }
-            let _ = b.open_tab(place_of(what), true)
+        "new window" | "new tab" | "address" | "reopen" | "website" | "report" => { let _ = b.open_tab(place_of(what), true) }
+        // With files on their way a window says so.
+        "quit" | "about" | "engine" | "open file" | "history" | "downloads" | "clear" => {
+            d.first = what.clone()
+            let _ = b.open_tab("about:blank", true)
         }
+        _ => {}
     }
 }
 

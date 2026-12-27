@@ -19,6 +19,9 @@ struct Desk {
     priv opens: Vec<str> = []
     /// The notifications that show, or did.
     priv notices: Vec<Notice> = []
+    /// Guests that the process has yet to hear of: the socket for each, and the memory. And all that we ever started.
+    priv guests: Vec<(i32, i32)> = []
+    priv started: Vec<i32> = []
 }
 
 /// One of the windows.
@@ -38,19 +41,58 @@ priv struct Pane {
 }
 
 /// Starts the process with the windows, and waits until it knows the screen. The Dock and other programs speak to that one: macOS takes it for the
-/// app, whoever of us was started first.
-priv fn open_desk() -> Display needs { std.sys.Env, std.os.Libc, Memory, hemo.Paper, std.sys.ProcSys, hemo.Sockets, std.Unsafe } fails { NoDisplay } {
-    let (sheet, pixels) = (hemo.Sheet.new(), hemo.WHOLE_SHEET / 4)
+/// app, whoever of us was started first. `is_guest`: that of another browser takes ours, too, and we have a socket to it already.
+priv fn open_desk(is_guest: bool) -> Display needs { std.sys.Env, std.os.Libc, Memory, hemo.Paper, std.sys.ProcSys, hemo.Sockets, std.Unsafe } fails { NoDisplay } {
+    let (sheet, pixels) = (if is_guest { hemo.Sheet { fd: hemo.SHEET } } else { hemo.Sheet.new() }, hemo.WHOLE_SHEET / 4)
     if !sheet.map(pixels) { fail NoDisplay { why: "There is no memory for windows." } }
-    let env = [("${x.0}=${x.1}") for x in std.sys.Env.vars()]
-    let p = hemo.Process.start(hemo.first_program(), "--cocoa", env, sheet.fd) catch { std.sys.IoError { kind, .. } => fail NoDisplay { why: "The process for windows could not start: ${kind.message()}" } }
-    let d = Display.new(p.fd)
-    d.desk.process = .Some(p)
+    let d = Display.new(hemo.DOOR)
+    if is_guest { for fd in [hemo.SHEET, hemo.DOOR] { std.sys.close_on_exec(fd) ?? () } } else {
+        let env = [("${x.0}=${x.1}") for x in std.sys.Env.vars()]
+        let p = hemo.Process.start(hemo.first_program(), "--cocoa", env, sheet.fd) catch { std.sys.IoError { kind, .. } => fail NoDisplay { why: "The process for windows could not start: ${kind.message()}" } }
+        d.fd = p.fd
+        d.desk.process = .Some(p)
+    }
     d.shared = Shared { memory: std.ffi.MutPtr.from_raw<u32>(sheet.address), size: pixels, ready: true, ..Shared.new() }
     d.desk.sheet = sheet
+    let (read_and_write, private_and_empty) = (3i32, 0x1002i32)
+    d.way.block = hemo.Paper.mmap(0, BLOCK_SIZE, read_and_write, private_and_empty, -1, 0)
     d.way.waits = true
     d.settle()?
     d
+}
+
+/// Starts a browser of its own that has its windows in the process of ours. So the two are one app for the user of a Mac, but nothing of what it
+/// shows there and what somebody types comes through here.
+pub fn Display.start_guest(mut d: Display, words: Vec<str>) needs { std.sys.Env, std.os.Libc, hemo.Paper, std.sys.ProcSys, hemo.Sockets } {
+    let argv = words.clone()
+    let _ = try argv.insert(1, "--guest")
+    let (status, no_wait) = (std.sys.SpawnStatus { value: 0 }, 1i32)
+    for pid in std.mem.take(mut d.desk.started) { if (try std.sys.ProcSys.wait(pid, mut status, no_wait)) is .Ok(0) { d.desk.started.push(pid) } }
+    let (own, theirs) = hemo.new_line() catch { std.os.Errno { .. } => return }
+    let sheet = hemo.Sheet.new()
+    hemo.set_nonblocking(own) ?? ()
+    if hemo.start_alone(hemo.first_program(), argv, "", [(sheet.fd, hemo.SHEET), (own, hemo.DOOR)]) is .Some(pid) { d.desk.started.push(pid) }
+    std.sys.close_raw(own)
+    d.desk.guests.push((theirs, sheet.fd))
+}
+
+/// The user wants this of the browser whose guest we are: `Display.start_guest`.
+pub fn Display.pass_on_pick(mut d: Display, what: str) { want(mut d, .Pick(what.clone())) }
+
+/// Between two orders the process hears of the next guest: the length of that order takes the descriptors along. Answers whether there is more to send.
+priv fn bring_guest(mut d: Display) -> bool needs { std.os.Libc, Memory } {
+    let (socket, memory) = d.desk.guests.get_cloned(0) ?? return false
+    let (body, letter, at) = (std.buf.new<u8>(), std.bytes.Bytes.new(), d.way.block)
+    desk.Order.Guest.pack(mut body)
+    // `cocoa.Letter`
+    for x in [0u64, 0, at + 48, 1, at + 68, 20, at + 64, 4] { letter.push_u64_le(x) }
+    for x in [body.len().to_u32(), 20, 0xFFFF, 1, socket.cast_unsigned(), memory.cast_unsigned()] { letter.push_u32_le(x) }
+    let _ = Memory.put(at, letter, letter.len())
+    let _ = Memory.sendmsg(d.fd, at, 0) catch { std.os.Errno { .. } => return false }
+    for fd in [socket, memory] { std.sys.close_raw(fd) }
+    let _ = d.desk.guests.try_remove(0)
+    d.outbox.push_bytes(body.view_of())
+    true
 }
 
 priv fn want(mut d: Display, o: desk.Order) {
