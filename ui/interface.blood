@@ -171,6 +171,9 @@ svg { display: block; flex: none; fill: none; stroke: currentColor; stroke-width
 #agent span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #agent button { flex: none; height: 24px; padding: 0 9px; border-radius: 6px; font-weight: 600; }
 #agent button:hover { background: var(--shade); }
+/* It waits for the user to be through with the tab, and says what for. */
+#agent.pleads { max-width: 460px; }
+#agent.pleads #lower { background: var(--ink); color: var(--raised); }
 @media (max-width: 640px) { #agent span { display: none; } }
 /* There are tabs of agents behind the window. The dot is there while one of them does something. */
 #others { position: relative; }
@@ -246,9 +249,11 @@ body:has(#suggest:not([hidden])) #promise { display: none; }
 #menu hr { border: 0; border-top: 1px solid var(--line); margin: 5px 10px; }
 
 /* It begins in the toolbar, where no page can draw. */
-#visitor, #offer { left: 0; right: var(--right); top: calc(var(--top) - 5px); margin: 0 auto; width: 440px; max-width: calc(100% - 32px); padding: 18px; border-top: 2px solid var(--red); }
-#visitor p, #offer p { margin: 0; }
-#visitor b, #offer b { display: block; margin: 6px 0; font-size: 16px; line-height: 22px; overflow-wrap: anywhere; }
+#visitor, #offer, #plea { left: 0; right: var(--right); top: calc(var(--top) - 5px); margin: 0 auto; width: 440px; max-width: calc(100% - 32px); padding: 18px; border-top: 2px solid var(--red); }
+/* The list says it as well. */
+body:has(#behind:not([hidden])) #plea { display: none; }
+#visitor p, #offer p, #plea p { margin: 0; }
+#visitor b, #offer b, #plea b { display: block; margin: 6px 0; font-size: 16px; line-height: 22px; overflow-wrap: anywhere; }
 
 #dialog, #crash, #about, #pick, #clear, #engine { left: 0; right: var(--right); top: calc(var(--top) + 12px); margin: 0 auto; max-width: calc(100% - 32px); }
 #find { top: var(--top); right: calc(var(--right) + 14px); display: flex; align-items: center; gap: 2px; padding: 5px; border-top: 0; border-radius: 0 0 11px 11px; }
@@ -427,6 +432,12 @@ body:has(#suggest:not([hidden])) #promise { display: none; }
     <p id="keeps"></p>
     <b id="signed"></b>
     <div class="ends"><button class="choice" type="button" id="never">Never here</button><button class="choice" type="button" id="later">Not now</button><button class="choice main" type="button" id="keep">Save</button></div>
+</section>
+<section class="sheet" id="plea" role="alert" hidden>
+    <p>An agent that works behind this window asks you:</p>
+    <b id="wants"></b>
+    <p class="soft" id="there"></p>
+    <div class="ends"><button class="choice" type="button" id="skip">Not now</button><button class="choice main" type="button" id="help">Show</button></div>
 </section>
 <div class="sheet" id="suggest" role="listbox" aria-label="Suggestions" hidden></div>
 <form class="sheet" id="find" autocomplete="off" hidden>
@@ -630,6 +641,7 @@ function draw() {
     draw_dialog(t?.dialog)
     draw_agent(t?.agent)
     draw_offer(t?.offer)
+    draw_plea()
     draw_find(t)
     draw_print(t)
     tools?.draw(t)
@@ -757,7 +769,7 @@ function cover() {
     const high = $('bar').offsetHeight
     // The sheets hang from there.
     document.body.style.setProperty('--top', high + 'px')
-    const rects = is_modal() ? [[0, 0, innerWidth, innerHeight]] : ['bar', 'visitor', 'offer', 'logins', 'suggest', 'find', 'print', 'crash', 'notice', 'tools', 'glass'].filter(id => $(id) && !$(id).hidden).map(id => {
+    const rects = is_modal() ? [[0, 0, innerWidth, innerHeight]] : ['bar', 'visitor', 'offer', 'plea', 'logins', 'suggest', 'find', 'print', 'crash', 'notice', 'tools', 'glass'].filter(id => $(id) && !$(id).hidden).map(id => {
         const r = $(id).getBoundingClientRect()
         return [r.x, r.y, r.width, r.height]
     })
@@ -1446,15 +1458,20 @@ function draw_agent(a) {
     show('visitor', key)
     $('whose').textContent = a?.site.replace(/^\w+:\/\//, '') ?? ''
     show('agent', has_agent(tab()))
+    const asks = tab()?.asks ?? null
     show('lower', a?.is === 'own')
+    $('lower').textContent = asks === null ? 'Put behind' : 'Give it back'
+    $('agent').classList.toggle('pleads', asks !== null)
     $('away').title = a?.is === 'own' ? 'Keep this tab for yourself' : 'Send the agent away'
     $('agent').classList.toggle('busy', !!a?.doing)
-    if (!a?.doing) return $('doing').textContent ||= 'An agent is here'
+    if (asks) return clearTimeout(quiet_from), quiet_from = 0, $('doing').textContent = $('doing').title = asks
+    if (!a?.doing) return quiet_from ||= setTimeout(be_quiet)
     // Most of it is over before anybody could read it.
     $('doing').textContent = $('doing').title = a.doing
     clearTimeout(quiet_from)
-    quiet_from = setTimeout(() => { $('doing').textContent = 'An agent is here' }, 4000)
+    quiet_from = setTimeout(be_quiet, 4000)
 }
+const be_quiet = () => { quiet_from = 0; $('doing').textContent = 'An agent is here' }
 function let_in(may) {
     const t = tab()
     if (t?.agent) run('ui.let_in', { tab: t.id, site: t.agent.site, may })
@@ -1466,8 +1483,24 @@ $('deny').onclick = () => { if (!is_early()) let_in(false) }
 $('away').onclick = send_away
 $('lower').onclick = put_behind
 
-/// Their tabs behind the window, and what they do there. What is in the lines comes from pages.
+/// Their tabs behind the window. In the first one of these that `tells` an agent asks for the user, who hears of it once and keeps the keyboard.
+let behind = [], plea = ''
+function draw_plea() {
+    const t = behind.find(t => t.tells), key = t ? `${t.id} ${t.asks}` : ''
+    if (key !== plea) plea = key, asked_at = performance.now()
+    show('plea', t && $('visitor').hidden && $('offer').hidden)
+    $('wants').textContent = t?.asks ? `“${t.asks}”` : 'Please have a look.'
+    $('there').textContent = t ? [t.title, host_of(t.url)].filter((x, i) => x && x !== t.url).join(' · ') : ''
+}
+const host_of = url => /^https?:\/\/([^/?#]*)/.exec(url)?.[1] ?? ''
+$('help').onclick = () => { if (!is_early()) run('ui.show_tab', { tab: behind.find(t => t.tells)?.id }) }
+$('skip').onclick = () => { if (!is_early()) run('ui.decline', { tab: behind.find(t => t.tells)?.id }) }
+
+/// What they do there. What is in the lines comes from pages.
 hemo.on('behind', all => {
+    behind = all
+    draw_plea()
+    cover()
     const list = $('theirs'), old = new Map([...list.children].map(e => [+e.dataset.id, e]))
     all.forEach((t, i) => {
         let e = old.get(t.id)
@@ -1479,13 +1512,13 @@ hemo.on('behind', all => {
         }
         old.delete(t.id)
         if (list.children[i] !== e) list.insertBefore(e, list.children[i] ?? null)
-        const [name, more] = e.firstChild.children, at = short(t.url).replace('http://', '') || 'Nothing yet'
+        const [name, more] = e.firstChild.children, at = short(t.url).replace('http://', '') || 'Nothing yet', now = t.asks !== null ? `“${t.asks || 'Please have a look.'}”` : t.doing
         name.textContent = t.title || at
-        more.textContent = t.doing ? `${at.split('/')[0]} · ${t.doing}` : at
+        more.textContent = now ? `${host_of(t.url)} · ${now}` : at
     })
     for (const e of old.values()) e.remove()
     show('others', all.length)
-    $('others').classList.toggle('busy', all.some(t => t.doing))
+    $('others').classList.toggle('busy', all.some(t => t.doing || t.asks !== null))
     if (!all.length && open === 'behind') close_sheet()
 })
 $('others').onclick = () => { if (open === 'behind') close_sheet(); else open_sheet('behind', $('others')) }

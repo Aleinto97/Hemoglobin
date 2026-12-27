@@ -427,7 +427,11 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
         }
         .Tabs => { for s in mut shells { s.follow(mut d, mut b) }; return }
         .Downloads => { for s in mut shells { s.tell_files(mut b) }; return }
-        .Notify { page: number, id, key, title, text, buttons } => return if !std.os.linux() { d.display.notify((number, id), key, title, text, buttons) } else { d.notices.show((number, id), key, title, text, buttons) }
+        .Notify { page: number, id, key, title, text, buttons } => {
+            // The window itself tells whoever looks at it.
+            if key == hemo.PLEA && shells.any({ s => s.is_focused }) { return }
+            return if !std.os.linux() { d.display.notify((number, id), key, title, text, buttons) } else { d.notices.show((number, id), key, title, text, buttons) }
+        }
         .NotifyEnds { page: number, id } => return if !std.os.linux() { d.display.end_notice((number, id)) } else { d.notices.end((number, id)) }
         .WantsKey => {
             if std.os.macos() { return d.display.ask_secret(std.sys.Random.bytes(32) ?? []) }
@@ -623,7 +627,8 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
     }
     let agents: Vec<str> = []
     for t in 0..b.tabs.len() { if b.tabs[t].window == s.id { agents.push(if b.agent_in(t) is .Some((is, site, doing)) { "{\"is\":\"$is\",\"site\":${quote(site)},\"doing\":${quote(doing)}}" } else { "null" }) } }
-    let behind = ["{\"id\":$id,\"title\":${quote(title)},\"url\":${quote(url)},\"doing\":${quote(doing)}}" for (id, title, url, doing) in b.tabs_behind()]
+    // The window that the user had last tells them what an agent wants.
+    let behind = ["{\"id\":${x.id},\"title\":${quote(x.title)},\"url\":${quote(x.url)},\"doing\":${quote(x.doing)},\"asks\":${quote_some(x.asks)},\"tells\":${x.tells && s.id == b.front()}}" for x in b.tabs_behind()]
     let behind = "[${std.text.join(behind, ",")}]"
     if std.mem.replace(mut s.behind, behind.clone()) != behind { s.tell(mut b, "behind", behind) }
     let newer = "[${quote(b.newer())},\"${b.update_goes()}\"]"
@@ -681,7 +686,7 @@ priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, ful
         let print = "null"
         if t.print is .Some(p) { print = "{\"sheets\":${quote(p.sheets)},\"wide\":${p.is_wide},\"ground\":${p.has_ground},\"fixed\":${p.is_fixed}}" }
         let what = "\"id\":${t.id},\"title\":${quote(if t.print.is_some() { "Print: ${t.name()}" } else if t.url.starts_with("file:") { t.name() } else { t.title.clone() })},\"url\":${quote(if t.print.is_some() { "" } else { t.url.clone() })},\"to\":${quote(if t.visits.is_empty() && t.print.is_none() { t.goal.clone() } else { "" })},\"print\":$print,\"offer\":$offer,\"link\":${quote(t.link)},\"dialog\":$dialog"
-        let how = "\"fresh\":${!is_driven && t.is_fresh()},\"crashed\":${quote(t.crashed)},\"stuck\":${t.is_stuck},\"failed\":${t.is_failed()},\"heard\":${t.is_heard},\"silent\":${t.is_silent},\"starred\":${starred.any({ id => id == t.id })},\"apart\":${t.user != 0},\"agent\":${if all.len() < agents.len() { agents[all.len()].clone() } else { "null" }}"
+        let how = "\"fresh\":${!is_driven && t.is_fresh()},\"crashed\":${quote(t.crashed)},\"stuck\":${t.is_stuck},\"failed\":${t.is_failed()},\"heard\":${t.is_heard},\"silent\":${t.is_silent},\"starred\":${starred.any({ id => id == t.id })},\"apart\":${t.user != 0},\"asks\":${quote_some(t.asked())},\"agent\":${if all.len() < agents.len() { agents[all.len()].clone() } else { "null" }}"
         all.push("{$what,$how,\"loading\":${t.loading},\"can_back\":${t.can_back()},\"can_forward\":${t.can_forward()},\"safety\":\"$safety\",\"zoom\":${t.zoom}}")
     }
     "{\"tabs\":[${std.text.join(all, ",")}],\"active\":$active,\"full_screen\":$full_screen,\"can_reopen\":$can_reopen,\"quiet\":\"$quiet\"}"
@@ -695,6 +700,8 @@ priv fn Shell.tell(s: Shell, mut b: hemo.Browser, name: str, data: str) { b.tell
 
 /// As JSON.
 priv fn quote(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+priv fn quote_some(text: Option<str>) -> str { if text is .Some(x) { quote(x) } else { "null" } }
 
 /// `x`, or 0 when it isn't a place on a side of this length.
 priv fn within(x: f32, most: f32) -> f32 { if x >= 0.0 && x <= most { x } else { 0.0 } }
@@ -922,6 +929,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         "ui.show_tab" => b.show_tab(number(p.get_view("tab")).to_u32(), s.id)
         "ui.put_behind" => b.put_behind(number(p.get_view("tab")).to_u32())
         "ui.keep_tab" => b.keep_tab(number(p.get_view("tab")).to_u32())
+        "ui.decline" => b.decline(number(p.get_view("tab")).to_u32())
         "ui.end_tab" => b.closed(number(p.get_view("tab")).to_u32())
         "ui.clear" => {
             let seconds = number(p.get_view("seconds")).to_i64()
@@ -1715,7 +1723,7 @@ priv fn hear_notices(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser
 /// Something became of the notification `id` of a page.
 priv fn hear_notice(shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, number: u32, id: u32, what: str) needs { Desk } {
     if what.starts_with("click") && shells.len() > 0 {
-        let window = b.window_of(number)
+        let window = if number == 0 { b.front() } else { b.window_of(number) }
         let i = shells.find_index({ s => s.id == window }) ?? 0
         d.display.raise(shells[i].w, std.mem.take(mut d.notices.token))
     }
