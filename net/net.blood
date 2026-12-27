@@ -113,8 +113,8 @@ struct Tab {
     /// The job that may decode something in one go.
     turn: u64 = 0
     log: Vec<Entry> = []
-    /// `document.cookie` as the page knows it.
-    cookies: str = ""
+    /// What the page knows of its cookies.
+    cookies: page.SeenCookies = page.SeenCookies {}
     /// Where the answers lead that this page only knows as `Visibility.OpaqueRedirect`: request, status, address and `Referrer-Policy`.
     leads: Vec<(u32, u16, str, str)> = []
 }
@@ -522,18 +522,19 @@ pub fn Net.log_since(n: Net, tab: u32, turn: u64) -> Vec<Entry> {
     std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(key) is .Some(i) { [Entry { sent: "", got: "", messages: [], ..e.clone() } for e in s.pages[i].log if e.turn > turn] } else { [] } })
 }
 
-/// `document.cookie` for the document of page `tab`.
-pub fn Net.page_cookies(n: Net, tab: u32) -> str {
-    let key = n.key(tab) ?? return ""
-    std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(key) is .Some(i) { s.pages[i].cookies.clone() } else { "" } })
+/// What scripts see of the cookies of page `tab`.
+pub fn Net.page_cookies(n: Net, tab: u32) -> page.SeenCookies {
+    let key = n.key(tab) ?? return page.SeenCookies {}
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(key) is .Some(i) { s.pages[i].cookies.clone() } else { page.SeenCookies {} } })
 }
 
-/// A script of page `tab` assigned to `document.cookie`.
+/// A script of page `tab` assigned to `document.cookie`. The page hears what became of it, also when that is nothing.
 pub fn Net.set_page_cookie(n: Net, tab: u32, line: str) needs { std.sys.Clock } {
-    let d = n.document(n.key(tab) ?? return) ?? return
+    let key = n.key(tab) ?? return
+    let d = n.document(key) ?? return
     if !d.has_cookies() { return }
     let (now, top, open) = (wall_seconds(), d.guest_of(), !(d.reach() is .Strict))
-    n.change_cookies(n.who_of(tab).user, now, .Some(top.clone()), { mut j => j.receive(d.cookie_url(), line, true, now, top, open) })
+    n.change_cookies(n.who_of(tab).user, now, .Some(top.clone()), { mut j => j.receive(d.cookie_url(), line, true, now, top, open) }, key)
 }
 
 /// The cookies that the page of an address gets from its own site, also those that scripts don't see.
@@ -634,11 +635,11 @@ pub fn Net.load_cookies(n: Net, bytes: [u8], user: u32 = 0) needs { std.sys.Cloc
 
 /// Changes the cookies of a user and tells the pages that see another `document.cookie` afterwards. `top`: only those that are kept for this site,
 /// or, if it is empty, those that websites have for themselves.
-priv fn Net.change_cookies(n: Net, user: u32, now: i64, top: Option<str>, change: (mut Jar) -> ()) {
+priv fn Net.change_cookies(n: Net, user: u32, now: i64, top: Option<str>, change: (mut Jar) -> (), by: u64 = 0) {
     let heard = std.sync.Shared.with_mutex(n.state, { mut s =>
         let k = s.jar(user)
         change(mut s.jars[k].1)
-        s.tell_cookies(now, user, top)
+        s.tell_cookies(now, user, top, by)
     })
     if heard { n.waker.wake() }
 }
@@ -752,8 +753,7 @@ fn Net.set_document(n: Net, tab: u64, d: Document) needs { std.sys.Clock } {
     let now = wall_seconds()
     std.sync.Shared.with_mutex(n.state, { mut s =>
         if s.tab(tab) is .Some(i) {
-            let k = s.jar(s.pages[i].who.user)
-            s.pages[i].cookies = if d.has_cookies() { s.jars[k].1.header(d.cookie_url(), d.reach(), true, now, d.guest_of()) } else { "" }
+            s.pages[i].cookies = s.seen_cookies(i, d, now)
             s.pages[i].document = .Some(d.clone())
         }
     })
@@ -851,11 +851,12 @@ fn Net.take_cookies(n: Net, q: Quest, a: Answer, now: i64) {
 
 /// Takes in `Strict-Transport-Security`.
 fn Net.take_strictness(n: Net, host: str, a: Answer, now: i64) {
-    let value = header(a.headers, "strict-transport-security") ?? return
+    // Only the first field counts, not a comma-separated list (RFC 6797, 8.1).
+    let i = a.headers.find_index({ h => h.0 == "strict-transport-security" }) ?? return
     if http.parse_ip(bare_host(host)).is_some() || is_here(host) { return }
     let age: Option<i64> = .None
     let below = false
-    for part in value.split(";") {
+    for part in a.headers[i].1.split(";") {
         let (name, text) = split_pair(part)
         match std.text.lower(name) {
             "max-age" => age = (try std.num.parse_i64(text.replace("\"", ""))).ok()
@@ -1134,21 +1135,31 @@ priv fn State.move_page(mut s: State, tab: u64, to: url.Url) -> bool {
     true
 }
 
-/// Queues `document.cookie` for the pages of a user where it changed. Answers whether there are any. `top`: as in `change_cookies`.
-priv fn State.tell_cookies(mut s: State, now: i64, user: u32, top: Option<str>) -> bool {
+/// What scripts of page `i` see of its cookies when it has this document.
+priv fn State.seen_cookies(mut s: State, i: u64, d: Document, now: i64) -> page.SeenCookies {
+    let seen = page.SeenCookies { heard: s.pages[i].cookies.heard }
+    if d.has_cookies() {
+        let k = s.jar(s.pages[i].who.user)
+        seen.text = s.jars[k].1.header(d.cookie_url(), d.reach(), true, now, d.guest_of())
+        seen.homes = s.jars[k].1.homes(d.cookie_url(), d.reach(), d.guest_of())
+    }
+    seen
+}
+
+/// Queues the cookies for the pages of a user that know others, and for page `by`, which set one. Answers whether there are any. `top`: as in
+/// `change_cookies`.
+priv fn State.tell_cookies(mut s: State, now: i64, user: u32, top: Option<str>, by: u64) -> bool {
     let any = false
     for i in 0..s.pages.len() {
         if s.pages[i].who.user != user { continue }
         let d = s.pages[i].document.clone() ?? continue
-        let host = d.guest_of()
-        if !d.has_cookies() || top is .Some(t) && t != host { continue }
-        let k = s.jar(user)
-        let text = s.jars[k].1.header(d.cookie_url(), d.reach(), true, now, host)
-        if text != s.pages[i].cookies {
-            s.news.push((s.pages[i].key, .Cookies(text.clone())))
-            s.pages[i].cookies = move text
-            any = true
-        }
+        if !d.has_cookies() || top is .Some(t) && t != d.guest_of() { continue }
+        let seen = s.seen_cookies(i, d, now)
+        if s.pages[i].key == by { seen.heard += 1 }
+        if seen == s.pages[i].cookies { continue }
+        s.news.push((s.pages[i].key, .Cookies(seen.clone())))
+        s.pages[i].cookies = move seen
+        any = true
     }
     any
 }
