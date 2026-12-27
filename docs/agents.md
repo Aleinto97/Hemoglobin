@@ -15,6 +15,7 @@
 - `hemo network /api` shows what was sent there and what came back, and the messages of a WebSocket. `hemo network slow 8000 /api` has the answers from there come 8 s later, to look at the page while it waits, and `hemo network fail /api` has none come and cuts the open connections to there, until `hemo network ok`. `hemo location America/New_York then reload` shows the page as people there see it.
 - `hemo new localhost:3000 ada` opens a tab for another user, whose cookies and storage nobody else has, to see what two people do at the same time. `select 2` goes there.
 - The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.
+- Nothing is blocked for you: you see ads and trackers as a website has them. Only in the tab of a user who wants none of them are they missing. `hemo --window network` says there which requests were blocked, and by which name of the list.
 - In a sandbox whose only way out is a proxy, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` count, and `SSL_CERT_FILE` for the certificate of a proxy that reads along.
 - `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say.
 - A PDF file is a page, too: `snapshot` gives its text and links, page by page, and `pdf` saves the file itself.
