@@ -36,6 +36,9 @@ struct Pane {
     typed: u64
     has_drafted: bool
     has_command: bool
+    /// The things in it that VoiceOver or somebody else has asked for, by their places, and how often what was said of them went out of date.
+    things: u64
+    stamp: u32
     /// While it fills the screen: how far the menu bar and the bar of the window lie over it right now. Our picture goes down by as much.
     covered: f64
 }
@@ -53,11 +56,11 @@ struct Leaf {
 fn pane(view: Obj) -> Pane needs { Kit, std.Unsafe } { std.ffi.Ptr.from_raw<Pane>(room_of(view)).read() }
 fn keep(view: Obj, p: Pane) needs { Kit, std.Unsafe } { std.ffi.MutPtr.from_raw<Pane>(room_of(view)).write(p) }
 
-/// An address that we kept, as what it is.
-fn object(raw: u64) -> Option<Obj> { if raw == 0 { .None } else { .Some(Obj { raw }) } }
-
 /// How far down in our picture something is that is so far up in its view, or the other way around.
 fn turned(view: Obj, y: f64) -> f64 needs { Kit, std.Unsafe } { rect(view, c"bounds").height - pane(view).covered - y }
+
+/// An address that we kept, as what it is.
+fn object(raw: u64) -> Option<Obj> { if raw == 0 { .None } else { .Some(Obj { raw }) } }
 
 /// Keeps another object in the place of the one that is there.
 fn swap(mut raw: u64, x: Option<Obj>) needs { Kit } {
@@ -169,12 +172,13 @@ fn open_window(l: Line, id: u32, title: str, width: f32, height: f32, dark: bool
     tell_about(w, view)
 }
 
-fn close_window(w: Obj, view: Obj) needs { Kit, std.Unsafe } {
+fn close_window(w: Obj, view: Obj) needs { Kit, Pointer, std.Unsafe } {
+    drop_things(view, 0, [])
     let p = pane(view)
     if object(p.link) is .Some(link) { send(link, c"invalidate") }
-    for raw in [p.link, p.cursor, p.press, p.draft, p.typed, p.leaves[0].surface, p.leaves[1].surface, p.leaves[2].surface] { if object(raw) is .Some(x) { Kit.release(x) } }
+    for raw in [p.link, p.cursor, p.press, p.draft, p.typed, p.leaves[0].surface, p.leaves[1].surface, p.leaves[2].surface, p.things] { if object(raw) is .Some(x) { Kit.release(x) } }
     // It may still hear something until it is gone for good.
-    keep(view, Pane { id: 0, link: 0, cursor: 0, press: 0, draft: 0, typed: 0, drafted: 0, is_making: false, is_out: false, leaves: [Leaf { surface: 0, width: 0, height: 0, old: desk.NOTHING }; 3], ..p })
+    keep(view, Pane { id: 0, link: 0, cursor: 0, press: 0, draft: 0, typed: 0, drafted: 0, is_making: false, is_out: false, things: 0, leaves: [Leaf { surface: 0, width: 0, height: 0, old: desk.NOTHING }; 3], ..p })
     set(w, c"setDelegate:", .None)
     send(w, c"close")
     Kit.release(w)
@@ -182,8 +186,9 @@ fn close_window(w: Obj, view: Obj) needs { Kit, std.Unsafe } {
 
 /// What there is to know of a window, or without one of the screen that it would come to.
 fn about(window: Option<Obj>, view: Option<Obj>) -> desk.About needs { Kit } {
-    let still = flag(sure(get(class(c"NSWorkspace"), c"sharedWorkspace")), c"accessibilityDisplayShouldReduceMotion")
-    let (out, screens, top) = (desk.About { still, dark: is_dark(view ?? app()) }, class(c"NSScreen"), 0.0f64)
+    let system = sure(get(class(c"NSWorkspace"), c"sharedWorkspace"))
+    let (still, is_read) = (flag(system, c"accessibilityDisplayShouldReduceMotion"), flag(system, c"isVoiceOverEnabled") || flag(system, c"isSwitchControlEnabled"))
+    let (out, screens, top) = (desk.About { still, is_read, dark: is_dark(view ?? app()) }, class(c"NSScreen"), 0.0f64)
     // There is none while somebody closes a MacBook.
     if get(sure(get(screens, c"screens")), c"firstObject") is .Some(first) {
         // A window that is nowhere has none.
@@ -221,11 +226,6 @@ fn about(window: Option<Obj>, view: Option<Obj>) -> desk.About needs { Kit } {
 priv fn is_dark(x: Obj) -> bool needs { Kit } { words(get(get(x, c"effectiveAppearance") ?? return false, c"name")).contains("Dark") }
 
 fn tell_about(w: Obj, view: Obj) needs { Kit, std.Unsafe } { tell(pane(view).line, .Is { id: pane(view).id, about: about(.Some(w), .Some(view)) }) }
-
-// --- Pictures -----------------------------------------------------------------------------------
-
-/// Where the pixels of a surface are, and how many bytes a row has.
-priv fn pixels(surface: Obj) -> (u64, u64) needs { Kit } { (Kit.address(surface, Kit.sel(c"baseAddress")), number(surface, c"bytesPerRow")) }
 
 fn fills_screen(w: Obj) -> bool needs { Kit } {
     let full: u64 = 1 << 14
@@ -265,6 +265,11 @@ fn follow_bars(w: Obj, view: Obj) -> bool needs { Kit, std.Unsafe } {
     }
     now > 0.0 || is_at_edge(w)
 }
+
+// --- Pictures -----------------------------------------------------------------------------------
+
+/// Where the pixels of a surface are, and how many bytes a row has.
+priv fn pixels(surface: Obj) -> (u64, u64) needs { Kit } { (Kit.address(surface, Kit.sel(c"baseAddress")), number(surface, c"bytesPerRow")) }
 
 /// Begins with the next picture, in memory that the screen doesn't read. It is as the last one if that has the same size.
 fn begin(view: Obj, width: u32, height: u32, scale: f32) needs { Kit, std.Unsafe } {

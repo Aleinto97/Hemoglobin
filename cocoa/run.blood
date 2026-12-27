@@ -25,6 +25,9 @@ namespace cocoa
     kinds: u64
     /// What macOS gave for `Order.Awake`.
     awake: u64
+    /// The number of the last `News.Asks`, and by theirs the answers to those that somebody waits for.
+    asked: u32
+    answers: u64
 }
 
 fn Head.is_clip_of(h: Head, changes: u64) -> bool { h.clip == changes + 1 }
@@ -83,7 +86,7 @@ priv fn add_line(fd: i32, memory: i32) -> bool needs { Kit, std.Unsafe } {
 }
 
 /// A browser is gone, and its windows with it. Without any there is nothing left to do.
-priv fn lose_line(l: Line) needs { Kit, std.Unsafe } {
+priv fn lose_line(l: Line) needs { Kit, Pointer, std.Unsafe } {
     for w in all_of(get(app(), c"windows")) { if view_of(w) is .Some(view) && pane(view).id != 0 && pane(view).line == l.number { close_window(w, view) } }
     let all = all_lines()
     if all.all({ x => !x.is_open || x.number == l.number }) { Kit._exit(0) }
@@ -116,8 +119,9 @@ pub fn run(room: u64) -> u8 needs { Kit, std.Unsafe } {
     // It is there for good, which the first two words say. The last two are what else is known of it: its size.
     let (stays, size) = (1u64 << 28, 32u64)
     let lines = Kit.calloc(MOST_LINES, std.mem.size_of<Line>())
-    keep_head(Head { block: [Kit.block().raw(), stays, Kit.on_chosen().raw(), place_of_block() + size, 0, size], panel: 0, asks: 0, asker: 0, lines, last: 0, room, holds: false, plain: 0, html: 0, image: 0, clip: 0, kinds: 0, awake: 0 })
+    keep_head(Head { block: [Kit.block().raw(), stays, Kit.on_chosen().raw(), place_of_block() + size, 0, size], panel: 0, asks: 0, asker: 0, lines, last: 0, room, holds: false, plain: 0, html: 0, image: 0, clip: 0, kinds: 0, awake: 0, asked: 0, answers: 0 })
     make_menus(head)
+    for what in ["voiceOverEnabled", "switchControlEnabled"] { Kit.send_two_at(sure(get(class(c"NSWorkspace"), c"sharedWorkspace")), Kit.sel(c"addObserver:forKeyPath:options:context:"), .Some(head), .Some(text(what)), 0, 0) }
     if !add_line(0, 3) { return 1 }
     send(pool, c"drain")
     send(app, c"run")
@@ -132,7 +136,7 @@ priv fn make_classes() needs { Kit } {
     make_class(c"HemoHead", c"NSObject", std.mem.size_of<Head>(), [c"NSApplicationDelegate"], [
         (c"applicationShouldTerminate:", Kit.on_quit(), c"Q@:@"), (c"application:openURLs:", Kit.on_open(), c"v@:@@"), (c"hemoPick:", Kit.on_pick(), by_method),
         (c"applicationSupportsSecureRestorableState:", Kit.yes(), c"B@:@"), (c"applicationShouldHandleReopen:hasVisibleWindows:", Kit.on_reopen(), c"B@:@B"),
-        (c"validateMenuItem:", Kit.can_pick(), c"B@:@"), (c"applicationDockMenu:", Kit.dock_menu(), c"@@:@"),
+        (c"validateMenuItem:", Kit.can_pick(), c"B@:@"), (c"applicationDockMenu:", Kit.dock_menu(), c"@@:@"), (c"observeValueForKeyPath:ofObject:change:context:", Kit.on_changed(), c"v@:@@@^v"),
         (c"userNotificationCenter:willPresentNotification:withCompletionHandler:", Kit.on_present(), c"v@:@@@?"),
         (c"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:", Kit.on_picked(), c"v@:@@@?"),
     ])
@@ -160,7 +164,10 @@ priv fn make_classes() needs { Kit } {
         (c"firstRectForCharacterRange:actualRange:", Kit.first_rect(), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}"),
         (c"characterIndexForPoint:", Kit.index(), c"Q@:{CGPoint=dd}"), (c"doCommandBySelector:", Kit.on_command(), c"v@::"),
         (c"draggingEntered:", over, c"Q@:@"), (c"draggingUpdated:", over, c"Q@:@"), (c"draggingExited:", Kit.on_gone(), by_method), (c"performDragOperation:", Kit.on_drop(), c"B@:@"),
+        // For VoiceOver it is nothing itself.
+        (c"isAccessibilityElement", Kit.no(), c"B@:"), (c"accessibilityChildren", Kit.things(), c"@@:"), (c"accessibilityHitTest:", Kit.thing_at(), c"@@:{CGPoint=dd}"), (c"accessibilityFocusedUIElement", Kit.thing_with_focus(), c"@@:"),
     ])
+    make_thing_class()
 }
 
 // --- What the browser wants ---------------------------------------------------------------------
@@ -241,10 +248,12 @@ priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
         .WantSecret(new) => return want_secret(l.number, new)
         .Guest => return if l.number == 0 && along is .Some((fd, memory)) { let _ = add_line(fd, memory) }
         .Pick(what) => return tell_app(.Pick(what.clone()))
+        .Says { ask, .. } => return note_answer(ask, bytes)
         .Awake(on) => {
             keep_line(Line { awake: on, ..l })
             return stay_awake()
         }
+        .Stale(id) | .Happens { id, .. } | .Gone { id, .. } => id
         .Close(id) | .Show(id) | .Beat(id) | .Leave(id) | .Zoom(id) | .Press(id) | .PutAway(id) | .Raise(id) | .Drag(id) => id
         .Title { id, .. } | .Least { id, .. } | .Begin { id, .. } | .Put { id, .. } | .Slide { id, .. } | .Cursor { id, .. } | .Caret { id, .. } | .Fill { id, .. } | .Move { id, .. } | .Hold { id, .. } | .Choose { id, .. } => id
     }
@@ -293,9 +302,18 @@ priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
             let _ = Pointer.let_go(Pointer.dlsym(everywhere, c"CGAssociateMouseAndMouseCursorPosition"), if on { 0 } else { 1 })
         }
         .Choose { many, .. } => choose(w, view, many)
+        .Stale(_) => keep(view, Pane { stamp: pane(view).stamp.wrapping_add(1), ..pane(view) })
+        .Happens { of, what, text, .. } => if what == "AXAnnouncementRequested" { announce(w, text) } else if thing_for(view, of) is .Some(x) { happens(x, what) }
+        .Gone { page, items, .. } => drop_things(view, page, items)
         .Drag(_) => if object(pane(view).press) is .Some(event) { set(w, c"performWindowDragWithEvent:", .Some(event)) }
         _ => {}
     }
+}
+
+/// Hears of the pictures of the screen from now on: `on_beat`.
+fn wake(view: Obj) needs { Kit, std.Unsafe } {
+    keep(view, Pane { idle: 0, ..pane(view) })
+    if object(pane(view).link) is .Some(link) { set_flag(link, c"setPaused:", false) }
 }
 
 /// `Order.Awake`, of any browser: as long as this activity goes on, macOS keeps the screen on.
@@ -310,12 +328,6 @@ priv fn stay_awake() needs { Kit, std.Unsafe } {
 /// A mouse pointer by its name in `NSCursor`, one for this edge of a frame, or none that anybody sees.
 priv fn cursor(name: str, edge: u64) -> Option<Obj> needs { Kit } {
     let all = class(c"NSCursor")
-/// Hears of the pictures of the screen from now on: `on_beat`.
-fn wake(view: Obj) needs { Kit, std.Unsafe } {
-    keep(view, Pane { idle: 0, ..pane(view) })
-    if object(pane(view).link) is .Some(link) { set_flag(link, c"setPaused:", false) }
-}
-
     let both_ways: u64 = 3
     if edge != 0 { return Kit.get_edge(all, Kit.sel(c"frameResizeCursorFromPosition:inDirections:"), edge, both_ways) }
     if name == "" {
@@ -381,9 +393,10 @@ priv fn on_note(me: Obj, name: Sel, _note: Option<Obj>) {
 @c_fn("hemo_cocoa_beat")
 priv fn on_beat(me: Obj, _name: Sel, link: Obj) {
     provide { Kit, std.Unsafe } {
+        let follows = if get(me, c"window") is .Some(w) { follow_bars(w, me) } else { false }
         let p = pane(me)
         if p.wants_beat { tell(p.line, .Beat { id: p.id, at: (real(link, c"timestamp") * 1.0e9).to_u64() }) }
-        p.idle = if p.wants_beat { 0 } else { p.idle + 1 }
+        p.idle = if p.wants_beat || follows { 0 } else { p.idle + 1 }
         p.wants_beat = false
         keep(me, p)
         // To stop and to go on again costs a picture.
@@ -393,7 +406,6 @@ priv fn on_beat(me: Obj, _name: Sel, link: Obj) {
 
 @target(os: "macos")
 @c_fn("hemo_cocoa_yes")
-        let follows = if get(me, c"window") is .Some(w) { follow_bars(w, me) } else { false }
 priv fn yes(_me: Obj, _name: Sel) -> bool { true }
 
 @target(os: "macos")
