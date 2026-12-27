@@ -696,10 +696,14 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
         // It may have been somewhere beside the window, too.
         .DroppedAbove { text, .. } => if s.covers(s.mouse_at.0, s.mouse_at.1) {
             let (address, _) = lead(text, b.search())
-            // A page made this link, so it can't lead to files of this computer.
-            if hemo.scheme_of(address) is "http" | "https" { let _ = b.open_tab(address, true, 0, b.active_in(s.id)) }
+            // A page made this link, so it can't lead to files of this computer. The interface knows whether that is its bar of bookmarks.
+            let name = if s.drags is .Some(x) { x.name.clone() } else { "" }
+            if hemo.scheme_of(address) is "http" | "https" { s.tell(mut b, "dropped", "{\"url\":${quote(address)},\"name\":${quote(name)},\"x\":${s.mouse_at.0},\"y\":${s.mouse_at.1}}") }
         }
-        .Drags { page, what } => if b.window_of(page) == s.id { s.drags = what }
+        .Drags { page, what } => if b.window_of(page) == s.id {
+            s.drags = what
+            if d.side.bar && s.drags.is_none() { s.tell(mut b, "hovers", "null") }
+        }
         .ReadsClipboard(number) => {
             s.paste_to = number
             s.is_read = true
@@ -1012,9 +1016,10 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             else { return "{\"result\":[${quote(TOOLS)},${quote(b.tools_place())}]}" }
         }
         "ui.side" => {
-            let (was, now) = (d.side, hemo.Side.read("${word(p, "how")} ${number(p.get_view("wide"))}"))
+            let (was, now) = (d.side, hemo.Side { bar: is_on(p, "bar"), ..hemo.Side.read("${word(p, "how")} ${number(p.get_view("wide"))}") })
             d.side = now
             b.keep_side(now)
+            if was.bar != now.bar { for id in b.front_to_back() { if id != s.id { b.tell(id, "{\"name\":\"bar\",\"data\":${now.bar}}") } } }
             if (was.how == .Top) == (now.how == .Top) { return "{}" }
             b.show_side(now.how != .Top)
             // The other windows have them there as well, but each can put its side away by itself.
@@ -1076,7 +1081,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             } else { b.move_over(tab, s.id, to.to_u64()) }
         }
         "ui.duplicate" => b.duplicate(number(p.get_view("tab")).to_u32())
-        "ui.pin" => b.pin(number(p.get_view("tab")).to_u32(), word(p, "what"), word(p, "into"), word(p, "before"), word(p, "from"))
+        "ui.pin" => b.pin(number(p.get_view("tab")).to_u32(), word(p, "what"), word(p, "into"), word(p, "before"), word(p, "from"), word(p, "name"))
         "ui.unpin" => b.unpin(word(p, "what"), word(p, "folder"), if is_on(p, "stays") { s.id } else { 0 })
         "ui.name_pin" => b.rename_pin(word(p, "what"), word(p, "folder"), word(p, "name"))
         "ui.open_pin" => b.open_pin(word(p, "what"), word(p, "folder"), s.id)
@@ -1148,7 +1153,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         }
         "ui.forget" => {
             let address = word(p, "url")
-            if address == "" { b.forget_last() } else if is_on(p, "starred") { b.set_star(address, "", false) } else { b.forget(address) }
+            if address == "" { b.forget_last() } else if is_on(p, "starred") { b.set_star(address, "", false, word(p, "folder").replace(" / ", "/")) } else { b.forget(address) }
         }
         "ui.reopen" => s.reopen(mut b)
         "ui.file" => s.do_file(mut d, mut b, number(p.get_view("id")).to_u32(), word(p, "do"))
@@ -1481,6 +1486,7 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
             s.tell(mut b, what, "null")
         }
         "side" => s.tell(mut b, "side", "null")
+        "bar" => s.tell(mut b, "bar", "null")
         "tools" | "tools console" | "tools pick" => s.tell(mut b, "open tools", quote(what[5..].trim()))
         "close" => b.ask_to_close(tab)
         "move out" => b.move_out(tab)
@@ -2013,6 +2019,8 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: p
         s.press_on(mut d, mut b, s.over_face)
     }
     if m.kind == .Move && s.is_held && s.drags.is_some() && s.is_outside(d, m.x, m.y) && s.give_away(mut d, mut b) { return }
+    // The bar of bookmarks shows where a link would go.
+    if m.kind == .Move && d.side.bar && m.y < s.top + 60.0 && s.drags is .Some(x) && x.url != "" { s.tell(mut b, "hovers", "{\"x\":${m.x},\"y\":${m.y}}") }
     let (x, y) = s.place(b, m.x, m.y)
     b.send(s.under(), .Mouse(page.Mouse { x, y, ..m }))
 }
@@ -2255,8 +2263,10 @@ priv fn Shell.focus(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, face: boo
 }
 
 priv fn Shell.tell_focus(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
-    b.send(s.face, .Focused(s.is_focused && s.is_typing))
-    b.send(s.live, .Focused(s.is_focused && (!s.is_typing || s.is_choosing)))
+    // Test suites type into it wherever it is, also on a display where nobody gives windows the keyboard.
+    let is_focused = s.is_focused || b.is_driven
+    b.send(s.face, .Focused(is_focused && s.is_typing))
+    b.send(s.live, .Focused(is_focused && (!s.is_typing || s.is_choosing)))
     s.tell_caret(mut d, mut b)
 }
 
