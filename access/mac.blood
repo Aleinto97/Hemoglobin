@@ -37,10 +37,6 @@ priv const WORDS: [(str, str); 26] = [
     ("document", "document"), ("note", "note"), ("math", "math"), ("definition", "definition"), ("term", "term"), ("figure", "figure"), ("tooltip", "tooltip"), ("mark", "highlight"),
 ]
 
-/// The columns of a table are things there, but no items of a page. They are pieces of the table with these numbers.
-priv const COLUMNS: u32 = 1 << 30
-priv const MOST_COLUMNS: u32 = 1000
-
 fn mac_role(x: page.Item) -> (str, str) {
     let kind = trait_of(x, "text-input-type")
     if x.role is "textbox" | "searchbox" | "combobox" && kind == "password" { return ("AXTextField", "AXSecureTextField") }
@@ -141,7 +137,7 @@ priv fn Access.around_place(a: Access, b: hemo.Browser, p: desk.Place) -> desk.P
     if up.page == a.sight.face && up.item == page.FIRST_ITEM { desk.Place {} } else { up }
 }
 
-priv fn Access.is_there(a: Access, p: desk.Place) -> bool { p.page == 0 || a.item(.Item(p.page, p.item)) is .Some(x) && (p.piece == 0 || p.piece >= COLUMNS || p.piece.to_u64() <= pieces(x.text).len()) }
+priv fn Access.is_there(a: Access, p: desk.Place) -> bool { p.page == 0 || a.item(.Item(p.page, p.item)) is .Some(x) && (p.piece == 0 || p.piece.to_u64() <= pieces(x.text).len()) }
 
 
 /// All attributes of a place. Three more are for the process with the windows: what can be set, what can be done, and which attributes want a parameter.
@@ -152,12 +148,6 @@ fn Access.facts(a: Access, b: hemo.Browser, p: desk.Place) -> Vec<(str, desk.Fac
     let x = t.at(p.item) ?? return out
     let (sets, does, asks): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
     out.push(("AXParent", .Thing(a.around_place(b, p))))
-    if p.piece >= COLUMNS {
-        let k = p.piece - COLUMNS
-        let cells = [c.0 for c in t.cells(p.item) if c.1.column <= k && k < c.1.column + c.1.wide]
-        out.append_move([("AXRole", desk.Fact.Text("AXColumn")), ("AXIndex", .Int(k.to_i64())), ("AXRows", .Things([beside(p, c) for c in cells]))])
-        return out
-    }
     let text = a.text_at(p)
     if text is .Some((said, first)) {
         out.push(("AXValue", .Text(said.clone())))
@@ -284,7 +274,6 @@ priv fn Access.tell_table(a: Access, t: Tree, p: desk.Place, x: page.Item, mut o
         let wide: u32 = 0
         for (_, c) in cells { wide = std.num.max(wide, c.column + c.wide) }
         out.push(("AXColumnCount", .Int(wide.to_i64())))
-        out.push(("AXColumns", .Things([desk.Place { piece: COLUMNS + k, ..p } for k in 0..std.num.min(wide, MOST_COLUMNS)])))
         for (role, name) in [("columnheader", "AXColumnHeaderUIElements"), ("rowheader", "AXRowHeaderUIElements")] { out.push((name.clone(), .Things([beside(p, c.0) for c in cells if t.at(c.0) is .Some(h) && h.role == role]))) }
         asks.push("AXCellForColumnAndRow")
     }
@@ -578,10 +567,9 @@ pub fn Access.hear_wish(mut a: Access, mut b: hemo.Browser, of: desk.Place, name
     }
 }
 
-/// What a signal of `tell` is on a Mac: the name of a notification, and for what is to be read out the text.
+/// What a signal of `tell` is on a Mac: the name of a notification, or how to read a text out.
 fn Access.tell_mac(mut a: Access, x: Thing, member: str, detail: str, first: i32, any: Any) {
     let p = x.place()
-    let live = if a.item(x) is .Some(i) { trait_of(i, "container-live") is "polite" | "assertive" } else { false }
     let what = match (member, detail) {
         ("StateChanged", "focused") => if first == 1 { "AXFocusedUIElementChanged" } else { "" }
         ("StateChanged", "checked" | "pressed" | "indeterminate") => "AXValueChanged"
@@ -589,28 +577,17 @@ fn Access.tell_mac(mut a: Access, x: Thing, member: str, detail: str, first: i32
         ("StateChanged", "busy") => "AXElementBusyChanged"
         ("StateChanged", "invalid-entry") => "AXInvalidStatusChanged"
         ("TextCaretMoved" | "TextSelectionChanged", _) => "AXSelectedTextChanged"
-        ("TextChanged", _) => if a.item(x) is .Some(i) && holds_text(i) { "AXValueChanged" } else if live { "AXLiveRegionChanged" } else { "" }
+        ("TextChanged", _) => if a.item(x) is .Some(i) && holds_text(i) { "AXValueChanged" } else { "" }
         ("PropertyChange", "accessible-value") => "AXValueChanged"
         ("SelectionChanged", _) => "AXSelectedChildrenChanged"
-        ("ChildrenChanged", _) => if live { "AXLiveRegionChanged" } else { "" }
         ("LoadComplete", _) => "AXLoadComplete"
-        ("Announcement", _) => "AXAnnouncementRequested"
+        ("Announcement", _) => if first == 2 { "assertive" } else { "polite" }
         _ => ""
     }
     if what == "" { return }
     // The caret in the text of a page is a matter of all of that.
     if what == "AXSelectedTextChanged" && !(a.item(x) is .Some(i) && holds_text(i)) { p.item = page.FIRST_ITEM }
-    // A live region is told as a whole: the thing with the attribute.
-    if what == "AXLiveRegionChanged" { p = a.region_around(p) }
     let said: desk.Order = .Happens { id: a.window, of: p, what: what.clone(), text: if any is .Text(t) { t.clone() } else { "" } }
-    if a.orders.len() > 0 && a.orders[a.orders.len() - 1] is .Happens { of, what: last, .. } && of == p && last == what { return }
+    if !(what is "polite" | "assertive") && a.orders.len() > 0 && a.orders[a.orders.len() - 1] is .Happens { of, what: last, .. } && of == p && last == what { return }
     a.orders.push(said)
-}
-
-priv fn Access.region_around(a: Access, p: desk.Place) -> desk.Place {
-    let (i, at) = (a.tree(p.page) ?? return p, p.item)
-    loop {
-        if a.trees[i].at(at) is .Some(x) && trait_of(x, "live") != "" { return desk.Place { item: at, ..p } }
-        at = (a.trees[i].up.get_cloned(at) ?? return p).0
-    }
 }
