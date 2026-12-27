@@ -87,7 +87,7 @@ priv struct Shell {
     shown: u32 = 0
     live: u32 = 0
     tab: u32 = 0
-    /// That is an empty tab, which the interface draws alone.
+    /// That is an empty tab or the settings, which the interface draws alone.
     is_empty: bool = false
     /// Where the page begins, in CSS pixels: beside the tabs, if they are at its side, and below what is above it. And how much of the window is free at the right
     /// and below it. Then the places that belong to the interface.
@@ -848,6 +848,8 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
         .Asked { id, name, params, .. } => {
             let answer = s.serve(mut d, mut b, name, std.json.Value.parse(params) ?? std.json.Value.Null)
             b.told(id, answer)
+            // Each window may show the settings right now. What was refused stays in its field.
+            if answer == "{}" && name is "ui.set" | "ui.side" | "ui.quiet_here" | "ui.ask_again" | "ui.clear" | "ui.answer" | "ui.keep_login" | "ui.stop_captures" { for w in b.front_to_back() { b.tell(w, "{\"name\":\"set\",\"data\":null}") } }
             if name == "ui.carry" && !s.is_held { s.let_mouse_go(mut b) }
         }
         .Little { wish: .Moves, .. } => {
@@ -898,7 +900,7 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
         s.live = b.tabs[i].live
         s.tell_focus(mut d, mut b)
     }
-    let is_empty = !b.is_driven && s.little.is_none() && b.tabs[i].is_fresh()
+    let is_empty = s.little.is_none() && (b.tabs[i].is_settings() || !b.is_driven && b.tabs[i].is_fresh())
     if b.tabs[i].page != s.shown || is_empty != s.is_empty {
         s.leave_draft(mut d)
         // What shows now stays until there is something of the other tab, or a white page would flash.
@@ -1015,8 +1017,8 @@ priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, ful
         let offer = if t.offer is .Some(o) && o.is_shown { "{\"host\":${quote(o.host())},\"name\":${quote(o.name())},\"other\":${o.is_other}}" } else { "null" }
         let print = "null"
         if t.print is .Some(p) { print = "{\"sheets\":${quote(p.sheets)},\"wide\":${p.is_wide},\"ground\":${p.has_ground},\"fixed\":${p.is_fixed}}" }
-        let what = "\"id\":${t.id},\"title\":${quote(if t.print.is_some() { "Print: ${t.name()}" } else if t.url.starts_with("file:") { t.name() } else { t.title.clone() })},\"url\":${quote(if t.print.is_some() { "" } else { t.url.clone() })},\"to\":${quote(if t.visits.is_empty() && t.print.is_none() { t.goal.clone() } else { "" })},\"print\":$print,\"offer\":$offer,\"link\":${quote(t.link)},\"dialog\":$dialog"
-        let how = "\"fresh\":${!is_driven && t.is_fresh()},\"crashed\":${quote(t.crashed)},\"stuck\":${t.is_stuck},\"failed\":${t.is_failed()},\"heard\":${t.is_heard},\"captures\":${quote(t.captures)},\"silent\":${t.is_silent},\"starred\":${starred.any({ id => id == t.id })},\"apart\":${!hemo.is_ours(t.user)},\"asks\":${quote_some(t.asked())},\"home\":${quote(t.home)},\"gone\":${t.is_gone()},\"space\":${t.space},\"everywhere\":${t.is_everywhere()},\"row\":${if has_rows { t.row } else { 0 }},\"part\":${t.part},\"here\":${!elsewhere.contains(t.id)},\"agent\":${if all.len() < agents.len() { agents[all.len()].clone() } else { "null" }}"
+        let what = "\"id\":${t.id},\"title\":${quote(if t.print.is_some() { "Print: ${t.name()}" } else if t.url.starts_with("file:") || t.is_settings() { t.name() } else { t.title.clone() })},\"url\":${quote(if t.print.is_some() { "" } else { t.url.clone() })},\"to\":${quote(if t.visits.is_empty() && t.print.is_none() { t.goal.clone() } else { "" })},\"print\":$print,\"offer\":$offer,\"link\":${quote(t.link)},\"dialog\":$dialog"
+        let how = "\"fresh\":${!is_driven && t.is_fresh()},\"settings\":${t.is_settings()},\"crashed\":${quote(t.crashed)},\"stuck\":${t.is_stuck},\"failed\":${t.is_failed()},\"heard\":${t.is_heard},\"captures\":${quote(t.captures)},\"silent\":${t.is_silent},\"starred\":${starred.any({ id => id == t.id })},\"apart\":${!hemo.is_ours(t.user)},\"asks\":${quote_some(t.asked())},\"home\":${quote(t.home)},\"gone\":${t.is_gone()},\"space\":${t.space},\"everywhere\":${t.is_everywhere()},\"row\":${if has_rows { t.row } else { 0 }},\"part\":${t.part},\"here\":${!elsewhere.contains(t.id)},\"agent\":${if all.len() < agents.len() { agents[all.len()].clone() } else { "null" }}"
         all.push("{$what,$how,\"loading\":${t.loading},\"can_back\":${t.can_back()},\"can_forward\":${t.can_forward()},\"safety\":\"$safety\",\"zoom\":${t.zoom}}")
     }
     "{\"tabs\":[${std.text.join(all, ",")}],\"active\":$active,\"full_screen\":$full_screen,\"can_reopen\":$can_reopen,\"quiet\":\"$quiet\",\"space\":$space,\"night\":$night,\"film\":$has_film}"
@@ -1171,14 +1173,8 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             // The other windows have them there as well, but each can put its side away by itself.
             for id in b.front_to_back() { if id != s.id { b.tell(id, "{\"name\":\"side\",\"data\":\"${if now.how == .Top { "top" } else { "side" }}\"}") } }
         }
-        "ui.dark" => {
-            // Whoever wants what the desktop has anyway goes on with that.
-            d.dark = .None
-            if d.look().dark != is_on(p, "on") { d.dark = .Some(is_on(p, "on")) }
-            d.night = is_on(p, "pages")
-            b.keep_dark(d.dark, d.night)
-            d.looks_new = true
-        }
+        "ui.settings" => return "{\"result\":${describe_settings(d, b)}}"
+        "ui.set" => if !change_setting(mut d, mut b, word(p, "what"), is_on(p, "to"), word(p, "to")) { return "{\"error\":\"That can't be\"}" }
         "ui.dark_here" => b.set_night(b.active_in(s.id), is_on(p, "on"))
         "ui.focus" => s.focus(mut d, mut b, word(p, "to") == "interface")
         "ui.frame" => match word(p, "do") {
@@ -1284,8 +1280,8 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
                 go = "{\"url\":${quote(address)},\"search\":$search,\"more\":${quote(more)},\"to\":${quote(to)}}"
             }
             // Only until the user goes anywhere: after that they know what they want.
-            let last = if b.tabs.all({ t => !t.is_own() || t.is_fresh() }) { [quote(x) for x in b.last_tabs()] } else { [] }
-            return "{\"result\":{\"go\":$go,\"found\":[${std.text.join(found, ",")}],\"last\":[${std.text.join(last, ",")}]}}"
+            let last = if b.tabs.all({ t => !t.is_own() || t.is_drawn() }) { [quote(if b.profile.lists_places { x } else { "" }) for x in b.last_tabs()] } else { [] }
+            return "{\"result\":{\"go\":$go,\"found\":[${std.text.join(found, ",")}],\"last\":[${std.text.join(last, ",")}],\"bare\":${!b.profile.lists_places}}}"
         }
         "ui.history" => {
             let (text, from) = (word(p, "text"), number(p.get_view("from")).to_u64())
@@ -1325,7 +1321,6 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             b.reload(b.active_in(s.id))
         }
         "ui.ask_again" => b.ask_again(b.active_in(s.id))
-        "ui.quiet" => b.set_quiet(is_on(p, "on"))
         "ui.quiet_here" => b.set_quiet_here(b.active_in(s.id), is_on(p, "on"))
         "ui.let_in" => b.let_in(number(p.get_view("tab")).to_u32(), word(p, "site"), is_on(p, "may"))
         "ui.send_away" => b.send_away()
@@ -1346,20 +1341,8 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
                 b.forget_quiet()
             }
         }
-        "ui.search" => {
-            let address = word(p, "address")
-            if address != "" && !b.search_with(address) { return "{\"error\":\"That is no address with %s in it\"}" }
-            return "{\"result\":${quote(b.search())}}"
-        }
-        "ui.newer" => {
-            if p.get_view("on").is_some() { b.let_look(is_on(p, "on")) } else { b.look_for_newer() }
-            return "{\"result\":${b.looks_for_newer()}}"
-        }
-        "ui.guess" => {
-            if p.get_view("on").is_some() { b.let_guess(is_on(p, "on")) } else if p.get_view("text").is_some() { b.guess(word(p, "text")) }
-            let (is_on, can) = b.guesses()
-            return "{\"result\":{\"on\":$is_on,\"can\":$can}}"
-        }
+        "ui.search" => return "{\"result\":${quote(b.search())}}"
+        "ui.guess" => b.guess(word(p, "text"))
         "ui.usual" => {
             let what = word(p, "do")
             if std.os.macos() && what is "ask" | "take" {
@@ -1370,10 +1353,6 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             return "{\"result\":{\"is\":${if b.is_usual(d.usual) is .Some(x) { "$x" } else { "null" }},\"due\":${b.offers_usual()}}}"
         }
         "ui.privacy" => if !(std.os.target() is .Linux) { s.start(mut d, hemo.privacy_settings(word(p, "what"))) }
-        "ui.small_links" => {
-            if p.get_view("on").is_some() { b.keep_small_links(is_on(p, "on")) }
-            return "{\"result\":${b.has_small_links()}}"
-        }
         "ui.end_visit" => b.end_visit(s.id)
         "ui.update" => if b.update_goes() != "there" { b.update() } else if s.may_quit(mut b) { b.start_again() }
         "ui.keep" => b.keep_icon(word(p, "url"), word(p, "icon"))
@@ -1446,6 +1425,42 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         _ => return "{\"error\":\"There is no such command\"}"
     }
     "{}"
+}
+
+/// How the settings are, by the names of their fields in `interface.blood`. What does nothing in this window isn't in there.
+priv fn describe_settings(d: Desktop, b: hemo.Browser) -> str needs { Desk } {
+    let grants = ["[${quote(owner)},${quote(who)},${quote(what)},$may]" for (owner, who, what, may) in b.all_grants()]
+    let (out, (guesses, can_guess)): (Vec<str>, (bool, bool)) = (["\"search\":${quote(b.search())},\"grants\":[${std.text.join(grants, ",")}]"], b.guesses())
+    if b.quiet() != "" { out.push("\"quiet\":${b.quiet() == "on"},\"allowed\":[${std.text.join([quote(x) for x in b.profile.quiet.but], ",")}]") }
+    if !b.is_private() { out.push("\"dark\":\"${hemo.dark_word(d.dark)}\",\"night\":${d.night}") }
+    if !b.is_private() && b.profile.own != "" {
+        out.push("\"places\":${b.profile.lists_places},\"small\":${b.has_small_links()},\"newer\":${b.looks_for_newer()}")
+        if can_guess { out.push("\"guess\":$guesses") }
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// The user wants one of them otherwise from now on. Answers whether it can be so.
+priv fn change_setting(mut d: Desktop, mut b: hemo.Browser, what: str, on: bool, to: str) -> bool needs { Desk } {
+    match what {
+        "dark" | "night" => {
+            let was = d.look().dark
+            if what == "night" { d.night = on } else { d.dark = match to { "dark" => .Some(true), "light" => .Some(false), _ => .None } }
+            // Whoever only wants it other than now goes on with what the desktop has, if that is so.
+            if to == "other" && d.look().dark == was { d.dark = .Some(!was) }
+            b.keep_dark(d.dark, d.night)
+            d.looks_new = true
+        }
+        "places" => b.list_places(on)
+        "quiet" => b.set_quiet(on)
+        "allowed" => b.set_quiet_at(to, true)
+        "grants" => b.forget_grants(to)
+        "small" => b.keep_small_links(on)
+        "newer" => b.let_look(on)
+        "guess" => b.let_guess(on)
+        _ => return what == "search" && b.search_with(to)
+    }
+    true
 }
 
 /// Where a text from the address bar leads, and whether that is a search, which goes to `search`. Without a slash it is no
@@ -1636,6 +1651,8 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
     // Tabs of other spaces keep their places between those that show.
     let (strip, all) = (b.strip(s.id), [t.id for t in b.tabs if t.window == s.id])
     let (at, n) = (strip.find_index({ id => id == tab }) ?? 0, strip.len())
+    // Nobody wants an empty sheet.
+    if s.is_empty && what is "print" | "picture" { return }
     match what {
         "private window" => open_private(mut d, b)
         "reopen" => b.reopen()
@@ -1652,9 +1669,18 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
                 s.tell(mut b, "notice", quote(if on { "Caret browsing on. F7 turns it off." } else { "Caret browsing off." }))
             }
         }
-        "downloads" | "history" | "bookmarks" | "clear" | "settings" | "about" | "more" => {
+        "downloads" | "history" | "bookmarks" | "clear" | "more" => {
             s.focus(mut d, mut b, true)
             s.tell(mut b, what, "null")
+        }
+        "about" => s.act(mut d, mut b, "settings about")
+        _ if what.starts_with("settings") => {
+            b.look_for_newer()
+            b.show_settings(s.id)
+            // The interface has to know of the tab before it hears to which part of it to go.
+            s.follow(mut d, mut b)
+            s.focus(mut d, mut b, true)
+            s.tell(mut b, "settings", quote(what[8..].trim()))
         }
         "side" => s.tell(mut b, "side", "null")
         "bar" => s.tell(mut b, "bar", "null")
