@@ -32,6 +32,8 @@ fn make_thing_class() needs { Kit } {
         (c"accessibilityAttributeValue:", Kit.fact(), c"@@:@"), (c"accessibilityAttributeValue:forParameter:", Kit.fact_for(), c"@@:@@"), (c"accessibilityIsAttributeSettable:", Kit.can_set(), c"B@:@"),
         (c"accessibilitySetValue:forAttribute:", Kit.on_set(), c"v@:@@"), (c"accessibilityActionDescription:", Kit.action_name(), c"@@:@"), (c"accessibilityPerformAction:", Kit.on_action(), c"v@:@"),
         (c"accessibilityHitTest:", Kit.thing_at(), c"@@:{CGPoint=dd}"), (c"accessibilityFocusedUIElement", Kit.thing_with_focus(), c"@@:"),
+        // Otherwise AppKit goes down from the window through all that is around a thing for each question about it, until VoiceOver says that we don't respond.
+        (c"accessibilityShouldUseUniqueId", Kit.yes(), c"B@:"),
     ])
 }
 
@@ -144,7 +146,12 @@ priv fn facts_of(x: Obj) -> Option<Obj> needs { Kit, Pointer, std.Unsafe } {
     if t.facts != 0 && t.stamp == stamp { return object(t.facts) }
     for o in [x, view] { hold(o) }
     let all = sure(get(class(c"NSMutableDictionary"), c"dictionary"))
-    for (name, f) in ask(view, t.place(), "", []) { if from_fact(view, name, f) is .Some(value) { set2(all, c"setObject:forKey:", .Some(value), .Some(text(name))) } }
+    let names = [text(more) for more in ["AXPosition", "AXSize", "AXWindow", "AXTopLevelUIElement", "AXRoleDescription"]]
+    for (name, f) in ask(view, t.place(), "", []) {
+        if from_fact(view, name, f) is .Some(value) { set2(all, c"setObject:forKey:", .Some(value), .Some(text(name))) } else { continue }
+        if !(name is "sets" | "does" | "asks" | "AXRoleDescription") { names.push(text(name)) }
+    }
+    set2(all, c"setObject:forKey:", .Some(array(names)), .Some(text("names")))
     // It may be gone since.
     let now = thing_in(x)
     if now.view == 0 { return .None }
@@ -287,12 +294,9 @@ priv fn from_screen(view: Obj, at: Point) -> desk.Fact needs { Kit, std.Unsafe }
 @c_fn("hemo_cocoa_fact_names")
 priv fn fact_names(me: Obj, name: Sel) -> Option<Obj> {
     provide { std.Unsafe } { provide { Kit, Pointer } {
-        let none = array([])
-        let facts = facts_of(me) ?? return .Some(none)
-        for (list, of) in [(c"accessibilityActionNames", "does"), (c"accessibilityParameterizedAttributeNames", "asks")] { if name == Kit.sel(list) { return .Some(get_one(facts, c"objectForKey:", .Some(text(of))) ?? none) } }
-        let all = [k for k in all_of(get(facts, c"allKeys")) if !(words(.Some(k)) is "sets" | "does" | "asks")]
-        for more in ["AXPosition", "AXSize", "AXWindow", "AXTopLevelUIElement", "AXRoleDescription"] { all.push(text(more)) }
-        .Some(array(all))
+        let of = if name == Kit.sel(c"accessibilityActionNames") { "does" } else if name == Kit.sel(c"accessibilityParameterizedAttributeNames") { "asks" } else { "names" }
+        let facts = facts_of(me) ?? return .Some(array([]))
+        .Some(get_one(facts, c"objectForKey:", .Some(text(of))) ?? array([]))
     } }
 }
 
@@ -309,8 +313,9 @@ priv fn fact(me: Obj, _name: Sel, of: Option<Obj>) -> Option<Obj> {
         if name == "AXFrame" && frame_of(me, view) is .Some(r) { return Kit.get_placed(values, Kit.sel(c"valueWithRect:"), r) }
         let facts = facts_of(me)?
         let value = get_one(facts, c"objectForKey:", of)
+        if value.is_some() || name != "AXRoleDescription" { return value }
         let describe = Kit.dlsym(EVERYWHERE, c"NSAccessibilityRoleDescription")
-        if value.is_some() || name != "AXRoleDescription" || describe == 0 { return value }
+        if describe == 0 { return .None }
         Pointer.describe(describe, get_one(facts, c"objectForKey:", .Some(text("AXRole")))?, get_one(facts, c"objectForKey:", .Some(text("AXSubrole"))))
     } }
 }
