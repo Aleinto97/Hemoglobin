@@ -136,7 +136,7 @@ priv fn Vp8Writer.choose_steps(mut w: Vp8Writer, step: f64) {
     if !w.plan.is_key && q + 6 < w.coarse { q = w.coarse - 6 }
     w.coarse = q
     let (first, others) = (VP8_FIRST_STEPS[q].to_i32(), VP8_STEPS[q].to_i32())
-    let step_of: fn(i32) -> Vp8Step = { x => Vp8Step { size: x, parts: 65536 / x + 1, lean: [x * 5 / 16, x * 7 / 16] } }
+    let step_of: fn(i32) -> Vp8Step = { x => Vp8Step { size: x, parts: 65536 / x + 1, lean: [x / 4, x * 9 / 32] } }
     w.steps = [[step_of(first), step_of(others)], [step_of(first * 2), step_of(std.num.max(others * 155 / 100, 8))], [step_of(std.num.min(first, 132)), step_of(others)]]
 }
 
@@ -192,7 +192,7 @@ priv fn Vp8Writer.search(mut w: Vp8Writer) -> f64 {
     let (last, cols, wide) = (w.light.slots[0], w.plan.cols, w.plan.cols * 16)
     let stride = w.light.kept[last].stride(0)
     // What a bit is worth, in samples that differ by one.
-    let thrift = (w.steps[0][1].size * 3 / 16).to_u32() + 1
+    let thrift = (w.steps[0][1].size / 8).to_u32() + 1
     let sum: u64 = 0
     for row in 0..w.plan.rows {
         for col in 0..cols {
@@ -345,7 +345,7 @@ priv fn Vp8Writer.choose_move(w: Vp8Writer, row: u64, col: u64) -> (Vp8Block, u3
         let bits = before + w.costs[chance.to_u64()].to_u32() >> 8
         before += w.costs[256 - chance.to_u64()].to_u32()
         if mode == VP8_NEW { bits += bits_of(by.x - found[0].x) + bits_of(by.y - found[0].y) }
-        let cost = d + bits * (w.steps[0][1].size * 3 / 16).to_u32()
+        let cost = d + bits * (w.steps[0][1].size / 8).to_u32()
         if cost >= least { continue }
         least = cost
         best = Vp8Block { ref: 1, mode, by, ..VP8_NOBODY }
@@ -366,7 +366,7 @@ priv fn Vp8Writer.differs_at(w: Vp8Writer, row: u64, col: u64, by: Vp8Move) -> u
 priv fn Vp8Writer.code_light(mut w: Vp8Writer, row: u64, col: u64) -> Vp8Block {
     let (b, least) = if w.plan.is_key { (VP8_NOBODY, std.u32.MAX) } else { w.choose_move(row, col) }
     let (wide, here) = (w.plan.cols * 16, row * 16 * w.plan.cols * 16 + col * 16)
-    let (at, stride, thrift) = (w.light.now.place(0, col * 16, row * 16), w.light.now.stride(0), (w.steps[0][1].size * 3 / 16).to_u32())
+    let (at, stride, thrift) = (w.light.now.place(0, col * 16, row * 16), w.light.now.stride(0), (w.steps[0][1].size / 8).to_u32())
     // Most blocks are much like in the last picture. For the others what is around them may be the better guess.
     if least > 1024 {
         let (moved, own) = (least, std.u32.MAX)
@@ -416,7 +416,7 @@ priv fn Vp8Writer.code_light(mut w: Vp8Writer, row: u64, col: u64) -> Vp8Block {
 priv fn Vp8Writer.code_squares(mut w: Vp8Writer, row: u64, col: u64, mut b: Vp8Block, most: u32) -> bool {
     let (i, parts, start) = (w.ends.len() - 1, w.plan.modes.len(), w.levels.len())
     let (wide, here) = (w.plan.cols * 16, row * 16 * w.plan.cols * 16 + col * 16)
-    let (at, stride, thrift) = (w.light.now.place(0, col * 16, row * 16), w.light.now.stride(0), (w.steps[0][1].size * 3 / 16).to_u32())
+    let (at, stride, thrift) = (w.light.now.place(0, col * 16, row * 16), w.light.now.stride(0), (w.steps[0][1].size / 8).to_u32())
     // It takes some bits to say that it is made like that.
     let cost = thrift * 4
     for y in [3u64, 7, 11] { w.light.now.planes[0].copy_within(at + y * stride + 16, at - stride + 16, 4) }
@@ -574,7 +574,8 @@ priv fn turned_squares(a: [simd<u8, 16>; 4], b: [simd<u8, 16>; 4]) -> [simd<i32,
 @inline(always)
 @overflow(wrap)
 priv fn coarse_squares(x: [simd<i32, 8>; 8], steps: [Vp8Step; 2], kind: u64) -> ([i32; 64], u32) {
-    let (out, any, none) = ([0i32; 64], std.simd.i32x8.splat(0), std.simd.i32x8.splat(0))
+    let none = std.simd.i32x8.splat(0)
+    let (out, sum, strong) = ([0i32; 64], none, none)
     let (lean, parts) = (std.simd.i32x8.splat(steps[1].lean[kind]), std.simd.i32x8.splat(steps[1].parts))
     for i in 0..8u64 {
         let (l, p) = (lean, parts)
@@ -583,12 +584,15 @@ priv fn coarse_squares(x: [simd<i32, 8>; 8], steps: [Vp8Step; 2], kind: u64) -> 
             l = std.simd.i32x8.from_array([a, b, a, b, a, b, a, b])
             p = std.simd.i32x8.from_array([steps[0].parts, steps[1].parts, steps[0].parts, steps[1].parts, steps[0].parts, steps[1].parts, steps[0].parts, steps[1].parts])
         }
-        let size = ((x[i].max(none - x[i]) + l) * p >> 16).min(std.simd.i32x8.splat(2048))
-        any = any.max(size)
+        let far = x[i].max(none - x[i])
+        let size = ((far + l) * p >> 16).min(std.simd.i32x8.splat(2048))
+        sum = sum + size
+        strong = strong.max((far + (l >> 1)) * p >> 16)
         std.simd.i32x8.select(x[i] < none, none - size, size).store_slice(mut out, i * 8)
     }
-    let (all, filled) = (any.to_array(), 0u32)
-    for c in 0..4u64 { if all[c * 2] + all[c * 2 + 1] > 0 { filled |= 1 << c.to_u32() } }
+    // One alone takes more bits than others, so it has to be nearer to a whole step.
+    let (all, some, filled) = (sum.to_array(), strong.to_array(), 0u32)
+    for c in 0..4u64 { if all[c * 2] + all[c * 2 + 1] > 1 || some[c * 2] + some[c * 2 + 1] > 0 { filled |= 1 << c.to_u32() } }
     (out, filled)
 }
 
