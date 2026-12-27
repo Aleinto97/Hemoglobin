@@ -21,6 +21,9 @@ priv fn Lab.plays(mut l: Lab, all: [(str, str)]) -> str {
     ""
 }
 
+/// What the page told the browser of this kind.
+priv fn Lab.told_of(l: Lab, what: str) -> str { std.text.join([x.clone() for x in l.said if x.starts_with(what)], ", ") }
+
 test "a film loads, plays to its end, and tells the page" {
     let l = cinema("<video id=v></video>")
     assert l.plays([
@@ -223,12 +226,61 @@ test "the pictures of a film come into the page when they are due" {
     l.run(450.0)
     assert l.p.images.nodes.get_view(l.p.films.players[0].node.i) is .Some(b) && b.pixels != first
     assert l.eval("v.getVideoPlaybackQuality().totalVideoFrames > 2 ? 'yes' : 'no'") == "\"yes\""
-    let sound = l.said.count({ x => x.starts_with("sound") })
-    assert sound > 2
     // Around again the pictures go on.
     let _ = l.eval("v.loop = true; v.onseeked = () => { v.onseeked = null; from = v.getVideoPlaybackQuality().totalVideoFrames; setTimeout(() => { v.pause(); more = v.getVideoPlaybackQuality().totalVideoFrames - from }, 400) }; var from, more; v.play()")
     l.run(2000.0)
     assert l.eval("more > 1 ? 'yes' : 'no ' + more") == "\"yes\""
+}
+
+test "the screen stays on for a film that plays and for a script that asks, but not for what only looks nice" {
+    let l = cinema("<body style='margin: 0'><video id=v style='width: 64px; height: 48px; display: block'></video>")
+    let _ = l.eval("v.src = film; v.muted = true; v.play()")
+    l.run(1000.0)
+    let _ = l.eval("v.loop = true; v.play()")
+    l.run(300.0)
+    assert l.told_of("awake") == "awake true, awake false" && l.eval("v.paused") == "false"
+    let _ = l.eval("v.pause()")
+    l.said.clear()
+    let _ = l.eval("var log = [], ask = async () => { try { const x = await navigator.wakeLock.request('screen'); log.push(x.type, x.released); x.onrelease = e => log.push(e.type, x.released); return x } catch (e) { log.push(e.name) } }; ask(); ask().then(x => x.release()); navigator.wakeLock.request('system').catch(e => log.push(e.name)); 1")
+    l.run(100.0)
+    assert l.eval("log.splice(0).join()") == "\"screen,false,screen,false,TypeError,release,true\"" && l.said == ["awake true"]
+    // It ends when nobody sees the page any more, before that hears so.
+    let _ = l.eval("document.onvisibilitychange = () => { log.push(document.visibilityState); ask() }")
+    l.p.hear(.Shown(false), l.now)
+    l.run(100.0)
+    assert l.eval("log.splice(0).join()") == "\"release,true,hidden,InvalidStateError\"" && l.said[l.said.len() - 1] == "awake false"
+}
+
+test "keys for songs are for the one that was heard last, or for what its page does with them" {
+    let l = cinema("<audio id=a></audio><audio id=short></audio>")
+    // A hum without an end, and one of not quite five seconds.
+    let _ = l.eval("const wav = n => 'data:audio/wav;base64,' + btoa('RIFF' + String.fromCharCode(0, 0, 0, 0) + 'WAVEfmt ' + String.fromCharCode(16, 0, 0, 0, 1, 0, 1, 0, 160, 15, 0, 0, 160, 15, 0, 0, 1, 0, 8, 0) + 'data' + String.fromCharCode(n & 255, n >> 8, 0, 0) + 'xy'.repeat(n / 2)); a.src = wav(64000); a.loop = true; short.src = wav(19000); 1")
+    l.p.web.input.pressed = l.now
+    let _ = l.eval("short.play()")
+    l.run(500.0)
+    assert l.told_of("media") == "" && l.told_of("sound") != ""
+    let _ = l.eval("a.play()")
+    l.run(500.0)
+    l.p.hear(.MediaKey(.Pause), l.now)
+    l.run(200.0)
+    assert l.told_of("media") == "media true  by  from  false false, media false  by  from  false false" && l.eval("a.paused") == "true"
+    l.said.clear()
+    l.p.hear(.MediaKey(.Play), l.now)
+    l.p.hear(.MediaKey(.Next), l.now)
+    l.run(200.0)
+    assert l.eval("a.paused") == "false"
+    let _ = l.eval("const s = navigator.mediaSession, log = []; s.metadata = new MediaMetadata({ title: 'Song', artist: 'Band' }); s.setActionHandler('nexttrack', x => log.push(x.action)); s.setActionHandler('pause', x => log.push(x.action)); 1")
+    for key in [MediaKey.Next, .Pause, .Previous] { l.p.hear(.MediaKey(key), l.now) }
+    l.run(200.0)
+    assert l.eval("log.join() + a.paused") == "\"nexttrack,pausefalse\"" && l.told_of("media") == "media true  by  from  false false, media true Song by Band from  false true"
+    // Between two songs it is still there, and gone with the name.
+    l.said.clear()
+    let _ = l.eval("a.removeAttribute('src'); a.load(); s.metadata.title = 'Next'")
+    l.run(100.0)
+    let _ = l.eval("s.metadata = null")
+    l.run(100.0)
+    assert l.told_of("media") == "media false Next by Band from  false true, media none"
+    assert l.eval("[() => s.metadata = {}, () => s.setActionHandler('x', null), () => new MediaMetadata({ artwork: [{}] }), () => s.setPositionState({ position: 1 }), () => s.setPositionState({ duration: 2, position: 3 })].map(f => { try { f(); return 'fine' } catch (e) { return e.name } }).join() + s.playbackState + new MediaMetadata({ artwork: [{ src: '/x.png' }] }).artwork[0].src") == "\"TypeError,TypeError,TypeError,TypeError,TypeErrornonehttps://a.example/x.png\""
 }
 
 test "the pictures of a film come when the screen begins with one" {
@@ -374,6 +426,16 @@ test "an agent sees what a film does, and has its buttons" {
     assert !l.ask(.Snapshot { target: "" }).contains("button")
 }
 
+test "what a page wants for its HTML and its styles is not about the buttons over a film" {
+    // The policy of a website cleaned them away, and what it was doing broke: a post couldn't have a film.
+    let l = cinema("<meta http-equiv=Content-Security-Policy content=\"require-trusted-types-for 'script'; trusted-types default; style-src 'none'\"><script>var cleaned = 0; trustedTypes.createPolicy('default', { createHTML: () => { cleaned++; return '' } })</script><video id=v controls></video>")
+    let _ = l.eval("v.src = film")
+    let seen = l.ask(.Snapshot { target: "" })
+    assert seen.contains("button \"Play\"") && seen.contains("slider \"Time\"") && l.eval("cleaned") == "0" && l.log() == ""
+    let _ = l.eval("try { document.body.append(document.createElement('p')); document.body.lastChild.innerHTML = '<b>x</b>' } catch {}")
+    assert l.eval("cleaned + document.body.lastChild.innerHTML") == "\"1\""
+}
+
 const SUBTITLES: str = "WEBVTT%0A%0Aone%0A00:00.000 --> 00:00.200%0AHello <b>you</b>%0A%0A00:00.100 --> 00:00.400 line:0%0A%3Cv Mary>Up <00:00.300>there%0A%0A00:01.000 --> 00:02.000%0Anever"
 
 test "subtitles come and go with the film" {
@@ -418,6 +480,32 @@ test "the sound of a film can go through Web Audio" {
     // The browser hears the graph, and not the film itself.
     let voices = [x.split(" ")[1].clone() for x in l.said if x.starts_with("sound")]
     assert !voices.is_empty() && voices.all({ v => v == "2147483648" }) && l.eval("[loud > 0.01, loud < 0.6, v.ended].join()") == "\"true,true,true\""
+}
+
+/// Plays the film from its start, after this script. Answers after how many milliseconds the browser is to be heard with each bit, where a moment of
+/// silence is `wake`, and where the film was after 200 and 500 ms.
+priv fn Lab.hears_film(mut l: Lab, before: str) -> str {
+    l.said.clear()
+    let began = std.num.parse_f64(l.eval("$before; v.currentTime = 0; v.play(); at = []; for (const t of [200, 500]) setTimeout(() => at.push(Math.round(v.currentTime * 10) / 10), t); Date.now()")) ?? 0.0
+    let out = ""
+    for x in l.said {
+        let parts = x.split(" ")
+        if parts[0] == "sound" { out.push(if parts[3] == "1" { "wake " } else { "${((std.num.parse_f64(parts[4]) ?? 0.0) - began).to_i64() / 100} " }) }
+    }
+    "$out${l.eval("at.join()")}"
+}
+
+test "a film begins when it can be heard, and lets the speaker rest while it is muted" {
+    let l = cinema("<video id=v></video>")
+    let _ = l.click("#v")
+    let _ = l.eval("v.src = film; 1")
+    assert l.hears_film("v.muted = true") == "\"0.2,0.5\""
+    assert l.hears_film("v.muted = false") == "wake 3 4 5 6 8 \"0,0.2\""
+    assert l.hears_film("") == "1 2 3 4 6 \"0.1,0.4\""
+    // Whoever turns it on doesn't wait.
+    assert l.hears_film("v.muted = true; setTimeout(() => v.muted = false, 200)") == "2 3 4 5 \"0.2,0.5\""
+    let _ = l.eval("new Promise(goes_on => setTimeout(goes_on, 11000))")
+    assert l.hears_film("") == "wake 3 4 5 6 8 \"0,0.2\""
 }
 
 test "a film that plays faster sounds no higher, unless its page wants that" {

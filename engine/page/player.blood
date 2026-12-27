@@ -7,6 +7,16 @@ pub struct Films {
     pub players: Vec<Player>
     /// Of players and of SourceBuffers.
     pub reels: js.Pool<Reel>
+    /// A script wants the screen to stay on, and what `Out.Awake` said last.
+    pub holds_screen: bool = false
+    is_awake: bool = false
+    /// The element that was heard last, what scripts say of it, and what `Out.Media` said last.
+    pub heard: dom.NodeId = dom.NONE
+    pub session: Media = Media {}
+    media: Option<Media> = .None
+    /// When a bit of sound went out last, and from when on it can be heard.
+    spoke: f64 = NEVER
+    awake: f64 = NEVER
 }
 
 pub struct Player {
@@ -118,11 +128,17 @@ const MOST_AWAY: u32 = 400
 const STRANGE: str = "Its pictures can't be unpacked"
 /// The sound is sent so many seconds ahead.
 const SOUND_AHEAD: f64 = 0.5
+/// How long the way to the ears takes at the most, in milliseconds, also after the speaker rested, and after how long without a sound it does.
+const REACHES: f64 = 100.0
+const WAKES: f64 = 300.0
+const RESTS: f64 = 10_000.0
 /// How often a script hears what time it is, in milliseconds.
 const TELL: f64 = 250.0
 /// Enough to go on without a stop, in seconds.
 const ENOUGH: f64 = 3.0
 const NEVER: f64 = -1.0e9
+/// Shorter sounds, in seconds, are those of buttons and messages. Nobody wants to go on with them.
+const SONG: f64 = 5.0
 /// Who read a picture wants the next ones for so long, in milliseconds.
 const READS: f64 = 1000.0
 
@@ -200,7 +216,7 @@ pub fn Player.now(x: Player, now: f64) -> f64 { if x.moves { x.time + (now - x.s
 /// `now` isn't any more exact.
 priv fn Player.comes_to(x: Player, time: f64, now: f64) -> f64 {
     let left = (time - x.now(now)) / x.rate * 1000.0
-    if left > 0.0 { now + left + 0.01 } else { now }
+    if left > 0.0 { now.max(x.since) + left + 0.01 } else { now }
 }
 
 /// Lets it run or stops it. `keeps_pitch`: at another speed it sounds no higher and no lower.
@@ -211,6 +227,14 @@ pub fn Page.run_film(mut p: Page, i: u64, on: bool, rate: f64, keeps_pitch: bool
     p.films.players[i].wants = on
     p.films.players[i].rate = rate
     p.films.players[i].keeps_pitch = keeps_pitch
+    // While its first bytes are on their way, too.
+    if on { let _ = p.wake_speaker(i) }
+}
+
+/// What is muted isn't sent at all, or the speaker would run for nobody.
+pub fn Page.set_volume(mut p: Page, i: u64, volume: f32) {
+    if (volume == 0.0) != (p.films.players[i].volume == 0.0) { p.hush(i) }
+    p.films.players[i].volume = volume
 }
 
 /// The page slept so long, in milliseconds. A film that ran is still where it was then, and stops, as in other browsers.
@@ -342,8 +366,31 @@ fn Page.film_step(mut p: Page) -> bool {
         p.time_film(i)
         if p.films.players[i].trouble == "" && (p.unpack_ahead(i) || p.speak(i)) { return true }
         if p.tell_film(i) { return true }
+        let x: view Player = p.films.players[i]
+        if x.moves && x.volume > 0.0 && x.duration >= SONG && p.reel_with(i, false).is_some() { p.films.heard = x.node }
     }
+    let media = p.media()
+    if media != p.films.media {
+        p.films.media = media.clone()
+        p.out.push(.Media(media))
+    }
+    let awake = p.films.holds_screen
+    for i in 0..p.films.players.len() { awake = awake || p.wants_light(i) }
+    if std.mem.replace(mut p.films.is_awake, awake) != awake { p.out.push(.Awake(awake)) }
     false
+}
+
+/// `Out.Media`. Its element can be between two songs, or begin with the same one again.
+priv fn Page.media(p: Page) -> Option<Media> {
+    let at = p.films.of(p.films.heard)
+    if p.films.heard.is_none() || at.is_none() && p.films.session.title == "" { return .None }
+    .Some(Media { plays: p.films.session.plays || at is .Some(i) && p.films.players[i].wants && !(p.films.players[i].is_over && !p.dom.has_attr(p.films.heard, "loop")), ..p.films.session.clone() })
+}
+
+/// Whether the screen should stay on for a film. What goes round and round without a sound is only there to look nice.
+priv fn Page.wants_light(p: Page, i: u64) -> bool {
+    let x: view Player = p.films.players[i]
+    x.moves && !x.is_covered && p.is_watched(i) && p.images.films.contains(x.node.i) && (x.volume > 0.0 || !p.dom.has_attr(x.node, "loop"))
 }
 
 /// When there is something to do without a message.
@@ -407,7 +454,7 @@ pub fn Page.time_film(mut p: Page, i: u64) {
         p.hold_film(i)
         if is_over { p.films.players[i].time = duration } else if reach > 0.0 && reach < now { p.films.players[i].time = reach }
     }
-    if moves && !p.films.players[i].moves { p.films.players[i].since = p.now }
+    if moves && !p.films.players[i].moves { p.films.players[i].since = p.wake_speaker(i).max(p.now) }
     p.films.players[i].moves = moves
     p.films.players[i].ready = ready
     if arrives { p.films.players[i].seeks = false }
@@ -815,10 +862,24 @@ pub fn Page.film_still(mut p: Page, n: dom.NodeId) -> Option<paint.Bitmap> {
 
 // --- Sound ------------------------------------------------------------------------------------------
 
+/// From when on a film is heard. What comes too late for its pictures is left out, so it begins only then.
+priv fn Page.wake_speaker(mut p: Page, i: u64) -> f64 {
+    let n = p.films.players[i].node
+    let is_silent = p.films.players[i].volume == 0.0 || p.reel_with(i, true).is_some() && p.reel_with(i, false).is_none()
+    if is_silent || p.screen.picture == .None || !p.dom.is_tag(n, .Video) || web.is_film_joined(p, n) { return p.now }
+    if p.now > p.films.spoke + RESTS {
+        p.films.spoke = p.now
+        p.films.awake = p.now + WAKES
+        // A moment of silence gets it going.
+        web.play_film(mut p, n, 48_000, p.now, .InTime, Vec.zeroed_u8(4))
+    }
+    p.films.awake.max(p.now + REACHES)
+}
+
 /// Sends the next bit of sound ahead of its time.
 priv fn Page.speak(mut p: Page, i: u64) -> bool {
     // Nobody hears a page without a window, but Web Audio may look at the sound.
-    if p.screen.picture == .None && !web.is_film_joined(p, p.films.players[i].node) || !p.films.players[i].moves { return false }
+    if p.screen.picture == .None && !web.is_film_joined(p, p.films.players[i].node) || !p.films.players[i].moves || p.films.players[i].volume == 0.0 { return false }
     let r = p.reel_with(i, false) ?? return false
     let now = p.films.players[i].now(p.now)
     let rate = p.films.players[i].rate
@@ -872,7 +933,8 @@ priv fn Page.speak(mut p: Page, i: u64) -> bool {
     let late = (now.max(0.0) - first).max(0.0)
     let skip = std.num.min((late * dense).to_u64(), pcm.len() / count.to_u64())
     let samples = stereo(pcm, count.to_u64(), skip, volume)
-    let at = p.now + (first + skip.to_f64() / dense - now) / rate * 1000.0
+    let at = p.now.max(p.films.players[i].since) + (first + skip.to_f64() / dense - now) / rate * 1000.0
+    p.films.spoke = p.now
     if !samples.is_empty() { web.play_film(mut p, node, (dense * rate).round().to_u32(), at, if p.reel_with(i, true).is_none() { .Whole } else { .InTime }, samples) }
     true
 }
