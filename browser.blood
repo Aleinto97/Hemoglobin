@@ -191,8 +191,8 @@ pub enum News {
     /// Something in `tabs` changed.
     Tabs
     /// The picture of a page may have moved. Then these parts of it changed: from x and y, up to x and y. `painted` says that all that is on
-    /// the screen.
-    Frame { page: u32, slid: Option<Slid>, parts: Vec<(u32, u32, u32, u32)> }
+    /// the screen, unless it moved `by_itself`, and the page doesn't know.
+    Frame { page: u32, slid: Option<Slid>, parts: Vec<(u32, u32, u32, u32)>, by_itself: bool = false }
     /// The film below a page has another picture, or another place, or goes on otherwise: `Browser.next_film`, `Browser.hole`.
     Film(u32)
     Cursor { page: u32, cursor: css.Cursor }
@@ -356,6 +356,8 @@ struct Page {
     /// How it lay in there when it was complete the last time, and which spots are new since somebody took it from there: `Browser.sheet_picture`.
     shows: Lies = Lies {}
     spots: Vec<(u32, u32, u32, u32)> = []
+    /// How it goes on moving when the page is late: `coast.blood`.
+    coast: Coasting = Coasting {}
     /// That picture while nobody sees it, and when it is time for that: `packed.blood`.
     packed: Option<Packed> = .None
     pack_at: u64 = std.u64.MAX
@@ -827,9 +829,10 @@ priv fn Browser.flush(mut b: Browser) needs { Machine } {
 
 fn Page.fd(p: Page) -> i32 { if p.process is .Some(c) { c.fd } else { -1 } }
 
-/// Has room for two pictures more than it shows, so that one with another size fits beside the last one, wherever that lies.
+/// Has room for two pictures more than it shows, so that one with another size fits beside the last one, wherever that lies, and in a tab for rows beyond the
+/// view of each. Only what is written to takes memory, but Windows wants to know that there would be enough.
 priv fn Page.make_room(mut p: Page) needs { Paper } {
-    let need = area_of(p.view) * 3
+    let need = 3 * (area_of(p.view) + if p.role is .Interface(_) || std.os.windows() { 0 } else { page.MOST_SPARE })
     if p.process.is_some() && p.sees != .None && p.sheet.fd >= 0 && need > p.sheet.room && p.sheet.grow(need) { p.send(.Room(need)) }
 }
 
@@ -963,6 +966,7 @@ fn Page.see(mut p: Page, picture: page.Picture) {
     p.picture = blank_picture()
     p.sheet.lies = Lies {}
     p.shows = Lies {}
+    p.coast = Coasting {}
     p.slid = .None
     p.fresh = []
     // Of a frame the page around it keeps the last picture.
@@ -1496,7 +1500,7 @@ fn Browser.fit(mut b: Browser, i: u64) {
 /// Copies a row of the picture of any page, from `(x, y)` on. Answers how many pixels of `to` are in it.
 pub fn Browser.row(b: Browser, number: u32, x: u32, y: u32, mut to: [u32]) -> u64 needs { Machine } {
     let i = b.page(number) ?? return 0
-    if b.pages[i].sheet.lies.across > 0 { return b.pages[i].sheet.get(x, y, mut to) }
+    if b.pages[i].sheet.lies.across > 0 { return b.pages[i].coast.row(b.pages[i].sheet, x, y, mut to) }
     let p: view paint.Bitmap = b.pages[i].picture
     if y >= p.height || x >= p.width { return 0 }
     let (at, n) = (y.to_u64() * p.width.to_u64() + x.to_u64(), std.num.min((p.width - x).to_u64(), to.len))
@@ -1514,7 +1518,8 @@ fn Browser.sheet_size(b: Browser, number: u32) -> Option<(u32, u32)> {
 /// That picture, for `Display.show_page`.
 fn Browser.sheet_picture(mut b: Browser, number: u32) -> Option<SheetPicture> {
     let (_, i) = (b.sheet_size(number)?, b.page(number)?)
-    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, lies: b.pages[i].shows, new: std.mem.take(mut b.pages[i].spots) })
+    let l = b.pages[i].shows
+    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, lies: l.moved(b.pages[i].coast.by), new: std.mem.take(mut b.pages[i].spots), stays: b.pages[i].coast.staying(l) })
 }
 
 /// Whether there is a page with this number.
@@ -1551,6 +1556,10 @@ pub fn Browser.send(mut b: Browser, number: u32, message: page.In) needs { std.s
     }
     if is_deed(message) { b.pages[i].deeds += 1 }
     if is_deed(message) || message is .Wheel { .. } || message is .Mouse(m) && m.buttons != 0 { b.pages[i].used = std.sys.Clock.now() }
+    if message is .Wheel { x, y, dx, dy, mods, .. } {
+        let at = b.pages[i].note_turn(message)
+        return b.pages[i].send(.Wheel { x, y, dx, dy, mods, at })
+    }
     b.pages[i].send(message)
     // Somebody who clicks wants to know why nothing happens.
     if b.options.window && !b.is_driven && b.pages[i].pinged_at == 0 && b.pages[i].role is .Tab(_) && message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(_) {
