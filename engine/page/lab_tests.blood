@@ -361,7 +361,7 @@ fn Lab.hear(mut l: Lab) {
             .Frames(all) => l.said.push("frames ${std.text.join(["${f.0} ${f.1}" for f in all], ", ")}")
             .Dialog { message, .. } => l.said.push("dialog $message")
             .Aims(a) => l.said.push("aims ${a.x.to_i32()} ${a.y.to_i32()} ${a.width.to_i32()} ${a.height.to_i32()}")
-            .Menu(menu) => l.said.push("menu ${menu.link} ${menu.selected}${if menu.wrong == "" { "" } else { ", wrong" }}")
+            .Menu(menu) => l.said.push("menu ${menu.link} ${menu.selected}${if menu.wrong == "" { "" } else { ", wrong" }}${if menu.film == "" { "" } else { ", film" }}")
             .Spell { language, words } => l.said.push("spell $language ${std.text.join(words, " ")}")
             .Pick { accept, .. } => l.said.push("pick $accept")
             .Capture(c) => l.captures.push(c)
@@ -635,7 +635,7 @@ test "scripts see the fonts of the page and hear when they are there" {
         ("https://a.example/a.woff2", "no font at all"),
     ])
     l.run(1000.0)
-    assert l.log() == "My Font normal normal U+0-10FFFF unloaded\nMy Font 100 900 italic U+460-52F, U+2116 unloaded\nLost normal normal U+0-10FFFF unloaded\n3 false true\n4 true unloaded 90% \"ss02\" normal\nnone for x 0\nSyntaxError\nNetworkError error\nerror true 3\ndone loading 0\nfailed 2 error"
+    assert l.log() == "My Font normal normal U+0-10FFFF unloaded\nMy Font 100 900 italic U+460-52F, U+2116 unloaded\nLost normal normal U+0-10FFFF unloaded\n3 false true\n4 true unloaded 90% \"ss02\" normal\nnone for x 0\nSyntaxError\nNetworkError error\nerror true 3\ndone loaded 0\nfailed 2 error"
 }
 
 test "scripts change the rules of fonts, and hear what is wrong" {
@@ -1944,6 +1944,25 @@ test "only scripts that the parser waits for can write into its document" {
     assert l.eval("document.readyState + document.body.innerHTML") == "\"complete<p>new</p>\""
 }
 
+test "the fonts are ready once they came, though the page still waits for a picture" {
+    let script = "<img src=slow.png><script>const say = w => () => console.log(w, document.readyState, document.fonts.status); say('asked')(); document.fonts.ready.then(say('ready')); onload = say('load')</script>"
+    let l = lab_with([("https://a.example/", "<style>@font-face { font-family: Own; src: url(a.woff2) }</style><p style='font-family: Own'>text$script"), ("https://a.example/a.woff2", "no font at all")])
+    l.holds = true
+    l.run(100.0)
+    assert l.log() == "asked loading loaded" && l.eval("document.fonts.status") == "\"loading\""
+    if l.waiting.find_index({ r => r.url.ends_with("a.woff2") }) is .Some(i) && l.waiting.try_remove(i) is .Some(r) { l.answer(r) }
+    l.run(100.0)
+    assert l.log() == "ready interactive loaded" && l.waiting.len() == 1
+    // Whoever needs none waits for the page.
+    let l = lab_with([("https://a.example/", "<p>text$script")])
+    l.holds = true
+    l.run(100.0)
+    assert l.log() == "asked loading loaded"
+    l.answer(l.waiting.remove(0)?)
+    l.run(100.0)
+    assert l.log().ends_with("load complete loaded\nready complete loaded")
+}
+
 test "a font that only the last layout of a frame wants comes too" {
     let l = lab_with([
         ("https://a.example/", "<style>@font-face { font-family: Own; src: url(a.woff2) } .own { font-family: Own }</style><p id=p>text</p><script>new ResizeObserver(() => p.classList.add('own')).observe(p)</script>"),
@@ -1997,9 +2016,9 @@ test "between two callbacks for frames there is a whole one, also when it has to
 
 test "what goes by scrolling waits for fonts, too, when all styles are new" {
     // Scripts that make thousands of styles have all of them begin anew at some time. Then boxes and styles don't fit until the next layout.
-    let l = lab_with([("https://a.example/", r##"<style>@keyframes a { to { left: 9px } } #s { overflow: auto; height: 50px } #t { position: relative; animation: a linear; animation-timeline: scroll() } #t p { height: 900px }</style><div id=many></div><div id=s><div id=t>text<p></div></div><script>
+    let l = lab_with([("https://a.example/", r##"<style>@keyframes a { to { left: 9px } } #s { overflow: auto; height: 50px } #t { position: relative; animation: a linear; animation-timeline: scroll() } #t p { height: 900px } #k { position: sticky; top: 0; height: 9px; animation: a linear; animation-timeline: view() }</style><div id=many></div><div id=s><div id=t>text<div id=k></div><p></div></div><script>
         s.scrollTop = 100
-        setTimeout(() => { s.style.paddingLeft = '1px'; many.innerHTML = Array.from({ length: 12000 }, (_, i) => `<p style="height: 1px; color: rgb(${i % 256}, ${i >> 8}, 0)"></p>`).join('') }, 100)
+        setTimeout(() => { s.style.paddingLeft = k.style.paddingLeft = '1px'; many.innerHTML = Array.from({ length: 12000 }, (_, i) => `<p style="height: 1px; color: rgb(${i % 256}, ${i >> 8}, 0)"></p>`).join('') }, 100)
         setTimeout(() => { many.remove(); t.style.fontFamily = 'Another' }, 500)</script>"##)])
     l.run(400.0)
     l.keeps_fonts = true
@@ -2944,6 +2963,21 @@ test "a light that follows the mouse is painted only where it was and where it i
         l.run(100.0)
         assert "$script ${l.wrong_pixels()}" == "$script 0"
     }
+}
+
+test "what moves stands still in the middle of a frame, however long that takes" {
+    let l = played("<style>#a { width: 100px; transition: width 1s linear }</style><div id=a>text</div>")
+    let _ = l.eval("a.offsetWidth; a.style.width = '900px'")
+    l.run(300.0)
+    let (now, step) = (l.p.css.now, l.p.screen.step)
+    l.p.since = l.p.screen.ticked + 200.0
+    l.p.screen.step = .Turn
+    l.p.update_layout()
+    assert l.p.css.now == now
+    l.p.screen.step = .Rest
+    l.p.update_layout()
+    assert l.p.css.now > now + 100.0
+    l.p.screen.step = step
 }
 
 test "a canvas over the page changes only where a script drew on it" {
