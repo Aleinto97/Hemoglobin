@@ -12,7 +12,8 @@ pub struct Work {
     went_wrong: bool = false
     /// What comes of that, or what the writer packs in this size, with so many bits.
     picture: Option<media.Picture> = .None
-    writer: Vec<media.Vp8Writer> = []
+    writer: Vec<FilmWriter> = []
+    packing: Packing = .Vp8
     size: (u32, u32)
     bits: u64 = 0
     is_key: bool = false
@@ -40,6 +41,13 @@ pub fn Work.run(mut w: Work) {
         w.made = .Some(if w.size == (p.width, p.height) { w.writer[0].write(p, w.bits, w.is_key) } else { w.writer[0].write(p.sized(w.size.0, w.size.1), w.bits, w.is_key) })
     }
 }
+
+/// What writes pictures, for one of the ways to pack them.
+struct FilmWriter { vp8: Vec<media.Vp8Writer>, h264: Vec<media.H264Writer> }
+
+fn FilmWriter.new(packing: Packing) -> FilmWriter { if packing == .H264 { FilmWriter { vp8: [], h264: [media.H264Writer.new()] } } else { FilmWriter { vp8: [media.Vp8Writer.new()], h264: [] } } }
+
+fn FilmWriter.write(mut w: FilmWriter, p: media.Picture, bits: u64, is_key: bool) -> media.Written { if w.h264.is_empty() { w.vp8[0].write(p, bits, is_key) } else { w.h264[0].write(p, bits, is_key) } }
 
 /// How many of something there are in a second, by the last one that is over.
 @derive(Copy)
@@ -218,7 +226,8 @@ priv const MOST_BITS: f64 = 3_000_000.0
 
 /// The pictures of this side.
 struct FilmOut {
-    writer: Vec<media.Vp8Writer>
+    packing: Packing
+    writer: Vec<FilmWriter>
     is_away: bool
     /// The picture that comes after the one that is being written, and how many bits there are.
     next: Option<(media.Picture, f64)>
@@ -254,9 +263,9 @@ struct FilmOut {
     askings: (u64, u64)
 }
 
-fn FilmOut.new(number: u64) -> FilmOut {
+fn FilmOut.new(packing: Packing, number: u64) -> FilmOut {
     FilmOut {
-        writer: [media.Vp8Writer.new()], is_away: false, next: .None, wants_key: false, taken: 0.0, due: 0.0, pace: 33.0, count: 0, kept: std.VecDeque.new(), again_number: number, sides: 16, rough: 0, calm: 0, most_bits: MOST_BITS, most_pace: 0.0,
+        packing, writer: [FilmWriter.new(packing)], is_away: false, next: .None, wants_key: false, taken: 0.0, due: 0.0, pace: 33.0, count: 0, kept: std.VecDeque.new(), again_number: number, sides: 16, rough: 0, calm: 0, most_bits: MOST_BITS, most_pace: 0.0,
         smaller: 1.0, keeps_size: false, rest: 0.0, is_on: false, size: (0, 0), pictures: 0, keys: 0, shown: Pace.new(), askings: (0, 0),
     }
 }
@@ -281,7 +290,7 @@ fn FilmOut.show(mut f: FilmOut, move p: media.Picture, section: u64, source: u32
     let size = (side_of(p.width, part), side_of(p.height, part))
     let time = ((now * 90.0).to_u64() & 0xFFFFFFFF).to_u32()
     let (writer, bits, is_key) = (std.mem.take(mut f.writer), (bits.min(f.most_bits) * f.pace / 1000.0).to_u64(), std.mem.replace(mut f.wants_key, false))
-    .Some(Work { section, source, writer: move writer, picture: .Some(move p), size, bits, is_key, time })
+    .Some(Work { section, source, writer: move writer, packing: f.packing, picture: .Some(move p), size, bits, is_key, time })
 }
 
 /// The picture that came while the last one was written.
@@ -317,11 +326,11 @@ priv fn side_of(side: u32, part: f64) -> u32 { if part >= 1.0 { side } else { st
 /// What goes into the packets of a picture.
 fn FilmOut.split(mut f: FilmOut, data: [u8]) -> Vec<Vec<u8>> {
     f.count += 1
-    split_vp8(data, f.count, PIECE_OF_PICTURE)
+    if f.packing == .H264 { split_h264(data, PIECE_OF_PICTURE) } else { split_vp8(data, f.count, PIECE_OF_PICTURE) }
 }
 
 /// The writer is back, with a picture.
-fn FilmOut.done(mut f: FilmOut, move writer: Vec<media.Vp8Writer>, made: media.Written, size: (u32, u32)) {
+fn FilmOut.done(mut f: FilmOut, move writer: Vec<FilmWriter>, made: media.Written, size: (u32, u32)) {
     f.is_away = false
     f.writer = move writer
     f.size = size
