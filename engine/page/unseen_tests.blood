@@ -134,3 +134,79 @@ priv fn views_told(l: Lab, ids: [(str, str)]) -> str {
     for (id, name) in ids { for x in l.said { if x.starts_with("input $id in view ") { out.push("$name ${x.split(" ")[4]}") } } }
     std.text.join(out, "; ")
 }
+
+const MOVERS: str = """
+    <!doctype html><style>
+    body { margin: 0 } b { display: block; width: 40px; height: 40px; background: red; animation: 99s linear infinite } p { height: 900px; margin: 0 }
+    .cut { height: 50px; overflow: hidden; position: relative } .cut b { position: absolute; top: 200px } .in { height: 50px; overflow: auto }
+    @keyframes turn { to { transform: rotate(360deg) } } @keyframes slide { from { transform: translateX(-2000px) } } @keyframes fall { from { transform: translateY(-4000px) } }
+    @keyframes grow { to { width: 400px } } @keyframes shine { to { left: 400px } } @keyframes pulse { from { opacity: 0 } } @keyframes tint { to { color: blue } }
+    @keyframes ground { to { background-position: 99px 0 } }
+    </style>
+    """
+
+test "what moves out of sight asks for no frames, unless it comes into the view on its way or may push something" {
+    let all: [(str, bool)] = [
+        ("<b style='animation-name: turn'></b>", true),
+        ("<p></p><b style='animation-name: turn'></b>", false),
+        ("<p></p><b style='animation-name: ground'></b>", false),
+        ("<p></p><div style='animation: ground 99s infinite'><i>a</i></div>", false),
+        ("<div class=cut><b style='animation-name: turn'></b></div>", false),
+        ("<div class=in><p></p><b style='animation-name: turn'></b></div>", false),
+        ("<div style='opacity: 0'><b style='animation-name: turn'></b></div>", false),
+        ("<b style='animation-name: turn; opacity: 0'></b>", false),
+        ("<b style='animation-name: pulse'></b>", true),
+        ("<div style='visibility: hidden'><b style='animation-name: turn'></b></div>", false),
+        ("<div style='visibility: hidden'><b style='animation-name: turn'><u style='visibility: visible'>a</u></b></div>", true),
+        ("<b style='animation-name: turn; width: 0; height: 0'></b>", false),
+        // Where it is now nobody sees it.
+        ("<b style='animation-name: slide'></b>", true),
+        ("<p></p><b style='animation-name: slide'></b>", false),
+        ("<p></p><p></p><b style='animation-name: fall'></b>", true),
+        ("<p></p><b style='animation-name: turn; transform-origin: 0 -800px'></b>", true),
+        ("<p></p><b style='animation-name: grow'></b>", true),
+        ("<p></p><div class=cut><b style='animation-name: shine'></b></div>", false),
+        ("<div class=cut><b style='animation-name: shine'></b></div>", true),
+        ("<p></p><b style='animation-name: tint; background: none'><i style='position: fixed; top: 0'>a</i></b>", true),
+        ("<style>u::before { content: ''; position: absolute; top: 900px; width: 9px; height: 9px; animation: turn 99s infinite }</style><u></u>", false),
+        ("<p></p><svg><circle r=9 style='animation: turn 99s infinite'/></svg>", false),
+        ("<svg><circle r=9 style='animation: turn 99s infinite'/></svg>", true),
+        ("<svg><use href=#c /></svg><p></p><svg><circle id=c r=9 style='animation: turn 99s infinite'/></svg>", true),
+        ("<p></p><svg><circle r=9><animate attributeName=r to=99 dur=99s repeatCount=indefinite /></circle></svg>", false),
+        ("<svg><circle r=9><animate attributeName=r to=99 dur=99s repeatCount=indefinite /></circle></svg>", true),
+    ]
+    for (source, goes) in all {
+        let l = played("$MOVERS$source")
+        let was = l.p.screen.laid
+        l.run(300.0)
+        assert "$source ${l.p.screen.laid > was}" == "$source $goes"
+    }
+}
+
+test "scripts see what moves out of sight as it is, its events come in time, and it is right once it shows" {
+    let l = played("""
+        <!doctype html><style>body { margin: 0; height: 5000px } #a { position: absolute; top: 2000px; width: 100px; height: 100px; animation: go 2s linear infinite, end 7s }
+        @keyframes go { from { background: #000 } to { background: rgb(200, 0, 0) } } @keyframes end { to { outline-width: 5px } }</style><div id=a></div><script>
+        const log = [], red = () => +/[0-9]+/.exec(getComputedStyle(a).backgroundColor), due = () => a.getAnimations()[0].currentTime % 2000 / 10
+        a.onanimationiteration = a.onanimationend = e => log.push(e.type.slice(9) + ' ' + e.elapsedTime + ' ' + (Math.abs(a.getAnimations()[0].currentTime / 1000 - e.elapsedTime) < 0.04))
+        </script>
+        """)
+    l.run(300.0)
+    let was = l.p.screen.laid
+    for _ in 0..3 {
+        l.run(100.0)
+        assert l.eval("Math.abs(red() - due()) < 3", 1.0) == "true"
+    }
+    // The answers alone are no reason for a frame.
+    assert l.p.screen.laid == was
+    l.run(3500.0)
+    assert l.eval("log.join()", 1.0) == "\"iteration 2 true,iteration 4 true,iteration 6 true,end 7 true,iteration 8 true\""
+    let _ = l.eval("scrollTo(0, 2000)", 0.0)
+    let shown = 255
+    for _ in 0..50 {
+        l.run(1.0)
+        shown = (l.picture.pixels[50 * 800 + 50] >> 16 & 255).to_i32()
+        if shown != 255 { break }
+    }
+    assert (shown - (std.num.parse_f64(l.eval("due()", 0.0)) ?? 0.0).to_i32()).abs() < 5
+}
