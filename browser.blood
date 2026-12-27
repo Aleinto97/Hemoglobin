@@ -1204,9 +1204,12 @@ fn Browser.bring_up(mut b: Browser, id: u32) {
     let was = b.fronts[k].active
     if was == id { return }
     b.fronts[k].came_from = 0
+    let before = [b.tabs[i].id for i in 0..b.tabs.len() if b.shows_at(k, i)]
     if b.tab(was) is .Some(o) {
+        // Beside each other both go on showing, but only one has the keyboard.
+        if before.contains(id) && b.page(b.tabs[o].live) is .Some(i) { b.pages[i].send(.Focused(false)) }
         // The mouse is over the other page now.
-        if b.page(b.tabs[o].live) is .Some(i) && b.pages[i].has_mouse {
+        if !before.contains(id) && b.page(b.tabs[o].live) is .Some(i) && b.pages[i].has_mouse {
             let zoom = b.tabs[o].zoom / b.tabs[t].zoom
             b.pages[i].has_mouse = false
             b.pages[i].send(.MouseLeft)
@@ -1214,8 +1217,8 @@ fn Browser.bring_up(mut b: Browser, id: u32) {
         }
     }
     b.leave_full(was)
-    if !b.all_shown { b.tell_shown(k, false) }
     b.fronts[k].active = id
+    b.hide(before)
     b.follow_space(k, t)
     if b.agent(b.fronts[k].id) is .Some(a) { b.agents[a].own = id }
     b.tell_shown(k, !b.fronts[k].is_away)
@@ -1254,7 +1257,7 @@ pub fn Browser.media(b: Browser) -> Option<(u32, page.Media)> {
 fn Browser.is_shown(b: Browser, id: u32) -> bool {
     let t = b.tab(id) ?? return false
     let k = b.front_at(b.tabs[t].window)
-    (b.fronts[k].active == id || b.all_shown) && !b.fronts[k].is_away
+    (b.shows_at(k, t) || b.all_shown) && !b.fronts[k].is_away
 }
 
 /// The page of a tab and those in it, as far as they are open.
@@ -1264,9 +1267,9 @@ fn Browser.pages_in(b: Browser, t: u64) -> Vec<u64> {
 
 /// Tells the pages that show in the window at `k` that they do, or don't any more.
 fn Browser.tell_shown(mut b: Browser, k: u64, shown: bool) {
-    let (window, active) = (b.fronts[k].id, b.fronts[k].active)
+    let window = b.fronts[k].id
     for t in 0..b.tabs.len() {
-        if !(b.tabs[t].id == active || b.all_shown && b.tabs[t].window == window) { continue }
+        if !(b.shows_at(k, t) || b.all_shown && b.tabs[t].window == window) { continue }
         for i in b.pages_in(t) { b.pages[i].send(.Shown(shown)) }
         // A window gives the keyboard to its page itself.
         if (!shown || b.fronts[k].is_behind) && b.page(b.tabs[t].live) is .Some(i) && b.pages[i].is_open { b.pages[i].send(.Focused(shown)) }
@@ -1294,21 +1297,27 @@ pub fn Browser.close_tab(mut b: Browser, id: u32) needs { Machine } {
     for number in [p.number for p in b.pages if p.role == .Resting(id)] { b.drop_page(number) }
     let k = b.front_at(b.tabs[t].window)
     if b.fronts[k].active == id {
+        let row = [b.tabs[i].id for i in b.row_with(t)]
         b.fronts[k].active = 0
         let next = b.next_of(t)
         if opener is .Some(o) && b.tab(o) is .Some(x) && b.tabs[x].window == b.fronts[k].id { next = o }
         if next != id { b.select(next) }
+        b.hide(row)
     }
     let from = b.tabs[t].beside
     for x in mut b.tabs { if x.beside == id { x.beside = from } }
+    let is_in_row = b.row_with(b.tab(id) ?? return).len() > 1
     let _ = try b.tabs.remove(b.tab(id) ?? return)
+    // The others have its room now.
+    if is_in_row { b.fit_all() }
     b.news.push(.Tabs)
 }
 
-/// Which tab of its window shows once one closes: the next that came from it, or from where it came from, or that itself, or else its
+/// Which tab of its window shows once one closes: one that stands beside it, or the next that came from it, or from where it came from, or that itself, or else its
 /// neighbour. Its own number if it is alone. Those of other spaces come only if there is none in this one.
 fn Browser.next_of(b: Browser, t: u64) -> u32 {
-    let (from, window) = (b.tabs[t].beside, b.tabs[t].window)
+    let (from, window, row) = (b.tabs[t].beside, b.tabs[t].window, b.row_with(t))
+    if row.len() > 1 { return b.tabs[row.find({ i => i > t }) ?? row[row.len() - 2]].id }
     let mine = [i for i in 0..b.tabs.len() if i != t && b.tabs[i].window == window && b.is_here(i)]
     if mine.is_empty() { mine = [i for i in 0..b.tabs.len() if i != t && b.tabs[i].window == window] }
     for who in [b.tabs[t].id, from] {
@@ -1336,11 +1345,14 @@ pub fn Browser.hush(mut b: Browser, id: u32, on: bool) {
 /// Moves a tab to another place in the strip of its window.
 pub fn Browser.move_tab(mut b: Browser, id: u32, to: u64) {
     let t = b.tab(id) ?? return
+    let row = b.tabs[t].row
     let x = try b.tabs.remove(t)
     if move x is .Ok(x) {
         let mine = [i for i in 0..b.tabs.len() if b.tabs[i].window == x.window]
         let _ = try b.tabs.insert(if to < mine.len() { mine[to] } else { b.tabs.len() }, x)
     }
+    // Away from those that it stood beside it is alone.
+    if row != 0 && b.tab(id) is .Some(t) && !(t > 0 && b.tabs[t - 1].row == row || t + 1 < b.tabs.len() && b.tabs[t + 1].row == row) { b.leave_row(id) }
     b.sort_tabs()
     b.news.push(.Tabs)
 }
@@ -1360,6 +1372,10 @@ fn Browser.view_of(b: Browser, id: u32) -> page.View {
         }
     }
     if b.tab(id) is .Some(t) && b.tabs[t].full == 0 {
+        if b.tabs[t].row != 0 {
+            let row = b.places_in_row(t, v.width)
+            for (x, _, wide) in row { if x == id { v = page.View { width: wide, beside: row.len() > 1, ..v } } }
+        }
         // The developer tools are beside the page or below it.
         v = page.View { width: (v.width - b.tabs[t].right).max(1.0), height: (v.height - b.tabs[t].below).max(1.0), ..v }
     }
