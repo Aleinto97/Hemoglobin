@@ -187,7 +187,7 @@ priv fn unpack_films(packed: std.sync.Channel<page.Packed>, unpacked: std.sync.C
                 let (across, rows) = x.wants()
                 if across > 0 {
                     // They share the rows.
-                    let band = std.num.max(rows.to_u64() / (MOST_HANDS - 1) + 1, 32)
+                    let band = std.num.max(rows.to_u64() / MOST_HANDS + 1, 64)
                     let one: view page.Unpacked = x
                     std.tasks.par_for_chunks_mut(mut pixels, band * across.to_u64(), { k, some => one.rows((k * band).to_u32(), mut some) })
                     x.finish(move pixels)
@@ -220,8 +220,8 @@ priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel
             loop {
                 let columns = f.begin()
                 if columns.is_empty() { break }
-                let film: view page.FilmIn = f
-                std.tasks.par_for_chunks_mut(mut columns, 1, { _, one => film.read_column(mut one[0]) })
+                let (many, film): (bool, view page.FilmIn) = (columns.len() > 3, f)
+                share(mut columns, 1, many, { _, one => film.read_column(mut one[0]) })
                 f.end(move columns)
             }
             if f.close() is .Some(x) { let _ = read.send(move x) }
@@ -233,23 +233,31 @@ priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel
 
 /// Makes a picture: see `media.FilmMaker`.
 priv fn make_film(mut makers: Vec<page.Maker>, plan: media.FilmPlan, step: u64, wants: bool) needs { std.tasks.Tasks } {
+    let many = plan.is_large()
     for late in [false, true] {
         for m in 0..makers.len() { for plane in 0..3u64 {
             let strips = makers[m].lend_strips(plan, step, late, plane)
             if !strips.is_empty() {
                 let maker: view page.Maker = makers[m]
-                std.tasks.par_for_chunks_mut(mut strips, 1, { _, one => maker.make_strip(plan, step, late, plane, mut one[0]) })
+                share(mut strips, 1, many, { _, one => maker.make_strip(plan, step, late, plane, mut one[0]) })
             }
             makers[m].take_strips(plane, move strips)
             let lent = makers[m].lend(plan, step, late, plane)
             let .Some(some) = move lent else { continue }
             let media.Lent { plane: all, from, to, size } = move some
             let maker: view page.Maker = makers[m]
-            std.tasks.par_for_chunks_mut(mut all[from..to], size, { k, out => maker.make_band(plan, step, late, plane, k, mut out) })
+            share(mut all[from..to], size, many, { k, out => maker.make_band(plan, step, late, plane, k, mut out) })
             makers[m].give_back(plane, move all)
         } }
-        std.tasks.par_for_chunks_mut(mut makers, 1, { _, one => one[0].finish(plan, step, late, wants) })
+        share(mut makers, 1, many, { _, one => one[0].finish(plan, step, late, wants) })
     }
+}
+
+/// Does something with each part of a list, by many threads or one after the other.
+priv fn share<T: std.Portable>(mut items: [T], size: u64, many: bool, f: |u64, mut [T]| -> () from {}) needs { std.tasks.Tasks } {
+    if many { return std.tasks.par_for_chunks_mut(mut items, size, f) }
+    let n = items.len
+    for k in 0..(n + size - 1) / size { f(k, mut items[k * size..std.num.min(k * size + size, n)]) }
 }
 
 /// Milliseconds since 1970.
