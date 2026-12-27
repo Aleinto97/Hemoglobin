@@ -69,7 +69,7 @@ echo 'a paragraph, a line, a sentence and a word of it'; said '4 ctrl alt cmd sh
 echo 'Tab through the fields, and what is typed'; hands click $(at 145 460) wait 700; echo "  $(vo 'get content of last phrase')"; for word in t e 'a '; do hands type "$word" wait 600; echo "  $(vo 'get content of last phrase')"; done
 said 123 2; said '123 alt'; said 48 5; shot 'voice-field'; said 49; said 125; said 53
 hands click $(at 200 484) wait 700; said 126; said 124 2; said '125 cmd'
-echo 'a page that says something'; hands click $(at 145 460) wait 300 key 36 wait 1500; echo "  $(vo 'get content of last phrase')"; shot 'voice-live'
+echo 'a page that says something'; things press AXButton Send | tail -1; sleep 1.5; echo "  $(vo 'get content of last phrase')"; shot 'voice-live'
 echo 'our own bar'; said '37 cmd'; hands type 'exam' wait 900; echo "  $(vo 'get content of last phrase')"; said 125; hands key 53 key 53 wait 500; said '17 cmd'; said '31 cmd shift'; shot 'voice-bar'; hands key 53 wait 300 key 13 cmd wait 500; echo "  $(vo 'get content of last phrase')"
 costs; vo quit; sleep 2; pgrep -fl VoiceOver || echo 'it is off again'
 hands key 12 cmd wait 2500; echo "so many are left: $(pgrep hemo | wc -l)"
