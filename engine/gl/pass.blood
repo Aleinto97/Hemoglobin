@@ -15,6 +15,9 @@ struct Plan {
     /// How many numbers come from the corners, rounded up, and all of them from one set of planes to the next.
     wide: u64
     plane: u64
+    /// How many a corner has, and where the first one of them is among the corners and the numbers of all.
+    out: u64
+    from: (u64, u64)
     /// Where the shapes are, and how many pixels they cover together, in parts of 256.
     left: i32
     right: i32
@@ -51,9 +54,14 @@ struct Pass {
     targets: Targets
     strokes: Vec<Stroke>
     shapes: Vec<Patch>
-    /// For each shape: where it is, which side it shows, and for depth and 1 / w the value there and what it grows by, to the right
-    /// and up. Then what comes from the corners: all values there, all that they grow by to the right, and up.
+    corners: Vec<Corner>
+    /// What the vertex shader gave for each of them: the place in space, what goes to the shader for fragments, and what goes to buffers.
+    outs: Vec<f32>
+    /// For each shape that isn't a triangle: where it is, which side it shows, and for depth and 1 / w the value there and what it grows
+    /// by, to the right and up. Then what comes from the corners: all values there, all that they grow by to the right, and up. Of a line
+    /// or a square its corners, too, to the left around it and in parts of 256 of a pixel.
     planes: Vec<f32>
+    squares: Vec<[(i32, i32); 4]>
     inks: Vec<Ink>
     brushes: Vec<Brush>
     seen: Vec<Seen>
@@ -71,21 +79,24 @@ struct Pass {
 
 impl std.Default for Pass {
     fn default() -> Pass {
-        Pass { number: 1, targets: Targets.default(), strokes: [], shapes: [], planes: [], inks: [], brushes: [], seen: [], words: 0, reads: [], textures: [], wipes: false, work: 0, fuel: FUEL }
+        Pass { number: 1, targets: Targets.default(), strokes: [], shapes: [], corners: [], outs: [], planes: [], squares: [], inks: [], brushes: [], seen: [], words: 0, reads: [], textures: [], wipes: false, work: 0, fuel: FUEL }
     }
 }
 
 /// With more numbers than this it doesn't wait any longer. They are four megabytes.
 priv const MANY: u64 = 1 << 20
 
-fn Pass.is_full(p: Pass) -> bool { p.planes.len() + p.words > MANY }
+fn Pass.is_full(p: Pass) -> bool { p.planes.len() + p.outs.len() + (p.corners.len() + p.shapes.len()) * 8 + p.words > MANY }
 
 /// Another one for the same images. It keeps the room that it has.
 fn Pass.clear(mut p: Pass) {
     p.number += 1
     p.strokes.clear()
     p.shapes.clear()
+    p.corners.clear()
+    p.outs.clear()
     p.planes.clear()
+    p.squares.clear()
     p.inks.clear()
     p.brushes.clear()
     p.seen.clear()
@@ -263,7 +274,7 @@ priv fn share_out(mut colors: Vec<Surface>, mut depth: Surface, fuel: u64, worth
         let low = i.to_u32() * ROWS
         out.push(Painter {
             surfaces: move surfaces, depth: Surface { image: depth.image.take_part(i), of: depth.of, from: depth.from }, low: low.to_i32(), high: (if count == 1 { height } else { std.num.min(low + ROWS, height) }).to_i32(),
-            kits: [], regs: [], batch: NO_BATCH, course: Course { killed: EMPTY, covered: EMPTY, fuel }, passed: 0, counts: [], is_tired: false,
+            kits: [], regs: [], sets: [], set: 0, is_used: false, is_whole: false, slope: Slope { by_area: 0.0, bx: 0.0, by: 0.0, cx: 0.0, cy: 0.0 }, patch: NO_PATCH, batch: NO_BATCH, course: Course { killed: EMPTY, covered: EMPTY, fuel }, passed: 0, counts: [], is_tired: false,
         })
     }
     out
@@ -278,6 +289,14 @@ struct Painter {
     /// The registers of each brush, and which of `Pass.seen` they are ready for, or `NONE`. Those of the one in use are in `regs`.
     kits: Vec<(Vec<Reg>, u32)>
     regs: Vec<Reg>
+    /// The planes of shapes as `Pass.planes` has them, for the last `SETS`: some of each may still wait for the shader. Which of them that of
+    /// the shape at work is, whether anything waits that needs it, and whether it is whole already.
+    sets: Vec<f32>
+    set: u64
+    is_used: bool
+    is_whole: bool
+    slope: Slope
+    patch: Patch
     batch: Batch
     course: Course
     /// How many fragments came through, and for which query.
@@ -285,6 +304,12 @@ struct Painter {
     counts: Vec<(u32, u64)>
     is_tired: bool
 }
+
+/// One more than there can wait.
+const SETS: u64 = 17
+
+/// Where the numbers begin that a corner has for the shader for fragments.
+fn Plan.out_at(p: Plan, i: u32) -> u64 { p.from.1 + (i.to_u64() - p.from.0) * p.out + 4 }
 
 /// Work besides that of the shaders takes from what may be taken, too, in units of `Ins.cost`.
 fn Painter.spend(mut d: Painter, cost: u64) {
@@ -343,6 +368,9 @@ priv fn Painter.draw(mut d: Painter, pass: Pass, x: Plan) {
         d.kits[i].1 = x.seen
     }
     d.passed = 0
+    if d.sets.len() < x.plane * SETS { d.sets = Vec.filled(x.plane * SETS, 0.0f32) }
+    d.set = 0
+    d.is_used = false
     for k in x.shapes.0..x.shapes.1 {
         d.shape(pass, x, pass.shapes[k])
         if d.is_tired { break }

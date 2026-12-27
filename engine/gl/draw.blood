@@ -282,14 +282,19 @@ pub fn Gl.draw(mut g: Gl, c: Call, room: u64 = FUEL) {
     let tests = g.tests(g.pass.targets)
     let alpha = if tests.is_smooth && g.state.has_alpha_coverage && l.outputs.find({ o => o.location is 0 | NONE && o.count == 4 && o.base == .Float }) is .Some(o) { o.r + 3 } else { NONE }
     let plan = Plan {
-        brush: 0, seen: 0, inks: 0, shapes: (0, 0), tests, wide, plane: HEAD + wide * 3 + (if l.brush.point_coord != NONE { 6 } else { 0 }), left: 0, right: 0, low: 0, high: 0, area: 0, is_solid: false,
+        brush: 0, seen: 0, inks: 0, shapes: (0, 0), tests, wide, plane: HEAD + wide * 3 + (if l.brush.point_coord != NONE { 6 } else { 0 }), out: 4 + wide + captured_numbers(l), from: (0, 0), left: 0, right: 0, low: 0, high: 0, area: 0, is_solid: false,
         is_early: !l.brush.can_kill && l.brush.frag_depth == NONE && alpha == NONE, needs_depth: tests.has_depth || l.brush.frag_coord != NONE, has_colors: false, alpha,
         cost: l.brush.cost, query: g.state.samples_query,
     }
+    // The register of the vertex shader for each number of a corner, or nothing.
+    let gives: Vec<u32> = [0, 1, 2, 3]
+    while gives.len() < 4 + wide { gives.push(NONE) }
+    for v in l.brush.varyings { for c in 0..v.count { gives[4 + v.to + c] = v.from + c } }
+    for v in l.captured { for c in 0..v.count { gives.push(v.r + c) } }
     let fuel = std.num.min(g.fuel, room)
     let d = Draw {
-        plan, out: 4 + wide + captured_numbers(l), linked: move l, pass: std.mem.take(mut g.pass), corners: [], outs: [], course: Course { killed: EMPTY, covered: EMPTY, fuel },
-        viewport: [g.state.viewport[0].to_f32(), g.state.viewport[1].to_f32(), g.state.viewport[2].to_f32(), g.state.viewport[3].to_f32()], range: g.state.range, blank: Vec.filled(plan.plane, 0.0f32), is_tired: false,
+        plan, linked: move l, pass: std.mem.take(mut g.pass), course: Course { killed: EMPTY, covered: EMPTY, fuel },
+        viewport: [g.state.viewport[0].to_f32(), g.state.viewport[1].to_f32(), g.state.viewport[2].to_f32(), g.state.viewport[3].to_f32()], range: g.state.range, blank: Vec.filled(plan.plane, 0.0f32), gives: move gives, is_tired: false,
     }
     d.pass.fuel = fuel
     g.open(mut d)
@@ -318,7 +323,7 @@ priv fn Gl.open(g: Gl, mut d: Draw) {
     // Where two are as far away the last one counts, whoever knows that.
     let is_solid = d.plan.is_early && has_colors && d.plan.cost >= DEAR && d.plan.query == 0 && t.has_depth && t.writes_depth && t.depth_function is 0x0203 | 0x0206 && t.stencil.is_none() && t.blend.is_none()
         && [i for i in inks..d.pass.inks.len()].all({ i => d.pass.inks[i].count > 0 && d.pass.inks[i].changes == NONE })
-    d.plan = Plan { brush, seen, inks, shapes: (d.pass.shapes.len(), 0), left: std.i32.MAX, right: std.i32.MIN, low: std.i32.MAX, high: std.i32.MIN, area: 0, is_solid, has_colors, ..d.plan }
+    d.plan = Plan { brush, seen, inks, from: (d.pass.corners.len(), d.pass.outs.len()), shapes: (d.pass.shapes.len(), 0), left: std.i32.MAX, right: std.i32.MIN, low: std.i32.MAX, high: std.i32.MIN, area: 0, is_solid, has_colors, ..d.plan }
 }
 
 /// Ends it.
@@ -453,8 +458,8 @@ priv fn Waiting.add(mut w: Waiting, more: u32, corners: [u32; 4], instance: u32)
 
 /// Puts the corners that wait through the vertex shader and draws what is made of them.
 priv fn Gl.flush(mut g: Gl, mut w: Waiting, mut d: Draw) {
-    d.corners.clear()
-    d.outs.clear()
+    // The corners that wait come after those that are there.
+    let first = d.pass.corners.len().to_u32()
     let count = w.vertices.len()
     d.spend(count * 8 + w.shapes.len() * 4)
     if d.is_tired { return }
@@ -481,12 +486,12 @@ priv fn Gl.flush(mut g: Gl, mut w: Waiting, mut d: Draw) {
         d.collect(n)
         at += n
     }
-    if g.feedbacks.items[g.state.feedback].is_active && !g.feedbacks.items[g.state.feedback].is_paused { g.capture(w, d) }
+    if g.feedbacks.items[g.state.feedback].is_active && !g.feedbacks.items[g.state.feedback].is_paused { g.capture(w, d, first) }
     if g.state.primitives_query != 0 && g.feedbacks.items[g.state.feedback].is_active && !g.feedbacks.items[g.state.feedback].is_paused { g.queries.items[g.state.primitives_query].result += w.shapes.len() }
     if !g.state.has_discard {
         for i in 0..w.shapes.len() {
             let x = w.shapes[i]
-            match x[3] { 0 => d.point(x[0]), 1 => d.any_line(x[0], x[1], x[1]), _ => d.any_triangle(x[0], x[1], x[2], x[2]) }
+            match x[3] { 0 => d.point(first + x[0]), 1 => d.any_line(first + x[0], first + x[1], first + x[1]), _ => d.any_triangle(first + x[0], first + x[1], first + x[2], first + x[2]) }
             if d.is_tired { break }
         }
     }
@@ -558,31 +563,12 @@ priv fn fetch_source(mut regs: [Reg], r: u32, rows: u32, s: Source, data: [u8], 
 
 /// Takes what the vertex shader gave for `n` corners.
 priv fn Draw.collect(mut d: Draw, n: u64) {
-    let from = d.corners.len()
-    d.outs.append_move(Vec.filled(n * d.out, 0.0f32))
-    for k in 0..4u64 { d.take_out(from, n, k.to_u32(), k) }
-    for v in d.linked.brush.varyings.clone() { for c in 0..v.count { d.take_out(from, n, v.from + c, 4 + (v.to + c).to_u64()) } }
-    let k = d.out - captured_numbers(d.linked)
-    for i in 0..d.linked.captured.len() {
-        for c in 0..d.linked.captured[i].count {
-            d.take_out(from, n, d.linked.captured[i].r + c, k)
-            k += 1
-        }
-    }
+    d.pass.outs.reserve(n * d.plan.out)
+    for i in 0..n { for r in d.gives { d.pass.outs.push(if r == NONE { 0.0 } else { d.linked.vertex.regs[r].float(i) }) } }
     for g in 0..(n + 7) / 8 {
         let r: [Reg] = d.linked.vertex.regs
         let some = d.corners_at(float_at(r, 0, g), float_at(r, 1, g), float_at(r, 2, g), float_at(r, 3, g))
-        for i in 0..std.num.min(n - g * 8, 8) { d.corners.push(if d.linked.has_point_size { Corner { size: r[POINT_SIZE].float(g * 8 + i), ..some[i] } } else { some[i] }) }
-    }
-}
-
-/// Puts what `n` corners have in a register at place `k` of each.
-priv fn Draw.take_out(mut d: Draw, from: u64, n: u64, r: u32, k: u64) {
-    let x = d.linked.vertex.regs[r]
-    let at = from * d.out + k
-    for i in 0..n {
-        d.outs[at] = x.float(i)
-        at += d.out
+        for i in 0..std.num.min(n - g * 8, 8) { d.pass.corners.push(if d.linked.has_point_size { Corner { size: r[POINT_SIZE].float(g * 8 + i), ..some[i] } } else { some[i] }) }
     }
 }
 
@@ -618,24 +604,23 @@ priv fn on_grid(v: simd<f32, 8>) -> simd<i32, 8> { as_signed(small_whole(std.sim
 
 /// A corner between two others. Answers its place.
 priv fn Draw.between(mut d: Draw, a: u32, b: u32, t: f32) -> u32 {
-    let (from, to) = (a.to_u64() * d.out, b.to_u64() * d.out)
-    let start = d.outs.len()
-    for k in 0..d.out { d.outs.push(d.outs[from + k] + (d.outs[to + k] - d.outs[from + k]) * t) }
-    d.corners.push(d.corners_at(all(d.outs[start]), all(d.outs[start + 1]), all(d.outs[start + 2]), all(d.outs[start + 3]))[0])
-    (d.corners.len() - 1).to_u32()
+    let (from, to, start) = (d.plan.out_at(a) - 4, d.plan.out_at(b) - 4, d.pass.outs.len())
+    for k in 0..d.plan.out { d.pass.outs.push(d.pass.outs[from + k] + (d.pass.outs[to + k] - d.pass.outs[from + k]) * t) }
+    d.pass.corners.push(d.corners_at(all(d.pass.outs[start]), all(d.pass.outs[start + 1]), all(d.pass.outs[start + 2]), all(d.pass.outs[start + 3]))[0])
+    (d.pass.corners.len() - 1).to_u32()
 }
 
 /// How far a corner is on the inner side of a plane: near, far, just in front of the eye, and four far out at the sides.
 priv fn Draw.inside_of(d: Draw, i: u32, plane: u32) -> f32 {
-    let at = i.to_u64() * d.out
-    let (x, y, z, w) = (d.outs[at], d.outs[at + 1], d.outs[at + 2], d.outs[at + 3])
+    let at = d.plan.out_at(i) - 4
+    let (x, y, z, w) = (d.pass.outs[at], d.pass.outs[at + 1], d.pass.outs[at + 2], d.pass.outs[at + 3])
     // Where the sides are so many pixels away that nothing can be seen there.
     let (gx, gy) = (FAR_OUT / std.num.max(d.viewport[2], 1.0), FAR_OUT / std.num.max(d.viewport[3], 1.0))
     match plane { 0 => w - 1.0e-6, 1 => z + w, 2 => w - z, 3 => gx * w + x, 4 => gx * w - x, 5 => gy * w + y, _ => gy * w - y }
 }
 
 priv fn Draw.any_triangle(mut d: Draw, a: u32, b: u32, c: u32, last: u32) {
-    let (p, q, r) = (d.corners[a].out, d.corners[b].out, d.corners[c].out)
+    let (p, q, r) = (d.pass.corners[a].out, d.pass.corners[b].out, d.pass.corners[c].out)
     if p & q & r & 63 != 0 { return }
     if (p | q | r) & NEEDS_CLIP == 0 { return d.triangle(a, b, c, last) }
     d.spend(60)
@@ -655,7 +640,7 @@ priv fn Draw.any_triangle(mut d: Draw, a: u32, b: u32, c: u32, last: u32) {
 }
 
 priv fn Draw.any_line(mut d: Draw, a: u32, b: u32, last: u32) {
-    let (p, q) = (d.corners[a].out, d.corners[b].out)
+    let (p, q) = (d.pass.corners[a].out, d.pass.corners[b].out)
     if p & q & 63 != 0 { return }
     let (s, t) = (a, b)
     if (p | q) & NEEDS_CLIP != 0 {
@@ -670,11 +655,11 @@ priv fn Draw.any_line(mut d: Draw, a: u32, b: u32, last: u32) {
 }
 
 /// Writes what a transform feedback asks for in its buffers.
-priv fn Gl.capture(mut g: Gl, w: Waiting, d: Draw) {
+priv fn Gl.capture(mut g: Gl, w: Waiting, d: Draw, base: u32) {
     let i = g.state.feedback
     let (buffers, written) = (g.feedbacks.items[i].buffers, g.feedbacks.items[i].written)
     let is_together = g.programs.items[g.feedbacks.items[i].program].is_interleaved
-    let first: u64 = d.out - captured_numbers(d.linked)
+    let first: u64 = d.plan.out - captured_numbers(d.linked) - 4
     for x in w.shapes {
         for c in 0..x[3].to_u64() + 1 {
             let k = first
@@ -683,7 +668,7 @@ priv fn Gl.capture(mut g: Gl, w: Waiting, d: Draw) {
                 let (b, from, _) = buffers[to]
                 for _ in 0..d.linked.captured[v].count {
                     let at = from.to_u64() + written[to].to_u64()
-                    if at + 4 <= g.buffers.items[b].data.len() { std.bytes.store_u32_le_slice(mut g.buffers.items[b].data, at, d.outs[x[c].to_u64() * d.out + k].to_bits()) }
+                    if at + 4 <= g.buffers.items[b].data.len() { std.bytes.store_u32_le_slice(mut g.buffers.items[b].data, at, d.pass.outs[d.plan.out_at(base + x[c]) + k].to_bits()) }
                     written[to] += 4
                     k += 1
                 }
