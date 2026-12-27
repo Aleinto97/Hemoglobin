@@ -173,7 +173,7 @@ priv struct EventClass {
     parent: u64
     /// The members it adds, each with a letter for what it is: `n` a number, `1` a number that starts
     /// at 1, `i` a whole number, `b` a boolean, `s` text, `w` text that scripts may set, `t` text or
-    /// null, `d` a number or null, `o` an object or null, `e` an element or null, `v` one that moves, `l` a list, `r` one that only a method shows, `a` anything that
+    /// null, `d` a number or null, `o` an object or null, `e` an element or null, `v` one that moves, `l` a list, `r` one that only a method shows, `h` a boolean of that kind, `a` anything that
     /// starts as null, and `u` anything that starts as undefined, `m` a number and `j` a whole one that do.
     members: str
     /// The arguments of its old `init...Event` method after `type`, `bubbles` and `cancelable`.
@@ -185,7 +185,7 @@ priv const EVENT_CLASSES: [EventClass; 41] = [
     EventClass { name: "UIEvent", parent: 0, members: "view:o detail:i which:i", init: .Some("view detail") },
     EventClass {
         name: "MouseEvent", parent: 1,
-        members: "ctrlKey:b shiftKey:b altKey:b metaKey:b screenX:n screenY:n clientX:n clientY:n button:i buttons:i relatedTarget:o movementX:i movementY:i",
+        members: "ctrlKey:b shiftKey:b altKey:b metaKey:b screenX:n screenY:n clientX:n clientY:n button:i buttons:i relatedTarget:o movementX:i movementY:i modifierCapsLock:h",
         init: .Some("view detail screenX screenY clientX clientY ctrlKey altKey shiftKey metaKey button relatedTarget"),
     },
     EventClass {
@@ -196,7 +196,7 @@ priv const EVENT_CLASSES: [EventClass; 41] = [
     EventClass { name: "DragEvent", parent: 2, members: "dataTransfer:o" },
     EventClass {
         name: "KeyboardEvent", parent: 1,
-        members: "ctrlKey:b shiftKey:b altKey:b metaKey:b key:s code:s location:i repeat:b isComposing:b charCode:i keyCode:i",
+        members: "ctrlKey:b shiftKey:b altKey:b metaKey:b key:s code:s location:i repeat:b isComposing:b charCode:i keyCode:i modifierCapsLock:h",
         init: .Some("view key location ctrlKey altKey shiftKey metaKey"),
     },
     EventClass { name: "InputEvent", parent: 1, members: "data:t isComposing:b inputType:s dataTransfer:o targetRanges:r" },
@@ -516,7 +516,7 @@ priv fn init_event_class(mut p: page.Page, i: u64) {
             blank.push(match what {
                 'n' | 'i' => js.ZERO
                 '1' => js.Value.int(1)
-                'b' => js.FALSE
+                'b' | 'h' => js.FALSE
                 's' | 'w' => p.vm.empty.value()
                 'l' | 'r' => frozen_list(mut p, [])
                 'u' | 'm' | 'j' | 'c' => js.UNDEFINED
@@ -524,7 +524,7 @@ priv fn init_event_class(mut p: page.Page, i: u64) {
             })
         }
         members.push(EventMember { key, what, at: at.to_u8() })
-        if what == 'r' { continue }
+        if what is 'r' | 'h' { continue }
         let set: Option<EventFn> = if what == 'w' { .Some(.SetMember { class: i.to_u8(), at: at.to_u8() }) } else { .None }
         event_property(mut p, proto, name, if name == "source" { .Source { class: i.to_u8(), at: at.to_u8() } } else { .Member { class: i.to_u8(), at: at.to_u8() } }, set)
     }
@@ -773,10 +773,15 @@ priv fn set_lean(mut p: page.Page, e: js.Object) {
     let degree = std.f64.PI / 180.0
     let lean = [if x.is_nan() { 0.0 } else { x } for x in said]
     if said[2].is_nan() && said[3].is_nan() {
-        let (a, b) = ((lean[0] * degree).tan(), (lean[1] * degree).tan())
-        let around = b.atan2(a)
-        lean[2] = 1.0f64.atan2((a * a + b * b).sqrt())
-        lean[3] = if around < 0.0 { around + 2.0 * std.f64.PI } else { around }
+        let (x, y, whole) = (lean[0], lean[1], std.f64.PI)
+        let (a, b) = ((x * degree).tan(), (y * degree).tan())
+        let is_flat = x.abs() == 90.0 || y.abs() == 90.0
+        // Along an axis the angles come out even. A pen that lies flat to both sides could point anywhere between them.
+        lean[2] = if is_flat { 0.0 } else if x == 0.0 || y == 0.0 { whole / 2.0 - (x + y).abs() * whole / 180.0 } else { 1.0f64.atan2((a * a + b * b).sqrt()) }
+        lean[3] = if x == 0.0 { if y > 0.0 { whole / 2.0 } else if y < 0.0 { 3.0 * whole / 2.0 } else { 0.0 } }
+            else if y == 0.0 { if x < 0.0 { whole } else { 0.0 } }
+            else if is_flat { 0.0 }
+            else { let around = b.atan2(a); if around < 0.0 { around + 2.0 * whole } else { around } }
     } else {
         if said[2].is_nan() { lean[2] = std.f64.PI / 2.0 }
         if said[0].is_nan() && said[1].is_nan() {
@@ -813,7 +818,7 @@ priv fn convert_member(mut p: page.Page, m: EventMember, v: js.Value) -> js.Valu
             js.Value.num(n)
         }
         'i' | 'j' => js.Value.num(js.to_int32(mut p, v)?.to_f64())
-        'b' => js.Value.bool(p.vm.to_bool(v))
+        'b' | 'h' => js.Value.bool(p.vm.to_bool(v))
         's' | 'w' => js.to_str(mut p, v)?.value()
         't' => if v.is_nullish() { js.NULL } else { js.to_str(mut p, v)?.value() }
         'o' | 'e' | 'v' => {
@@ -889,6 +894,7 @@ priv fn event_do(mut p: page.Page, f: EventDo, this: js.Value, a: js.Args) -> js
                 "Control" => event_member(mut p, e, "ctrlKey")
                 "Alt" => event_member(mut p, e, "altKey")
                 "Meta" => event_member(mut p, e, "metaKey")
+                "CapsLock" => event_member(mut p, e, "modifierCapsLock")
                 _ => js.FALSE
             }
         }
@@ -1314,14 +1320,9 @@ priv fn handler_function(mut p: page.Page, o: js.Object, type: js.Str) -> js.Val
     let source = p.vm.text(call.as_str())
     let is_let = p.allows(page.PolicyAsk { directive: "script-src-attr", text: source.clone(), node: node_of(p, o.value()) })
     let compiled: Result<js.Value, js.Throw> = if is_let { try compile_handler(mut p, o, p.vm.text(type), source) } else { .Ok(js.NULL) }
-    let f = match compiled {
-        .Ok(f) => f
-        .Err(e) => {
-            report_soon(mut p, e.value)
-            js.NULL
-        }
-    }
+    let f = if compiled is .Ok(f) { f } else { js.NULL }
     p.vm.objs[l.id].items[LISTENER_CALL] = f
+    if compiled is .Err(e) { report_now(mut p, e.value) }
     f
 }
 
