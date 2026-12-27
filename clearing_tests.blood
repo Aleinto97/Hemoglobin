@@ -9,6 +9,7 @@ priv fn Browser.fill(mut b: Browser, number: u32, host: str) needs { Machine } {
     b.say(number, .Store { session: false, key: .Some("k"), value: .Some("v") })
     b.say(number, .Store { session: true, key: .Some("k"), value: .Some("v") })
     b.say(number, .DbTake { name: "d", seen: 0 })
+    b.let_run()
     b.say(number, .DbChange { name: "d", version: 1, schema: .Some([1]), dropped: [], records: [page.DbRecord { store: 1, key: [1], value: .Some([2]) }] })
     b.say(number, .DbGive("d"))
     b.say(number, .Cache { id: 1, ask: .Open("c") })
@@ -50,6 +51,20 @@ test "what sites keep goes for one of them, since a time, or for all" {
                 assert b.net.set_cookie(net.Cookie { same_site: .None, secure: true, ..cookie(domain) }, 0, top)
             }
             assert b.kept_for("https://a.example").0 == 3 && b.kept_for("https://b.example").0 == 3
+            // The same with what scripts keep.
+            let guests = [("https://c.example^https://a.example", false), ("https://a.example^https://b.example", false), ("https://c.example^https://b.example", true)]
+            let there = b.profile.folder.clone()
+            for (owner, _) in guests {
+                let piece = std.bytes.Bytes.new()
+                add_piece(mut piece, pack(Heading { format: DB_FORMAT, owner: owner.clone(), name: "d" }))
+                let _ = b.profile.store(owner, .Some("k"), .Some("v"))
+                let index = pack(CacheIndex { format: CACHE_FORMAT, owner: owner.clone(), last: 0, caches: [] })
+                for (kind, file, data) in [("caches", "/index", index), ("databases", "/d", piece.view_of().to_vec()), ("workers", "", pack(ServiceIndex { format: SERVICE_FORMAT, owner: owner.clone(), all: [] }))] {
+                    if file != "" { std.sys.Fs.make_dir_all("$there/$kind/${file_name(owner)}") ?? () }
+                    std.sys.Fs.write("$there/$kind/${file_name(owner)}$file", data) ?? ()
+                }
+            }
+            b.save()
             let _ = b.sent(page_a)
             let i = b.page(page_a) ?? 0
             let k = b.services_of("https://a.example")
@@ -60,6 +75,7 @@ test "what sites keep goes for one of them, since a time, or for all" {
             assert b.pages[i].controller == 0
             assert b.kinds(one, "a.example") == "" && b.kinds(two, "b.example") == ALL && b.kept_for("https://a.example") == (0, 0)
             assert b.net.guest_cookies().len() == 1 && std.text.from_utf8_lossy(std.sys.Fs.read("${b.profile.folder}/$GUESTS") ?? []).contains("https://b.example")
+            for (owner, stays) in guests { for kind in KEPT { assert (std.sys.Fs.exists("$there/$kind/${file_name(owner)}") ?? false) == stays } }
             // The page that is open hears that its storage is empty.
             assert b.sent(page_a).any({ m => m is .Stored { session: false, key: .None, .. } })
             // A cookie that came long ago stays, and so does everything when nothing changed since then.
@@ -124,6 +140,14 @@ test "tabs come back in their order, and only the one that shows loads" {
             assert [t.url.clone() for t in b.tabs] == ["https://a.example/", "https://b.example/", "https://c.example/"] && b.tabs[1].id == b.active() && !b.can_reopen()
             b.wake_tab()
             assert [t.going.is_some() for t in b.tabs] == [false, true, false] && [t.is_asleep for t in b.tabs] == [true, false, true]
+            // Whoever goes to another one waits for its page. One that was the answer to a form has none until the user says yes, which is no error.
+            for (i, waits) in [(2u64, true), (0, false)] {
+                if !waits { b.tabs[i].visits[0].form = .Some(("text/plain", [1u8])) }
+                let run = b.take_number()
+                b.run_as(run, "select", "{\"tab\":${b.tabs[i].id}}")
+                assert b.tabs[i].going.is_some() == waits && !b.tabs[i].is_asleep && b.runs.any({ r => r.id == run }) == waits && !b.news.any({ n => n is .Answer(a) && a.id == run && a.failed })
+            }
+            b.select(b.tabs[1].id)
             // One that closes comes back by itself, and to its place.
             b.close_tab(b.tabs[1].id)
             assert b.can_reopen() && b.last_tabs().is_empty()

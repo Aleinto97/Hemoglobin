@@ -163,7 +163,6 @@ pub fn Browser.forget_downloads(mut b: Browser, since: i64 = 0) needs { std.sys.
     b.tell_downloads()
 }
 
-/// The browser ends, and with it what hasn't come yet.
 /// An agent is gone. What was on its way for it stops, and the files that it got stay.
 fn Browser.drop_downloads(mut b: Browser, agent: u32) needs { Machine } {
     for id in [d.id for d in b.downloads if d.agent == agent] { b.stop_download(id) }
@@ -171,6 +170,7 @@ fn Browser.drop_downloads(mut b: Browser, agent: u32) needs { Machine } {
     b.downloads.retain({ d => d.agent != agent })
 }
 
+/// The browser ends, and with it what hasn't come yet.
 fn Browser.end_downloads(b: Browser) needs { std.sys.Fs } {
     // Nobody needs any more what still waits for the disk.
     while move b.writer.jobs.try_recv() is .Ok(x) { if x is .Gone(path) { remove_file(path) } }
@@ -192,6 +192,7 @@ enum Writing {
     Gone(str)
 }
 
+priv const SMALL_FILE: u64 = 8 * 1024 * 1024
 /// With so much on the way to the disk the network waits.
 priv const MOST_IN_LINE: u64 = 32 * 1024 * 1024
 
@@ -327,10 +328,15 @@ priv fn Browser.end_download(mut b: Browser, k: u64, error: str) needs { Machine
     if b.runs_wait(tab) { b.stay(tab, text, error != "") } else if b.tab(tab) is .Some(t) { b.tabs[t].note(text) }
 }
 
-/// Keeps a file that page `by` made.
-fn Browser.save_file(mut b: Browser, tab: u32, by: u32, name: str, data: Vec<u8>, address: str) needs { Machine } {
-    let text = b.keep_file(tab, name, data, by, address)
-    b.mention(tab, text)
+/// Keeps a file that page `by` made. A large one goes the way of downloads, since the window doesn't wait for the disk. Of others an agent hears at once where they are.
+fn Browser.save_file(mut b: Browser, tab: u32, by: u32, name: str, move data: Vec<u8>, address: str) needs { Machine } {
+    let size = data.len()
+    if size <= SMALL_FILE { return b.mention(tab, b.keep_file(tab, name, data, by, address)) }
+    let id = b.take_number()
+    let path = b.expect_file(tab, name, address, id, by, 0) catch { std.sys.IoError { kind, .. } => return b.mention(tab, "The file $name could not be saved: ${kind.message()}") }
+    b.add_download(Download { url: address.clone(), path: path.clone(), got: size, size: .Some(size), waits: size, id, number: id, tab, agent: b.gets_files(tab), by, begun: wall_seconds() })
+    let _ = b.writer.jobs.send(.More { id, path, at: 0, data: move data, done: true })
+    b.tell_downloads()
 }
 
 /// Writes a file among the downloads, and answers what became of it, for people. `is_secret`: nobody else on this machine may read it.
