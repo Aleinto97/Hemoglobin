@@ -8,7 +8,7 @@ You are on a page, and something about it is wrong. Tell Claude Code or Codex to
 
 Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and every command says what it changed.
 
-Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 28 MB that needs nothing but the C library.
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 29 MB that needs nothing but the C library.
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -20,11 +20,11 @@ This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/
 
 On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. The window is new there, and VoiceOver can't read it yet.
 
-On Windows 10 and 11 there is no window yet, but all that works without one: the commands, MCP, and suites for Playwright, Puppeteer and WebDriver. In PowerShell, and again for an update:
+On Windows 10 and 11 it is one line in PowerShell, and again for an update:
 
     irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
 
-This puts `hemo.exe` into `%LOCALAPPDATA%\Programs\Hemoglobin` and that folder into your `Path`, without administrator rights. It is for x86-64 with AVX2, and was tried on Windows Server 2022 and 2025, which are Windows 10 and 11 underneath. To remove it, delete that folder, `%LOCALAPPDATA%\Hemoglobin` with what it kept, and its line in "Edit environment variables for your account".
+This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2. The window is new there, too, and Narrator can't read it yet. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
 
 ## Share a tab with your agent
 
@@ -44,18 +44,25 @@ Then open a page with `hemo`, and say something like "I'm on this page, and the 
 - It can do on that website what you can do there. It waits while you type or click in the page, never takes the keyboard from the address bar, and doesn't hear what forms sent, as your password may be in there.
 - At a terminal, `hemo --window snapshot` does the same, and so do most of the commands below.
 
-It can also work behind your window, in tabs that you don't see and that have cookies of their own: `window: "behind"` over MCP, or `hemo --behind open localhost:3000`. A sign in the toolbar lists them. "Show" brings one in front of you as it is, with what is filled in and how far it has come; do the part that needs you, and "Put behind" gives it back.
+### Or let it work behind your window
+
+Say "Fill in that form behind my window, and show it to me when I have to sign." Then the agent has tabs of its own in your browser, which nobody sees, and you go on reading. A button in the toolbar lists them and says what it does there.
+
+- `Show` brings one into your window as it is: the same page with all that stands in it, its history and its connections. `Put behind` sends it back, and the agent goes on there.
+- Where only a person can go on, with a sign-in, a payment or a decision, it runs `show "Please sign in here"`. Your window tells you once and leaves the keyboard to you. The agent waits until you give the tab back, and then hears what is on the page, but not what you typed into its fields or what the page sent.
+- These tabs have cookies and storage of their own, which end with the agent and are never written down, so nobody is signed in there just because you are. None of your other tabs is in its reach.
+- At a terminal that is `hemo --behind open localhost:3000`, with tabs of its own for each `--session NAME`.
 
 ## Next to Chrome
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 26 MB | 481 MB |
-| Start, read a page, end | 65 ms | 357 ms |
-| Memory with one page open | 41 MB | 341 MB |
-| Read a website of 597 pages in 4 tabs | 15.7 s | 31.7 s |
-| Most memory for that | 750 MB | 1,725 MB |
-| Speedometer 3.1, more is better | 11.5 | 22.8 |
+| The program on the disk | 29 MB | 481 MB |
+| Start, read a page, end | 61 ms | 275 ms |
+| Memory with one page open | 39 MB | 331 MB |
+| Read a website of 597 pages in 4 tabs | 11.7 s | 22.8 s |
+| Most memory for that | 738 MB | 1,641 MB |
+| Speedometer 3.1, more is better | 14.3 | 27.4 |
 
 Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT, and with many large websites at once: twelve news sites in tabs took 2.0 GB here and 1.5 GB there.
 
