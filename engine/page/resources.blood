@@ -10,6 +10,11 @@ fn Page.took_link(mut p: Page, n: dom.NodeId, on: bool, by_parser: bool) {
     let rel = p.dom.attr_or_empty(n, "rel").ascii_lower_str().split_whitespace()
     let address = p.dom.attr_or_empty(n, "href").trim()
     p.note_expected(n, on && rel.contains("expect"), address)
+    if rel.contains("icon") {
+        p.loader.icon_is_due = true
+        p.forget_link(n)
+        return
+    }
     let is_sheet = rel.contains("stylesheet") && !p.dom.has_attr(n, "disabled")
     let type = essence(p.dom.attr_or_empty(n, "type"))
     let has_set = rel.contains("preload") && p.dom.has_attr(n, "imagesrcset")
@@ -22,10 +27,6 @@ fn Page.took_link(mut p: Page, n: dom.NodeId, on: bool, by_parser: bool) {
         return
     }
     let url = u.text()
-    if rel.contains("icon") {
-        p.note_icon(url)
-        return
-    }
     let wants_hint = rel.contains("preload") || rel.contains("modulepreload") || rel.contains("prefetch")
     if !is_sheet && !wants_hint {
         p.forget_link(n)
@@ -683,10 +684,39 @@ fn Page.font_came(mut p: Page, id: u32, others: Vec<str>, move data: Vec<u8>, at
 
 // --- Icons and the rest -------------------------------------------------------------------------
 
+/// How many pixels the picture of a tab has at the most, on a sharp screen.
+priv const ICON_SIZE: u64 = 32
+
 priv fn Page.note_icon(mut p: Page, url: str) {
-    if p.loader.icon != "" && !p.loader.icon.ends_with("/favicon.ico") || p.loader.icon == url { return }
+    if url == "" || p.loader.icon == url { return }
     p.loader.icon = url.clone()
     p.out.push(.Icon(url.clone()))
+}
+
+/// The icon that the document names now. Scripts put others there, with the number of new messages for one. It has enough pixels and not many more, and of several
+/// that fit it is the last one, as the standard says.
+fn Page.tell_icon(mut p: Page) {
+    if !std.mem.replace(mut p.loader.icon_is_due, false) { return }
+    let head = p.dom.child_of_html(.Head)
+    let n = if head.is_some() { p.dom.first_element(head) } else { dom.NONE }
+    let (best, least) = ("", std.u64.MAX)
+    while n.is_some() {
+        if p.dom.is_tag(n, .Link) && p.dom.attr_or_empty(n, "rel").ascii_lower_str().split_whitespace().contains("icon") {
+            let (media, href) = (p.dom.attr_or_empty(n, "media"), p.dom.attr_or_empty(n, "href").trim())
+            let sizes = p.dom.attr_or_empty(n, "sizes").ascii_lower_str().split_whitespace()
+            let off = if sizes.is_empty() { 0u64 } else { std.u64.MAX }
+            for x in sizes {
+                let wide = std.num.parse_u64(x.split("x")[0]) ?? ICON_SIZE
+                off = std.num.min(off, if wide >= ICON_SIZE { wide - ICON_SIZE } else { std.u64.MAX - wide })
+            }
+            if href != "" && off <= least && (media == "" || p.css.media_matches(media, p.viewport())) && web.resolve(p, href) is .Some(u) {
+                best = u.text()
+                least = off
+            }
+        }
+        n = p.dom.next_element(n)
+    }
+    p.note_icon(best)
 }
 
 /// Pages that name no icon may have one at the usual place.
