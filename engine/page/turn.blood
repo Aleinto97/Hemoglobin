@@ -79,7 +79,7 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
             p.note_body(id, 0, true)
             if p.find_load(id) is .Some(i) { p.load_failed(i, move message) } else if !p.stream_failed(id) && !p.film_failed(id, message) {
                 // The script hears nothing of why.
-                if url != "" { p.say(.Error, "Failed to load ${shortest(url)}: $message") }
+                if url != "" && message != "" { p.say(.Error, "Failed to load ${shortest(url)}: $message") }
                 let _ = web.got_failed(mut p, id, message)
             }
         }
@@ -132,6 +132,7 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         .Cast { width, height, parts } => { p.web.crossing.came = .Some((width, height, move parts)) }
         .Cookies(text) => web.change_cookies(mut p, text)
         .Stay => { p.loader.leaving = .None }
+        .Halt => p.halt()
         .WindowAt { id, url } => {
             p.stop_waiting_for_tab(id)
             web.window_at(mut p, id, url)
@@ -157,7 +158,7 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
             web.sound_came(mut p, id, samples)
             web.calls_hear(mut p, id, samples)
         }
-        .Seen { id, kind, width, height, data } => web.sighted(mut p, web.Glimpse { id, kind, width, height, data: move data })
+        .Seen { id, kind, width, height, data } => web.calls_look(mut p, web.Glimpse { page: p.near.number_of(p.realm), id, kind, width, height, data: move data })
         .CaptureEnds(id) => web.capture_ends(mut p, id)
         .Devices { id, ears, eyes } => web.devices(mut p, id, ears, eyes)
         .Notified { id, what } => web.notified(mut p, id, what)
@@ -185,7 +186,7 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         .ChildDrawn { id, width, height, ratio } => p.child_drawn(id, width, height, ratio)
         .ChildMissing(id) => if p.node_of_child(id) is .Some(n) && p.is_embedded(n) { p.turn_out(n, .Nothing) }
         .Room(_) => { p.screen.is_answered = true }
-        .Trays { room, planes } => p.take_trays(room, planes)
+        .Trays { room, planes, sized } => p.take_trays(room, planes, sized)
         .Taken(beat) => {
             p.screen.is_answered = true
             p.screen.waits = false
@@ -347,6 +348,7 @@ pub fn Page.is_reporting(p: Page) -> bool { p.then is .Report }
 /// Lets Web Audio make its next bit, if that is due.
 priv fn Page.sound_step(mut p: Page) -> bool {
     if web.sound_due(p) > p.now { return false }
+    p.sounded = p.now
     p.ended(js.run(mut p, p.web.hooks[web.Hook.index(.Sounds)], js.UNDEFINED, []))
     true
 }
@@ -355,6 +357,8 @@ priv fn Page.sound_step(mut p: Page) -> bool {
 priv fn Page.next_thing(mut p: Page) -> bool {
     web.timer_done(mut p)
     web.rest_scenes(mut p)
+    // Others have as much time as a bit of sound took: a worklet that is too slow for this computer stutters, but the page goes on.
+    if p.sounded > 0.0 { p.sound_rests = p.now + (p.now - std.mem.replace(mut p.sounded, 0.0)) }
     if web.take_drawn(mut p) is .Some(canvas) {
         p.ended(web.run_hook(mut p, .Drawn, [canvas.value()]))
         return true
@@ -368,7 +372,7 @@ priv fn Page.next_thing(mut p: Page) -> bool {
     p.space_frames()
     p.turns = p.turns.wrapping_add(1)
     // Films go on while scripts are busy, but leave them every other turn.
-    if p.turns % 2 == 0 && (web.unpack_glimpse(mut p) || p.film_step() || p.sound_step()) { return true }
+    if p.turns % 2 == 0 && (p.film_step() || p.now >= p.sound_rests && p.sound_step()) { return true }
     // Agents get their turn even when frames take longer than there is time for them, but not before what the user did.
     if p.turns % 4 == 0 && (p.tools_step() || p.inbox.is_empty() && p.agent_step()) { return true }
     let due = web.next_due(p) ?? std.f64.INFINITY
@@ -408,7 +412,7 @@ priv fn Page.next_thing(mut p: Page) -> bool {
     if due <= p.now { return p.fire_timer() }
     // The other pages of this process have their share, too.
     if frame <= p.now && (p.near.away.is_empty() || p.screen.fair <= p.now) { return p.begin_frame() }
-    if p.agent_step() || web.unpack_glimpse(mut p) || p.film_step() || p.sound_step() { return true }
+    if p.agent_step() || p.film_step() || p.sound_step() { return true }
     if p.loader.stage == .Loaded && p.loader.refresh is .Some((at, _)) && at <= p.now { return p.refresh() }
     if p.sheet_step() || p.wake_ahead() || p.access_step() || p.tools_step() || p.paint_ahead() { return true }
     // Whoever only looked has no turn less, so that nothing goes by how often that was.
