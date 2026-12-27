@@ -18,7 +18,7 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
 This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is. To remove it, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`, and with them `~/.local/share/hemo` and `~/.cache/hemo`, where it keeps your bookmarks, cookies and passwords.
 
-On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. The window is new there. VoiceOver reads it.
+On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. With Homebrew it is `brew install --cask g-man3207/tap/hemoglobin`. The window is new there. VoiceOver reads it.
 
 On Windows 10 and 11 it is one line in PowerShell, and again for an update:
 
@@ -107,6 +107,8 @@ Two, three or four pages can stand side by side in one window. Drag a tab to the
 `Ctrl+T` doesn't open an empty tab there. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and what the browser can do, by its name: "Downloads", "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, and `Escape` leaves everything as it was.
 
 Your spaces, favourites, pinned tabs and folders from Arc can come along. An empty tab offers that where Arc has them, and so does "Import" in the list of bookmarks. On another computer take "From a file" there, and give it `StorableSidebar.json` from the folder `~/Library/Application Support/Arc` of your Mac. A space with a profile of its own keeps its sign-ins to itself here, too, but you sign in anew.
+
+"Dark" in the menu makes the window dark, and websites that have such a look. With "All pages" all others get one, too: light grounds turn dark and text light, blue stays blue, and photos, films and what a website draws itself stay as they are. The button at the front of the address says for a single website that it is always dark, or always light. Websites don't notice, and what you print and what agents see is the page as it was made.
 
 A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab. Your desktop shows its picture, too, and how far it is, and there you can go to another place in it. The screen stays on while a film runs. If links in other programs shall open here, "About" can see to that. There you can also have each of those open in a small window: look at it and close it, or "Move to my tabs" keeps it.
 
