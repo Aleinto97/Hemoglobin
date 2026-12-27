@@ -234,7 +234,7 @@ pub fn Work.break_lines(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: In
         let room = r - l - indent
         let line = Broken { from: at, to: stop.to, trim: stop.trim, room: 0.0, free: (0.0, 0.0), hyphen: stop.hyphen, ghost: false, clamped: false, fit: w.fit, begins: (if p.level_at(at) == 1 { right - r } else { l - left }) + indent }
         if w.alignment(p.style, stop.forced) == .Justify && w.gaps(p, line) > 0 { line.room = room }
-        let x = if letter { left - w.ink(p).1.0 } else { w.aligned(p.style, p.level_at(at) == 1, l, r, indent, if line.room > stop.width { line.room } else { stop.width }, stop.forced) }
+        let x = if letter { left - w.ink(p).1.0 } else { w.aligned(p.style, p.level_at(at) == 1, l, r, indent, if line.room != 0.0 && line.room > stop.width { line.room } else { stop.width }, stop.forced) }
         line.free = (x - l, r - x - stop.width)
         let made = Line { x, y: f.y, width: stop.width, height: high, baseline, runs: NOTHING }
         if trims & 1 != 0 && at == START { f.y -= first_gap(made, edges, flips) - early }
@@ -536,6 +536,10 @@ priv fn Passage.is_empty_pair(p: Passage, i: u32, mark: Spot) -> bool { i > 0 &&
 /// Whether an element that has nothing in it ends right before item `i`.
 priv fn Passage.is_behind_nothing(p: Passage, i: u32) -> bool { i > 1 && p.items[i - 1].kind == .Close && p.items[i - 2].kind == .Open }
 
+/// Whether a passage ends behind item `i` without anything in the flow.
+// shortcut: with more than 64 items behind it, it counts as if something came, raise that once a page has so many
+priv fn Passage.ends_empty(p: Passage, i: u32) -> bool { i.to_u64() + 64 >= p.items.len() && p.items.slice(i.to_u64() + 1, p.items.len()).all({ x => x.kind is .Open | .Close | .Absolute }) }
+
 /// Whether a space vanished right before item `i`.
 priv fn Passage.is_behind_space(p: Passage, i: u32) -> bool { i > 0 && p.items[i - 1].before && p.items[i - 1].kind is .Open | .Close | .Absolute }
 
@@ -755,7 +759,9 @@ fn Work.fill_line(
     // Whether this line got floats on its left and right.
     let beside = (false, false)
     let best: Option<Stop> = .None
-    // The same inside of a phrase or of text that has one reading, and in how many of those it is now that are too short for that.
+    // The same before the first box out of the flow that only has others behind it. As in Chrome this counts if edges of elements around them don't fit.
+    let last_out: Option<Stop> = .None
+    // And inside of a phrase or of text that has one reading, and in how many of those it is now that are too short for that.
     let split: Option<Stop> = .None
     let tight: u32 = 0
     // How large the text is that comes right before, and how far the last reading may reach over what comes next, if that
@@ -782,6 +788,7 @@ fn Work.fill_line(
                 x += w.edge(item.box, false)
                 tail -= w.kept_edge(item.box)
                 room += w.kept_edge(item.box)
+                if last_out is .Some(stop) && goal != .Most && x - hang > room + slack { return Stop { late, ..stop } }
                 // Its edge has to fit as well, unless a space already ends the line or it is empty.
                 if x > room + slack && hang == 0.0 && any && !begun {
                     if best is .Some(stop) { return Stop { late, ..stop } }
@@ -800,7 +807,12 @@ fn Work.fill_line(
                     if hang == 0.0 { solid = x }
                 }
             }
-            .Absolute => { begun = (begun || p.is_behind_nothing(i)) && !p.is_behind_space(i) }
+            .Absolute => {
+                if any && last_out.is_none() && p.ends_empty(i) && wraps_lines(w.white_space(p, p.style)) {
+                    last_out = .Some(Stop { to: mark, width: ended(mark_x + mark_free, hang, trim, room) + mark_tail, trim, hyphen: false, forced: false, narrow: false, late: NOWHERE })
+                }
+                begun = (begun || p.is_behind_nothing(i)) && !p.is_behind_space(i)
+            }
             .Base if p.opens(item) => {
                 let c = p.rubies[item.from]
                 if goal == .Room && i >= firm && x + c.wide - (if near <= c.size { c.before.min(c.hang) } else { 0.0 }) > room + slack && c.least < FAR_AWAY {
@@ -1082,7 +1094,7 @@ priv fn ended(x: f32, hang: f32, trim: u32, room: f32) -> f32 { if trim == LOOSE
 
 /// An atom or a tab, as if it were a word.
 priv fn Work.lone_word(mut w: Work, item: Item, goal: Goal, space: css.WhiteSpace) -> Word {
-    let word = Word { space: 1, end: 1, width: 0.0, gap: 0.0, trim: NOWHERE, before: item.before }
+    let word = Word { space: 1, end: 1, width: 0.0, gap: 0.0, trim: NOWHERE, before: item.before, joined: item.joined }
     if item.kind == .Tab {
         let width = w.t.glyphs[item.glyphs].advance
         if space == .PreWrap { return Word { space: 0, gap: width, ..word } }
@@ -1281,8 +1293,9 @@ pub fn Work.passage_widths(mut w: Work, b: BoxId, n: u32) -> Widths {
     out
 }
 
-/// How narrow a box can get for the edges of elements that come right after a text whose last word is at `at`, and before anything but text. As in Chrome, they
-/// count there as if the widest word of the text were beside them, or the widest letter where words may break.
+/// How narrow a box can get for the edges of elements that come right after a text whose last word is at `at`, and before anything but text or a
+/// box out of the flow. As in Chrome, they count there as if the widest word of the text were beside them, or the widest letter where words may
+/// break.
 priv fn Work.behind_text(mut w: Work, p: Passage, at: Spot) -> f32 {
     let x = p.items[at.item]
     if x.kind != .Text || at.word + 1 != x.words.len || at.glyph > 0 { return 0.0 }
@@ -1292,7 +1305,7 @@ priv fn Work.behind_text(mut w: Work, p: Passage, at: Spot) -> f32 {
         if p.items[i].kind == .Break { broken = true } else { edges += w.edge(p.items[i].box, p.items[i].kind == .Open) }
         i += 1
     }
-    if edges <= 0.0 || !broken && i < p.items.len() && p.items[i].kind == .Text { return 0.0 }
+    if edges <= 0.0 || !broken && i < p.items.len() && p.items[i].kind is .Text | .Absolute { return 0.0 }
     let (widest, anywhere) = (0.0f32, w.breaks_anywhere(x.style, w.white_space(p, x.style), .Least))
     for k in 0..x.words.len {
         let word = p.words[x.words.from + k]
