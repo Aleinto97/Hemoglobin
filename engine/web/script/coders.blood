@@ -3,7 +3,7 @@ namespace web
 /// The four classes of WebCodecs that pack and unpack pictures and sound: https://www.w3.org/TR/webcodecs/. `coders.blood` does the work, and `isConfigSupported` says
 /// what of that there is.
 pub const SOURCE_CODERS: str = r##"
-const { Map, Object, Math, Array, ArrayBuffer, Uint8Array, RegExp, TypeError, options, word, dictionary, double, need, resolved, rejected, isDetached } = $.use('base')
+const { Map, Object, Math, ArrayBuffer, Uint8Array, Float32Array, RegExp, TypeError, options, word, dictionary, double, need, resolved, rejected, isDetached } = $.use('base')
 const { Event, EventTarget, fire, handlers, report } = $.use('events')
 const { VideoColorSpace, newFrame, newSound, newChunk, insideFrame, insideSound, insideChunk, fromPlanes, rawOf, SOUNDS, u32, u64, bytes, colorInit, truth, oneOf, copyOf } = $.use('frames')
 const { parseInt } = globalThis
@@ -465,24 +465,27 @@ const writeSoundConfig = configOf('AudioEncoderConfig', [
   const { frameDuration: lasts, complexity, packetlossperc } = opus
   if (!lasts || lasts % 2500 || lasts > 120000 || complexity > 10 || packetlossperc > 100) wrong('What it says of Opus can\'t be.')
 })
-const speaks = ({ codec, numberOfChannels, sampleRate, opus }) => codec === 'opus' && numberOfChannels < 3 && sampleRate >= 3000 && sampleRate <= 768000 && (opus?.frameDuration ?? 20000) === 20000 && opus?.format !== 'ogg'
+const speaks = ({ codec, numberOfChannels, sampleRate, opus }) => codec === 'opus' && numberOfChannels < 3 && sampleRate >= 3000 && sampleRate <= 768000 && (opus?.frameDuration ?? 20000) % 20000 === 0 && opus?.format !== 'ogg'
 class AudioEncoder extends EventTarget {
   #machine
   constructor(init) {
     need(arguments, 1, 'construct \'AudioEncoder\'')
     super()
-    // `since`: the time of the first packet since the last pause, and `count`: how many there were since then.
-    let coder = null, head, config, isTold = false, since, count = 0
+    // `since`: the time of the first packet since the last pause, and `count`: how many there were since then. One has `per` of those that last 20 ms, and `some` are there.
+    let coder = null, head, config, isTold = false, since, count = 0, per = 1, some = []
     const stop = () => {
       if (coder) $.dropCoder(coder)
       coder = null
+      some = []
     }
-    const write = numbers => {
+    const write = (numbers, rate = config.sampleRate) => {
       const { sampleRate, numberOfChannels, codec, bitrate = 64000 * numberOfChannels } = config
-      for (const data of $.writeSound(coder, numbers, sampleRate, bitrate)) {
+      for (const one of $.writeSound(coder, numbers, rate, bitrate)) {
+        if (some.push(one) < per) continue
+        const data = per > 1 ? $.joinOpus(some.splice(0)) : some.pop()
         const metadata = isTold ? {} : { decoderConfig: { codec, sampleRate, numberOfChannels, description: copyOf(head) } }, mine = coder
         isTold = true
-        this.#machine.give(newChunk('Audio', { data, type: 'key', timestamp: since + count++ * 20000, duration: 20000 }), metadata)
+        this.#machine.give(newChunk('Audio', { data, type: 'key', timestamp: since + count++ * per * 20000, duration: per * 20000 }), metadata)
         if (mine !== coder) return
       }
     }
@@ -492,6 +495,7 @@ class AudioEncoder extends EventTarget {
         config = now
         isTold = false
         since = undefined
+        per = (now.opus?.frameDuration ?? 20000) / 20000
         ;[coder, head] = speaks(now) ? $.makeSpeaker(now.numberOfChannels) : [null]
         return coder
       },
@@ -505,6 +509,7 @@ class AudioEncoder extends EventTarget {
       },
       finish: () => {
         if (coder) write(undefined)
+        while (coder && some.length) write(new Float32Array(960 * config.numberOfChannels), 48000)
         since = undefined
       },
       stop,
