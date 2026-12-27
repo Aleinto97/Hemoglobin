@@ -70,6 +70,8 @@ priv struct Shell {
     /// Where the page begins, in CSS pixels, and the places that belong to the interface.
     top: f32 = BAR
     covered: Vec<paint.Rect> = []
+    /// Where it lies over the page while somebody picks an element there for the developer tools.
+    glass: Vec<paint.Rect> = []
     /// From where to where the rows of the interface's picture aren't empty.
     filled: Vec<(u32, u32)> = []
     /// What of the window has to be drawn again, after the page in it slid.
@@ -805,13 +807,8 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             s.tell_files(mut b)
         }
         "ui.cover" => {
-            s.covered = []
-            if p.get_view("rects") is .Some(rects) {
-                for i in 0..rects.len() {
-                    let .Some(r) = rects.at_view(i) else { break }
-                    s.covered.push(paint.Rect { x: number(r.at_view(0)), y: number(r.at_view(1)), w: number(r.at_view(2)), h: number(r.at_view(3)) })
-                }
-            }
+            s.covered = places(p, "rects")
+            s.glass = places(p, "glass")
             let top = number(p.get_view("top"))
             if top != s.top {
                 s.top = top
@@ -1464,7 +1461,16 @@ priv fn Shell.note_hint(mut s: Shell, mut b: hemo.Browser, text: str) needs { De
 }
 
 /// Whether the interface is there, and not the page.
-priv fn Shell.covers(s: Shell, x: f32, y: f32) -> bool { s.covered.any({ r => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }) }
+priv fn Shell.covers(s: Shell, x: f32, y: f32) -> bool { are_at(s.covered, x, y) || are_at(s.glass, x, y) }
+
+priv fn are_at(all: Vec<paint.Rect>, x: f32, y: f32) -> bool { all.any({ r => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }) }
+
+/// Some places in the window, as the interface says them.
+priv fn places(p: std.json.Value, name: str) -> Vec<paint.Rect> {
+    let (out, all): (Vec<paint.Rect>, std.json.Value) = ([], p.get(name) ?? std.json.Value.Null)
+    for i in 0..all.len() { if all.at_view(i) is .Some(r) { out.push(paint.Rect { x: number(r.at_view(0)), y: number(r.at_view(1)), w: number(r.at_view(2)), h: number(r.at_view(3)) }) } }
+    out
+}
 
 /// A place in the window as the page that has the mouse sees it.
 priv fn Shell.place(s: Shell, b: hemo.Browser, x: f32, y: f32) -> (f32, f32) { if s.over_face { (x, y) } else { s.in_page(b, x, y) } }
@@ -1612,6 +1618,11 @@ priv fn Shell.turn_wheel(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, x: f
     s.note_hint(mut b, "")
     if s.locked != 0 { return b.send(s.locked, .Wheel { x: s.went.0, y: s.went.1, dx, dy, mods }) }
     s.follow_mouse(mut d, mut b, x, y)
+    // They can scroll to it.
+    if are_at(s.glass, x, y) && mods & page.CONTROL == 0 {
+        let (zoom, at) = (s.zoom(b), s.in_page(b, x, y))
+        return b.send(s.shown, .Wheel { x: at.0, y: at.1, dx: dx / zoom, dy: dy / zoom, mods })
+    }
     if mods & page.SWIPE != 0 { s.is_swiping = true }
     // On a Mac Control and the wheel are for the system.
     if mods & page.CONTROL != 0 && (!std.os.macos() || mods & page.PINCH != 0) {
