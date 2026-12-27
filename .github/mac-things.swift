@@ -13,9 +13,11 @@ let pid = NSWorkspace.shared.runningApplications.last { $0.executableURL?.lastPa
 let app = AXUIElementCreateApplication(pid)
 AXUIElementSetMessagingTimeout(app, 5)
 
+var why = 0
 func get(_ x: AXUIElement, _ name: String) -> CFTypeRef? {
     var out: CFTypeRef?
-    return AXUIElementCopyAttributeValue(x, name as CFString, &out) == .success ? out : nil
+    why = Int(AXUIElementCopyAttributeValue(x, name as CFString, &out).rawValue)
+    return why == 0 ? out : nil
 }
 func ask(_ x: AXUIElement, _ name: String, _ with: CFTypeRef) -> CFTypeRef? {
     var out: CFTypeRef?
@@ -87,7 +89,8 @@ while !words.isEmpty {
         for n in (names as? [String] ?? []).sorted() where !["AXPosition", "AXSize", "AXTopLevelUIElement"].contains(n) {
             var can: DarwinBoolean = false
             AXUIElementIsAttributeSettable(x, n as CFString, &can)
-            print("  \(n)\(can.boolValue ? " (can be set)" : ""): \(say(get(x, n)))")
+            let v = get(x, n)
+            print("  \(n)\(can.boolValue ? " (can be set)" : ""): \(v == nil ? "error \(why)" : say(v))")
         }
         print("  does \(does as? [String] ?? []), asks \((more as? [String] ?? []).count) more")
     case "press": print("press: \(AXUIElementPerformAction(found(), "AXPress" as CFString).rawValue)"); usleep(500_000)
