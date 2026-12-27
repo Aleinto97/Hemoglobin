@@ -125,6 +125,9 @@ const MAX_FILE: u64 = 96 * 1024 * 1024
 const MAX_SHOTS: u64 = 6
 const ALL_SHOTS: u64 = 16_000_000
 const LARGE_SHOT: u64 = 9_000_000
+/// So many more are on their way, so that one which takes long doesn't hold up the others. Those that are late aren't waited for, up to a number.
+const ON_THE_WAY: u64 = 6
+const MOST_AWAY: u32 = 400
 const STRANGE: str = "Its pictures can't be unpacked"
 /// The sound is sent so many seconds ahead.
 const SOUND_AHEAD: f64 = 0.5
@@ -408,7 +411,7 @@ priv fn Page.rests_until(p: Page, i: u64) -> f64 {
     }
     // Where it has as many pictures as it may, there is room once one of them shows.
     let now = x.now(p.step_at(p.now))
-    if p.is_watched(i) && x.lacks_shots(now) && p.next_sample(i, now, std.f64.INFINITY) is .Some((r, k, _)) {
+    if p.is_watched(i) && p.lacks_shots(i, now) && p.next_sample(i, now, std.f64.INFINITY) is .Some((r, k, _)) {
         at = at.min(p.next_step(x.comes_to(p.films.reels.cells[r].pictures.samples[k].decode - SHOT_AHEAD, p.now)))
     }
     at
@@ -672,7 +675,7 @@ priv fn Page.unpack_ahead(mut p: Page, i: u64) -> bool {
     }
     let x: view Player = p.films.players[i]
     let now = x.now(p.step_at(p.now))
-    if x.moves && !x.lacks_shots(now) { return false }
+    if x.moves && !p.lacks_shots(i, now) { return false }
     // What stands still needs no more than the picture for this moment.
     if !x.moves && p.film_shot(i) is .Some(due) && x.seen >= due.decode { return false }
     let ahead = if x.moves { SHOT_AHEAD } else { 0.0 }
@@ -680,14 +683,20 @@ priv fn Page.unpack_ahead(mut p: Page, i: u64) -> bool {
 }
 
 /// Whether there may be more pictures ready for what comes after `now`, with those that are on their way.
-priv fn Player.lacks_shots(x: Player, now: f64) -> bool {
+priv fn Page.lacks_shots(p: Page, i: u64, now: f64) -> bool {
+    let x: view Player = p.films.players[i]
     // Of those that are over only the last one counts.
     let kept = x.shots.find_index({ s => s.picture.time > now }) ?? x.shots.len()
-    // Huge ones would take too much memory.
-    let pixels = if x.shots.is_empty() { 1u64 } else { std.num.max(x.shots[0].picture.width.to_u64() * x.shots[0].picture.height.to_u64(), x.size.0.to_u64() * x.size.1.to_u64()) }
+    // Huge ones would take too much memory. Their planes only stay for somebody who reads them.
+    let shown = x.size.0.to_u64() * x.size.1.to_u64()
+    let pixels = if shown > 0 && !x.is_read(p.now) { shown } else if x.shots.is_empty() { 1 } else { std.num.max(x.shots[0].picture.width.to_u64() * x.shots[0].picture.height.to_u64(), shown) }
     let most = if pixels <= LARGE_SHOT { std.num.clamp(ALL_SHOTS / pixels, 2, MAX_SHOTS) } else { 1 }
-    x.shots.len() - kept + x.away.to_u64() < most
+    let waiting = x.shots.len() - kept
+    x.away < MOST_AWAY && (waiting < most && waiting + x.away.to_u64() < most + ON_THE_WAY || p.is_behind(i, now))
 }
+
+/// Whether the next sample to unpack in the other thread is over already.
+priv fn Page.is_behind(p: Page, i: u64, now: f64) -> bool { p.is_aside(i) && p.next_sample(i, now, 0.0) is .Some((r, k, _)) && p.films.reels.cells[r].pictures.samples[k].time + p.films.reels.cells[r].pictures.samples[k].lasts < now }
 
 /// The next sample to unpack for the picture at `now`, or for what comes up to `ahead` seconds later: its reel, its place in there, and
 /// whether nothing before it matters any more. `None` when that is done.
@@ -862,6 +871,12 @@ pub fn Page.film_shot(p: Page, i: u64) -> Option<view media.Sample> from { p } {
         }
     }
     .Some(s.samples[found?])
+}
+
+/// The time of the picture that shows, or if nobody sees the film, of the one that would. Less than 0 for none.
+pub fn Page.film_moment(p: Page, i: u64) -> f64 {
+    if p.is_aside(i) { return p.films.players[i].shown }
+    if p.film_shot(i) is .Some(s) { s.time } else { -1.0 }
 }
 
 /// What a film shows at this moment, for a script that draws it.
