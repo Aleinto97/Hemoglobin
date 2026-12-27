@@ -58,12 +58,12 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 30 MB | 481 MB |
-| Start, read a page, end | 89 ms | 424 ms |
-| Memory with one page open | 37 MB | 333 MB |
-| Read a website of 597 pages in 4 tabs | 15.0 s | 37.8 s |
-| Most memory for that | 593 MB | 1,744 MB |
-| Speedometer 3.1, more is better | 10.2 | 17.6 |
+| The program on the disk | 29 MB | 481 MB |
+| Start, read a page, end | 53 ms | 277 ms |
+| Memory with one page open | 35 MB | 334 MB |
+| Read a website of 597 pages in 4 tabs | 11.3 s | 22.6 s |
+| Most memory for that | 755 MB | 1,787 MB |
+| Speedometer 3.1, more is better | 16.6 | 26.8 |
 
 Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT, and with many large websites at once: twelve news sites in tabs took 2.0 GB here and 1.5 GB there.
 
@@ -91,7 +91,7 @@ An empty tab lists your bookmarks and where you often go, and after a start it c
 
 If you like your tabs at the side, one below the other, `Ctrl+Shift+S` puts them there, and so does "Tabs at the side" in the menu. The page is a sheet beside them then and has the whole height of the window. The same keys put the side away: it comes back over the page while the mouse is at the left edge. Its edge can be pulled to make it wider. Below your tabs it lists the agents that work in this browser, each with what it does right now, and one that needs you says so there. "Tabs on top" in the menu leads back.
 
-A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system: for Swedish that is the package `hunspell-sv`, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that.
+A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that.
 
 On Linux a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it.
 
