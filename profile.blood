@@ -177,7 +177,7 @@ priv fn Profile.need(mut p: Profile, origin: str) needs { std.sys.Fs } {
     if p.local.contains(origin) { return }
     let entries: Vec<(str, str)> = []
     if p.folder_for(origin) != "" && origin != "null" {
-        let bytes = std.sys.Fs.read("${p.folder_for(origin)}/storage/${file_name(origin)}") ?? []
+        let bytes = std.sys.Fs.read(p.storage_file(origin)) ?? []
         if (try unpack<Storage>(bytes)) is .Ok(x) && x.origin == origin { entries = x.entries.clone() }
     }
     p.local.insert(origin.clone(), move entries)
@@ -280,26 +280,35 @@ fn site_of(address: str) -> str {
     if origin == "null" { address.clone() } else { origin }
 }
 
-/// Writes down what changed.
-fn Profile.save(mut p: Profile) needs { std.sys.Fs, std.os.Libc } {
-    if p.folder == "" { return }
-    let r = try std.sys.Fs.write_atomic("${p.folder}/cookies", p.cookies)
-    p.failed = if r is .Err(e) { e.kind.message() } else { "" }
+/// What of it has to go to the disk: the files, and what is in them, or nothing for one that goes.
+fn Profile.changes(mut p: Profile) -> Vec<(str, Vec<u8>)> {
+    if p.folder == "" { return [] }
+    let out: Vec<(str, Vec<u8>)> = [("${p.folder}/cookies", p.cookies.clone())]
     // The rest stays as it is until there is room again.
-    if p.failed != "" { return }
-    std.sys.Fs.write_atomic("${p.folder}/$GUESTS", p.guests) ?? ()
+    if p.failed != "" { return out }
+    out.push(("${p.folder}/$GUESTS", p.guests.clone()))
     if p.places_changed {
-        std.sys.Fs.write_atomic("${p.folder}/history", pack(Places { list: p.places.clone() })) ?? ()
-        std.sys.Fs.write_atomic("${p.folder}/trails", pack(Trails { list: p.trails.clone() })) ?? ()
-        std.sys.Fs.write_atomic("${p.folder}/forms", pack(Cards { list: p.cards.clone() })) ?? ()
+        out.push(("${p.folder}/history", pack(Places { list: p.places.clone() })))
+        out.push(("${p.folder}/trails", pack(Trails { list: p.trails.clone() })))
+        out.push(("${p.folder}/forms", pack(Cards { list: p.cards.clone() })))
     }
     p.places_changed = false
     for origin in p.changed.items_view() {
-        let folder = "${p.folder_for(origin)}/storage"
-        let (file, entries) = ("$folder/${file_name(origin)}", p.local.get_cloned(origin) ?? [])
-        if entries.is_empty() { std.sys.Fs.remove(file) ?? () } else { make_private(folder); std.sys.Fs.write_atomic(file, pack(Storage { origin: origin.clone(), entries })) ?? () }
+        let entries = p.local.get_cloned(origin) ?? []
+        out.push((p.storage_file(origin), if entries.is_empty() { [] } else { pack(Storage { origin: origin.clone(), entries }) }))
     }
     p.changed = Set.new()
+    out
+}
+
+priv fn Profile.storage_file(p: Profile, origin: str) -> str { "${p.folder_for(origin)}/storage/${file_name(origin)}" }
+
+/// One of its files is there now, or isn't, for this reason. Then it comes again, but not before there is room for the first one.
+fn Profile.wrote(mut p: Profile, file: str, why: str) {
+    if why != "" || file == "${p.folder}/cookies" { p.failed = why.clone() }
+    if why == "" { return }
+    p.places_changed = true
+    for origin in p.local.keys() { if p.storage_file(origin) == file { let _ = p.changed.insert(origin.clone()) } }
 }
 
 /// How well a place fits what was typed; 0 for not at all.
@@ -422,16 +431,25 @@ test "where the user often goes, and the pictures of those sites" {
     }
 }
 
+/// Writes it down here and now.
+priv fn Profile.save(mut p: Profile) needs { std.sys.Fs, std.os.Libc } { for (file, data) in p.changes() { p.wrote(file, write_down(file, 0, data)) } }
+
 test "what can't be written waits until it can" {
     provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.new()?
         let p = Profile { folder: "${dir.path()}/me", own: "", local: Map.new(), changed: Set.new() }
         p.visited("https://a.example/", "")
+        let _ = p.store("https://a.example", .Some("k"), .Some("v"))
+        // A file is where its folder belongs.
+        std.sys.Fs.write_atomic(p.folder, [1]) ?? ()
         p.save()
-        assert p.failed != "" && p.places_changed
-        make_private(p.folder)
+        assert p.failed != "" && p.places_changed && p.changed.len() == 1
+        std.sys.Fs.remove(p.folder) ?? ()
+        // First the cookies, to see whether there is room.
         p.save()
-        assert p.failed == "" && !p.places_changed
+        assert p.failed == "" && p.places_changed
+        p.save()
+        assert p.failed == "" && !p.places_changed && p.changed.is_empty() && (std.sys.Fs.list("${p.folder}/storage") ?? []).len() == 1
         dir.close()?
     }
 }

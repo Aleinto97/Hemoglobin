@@ -81,6 +81,9 @@ pub struct Browser {
     unpacker: view Unpacker
     writer: view Writer
     chores: view Chores
+    /// What is kept, one thing after the other, and how many bytes of that aren't there yet.
+    keeper: view Chores
+    unwritten: u64 = 0
     languages: Vec<str>
     zone_name: str
     runs: Vec<Run>
@@ -581,14 +584,14 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             }
             let installed: std.sync.Channel<Vec<FontFile>> = std.sync.Channel.new(1)
             let (folders, list) = (font_folders(), "${cache_folder()}/fonts")
-            let (host, unpacker, writer, chores) = (Host { listener: options.listener }, Unpacker.new(), Writer.new(), Chores.new())
+            let (host, unpacker, writer, chores, keeper) = (Host { listener: options.listener }, Unpacker.new(), Writer.new(), Chores.new(), Chores.new())
             let driver = std.mem.replace(mut options.driver, .None)
             let (is_driven, is_watched) = (driver.is_some(), driver is .Some(d) && d.talk.is_on)
             let all_shown = driver is .Some(d) && d.shows_all
             let closed = if options.window && !is_driven { profile.past_tabs() } else { [] }
             let grants = if options.window && !is_driven && profile.folder != "" { grants_in(profile.folder) } else { [] }
             let b = Browser {
-                tabs: [], fronts: [Front { id: 1, view: options.view, is_behind: !options.window }], last: 1, options: move options, poll: move poll, net: network, installed: installed, unpacker: unpacker, writer: writer, chores: chores, pages: [], news: [], watched: [],
+                tabs: [], fronts: [Front { id: 1, view: options.view, is_behind: !options.window }], last: 1, options: move options, poll: move poll, net: network, installed: installed, unpacker: unpacker, writer: writer, chores: chores, keeper: keeper, pages: [], news: [], watched: [],
                 profile: move profile, languages: move languages, zone_name: system_zone(), runs: [], agents: [Agent {}], host,
                 speaker: sound.Speaker.new(), databases: Databases {}, secret: seed(), driver: move driver, is_driven, is_watched, all_shown, users: [(ANYBODY, Guise {}), (0, Guise {})], closed: move closed, grants: move grants,
             }
@@ -600,12 +603,13 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 }
                 let packs: std.tasks.Task<(), std.tasks.NoError> = fork { unpacker.run() }
                 let writes: std.tasks.Task<(), std.tasks.NoError> = fork { while writer.write_next() { bell.wake() } }
-                // Two of them, or a website would wait for its database as long as somebody's card is read.
                 let runs: std.tasks.Task<(), std.tasks.NoError> = fork { while chores.do_next() { bell.wake() } }
-                let runs_too: std.tasks.Task<(), std.tasks.NoError> = fork { while chores.do_next() { bell.wake() } }
+                let keeps: std.tasks.Task<(), std.tasks.NoError> = fork { while keeper.do_next() { bell.wake() } }
                 b.start_plugins(b.options.plugins.clone())
                 body(mut b)
                 b.say_goodbye()
+                b.save()
+                b.let_keep()
                 // For a moment nothing is in the place of a program that gets a newer one, so nobody ends then.
                 if b.newer.step == .Place { while move chores.done.recv_timeout(20 * SECOND) is .Ok(x) { if x is .Placed(_) { break } } }
                 b.net.stop()
@@ -615,6 +619,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 b.close()
                 writer.jobs.close()
                 chores.jobs.close()
+                keeper.jobs.close()
                 // A name server that doesn't answer holds whoever asks it for 20 seconds, and nobody can call them away. The user shouldn't wait for that.
                 if ends_all { std.sys.ProcSys._exit(0) }
                 std.tasks.Task.join_ok(move hands)
@@ -622,7 +627,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 std.tasks.Task.join_ok(move packs)
                 std.tasks.Task.join_ok(move writes)
                 std.tasks.Task.join_ok(move runs)
-                std.tasks.Task.join_ok(move runs_too)
+                std.tasks.Task.join_ok(move keeps)
             }
             network.close()
             installed.release()
@@ -632,13 +637,14 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             writer.done.release()
             chores.jobs.release()
             chores.done.release()
+            keeper.jobs.release()
+            keeper.done.release()
             bell.release()
         }
     }
 }
 
 priv fn Browser.close(move b: Browser) needs { Machine } {
-    b.save()
     b.end_downloads()
     b.forget_given()
     for t in 0..b.tabs.len() { b.end_print(t) }
@@ -678,16 +684,12 @@ pub fn Browser.save(mut b: Browser) needs { Machine } {
     if b.options.profile == "" { return }
     b.profile.cookies = b.net.save_cookies()
     b.profile.guests = b.net.save_guests()
-    let was = b.profile.failed.clone()
-    b.profile.save()
-    for s in b.profile.spaces {
-        if !s.is_apart { continue }
-        let folder = b.profile.folder_of_user(s.user())
-        make_private(folder)
-        std.sys.Fs.write_atomic("$folder/cookies", b.net.save_cookies(s.user())) ?? ()
-        std.sys.Fs.write_atomic("$folder/$GUESTS", b.net.save_guests(s.user())) ?? ()
+    for (file, data) in move b.profile.changes() { b.keep(file, move data) }
+    for user in [s.user() for s in b.profile.spaces if s.is_apart] {
+        let folder = b.profile.folder_of_user(user)
+        b.keep("$folder/cookies", b.net.save_cookies(user))
+        b.keep("$folder/$GUESTS", b.net.save_guests(user))
     }
-    if b.profile.failed != was && b.profile.failed != "" { b.news.push(.Notice("Your history, bookmarks and sign-ins can't be saved: ${b.profile.failed}")) }
     b.save_caches()
     b.save_tabs()
 }
