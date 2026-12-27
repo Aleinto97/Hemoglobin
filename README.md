@@ -8,7 +8,7 @@ You are on a page, and something about it is wrong. Tell Claude Code or Codex to
 
 Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and every command says what it changed.
 
-Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 28 MB that needs nothing but the C library.
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 29 MB that needs nothing but the C library.
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -57,12 +57,12 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 26 MB | 481 MB |
-| Start, read a page, end | 65 ms | 357 ms |
-| Memory with one page open | 41 MB | 341 MB |
-| Read a website of 597 pages in 4 tabs | 15.7 s | 31.7 s |
-| Most memory for that | 750 MB | 1,725 MB |
-| Speedometer 3.1, more is better | 11.5 | 22.8 |
+| The program on the disk | 29 MB | 481 MB |
+| Start, read a page, end | 61 ms | 275 ms |
+| Memory with one page open | 39 MB | 331 MB |
+| Read a website of 597 pages in 4 tabs | 11.7 s | 22.8 s |
+| Most memory for that | 738 MB | 1,641 MB |
+| Speedometer 3.1, more is better | 14.3 | 27.4 |
 
 Both ran without a window, driven by Puppeteer, on a machine of GitHub. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT, and with many large websites at once: twelve news sites in tabs took 2.0 GB here and 1.5 GB there.
 
