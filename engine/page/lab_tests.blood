@@ -11,6 +11,8 @@ struct Lab {
     said: Vec<str> = []
     /// Its picture, as the browser has it.
     picture: paint.Bitmap = paint.Bitmap { width: 0, height: 0, pixels: [], opaque: true }
+    /// How many pictures were painted in bands.
+    banded: u64 = 0
     /// Changes to the storages since `eval` was asked last.
     kept: str = ""
     /// The last command, and the answer to it.
@@ -59,6 +61,9 @@ struct Lab {
     numbers: Vec<(u32, u32, u32)> = []
     /// The same of the Workers that come into this process.
     workers: Vec<(u32, u32, u32)> = []
+    /// Rows that it painted ahead, each from which row of the page on, and how its last picture would go on.
+    strips: Vec<(i32, paint.Bitmap)> = []
+    goes: Option<Coast> = .None
     /// `Out.Credential`
     wishes: Vec<(u32, CredentialAsk)> = []
     /// Where they said that they went without another document.
@@ -134,6 +139,16 @@ fn Lab.run(mut l: Lab, ms: f64) {
         steps += 1
         assert steps < 200_000
         let status = l.p.work(l.now)
+        let bands = l.p.take_bands()
+        if !bands.is_empty() {
+            l.banded += 1
+            for b in mut bands {
+                l.p.paint_band(mut b)
+                // Some are more work than others.
+                b.took = 0.001 * (l.banded * 7 % 5 + 1).to_f64() * (b.area.y0 + 9).to_f64()
+            }
+            l.p.join_bands(move bands)
+        }
         let news = !l.p.out.is_empty() || !l.p.near.sleepers.is_empty() && !l.reads_later || l.unpack()
         if !l.reads_later { for s in move std.mem.take(mut l.p.near.sleepers) { l.p.woken((move s).wake()) } }
         l.hear()
@@ -351,7 +366,11 @@ fn Lab.hear(mut l: Lab) {
                     l.p.hear(.Do { id: 1, command: l.command.clone() }, l.now)
                 }
             }
+            // It wants room for rows beyond the view, or none any more.
+            .Shift { x: 0, y: 0, .. } => { l.p.near.spare = std.num.min(l.p.near.wants_spare, 600) }
             .Shift { x, y, but } => l.shift(x, y, but)
+            .Beyond { y, .. } => l.strips.push((l.p.screen.at.1 + y, l.p.near.strip.clone()))
+            .Coast(c) => { l.goes = .Some(move c) }
             .Frame { x, y, width, height } => {
                 l.said.push("frame $x $y $width $height")
                 if by == 0 { l.take(x, y, width, height) }
@@ -2857,14 +2876,14 @@ priv fn Lab.put_on_screen(mut l: Lab) {
 
 /// Takes over what the page painted.
 priv fn Lab.take(mut l: Lab, x: u32, y: u32, width: u32, height: u32) {
-    let b: view paint.Bitmap = l.p.of_number(0).picture()
-    if (l.picture.width, l.picture.height) != (b.width, b.height) {
+    let (b, left, top) = l.p.of_number(0).painted_at(x, y)
+    if (l.picture.width, l.picture.height) != l.p.of_number(0).picture_size() {
         assert (x, y, width, height) == (0, 0, b.width, b.height)
         l.picture = paint.Bitmap { width, height, pixels: Vec.filled<u32>(b.pixels.len(), 0), opaque: true }
     }
     for row in y..y + height {
-        let at = row.to_u64() * b.width.to_u64() + x.to_u64()
-        for i in at..at + width.to_u64() { l.picture.pixels[i] = b.pixels[i] }
+        let (to, from) = (row.to_u64() * l.picture.width.to_u64() + x.to_u64(), (row - top).to_u64() * b.width.to_u64() + (x - left).to_u64())
+        for i in 0..width.to_u64() { l.picture.pixels[to + i] = b.pixels[from + i] }
     }
 }
 
@@ -3006,6 +3025,75 @@ test "a canvas over the page changes only where a script drew on it" {
         }
         // What is turned or blurred is painted as a whole.
         assert "${ways[i]}: $sum of 3 * $all ${sum < 2 * all}" == "${ways[i]}: $sum of 3 * $all ${!(i is 4 | 6)}"
+    }
+}
+
+test "several threads paint a large picture in bands, and it is the one that one of them would have made" {
+    let banded: u64 = 0
+    for seed in 1..7u64 {
+        let l = played("${layout.random_page(seed)}<style>body { min-height: 2000px; background: linear-gradient(#fff, #cde) } #g { position: fixed; top: ${seed * 97 % 520}px; left: 20px; width: 300px; height: 90px; backdrop-filter: blur(9px); box-shadow: 0 9px 30px } #s { position: fixed; right: 0; top: 0; opacity: 0.7 } #v { position: fixed; inset: 0; ${if seed % 2 == 0 { "backdrop-filter: blur(${seed * 3}px); opacity: 0.9; background: #0003" } else { "" }} }</style><div id=g>Glass</div><div id=v></div><svg id=s width=300 height=600><circle cx=150 cy=300 r=200 fill=none stroke=red stroke-width=7 /><path d='M0 0 L300 590 L20 300' stroke=blue fill='#0f04' /><text x=20 y=${seed * 71 % 600} font-size=40>Drawn text</text></svg>")
+        if seed % 2 == 0 { l.put_on_screen() }
+        l.p.near.hands = 2 + (seed % 3).to_u32()
+        // Shown dark, each colour goes by what is below it and by how large that is.
+        l.p.view.night = seed % 3 == 0
+        l.p.screen.changed = true
+        for k in 0..6u64 {
+            // As if the last picture had taken a while, a moment ago.
+            l.p.screen.paints = 50.0
+            l.p.screen.painted = l.now
+            l.p.screen.alone_until = 0.0
+            if k % 2 == 0 { l.p.screen.bands = [] }
+            match k % 3 {
+                0 => l.p.hear(.Wheel { x: 5.0, y: 5.0, dx: 0.0, dy: [130.0f32, 700.0, -90.0][(seed + k) % 3], mods: 0 }, l.now)
+                1 => { let _ = l.eval("document.body.style.backgroundColor = 'rgb(${k * 40} 200 ${seed})'; document.body.style.color = 'rgb(0 ${k * 9} 90)'") }
+                _ => { let _ = l.eval("document.body.style.letterSpacing = '${k % 4}px'; s.style.transform = 'rotate(${k}deg)'") }
+            }
+            l.run(100.0)
+            // Edges are worked out from another corner, which rounds a few of them the other way.
+            assert "$seed $k ${l.wrong_pixels(1)}" == "$seed $k 0"
+        }
+        banded += l.banded
+    }
+    assert banded > 12
+}
+
+test "several threads draw on a canvas that much is drawn on, and it is the one that one of them would have made" {
+    for seed in 1..13u64 {
+        let all: Vec<Vec<u32>> = []
+        for hands in [1u32, 2 + (seed % 3).to_u32()] {
+            let l = played("<canvas id=c width=${290 + seed * 37} height=${200 + seed * 29}></canvas>")
+            l.p.near.hands = hands
+            let _ = l.eval("""
+                var s = $seed, n = 0
+                var r = k => (s = s * 48271 % 2147483647) % k, x = c.getContext('2d', { alpha: ${seed % 2 == 0} })
+                function shape() { x.beginPath(); for (let i = 0; i < 6; i++) x[i % 3 ? 'lineTo' : 'moveTo'](r(700) - 50, r(700) - 50); if (r(2)) x.arc(r(500), r(500), r(60), 0, 5) }
+                function draw(k) {
+                  if (k) x.clearRect(0, 0, c.width, c.height)
+                  for (let i = 0; i < 40 * k; i++) {
+                    x.fillStyle = x.strokeStyle = `rgba($${r(256)}, $${r(256)}, 90, $${r(10) / 9})`
+                    if (!r(9)) { x.save(); n++; x.translate(r(90), r(90)); x.rotate(r(9) / 9) } else if (n && !r(9)) { x.restore(); n-- }
+                    if (n && !r(9)) { shape(); x.clip() }
+                    x.lineWidth = r(9); x.setLineDash(r(3) ? [] : [9, 4]); x.font = `$${9 + r(30)}px sans-serif`
+                    r(4) ? x.fillText('Text ' + i, r(500), r(500)) : 0
+                    shape(); r(2) ? x.fill(r(2) ? 'evenodd' : 'nonzero') : x.stroke()
+                  }
+                  while (n) { x.restore(); n-- }
+                }
+                x.save(); x.save()
+                """)
+            // What is drawn without starting over goes on top, under what holds by then.
+            for k in [4u64, 5, 0, 6] {
+                // As if it had taken one thread a while.
+                l.p.web.api.drawing.boards.cells[0].alone = 50.0
+                let _ = l.eval("draw($k)${if k == 5 { "; x.restore(); x.save(); x.beginPath(); x.rect(20.5, 30, 200, 300); x.clip(); x.fillRect(0, 0, 90, 900)" } else if k == 0 { "; x.fillRect(100, 0, 90, 900); x.restore()" } else { "" }}")
+                l.run(100.0)
+                let shown = l.p.images.nodes.get_cloned(l.p.web.api.drawing.boards.cells[0].node.i) ?? paint.Bitmap { width: 0, height: 0, pixels: [], opaque: false }
+                assert shown.pixels.len() > 60_000
+                all.push(shown.pixels)
+            }
+            assert (l.banded > 1) == (hands > 1)
+        }
+        for k in 0..4u64 { for i in 0..all[k].len() { for b in [0u32, 8, 16, 24] { assert ((all[k][i] >> b & 255).to_i32() - (all[k + 4][i] >> b & 255).to_i32()).abs() <= 2 } } }
     }
 }
 

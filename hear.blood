@@ -38,6 +38,8 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
         }
         .Shift { x, y, but } => b.shift(number, Slid { x, y, but }, lies)
         .Frame { x, y, width, height } => b.paint(number, x, y, width, height, pixels, lies)
+        .Coast(c) => { b.pages[i].coast.coming = .Some(move c) }
+        .Beyond { y, rows, above, below } => b.pages[i].hear_beyond(y, rows, above, below)
         .Painted => {
             b.show_picture(number)
             b.show_new(id, number)
@@ -195,6 +197,7 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         }
         .Post { to, data, target, ports } => b.pass_post(number, to, data, target, ports)
         .Window { id: window, close } => b.tend_window(number, window, close)
+        .Little(wish) => b.wish_little(number, wish)
         .Name(name) => {
             b.pages[i].name = cut(name, MAX_NAME)
             match b.pages[i].role {
@@ -522,7 +525,9 @@ priv fn shows_data(address: str) -> bool {
 
 /// A page wants to go elsewhere, or a file.
 fn Browser.leave(mut b: Browser, id: u32, number: u32, move n: page.Navigation) needs { Machine } {
-    let real = b.is_real(number)
+    // Also if the user did something there right before: a key that led to the other tab went to the page, too.
+    let floats = n.little.is_some() && b.page(number) is .Some(i) && std.sys.Clock.now() < b.pages[i].floats_until
+    let real = floats || b.is_real(number)
     n.by_user = n.by_user && real
     let scheme = scheme_of(n.url)
     // What a page made itself is only there under an address of its own.
@@ -549,7 +554,10 @@ fn Browser.leave(mut b: Browser, id: u32, number: u32, move n: page.Navigation) 
         let t = b.tab(id) ?? return
         // Where there are windows, one with a size of its own gets one.
         let size: Option<(f32, f32)> = if n.size is .Some((width, height)) && width >= 100.0 && width <= 10000.0 && height >= 100.0 && height <= 10000.0 { n.size } else { .None }
-        let window = if real && size.is_some() && b.has_window(t) && !b.is_driven && !n.behind { b.add_front(size) } else { 0 }
+        let is_little = real && n.little.is_some() && n.near != 0 && size.is_some() && b.has_window(t) && !b.is_driven
+        // A film is nowhere else, but what a page puts there can be in a tab.
+        if n.little == .Some(.Film) && !is_little { return b.pages[i].send(.WindowGone(n.window)) }
+        let window = if is_little { b.add_little(floats, n.little ?? .Page, size ?? (0.0, 0.0)) } else if real && size.is_some() && b.has_window(t) && !b.is_driven && !n.behind { b.add_front(size) } else { 0 }
         let opened = if may { b.add_tab(real && !(n.behind && b.has_window(t)), b.tabs[t].user, id, window) } else { 0 }
         if opened == 0 && b.page(number) is .Some(i) { b.pages[i].send(.WindowGone(n.window)) }
         if !may {
@@ -570,7 +578,10 @@ fn Browser.leave(mut b: Browser, id: u32, number: u32, move n: page.Navigation) 
             }
         }
         // One click opens one tab.
-        if b.page(number) is .Some(i) { b.pages[i].touched = 0 }
+        if b.page(number) is .Some(i) {
+            b.pages[i].touched = 0
+            b.pages[i].floats_until = 0
+        }
         if real { b.follow_tab(id, opened) } else if b.tab(id) is .Some(t) { b.tabs[t].note("The page opened tab $opened without a click") }
         if n.near != 0 { return b.meet_tab(opened, number, n.near) }
         return b.load(opened, .Some(number), move n, .Push)
@@ -680,6 +691,8 @@ priv fn Browser.paint(mut b: Browser, number: u32, x: u32, y: u32, width: u32, h
 priv fn Browser.shift(mut b: Browser, number: u32, move by: Slid, lies: Option<Lies>) {
     let i = b.page(number) ?? return
     if lies is .Some(l) { b.pages[i].sheet.lies = l } else { b.pages[i].picture.shift(by.x, by.y, by.stays()) }
+    // It has another room now, and nothing else.
+    if by.x == 0 && by.y == 0 { return }
     // What changed before that would have to move, too.
     if b.pages[i].slid.is_none() && b.pages[i].fresh.is_empty() { b.pages[i].slid = .Some(move by) } else {
         let (width, height) = b.pages[i].picture_size()
@@ -702,7 +715,11 @@ priv fn Page.note_fresh(mut p: Page, x0: u32, y0: u32, x1: u32, y1: u32) {
 priv fn Browser.show_picture(mut b: Browser, number: u32) needs { std.sys.Clock } {
     let i = b.page(number) ?? return
     let (slid, parts) = (std.mem.replace(mut b.pages[i].slid, .None), std.mem.take(mut b.pages[i].fresh))
-    if slid.is_none() && parts.is_empty() || b.pages[i].role is .Tab(id) && b.tab(id) is .Some(t) && !b.has_window(t) { return b.painted(number) }
+    let (l, by) = (b.pages[i].sheet.lies, b.pages[i].coast.by)
+    let is_other = Lies { first: 0, ..b.pages[i].shows } != (Lies { first: 0, ..l })
+    if is_other || b.pages[i].below.shine is .Through(_) { b.pages[i].coast.stop() }
+    b.pages[i].coast.take(l, milliseconds_now(), if slid is .Some(s) { -s.y } else { 0 })
+    if slid.is_none() && parts.is_empty() && !is_other && b.pages[i].coast.by == by || b.pages[i].role is .Tab(id) && b.tab(id) is .Some(t) && !b.has_window(t) { return b.painted(number) }
     if !(b.pages[i].role is .Interface(_) || b.pages[i].role is .Tab(id) && b.is_up(id)) {
         if b.pages[i].role is .Tab(_) { b.pages[i].pack_at = std.sys.Clock.now() + PACKED_AFTER }
         b.painted(number)
@@ -710,6 +727,7 @@ priv fn Browser.show_picture(mut b: Browser, number: u32) needs { std.sys.Clock 
     // One with a sheet waits by itself.
     else if b.pages[i].sheet.room == 0 { b.pages[i].is_ahead = true }
     b.pages[i].note_spots(slid, parts)
+    let (slid, parts) = b.pages[i].coast.seen(l, move slid, move parts, by)
     b.news.push(.Frame { page: number, slid, parts })
 }
 
@@ -719,7 +737,7 @@ priv fn Page.note_spots(mut p: Page, slid: Option<Slid>, parts: [(u32, u32, u32,
     let was = std.mem.replace(mut p.shows, l)
     let is_other = Lies { first: 0, ..was } != Lies { first: 0, ..l }
     if is_other || slid is .Some(by) && by.x != 0 || p.spots.len() + parts.len() > MANY_PARTS {
-        p.spots = [(0, 0, l.across, l.high)]
+        p.spots = [(0, 0, l.across, l.high + l.spare)]
         return
     }
     // What stayed where it was while the rest went up or down is in other rows now.
@@ -760,6 +778,7 @@ fn Browser.store(mut b: Browser, id: u32, number: u32, session: bool, key: Optio
     } else {
         if weight_of_all(b.profile.local) > MANY_STORED {
             b.save()
+            b.let_keep()
             let shown = [p.storage.clone() for p in b.pages]
             b.profile.local.retain({ owner, _ => shown.contains(owner) })
         }
