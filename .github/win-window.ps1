@@ -146,6 +146,18 @@ if (part Looks) {
     foreach ($k in 1, 2) { [Hands]::Scale($k); Start-Sleep 3; title "scale $k"; place; shot "scale-$k" }
     [Hands]::Scale(0); Start-Sleep 2; title 'as before'
 }
+if (part Japanese) {
+    # The input method of Windows, which GitHub's machines have to fetch first: its draft is in the page, and its words beside that.
+    Add-WindowsCapability -Online -Name Language.Basic~~~ja-JP~0.0.1.0 | Out-Null
+    $l = New-WinUserLanguageList ja-JP; $l.Add('en-US'); Set-WinUserLanguageList $l -Force; hands wait 3000
+    hands click $at.t key ctrl+a key delete; [Hands]::Keyboard('00000411')
+    hands key '#19' wait 1500 type nihongo wait 1000; shot draft; title 'a draft'
+    hands key space wait 1000 key space wait 1500; shot words; title 'words to pick from'; hands key enter wait 800; title 'written'
+    # Whoever goes elsewhere leaves it as it is.
+    hands type sushi wait 800 click $at.n wait 800; title 'left behind'; shot left; hands type kaki wait 800 key escape key escape wait 500; title 'given up'
+    hands click 300 58 wait 500 type tokyo wait 1000; shot 'draft-in-the-bar'; hands key enter wait 500 key escape key escape wait 300; hands key '#19'
+    Set-WinUserLanguageList en-US -Force; [Hands]::Keyboard('00000409'); hands wait 1000
+}
 if (part End) {
     Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200
     $r = [Hands]::Place(); hands click ($r.Width - 23) 18
