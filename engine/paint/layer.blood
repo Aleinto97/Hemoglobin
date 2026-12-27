@@ -144,16 +144,16 @@ priv fn mix_onto(mut c: Canvas, above: Bitmap, from: Rect, to: Rect, opacity: f3
     for j in 0..area.height() {
         let y = area.y0 + j.to_i32()
         let at = y.to_u64() * c.bitmap.width.to_u64() + area.x0.to_u64()
-        c.room.cover.clear()
-        c.room.cover.resize_u8(n, 255)
-        if current(c.masks, c.now) is .Some(mask) { mul_cover(mut c.room.cover.view_of_mut(), mask.row(y, area.x0, n)) }
+        let row = aside.bitmap.pixels.view_of()[j * n..(j + 1) * n]
+        let .Some(mask) = current(c.masks, c.now) else {
+            mix_row(mut c.bitmap.pixels.slice_mut(at, at + n), row, how)
+            continue
+        }
+        let (cover, mixed) = (mask.row(y, area.x0, n), c.bitmap.pixels.view_of()[at..at + n].to_vec())
+        mix_row(mut mixed, row, how)
         for i in 0..n {
-            let s = aside.bitmap.pixels[j * n + i]
-            let k = c.room.cover[i].to_u32()
-            if k == 0 || s == 0 && !clears(how) { continue }
-            let d = c.bitmap.pixels[at + i]
-            let mixed = mix_pixel(d, s, how)
-            c.bitmap.pixels[at + i] = if k == 255 { mixed } else { mix(d, mixed, k + (k >> 7)) }
+            let k = cover[i].to_u32()
+            c.bitmap.pixels[at + i] = if k == 255 { mixed[i] } else { mix(c.bitmap.pixels[at + i], mixed[i], k + (k >> 7)) }
         }
     }
     c.drawn = c.drawn.join(area)
@@ -183,17 +183,13 @@ pub fn Canvas.pop_mask(mut c: Canvas, bright: bool, key: u64 = 0) {
     // Beyond what was drawn nothing gets through.
     let area = if part.is_empty() { NO_AREA } else { Area { x0: x + part.x0, y0: y + part.y0, x1: x + part.x1, y1: y + part.y1 } }
     let n = area.width()
-    let mask = Mask { area, cover: Vec.zeroed_u8(n * area.height()), open: [] }
+    let mask = Mask { area, cover: Vec.zeroed_u8(n * area.height()), open: [], shut: [] }
     for j in 0..area.height() {
         let from = (part.y0.to_u64() + j) * done.width.to_u64() + part.x0.to_u64()
         opacity_row(mut mask.cover.slice_mut(j * n, (j + 1) * n), done.pixels.view_of()[from..from + n], bright)
-        // The longest stretch of open pixels.
-        let (best, start, at) = ((area.x0, area.x0), area.x0, area.x0)
-        for k in mask.cover.view_of()[j * n..(j + 1) * n] {
-            at += 1
-            if k != 255 { start = at } else if at - start > best.1 - best.0 { best = (start, at) }
-        }
-        mask.open.push(best)
+        let row = mask.cover.view_of()[j * n..(j + 1) * n]
+        mask.open.push(longest(row, 255, area.x0))
+        mask.shut.push(longest(row, 0, area.x0))
     }
     if key != 0 && mask.cover.len() <= MOST_COVER {
         let held = mask.cover.len()
@@ -217,6 +213,16 @@ pub fn Canvas.recall_mask(mut c: Canvas, key: u64) -> bool {
     c.known_masks.push(move x)
     c.clip_to_mask(move mask)
     true
+}
+
+/// The longest stretch in a row that lets this much through, from column `x` on.
+priv fn longest(row: [u8], much: u8, x: i32) -> (i32, i32) {
+    let (best, start, at) = ((x, x), x, x)
+    for k in row {
+        at += 1
+        if k != much { start = at } else if at - start > best.1 - best.0 { best = (start, at) }
+    }
+    best
 }
 
 priv fn Canvas.clip_to_mask(mut c: Canvas, move mask: Mask) {

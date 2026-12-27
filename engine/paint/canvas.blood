@@ -40,6 +40,16 @@ pub struct Ramp {
 @derive(Copy, Eq)
 pub enum Spread { Pad, Repeat, Reflect }
 
+/// Where it has any colour, if that ends somewhere: a round light around a point.
+pub fn Brush.reach(b: Brush) -> Option<Rect> {
+    let .Radial { x0, y0, r0, x1, y1, r1, squash, ramp } = b else { return .None }
+    let last = ramp.stops.len()
+    while last > 0 && ramp.stops[last - 1].1[3] == 0.0 { last -= 1 }
+    if last == ramp.stops.len() || ramp.spread != .Pad || (x0, y0) != (x1, y1) || !(r1 > r0) { return .None }
+    let r = r0 + (r1 - r0) * ramp.stops[last].0
+    .Some(Rect { x: x1 - r, y: y1 - r * squash, w: 2.0 * r, h: 2.0 * r * squash })
+}
+
 /// Pixels: red, green, blue and alpha, premultiplied, as `0xAARRGGBB`.
 @derive(Hash)
 pub struct Bitmap {
@@ -92,6 +102,20 @@ pub struct Canvas {
     priv writes: bool
     priv paper: Pdf
     priv aside: u32
+    /// For pages that are shown dark: what is drawn now, what everything lies on so far, and the colours that were worked out before. See `Way`.
+    pub way: Way = .Keep
+    priv floors: Vec<Floor> = []
+    /// Something that nobody knows may show below the first of them.
+    priv is_loose: bool = false
+    priv tones: Map<Tone, u32> = Map.new()
+    priv signs: Vec<Sign> = []
+    priv last_sign: u32 = 0
+    /// All that is painted now, and how many pixels there are.
+    priv whole: Area = NO_AREA
+    priv pixels: f32 = 0.0
+    /// Where the drawing goes that it is at, and whether that has so many colours that only its lines and texts change.
+    priv sheet: Rect = EVERYWHERE
+    priv is_colorful: bool = false
 }
 
 /// A picture that a script draws for something with this style: `paint()`.
@@ -122,8 +146,15 @@ priv struct State {
 pub struct Mask {
     pub area: Area
     pub cover: Vec<u8>
-    /// For each row, a stretch of columns that are open entirely, so that most spans needn't look.
+    /// For each row, a stretch of columns that are open entirely, so that most spans needn't look, and one of those that let nothing through.
     pub open: Vec<(i32, i32)>
+    pub shut: Vec<(i32, i32)>
+}
+
+/// The two parts of row `y` that aren't shut, of the columns from `x0` up to `x1`.
+priv fn Mask.parts(m: Mask, y: i32, x0: i32, x1: i32) -> [(i32, i32); 2] {
+    let shut = m.shut[(y - m.area.y0).to_u64()]
+    [(x0, std.num.min(x1, shut.0)), (std.num.max(x0, shut.1), x1)]
 }
 
 /// A mask that comes again with the next picture, and where on the canvas it is for.
@@ -194,6 +225,51 @@ pub fn Bitmap.shift(mut b: Bitmap, right: i32, down: i32, but: [Area]) {
             at = std.num.max(at, std.num.min(std.num.max(a.x1.to_i64() - first, 0).to_u64(), n))
         }
         b.pixels.copy_within(to + row * w.to_u64() + at, from + row * w.to_u64() + at, n - at)
+    }
+}
+
+/// Becomes a picture of about half its size, with each new pixel in the middle between those around it.
+pub fn Bitmap.grow_from(mut b: Bitmap, small: Bitmap) {
+    let (w, n) = (b.width.to_u64(), small.width.to_u64())
+    // One more on each side of the end, so that eight at a time never lack any.
+    let (row, upper, lower) = (Vec.filled<u32>(n + 4, 0), Vec.filled<u32>(2 * n + 8, 0), Vec.filled<u32>(2 * n + 8, 0))
+    for y in 0..small.height.to_u64() {
+        std.mem.swap(mut upper, mut lower)
+        let _ = std.slice.copy_from(mut row.slice_mut(0, n), small.pixels.view_of()[y * n..(y + 1) * n])
+        for i in n..n + 4 { row[i] = row[n - 1] }
+        for i in 0..(n + 3) / 4 {
+            let x = row.view_of()[4 * i..std.num.min(4 * i + 5, n + 4)]
+            let last = x[x.len - 1]
+            middle8(std.simd.u32x8.from_array([x[0], x[0], x[1], x[1], x[2], x[2], x[3], x[3]]), std.simd.u32x8.from_array([x[0], x[1], x[1], x[2], x[2], x[3], x[3], last])).store_slice(mut lower, 8 * i)
+        }
+        if y > 0 {
+            let out = b.pixels.slice_mut((2 * y - 1) * w, 2 * y * w)
+            let i: u64 = 0
+            while i + 8 <= w {
+                middle8(std.simd.u32x8.load_slice(upper, i), std.simd.u32x8.load_slice(lower, i)).store_slice(mut out, i)
+                i += 8
+            }
+            if i < w { mix_rows(mut out[i..], upper.view_of()[i..w], lower.view_of()[i..w], 128) }
+        }
+        // The last one has none below.
+        for k in [2 * y, 2 * y + 1] { if k == 2 * y || k + 1 == b.height.to_u64() { let _ = std.slice.copy_from(mut b.pixels.slice_mut(k * w, (k + 1) * w), lower.view_of()[..w]) } }
+    }
+}
+
+@inline(always)
+priv fn middle8(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { (a & b) + (((a ^ b) >> 1) & std.simd.u32x8.splat(0x7F7F_7F7F)) }
+
+test "a picture grows to twice its size" {
+    let small = Canvas.new(3, 2).bitmap
+    for i in 0..6u64 { small.pixels[i] = [0xFF00_0000u32, 0xFF20_4060, 0xFF20_4060, 0xFF00_0010, 0xFFFF_FFFF, 0][i] }
+    // Also where that is a pixel less.
+    for (w, h) in [(6u32, 4u32), (5, 3)] {
+        let b = Canvas.new(w, h).bitmap
+        b.grow_from(small)
+        let (row, n) = ([b.pixels[i] for i in 0..5u64], w.to_u64())
+        assert row == [0xFF00_0000, 0xFF10_2030, 0xFF20_4060, 0xFF20_4060, 0xFF20_4060]
+        assert b.pixels[2 * n] == 0xFF00_0010 && b.pixels[2 * n + 2] == 0xFFFF_FFFF && b.pixels[n] == 0xFF00_0008 && b.pixels[n + 2] == 0xFF90_A0B0
+        if h == 4 { assert b.pixels[3 * n + 2] == 0xFFFF_FFFF }
     }
 }
 
@@ -406,7 +482,7 @@ fn Canvas.clip_shape(mut c: Canvas, area: Area, rule: FillRule, outside: bool, l
     if width == 0 || held + width * height > MAX_MASKS { return }
     let blank: u8 = if outside { 255 } else { 0 }
     let whole_row = if outside { (area.x0, area.x1) } else { (area.x0, area.x0) }
-    let new = Mask { area, cover: Vec.filled<u8>(width * height, blank), open: Vec.filled<(i32, i32)>(height, whole_row) }
+    let new = Mask { area, cover: Vec.filled<u8>(width * height, blank), open: Vec.filled<(i32, i32)>(height, whole_row), shut: Vec.filled<(i32, i32)>(height, if outside { (area.x1, area.x1) } else { (area.x0, area.x1) }) }
     if !loaded {
         begin(mut c.raster, area)
         c.raster.add(c.path, c.now.matrix)
@@ -414,22 +490,20 @@ fn Canvas.clip_shape(mut c: Canvas, area: Area, rule: FillRule, outside: bool, l
     while c.raster.next_row(rule) {
         let y = (c.raster.row - area.y0).to_u64()
         let row = y * width
-        // The longest open stretch, between the shape's spans or in one of them.
-        let best = (area.x0, area.x0)
+        // The longest stretch between the shape's spans, and the longest that one of them covers.
+        let (between, within) = ((area.x0, area.x0), (area.x1, area.x1))
         let at = area.x0
         for s in c.raster.spans {
             let end = s.x + s.len.to_i32()
-            if outside {
-                if s.x - at > best.1 - best.0 { best = (at, s.x) }
-                at = end
-            } else if s.cover == 255 && s.len.to_i32() > best.1 - best.0 {
-                best = (s.x, end)
-            }
+            if s.x - at > between.1 - between.0 { between = (at, s.x) }
+            at = end
+            if s.cover == 255 && s.len.to_i32() > within.1 - within.0 { within = (s.x, end) }
             let k = if outside { 255 - s.cover } else { s.cover }
             fill_cover(mut new.cover.slice_mut(row + (s.x - area.x0).to_u64(), row + (end - area.x0).to_u64()), k)
         }
-        if outside && area.x1 - at > best.1 - best.0 { best = (at, area.x1) }
-        new.open[y] = best
+        if area.x1 - at > between.1 - between.0 { between = (at, area.x1) }
+        new.open[y] = if outside { between } else { within }
+        new.shut[y] = if outside { within } else { between }
     }
     add_mask(mut c, move new)
 }
@@ -445,6 +519,8 @@ priv fn add_mask(mut c: Canvas, move mask: Mask) {
             let (a, b) = (new.open[y], old.open[(area.y0 - old.area.y0).to_u64() + y])
             let x0 = std.num.max(a.0, b.0)
             new.open[y] = (x0, std.num.max(x0, std.num.min(a.1, b.1)))
+            let shut = old.shut[(area.y0 - old.area.y0).to_u64() + y]
+            if shut.1 - shut.0 > new.shut[y].1 - new.shut[y].0 { new.shut[y] = shut }
         }
         // A mask that no saved state needs makes place for the new one.
         let shared = if c.saved.is_empty() { 0 } else { c.saved[c.saved.len() - 1].masks }
@@ -461,6 +537,8 @@ pub fn Canvas.lay_paper(mut c: Canvas, r: Rect, color: Option<css.Color>) { if c
 
 pub fn Canvas.fill_rect(mut c: Canvas, r: Rect, brush: Brush) {
     if r.is_empty() { return }
+    let own = c.toned_brush(r, brush)
+    let brush: view Brush = if own.is_empty() { brush } else { own[0] }
     if !c.now.matrix.is_upright() || c.on_paper() {
         c.path.clear()
         c.path.add_rect(r)
@@ -468,7 +546,7 @@ pub fn Canvas.fill_rect(mut c: Canvas, r: Rect, brush: Brush) {
         return
     }
     let b = c.now.matrix.bounds(r)
-    let area = touched(b, c.now.clip)
+    let area = touched(b, c.lit(brush))
     if area.is_empty() { return }
     let paint = c.paint(brush)
     c.drawn = c.drawn.join(area)
@@ -486,6 +564,8 @@ pub fn Canvas.fill_rounded(mut c: Canvas, r: Rect, radii: Radii, brush: Brush) {
         c.fill_rect(r, brush)
         return
     }
+    let own = c.toned_brush(r, brush)
+    let brush: view Brush = if own.is_empty() { brush } else { own[0] }
     c.path.clear()
     c.path.add_rounded(r, fitted)
     c.fill_shape(c.now.matrix.bounds(r), .NonZero, brush)
@@ -494,6 +574,8 @@ pub fn Canvas.fill_rounded(mut c: Canvas, r: Rect, radii: Radii, brush: Brush) {
 /// The area between two rounded rectangles: a border.
 pub fn Canvas.fill_ring(mut c: Canvas, outer: Rect, outer_radii: Radii, inner: Rect, inner_radii: Radii, brush: Brush) {
     if outer.is_empty() { return }
+    let own = c.toned_brush(outer, brush)
+    let brush: view Brush = if own.is_empty() { brush } else { own[0] }
     let area = touched(c.now.matrix.bounds(outer), c.now.clip)
     if area.is_empty() { return }
     c.path.clear()
@@ -515,6 +597,8 @@ pub fn Canvas.fill_ring(mut c: Canvas, outer: Rect, outer_radii: Radii, inner: R
 
 pub fn Canvas.fill_path(mut c: Canvas, path: Path, rule: FillRule, brush: Brush) {
     if c.on_paper() { return c.write_path(path, rule, brush, IDENTITY) }
+    let own = c.toned_brush(path.bounds(), brush)
+    let brush: view Brush = if own.is_empty() { brush } else { own[0] }
     if load(mut c, path) { fill_raster(mut c, rule, brush) }
 }
 
@@ -546,19 +630,24 @@ priv fn load(mut c: Canvas, path: Path) -> bool {
 /// Fills the shape in `c.path`, which lies within `bounds` on the canvas.
 priv fn Canvas.fill_shape(mut c: Canvas, bounds: Rect, rule: FillRule, brush: Brush) {
     if c.on_paper() { return c.write_shape(bounds, rule, brush, IDENTITY) }
-    let area = touched(bounds, c.now.clip)
+    let area = touched(bounds, c.lit(brush))
     if area.is_empty() { return }
     begin(mut c.raster, area)
     c.raster.add(c.path, c.now.matrix)
     fill_raster(mut c, rule, brush)
 }
 
+/// The pixels that can change with this brush.
+priv fn Canvas.lit(c: Canvas, brush: Brush) -> Area { if brush.reach() is .Some(r) { touched(c.now.matrix.bounds(r), c.now.clip) } else { c.now.clip } }
+
 /// Fills the shape in `c.raster`.
 priv fn fill_raster(mut c: Canvas, rule: FillRule, brush: Brush) {
     let paint = c.paint(brush)
     let (x, y) = (c.raster.x, c.raster.y)
     c.drawn = c.drawn.join(Area { x0: x, y0: y, x1: x + c.raster.width.to_i32(), y1: y + c.raster.height.to_i32() })
-    while c.raster.next_row(rule) {
+    loop {
+        if rule == .NonZero && !c.now.masked && paint is .Color(k) { while c.raster.put_few(mut c.bitmap, k) {} }
+        if !c.raster.next_row(rule) { return }
         paint_row(mut c.bitmap, mut c.room, current(c.masks, c.now), c.raster.row, c.raster.spans, paint)
     }
 }
@@ -648,23 +737,28 @@ priv fn put(mut to: Bitmap, mut scratch: Vec<u8>, mask: Option<view Mask>, y: i3
     for s in spans {
         let n = s.len.to_u64()
         let at = row + s.x.to_u64()
-        let pixels = to.pixels.slice_mut(at, at + n)
         if mask is .Some(m) {
             let open = m.open[(y - m.area.y0).to_u64()]
             if s.x < open.0 || s.x + s.len.to_i32() > open.1 {
-                scratch.clear()
-                scratch.push_bytes(m.row(y, s.x, n))
-                if s.cover != 255 { for i in 0..n { scratch[i] = times(scratch[i].to_u32(), s.cover.to_u32()).to_u8() } }
-                match ink {
-                    .Color(k) => put_color_masked(mut pixels, k, scratch)
-                    .Row { colors, x } => {
-                        let first = (s.x - x).to_u64()
-                        put_pixels_masked(mut pixels, colors[first..first + n], scratch)
+                for (x0, x1) in m.parts(y, s.x, s.x + s.len.to_i32()) {
+                    if x0 >= x1 { continue }
+                    let (n, at) = ((x1 - x0).to_u64(), row + x0.to_u64())
+                    let pixels = to.pixels.slice_mut(at, at + n)
+                    scratch.clear()
+                    scratch.push_bytes(m.row(y, x0, n))
+                    if s.cover != 255 { for i in 0..n { scratch[i] = times(scratch[i].to_u32(), s.cover.to_u32()).to_u8() } }
+                    match ink {
+                        .Color(k) => put_color_masked(mut pixels, k, scratch)
+                        .Row { colors, x } => {
+                            let first = (x0 - x).to_u64()
+                            put_pixels_masked(mut pixels, colors[first..first + n], scratch)
+                        }
                     }
                 }
                 continue
             }
         }
+        let pixels = to.pixels.slice_mut(at, at + n)
         match ink {
             .Color(k) => put_color(mut pixels, times(k, s.cover.to_u32()))
             .Row { colors, x } => {
@@ -677,19 +771,21 @@ priv fn put(mut to: Bitmap, mut scratch: Vec<u8>, mask: Option<view Mask>, y: i3
 
 /// Puts one colour on row `y` from column `x` on, as much as `cover` says, through the clip.
 priv fn put_covered(mut to: Bitmap, mut scratch: Vec<u8>, mask: Option<view Mask>, y: i32, x: i32, cover: [u8], color: u32) {
-    let at = y.to_u64() * to.width.to_u64() + x.to_u64()
-    let pixels = to.pixels.slice_mut(at, at + cover.len)
+    let row = y.to_u64() * to.width.to_u64()
     if mask is .Some(m) {
         let open = m.open[(y - m.area.y0).to_u64()]
         if x < open.0 || x + cover.len.to_i32() > open.1 {
-            scratch.clear()
-            scratch.push_bytes(cover)
-            mul_cover(mut scratch.view_of_mut(), m.row(y, x, cover.len))
-            put_color_masked(mut pixels, color, scratch)
+            for (x0, x1) in m.parts(y, x, x + cover.len.to_i32()) {
+                if x0 >= x1 { continue }
+                scratch.clear()
+                scratch.push_bytes(cover[(x0 - x).to_u64()..(x1 - x).to_u64()])
+                mul_cover(mut scratch.view_of_mut(), m.row(y, x0, (x1 - x0).to_u64()))
+                put_color_masked(mut to.pixels.slice_mut(row + x0.to_u64(), row + x1.to_u64()), color, scratch)
+            }
             return
         }
     }
-    put_color_masked(mut pixels, color, cover)
+    put_color_masked(mut to.pixels.slice_mut(row + x.to_u64(), row + x.to_u64() + cover.len), color, cover)
 }
 
 // --- Areas and coverage -------------------------------------------------------------------------
@@ -738,7 +834,8 @@ pub fn fit(r: Rect, radii: Radii) -> Radii {
     let k = (r.w / (out.x[0] + out.x[1])).min(r.w / (out.x[3] + out.x[2]))
     k = k.min(r.h / (out.y[0] + out.y[3])).min(r.h / (out.y[1] + out.y[2]))
     if k < 1.0 {
-        out.loose = radii.loose
+        // Circles with a border nearly fit. To cut them off, too, is more work, and nobody could see it.
+        out.loose = radii.loose && k < 0.99
         if out.loose { return out }
         for i in 0..4u64 {
             out.x[i] *= k.max(0.0)

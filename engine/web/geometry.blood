@@ -89,8 +89,9 @@ priv fn border_size(p: page.Page, n: dom.NodeId) -> (f32, f32) {
     let b = box_of(p, n)
     if b.is_none() { return (0.0, 0.0) }
     if p.tree.boxes[b.i].more.is_some() {
-        let r = box_bounds(p, n)
-        return (r.w, r.h)
+        let all = layout.NO_AREA
+        for r in p.tree.client_rects(p.dom, p.css, n) { all = all.join(layout.area_of(r)) }
+        return (all.right - all.left, all.bottom - all.top)
     }
     let e = p.tree.captions_of(p.css, b)
     (e.left + p.tree.boxes[b.i].width + e.right, e.top + p.tree.boxes[b.i].height + e.bottom)
@@ -124,14 +125,23 @@ pub fn content_size(p: page.Page, n: dom.NodeId) -> (f32, f32) {
     (width - pad.left - pad.right, height - pad.top - pad.bottom)
 }
 
-/// The border boxes of `n`, in page coordinates: `getClientRects`. A part of a drawing has one too.
+/// The border boxes of `n`, in page coordinates. A part of a drawing has one too.
 pub fn rects(mut p: page.Page, n: dom.NodeId) -> Vec<paint.Rect> {
     if p.dom.nodes[n.i].space == .Svg && (box_of(p, n).is_none() || is_drawn(p.dom, n)) { return if svg_rect(mut p, n) is .Some(r) { [r] } else { [] } }
     p.tree.rects(p.dom, p.css, n)
 }
 
+/// The same for `getClientRects`: also empty ones that nobody but a script cares about.
+priv fn client_rects(mut p: page.Page, n: dom.NodeId) -> Vec<paint.Rect> { if p.dom.nodes[n.i].space == .Svg { rects(mut p, n) } else { p.tree.client_rects(p.dom, p.css, n) } }
+
 /// The rectangle around everything `n` draws a border around, in page coordinates.
 pub fn bounds(mut p: page.Page, n: dom.NodeId) -> paint.Rect { around(rects(mut p, n)) }
+
+/// The same as the browser has it: on the glass.
+priv fn place_on_glass(mut p: page.Page, n: dom.NodeId) -> paint.Rect {
+    let (r, (left, top)) = (bounds(mut p, n), scroll_of(p.dom, p.dom.html()))
+    p.on_glass(paint.Rect { x: r.x - left, y: r.y - top, ..r })
+}
 
 /// The same for something that has a box, which a part of a drawing doesn't.
 priv fn box_bounds(p: page.Page, n: dom.NodeId) -> paint.Rect { around(p.tree.rects(p.dom, p.css, n)) }
@@ -188,7 +198,7 @@ priv fn hits_page(mut p: page.Page, x: f32, y: f32) -> Vec<dom.NodeId> {
 /// through the slot.
 pub fn asked_for(d: dom.Dom, h: layout.Hit) -> dom.NodeId { if d.slot_of(h.text).is_some() { d.nodes[h.text.i].parent } else { h.node } }
 
-/// The smallest rectangle around all that have an area, or the first.
+/// The smallest rectangle around all that have an area, or the last.
 @inline(never)
 priv fn around(all: Vec<paint.Rect>) -> paint.Rect {
     if all.is_empty() { return paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
@@ -196,11 +206,11 @@ priv fn around(all: Vec<paint.Rect>) -> paint.Rect {
     // One alone stays as it is, to the last digit.
     for i in 1..all.len() {
         let r = all[i]
-        if r.w == 0.0 || r.h == 0.0 { continue }
         if out.w == 0.0 || out.h == 0.0 {
             out = r
             continue
         }
+        if r.w == 0.0 || r.h == 0.0 { continue }
         let right = (out.x + out.w).max(r.x + r.w)
         let bottom = (out.y + out.h).max(r.y + r.h)
         let x = out.x.min(r.x)
@@ -230,7 +240,7 @@ priv fn offset_of(mut p: page.Page, x: Extra, n: dom.NodeId) -> js.Value {
         .OffsetHeight => border_size(p, n).1
         _ => {
             if p.dom.is_tag(n, .Body) { return js.ZERO }
-            let ((left, top), first) = (corner(p, n), p.tree.first_piece(box_of(p, n)))
+            let ((left, top), first) = (corner(p, n), p.tree.first_piece(p.css, box_of(p, n)))
             left += first.0
             top += first.1
             if p.css.style(n).position == .Sticky {
@@ -240,7 +250,7 @@ priv fn offset_of(mut p: page.Page, x: Extra, n: dom.NodeId) -> js.Value {
             }
             // Browsers agree that a plain `<body>` doesn't count its own margin.
             if parent.is_some() && !(p.dom.is_tag(parent, .Body) && p.css.style(parent).position == .Static) {
-                let (from, first) = (corner(p, parent), p.tree.first_piece(box_of(p, parent)))
+                let (from, first) = (corner(p, parent), p.tree.first_piece(p.css, box_of(p, parent)))
                 // Of an inline element, the border of its first piece counts along.
                 let x: view layout.Box = p.tree.boxes[box_of(p, parent).i]
                 left -= from.0 + first.0 + if x.kind == .Inline { 0.0 } else { x.border.left }
@@ -392,6 +402,38 @@ priv fn put_scroll(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
     if !p.rolled.contains(target) { p.rolled.push(target) }
 }
 
+/// Where the user is in what `n` scrolls. Over a page that is larger than the glass they are also where that is: `page.Phone`.
+pub fn user_place(p: page.Page, n: dom.NodeId) -> (f32, f32) {
+    let (x, y) = scroll_of(p.dom, scroller(p.dom, n))
+    if is_page_scroller(p.dom, n) { (x + p.phone.at.0, y + p.phone.at.1) } else { (x, y) }
+}
+
+/// Takes the user there. The glass goes first, whatever the page says about scrolling, and then the page does.
+pub fn take_user(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
+    if !is_page_scroller(p.dom, n) || p.glass_room() == (0.0, 0.0) { return put_scroll(mut p, n, x, y) }
+    let (now, room) = (scroll_of(p.dom, p.dom.html()), p.glass_room())
+    put_scroll(mut p, n, page_part(p, n, x - now.0, room.0, now.0, true), page_part(p, n, y - now.1, room.1, now.1, false))
+    let now = scroll_of(p.dom, p.dom.html())
+    p.pan_to(x - now.0, y - now.1)
+}
+
+/// How far the page is to be scrolled for a glass that would be `far` over the view, which has only so much `room`. That is whole pixels, and the glass
+/// makes up for what is too much, or a slow finger would never move it.
+priv fn page_part(p: page.Page, n: dom.NodeId, far: f32, room: f32, now: f32, across: bool) -> f32 {
+    let rest = far - far.max(0.0).min(room)
+    if rest == 0.0 || !user_scrolls(p, n, across) { return now }
+    let k = p.density()
+    if rest > 0.0 { ((now + rest) * k - 0.001).ceil() / k } else { ((now + rest) * k + 0.001).floor() / k }
+}
+
+/// A place as far as the user gets.
+priv fn held_place(p: page.Page, n: dom.NodeId, x: f32, across: bool) -> f32 {
+    if !is_page_scroller(p.dom, n) || p.glass_room() == (0.0, 0.0) { return held_scroll(p, n, x, across) }
+    let now = one_of(across, scroll_of(p.dom, p.dom.html()))
+    let (least, most) = if user_scrolls(p, n, across) { (held_scroll(p, n, std.f32.NEG_INFINITY, across), held_scroll(p, n, std.f32.INFINITY, across)) } else { (now, now) }
+    x.min(most + one_of(across, p.glass_room())).max(least)
+}
+
 /// How much of what `n` scrolls over shows at once.
 priv fn port_size(p: page.Page, n: dom.NodeId) -> (f32, f32) { if is_page_scroller(p.dom, n) { (p.view.width, p.view.height) } else { padding_size(p, n) } }
 
@@ -412,6 +454,8 @@ priv fn most_scroll(p: page.Page, n: dom.NodeId, across: bool) -> f32 {
 
 /// After a layout: what is scrolled moves along with what shows in it, and comes back where it is further than there is content now.
 pub fn hold_scrolls(mut p: page.Page) {
+    // A frame that is hidden has no content for now, and is still there when it shows again.
+    if p.view.gone { return }
     for i in 0..p.web.starts.len() { if p.web.starts[i].1 is .Some(at) && at != scroll_of(p.dom, p.web.starts[i].0) { p.web.starts[i].1 = .None } }
     for target in std.mem.take(mut p.rolled) {
         let (x, y) = scroll_of(p.dom, target)
@@ -517,21 +561,25 @@ fn line_gauge(p: page.Page, x: css.Line, source: dom.NodeId) -> Option<css.Gauge
     let n = if is_page { page_scroller(p.dom) } else { source }
     let across = is_across(x.way, ways_in(p, n).mode)
     let room = one_of(across, port_size(p, n))
-    // How far the boxes around it are from the left or the top of what scrolls.
-    let from: f32 = 0.0
     let b = line_box(p, x)
     let size = if b.is_some() { one_of(across, (p.tree.boxes[b.i].width, p.tree.boxes[b.i].height)) } else { 0.0 }
     let end = if is_page { layout.NO_BOX } else { box_of(p, source) }
-    while b.is_some() && b != end {
-        from += one_of(across, (p.tree.boxes[b.i].x, p.tree.boxes[b.i].y))
-        b = p.tree.boxes[b.i].parent
-    }
-    if end.is_some() { from -= one_of(across, (p.tree.boxes[end.i].border.left, p.tree.boxes[end.i].border.top)) }
-    let (backs, gaps) = (scrolls_back(p, n), scroll_gaps(p, n, across))
+    let from = p.tree.way_in(b, end, across)
+    // What sticks goes by styles that the boxes may not know yet, as above. The next layout asks again.
+    let stays = if p.memory.is_stale(p.css) { [] } else { p.tree.stays(p.dom, p.css, b, end, across) }
+    let (back, gaps) = (one_of(across, scrolls_back(p, n)), scroll_gaps(p, n, across))
     let (at, most) = (one_of(across, scroll_of(p.dom, source)), most_scroll(p, n, across))
     // Everything counts from where the content begins.
-    if one_of(across, backs) { return .Some(css.Gauge { at: -at, most, room, from: room - from - size, to: room - from, padding: (gaps.1, gaps.0) }) }
-    .Some(css.Gauge { at, most, room, from, to: from + size, padding: gaps })
+    if back {
+        from = room - from - size
+        at = -at
+        gaps = (gaps.1, gaps.0)
+        stays = [x.turned(room) for x in stays]
+    }
+    let before = if x.insets.0 is .Length(l) { p.css.px(l, room) } else { gaps.0 }
+    let after = room - if x.insets.1 is .Length(l) { p.css.px(l, room) } else { gaps.1 }
+    let meets = [layout.meets(p.css, stays, room, edge, to) for (edge, to) in [(from, after), (from + size, after), (from, before), (from + size, before)]]
+    .Some(css.Gauge { at, most, meets: [meets[0], meets[1], meets[2], meets[3]] })
 }
 
 /// Tells the styles how far things are scrolled that animations go by, as `Css.see_lines` has it.
@@ -596,7 +644,9 @@ priv fn scroll_gaps(p: page.Page, n: dom.NodeId, across: bool) -> (f32, f32) {
 /// How far a page down leads. A little of the old screen stays, to read on from.
 priv fn page_step(p: page.Page, n: dom.NodeId, across: bool) -> f32 {
     let gaps = scroll_gaps(p, n, across)
-    ((one_of(across, port_size(p, n)) - gaps.0 - gaps.1) * 0.875).floor().max(1.0)
+    let seen = p.shows()
+    let room = if is_page_scroller(p.dom, n) { (seen.w, seen.h) } else { padding_size(p, n) }
+    ((one_of(across, room) - gaps.0 - gaps.1) * 0.875).floor().max(1.0)
 }
 
 /// The part of a pair that is about left and right, or about up and down.
@@ -634,17 +684,34 @@ priv fn pace_of(mut p: page.Page, how: js.Value) -> Pace fails { js.Throw } {
 
 /// Scrolls everything around `n` so that it shows, with its `scroll-margin`. `block` and `inline` are `start`, `center`, `end`,
 /// `nearest`, or one of two that bring to the middle what is out of sight: for the rest `needed` is `nearest`, and `hidden` nothing.
-pub fn scroll_into_view(mut p: page.Page, n: dom.NodeId, block: str, inline: str, pace: Pace) {
+/// `once`: only the closest of all that scrolls around it.
+pub fn scroll_into_view(mut p: page.Page, n: dom.NodeId, block: str, inline: str, pace: Pace, once: bool = false) {
     bring_near(mut p, n)
     p.update_layout()
     let s = p.css.style(n)
     let ((down, across), m) = (on_page(s, block, inline), p.css.scrollings[s.scrolling].margin)
-    if carrier(p, n) is .Some(around) { show_rect(mut p, around, bounds(mut p, n), down, across, pace, m) }
+    let r = bounds(mut p, n)
+    if carrier(p, n) is .Some(around) { show_rect(mut p, around, r, down, across, pace, m, once) } else { pan_over(mut p, r, scroll_of(p.dom, p.dom.html()), down, across, m) }
+    if once { return }
     aim_at(mut p, n)
-    let seen = p.shows()
+}
+
+/// Moves the glass to where a part of the page shows, once that is scrolled to there.
+priv fn pan_over(mut p: page.Page, r: paint.Rect, at: (f32, f32), down: str, across: str, m: css.Edges<f32>) {
+    let (seen, (left, top)) = (p.shows(), at)
     if seen.w >= p.view.width && seen.h >= p.view.height { return }
-    let (r, (left, top)) = (bounds(mut p, n), scroll_of(p.dom, p.dom.html()))
     p.pan_to(seen.x + shift(r.x - left, r.w, (m.left, m.right), seen.x, seen.w, across), seen.y + shift(r.y - top, r.h, (m.top, m.bottom), seen.y, seen.h, down))
+}
+
+/// The column of a text, or the picture, at a place in the view: the innermost block around that.
+pub fn column_at(mut p: page.Page, x: f32, y: f32) -> paint.Rect {
+    p.update_layout()
+    let (left, top) = scroll_of(p.dom, p.dom.html())
+    let n = p.tree.hit(p.dom, p.css, x + left, y + top).node
+    while n.is_some() && (box_of(p, n).is_none() || p.tree.boxes[box_of(p, n).i].kind == .Inline) { n = css.flat_parent(p.dom, n) }
+    if n.is_none() { return paint.Rect { x: 0.0, y: 0.0, w: p.view.width, h: p.view.height } }
+    let r = box_bounds(p, n)
+    paint.Rect { x: r.x - left, y: r.y - top, ..r }
 }
 
 /// What takes `n` along when it scrolls: the element around it or, for what is placed somewhere, the one that it is placed in. `NONE` stands for
@@ -684,23 +751,25 @@ pub fn show_part(mut p: page.Page, n: dom.NodeId, r: paint.Rect) {
 priv const NO_MARGIN: css.Edges<f32> = css.Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
 
 /// Scrolls `at` and everything around it so that a part of the page shows, with a margin. `start` is the top and the left here.
-priv fn show_rect(mut p: page.Page, move at: dom.NodeId, move r: paint.Rect, down: str, across: str, pace: Pace, margin: css.Edges<f32>) {
+priv fn show_rect(mut p: page.Page, move at: dom.NodeId, move r: paint.Rect, down: str, across: str, pace: Pace, margin: css.Edges<f32>, once: bool = false) {
     while at.is_some() {
         if box_of(p, at).is_some() && scrolls(p, at) && !is_page_scroller(p.dom, at) {
             let view = opening(p, at)
             let before = scroll_of(p.dom, at)
             let by = shifts(p, at, r, margin, view, down, across)
             let after = scroll_on(mut p, at, before.0 + by.0, before.1 + by.1, .To, pace)
+            if once { return }
             // What is around it only has to show the part that shows in it.
             let ((left, wide), (top, high)) = (seen_part(r.x - after.0 + before.0, r.w, view.x, view.w), seen_part(r.y - after.1 + before.1, r.h, view.y, view.h))
             r = paint.Rect { x: left, y: top, w: wide, h: high }
         }
-        at = carrier(p, at) ?? return
+        at = carrier(p, at) ?? { return pan_over(mut p, r, scroll_of(p.dom, p.dom.html()), down, across, margin) }
     }
     let (left, top) = scroll_of(p.dom, p.dom.html())
     let page = page_scroller(p.dom)
     let by = shifts(p, page, r, margin, paint.Rect { x: left, y: top, w: p.view.width, h: p.view.height }, down, across)
-    scroll_to(mut p, page, left + by.0, top + by.1, pace)
+    let to = scroll_on(mut p, page, left + by.0, top + by.1, .To, pace)
+    pan_over(mut p, r, to, down, across, margin)
 }
 
 /// Scrolls the lists in which something was chosen to the last option that is, and nothing around them.
@@ -768,14 +837,14 @@ priv fn box_do(mut p: page.Page, x: BoxDo, n: dom.NodeId, a: js.Args) -> js.Valu
         .GetBoundingClientRect => {
             if !read_layout(mut p, .Some(n)) { return js.UNDEFINED }
             let hides = show_hidden(mut p, n)
-            let all = rects(mut p, n)
+            let all = client_rects(mut p, n)
             if hides { hide_again(mut p) }
             rect_around(mut p, all)
         }
         .GetClientRects => {
             if !read_layout(mut p, .Some(n)) { return js.UNDEFINED }
             let hides = show_hidden(mut p, n)
-            let all = rects(mut p, n)
+            let all = client_rects(mut p, n)
             if hides { hide_again(mut p) }
             rect_list(mut p, all)
         }
@@ -813,14 +882,16 @@ priv fn scroll_do(mut p: page.Page, x: BoxDo, n: dom.NodeId, a: js.Args) fails {
             let how = p.vm.arg(a, 0)
             let pace = pace_of(mut p, how)?
             let block = if how == js.FALSE { "end" } else { "start" }
-            let inline = "nearest"
+            let (inline, far) = ("nearest", "all")
             if how.is_obj() {
-                let (b, i) = (option(mut p, how, "block")?, option(mut p, how, "inline")?)
+                let (b, c, i) = (option(mut p, how, "block")?, option(mut p, how, "container")?, option(mut p, how, "inline")?)
                 if !b.is_undefined() { block = js.to_text(mut p, b)? }
+                if !c.is_undefined() { far = js.to_text(mut p, c)? }
                 if !i.is_undefined() { inline = js.to_text(mut p, i)? }
             }
+            if !(far is "all" | "nearest") { fail js.type_error(mut p, "Failed to execute 'scrollIntoView' on 'Element': The provided value '$far' is not a valid enum value of type ScrollIntoViewContainer.") }
             for x in [block.clone(), inline.clone()] { if !(x == "start" || x == "center" || x == "end" || x == "nearest") { fail js.type_error(mut p, "Failed to execute 'scrollIntoView' on 'Element': The provided value '$x' is not a valid enum value of type ScrollLogicalPosition.") } }
-            scroll_into_view(mut p, n, block, inline, pace)
+            scroll_into_view(mut p, n, block, inline, pace, far == "nearest")
         }
         _ => {
             p.update_layout()

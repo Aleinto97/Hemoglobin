@@ -14,7 +14,10 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
     let Letter { message, pixels, lies } = move x
     match move message {
         .Navigate(n) => b.steer(id, number, n)
-        .Halt => if b.give_up(id) { b.stay(id, "The page stopped loading the next one", false) }
+        .Halt => {
+            if b.give_up(id) { b.stay(id, "The page stopped loading the next one", false) }
+            for n in b.children_of(number) { b.halt(n) }
+        }
         .Go(n) => b.go(id, n)
         .GoTo(key) => b.go_to_key(id, number, key)
         .History { url, state, replace, key, id: name } => b.move_within(id, number, url, state, replace, Mark { key: cut(key, 100), id: cut(name, 100), origin: b.pages[i].origin.clone() })
@@ -97,8 +100,22 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         }
         .Spell { language, words } => b.look_up(number, language, words)
         .Media(m) => {
-            b.pages[i].media = if m is .Some(x) { .Some(page.Media { title: one_line(cut(x.title, MAX_TITLE)), artist: one_line(cut(x.artist, MAX_TITLE)), album: one_line(cut(x.album, MAX_TITLE)), ..x.clone() }) } else { .None }
+            b.pages[i].media = if m is .Some(x) {
+                .Some(page.Media {
+                    title: one_line(cut(x.title, MAX_TITLE)), artist: one_line(cut(x.artist, MAX_TITLE)), album: one_line(cut(x.album, MAX_TITLE)),
+                    length: some_time(x.length), at: some_time(x.at), since: some_time(x.since), rate: some_time(x.rate).min(16.0), ..x.clone()
+                })
+            } else { .None }
             if m is .Some(x) && x.plays { b.pages[i].media_at = std.sys.Clock.now() }
+            if m.is_none() { b.pages[i].cover = blank_picture() }
+            b.news.push(.Tabs)
+        }
+        .Cover { across, pixels } => {
+            let (wide, most) = (across.to_u64(), page.MOST_COVER.to_u64())
+            b.last += 1
+            b.pages[i].cover = if wide > 0 && wide <= most && !pixels.is_empty() && pixels.len() <= wide * most && pixels.len() % wide == 0 {
+                paint.Bitmap { width: across, height: (pixels.len() / wide).to_u32(), pixels: move pixels, opaque: false, stamp: b.last }
+            } else { blank_picture() }
             b.news.push(.Tabs)
         }
         .Store { session, key, value } => b.store(id, number, session, key, value)
@@ -160,7 +177,7 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
             b.news.push(.Choose { page: number, top, choose })
         }
         .Save { name, data, printed, url } => if (!printed || b.may_print(id, number)) && b.may_save(id, number) {
-            if printed && b.has_window(t) && !b.is_driven { let _ = b.preview(Print { from: id, title: cut(name.replace(".pdf", ""), 200), is_fixed: true }, data) } else { b.save_file(id, number, name, data, url) }
+            if printed && b.has_window(t) && !b.is_driven { let _ = b.preview(Print { from: id, title: cut(name.replace(".pdf", ""), 200), is_fixed: true }, data) } else { b.save_file(id, number, name, move data, url) }
         }
         .Child(c) => b.open_child(number, c)
         .ChildView { id: child, view } => b.fit_child(number, child, view)
@@ -360,6 +377,9 @@ fn harmless(text: str) -> str {
 }
 
 /// The same on one line: whoever reads our answers must be able to tell our lines from what a page says.
+/// A number of seconds, or whatever else can't be less than nothing.
+fn some_time(x: f64) -> f64 { if x.is_finite() { x.max(0.0) } else { 0.0 } }
+
 fn one_line(text: str) -> str { harmless(text).replace("\n", " ").replace("\t", " ").replace("\u{2028}", " ").replace("\u{2029}", " ") }
 
 test "what a page says stays what a page says" {
@@ -580,7 +600,8 @@ priv fn Browser.move_within(mut b: Browser, id: u32, number: u32, address: str, 
     if state is .Some(s) && s.len() > MAX_STATE { return b.lose_page(number, "it wanted to keep too much with a history entry") }
     let t = b.tab(id) ?? return
     driver.note(mut b, number, address, if state.is_none() { .Fragment } else { .Moves })
-    let cuts = !replace && b.tabs[t].can_forward()
+    let cuts = !replace && b.tabs[t].at + 1 < b.tabs[t].visits.len()
+    if !replace { b.tabs[t].pass_on() }
     b.tabs[t].arrive(if replace { .Replace } else { .Push }, address, state, number, mark)
     let at = b.tabs[t].at
     b.tabs[t].visits[at].title = b.tabs[t].title.clone()
@@ -807,7 +828,6 @@ fn Browser.load_icon(mut b: Browser, id: u32, number: u32, address: str) {
     b.tabs[t].icon_url = address.clone()
     // Nobody sees it, unless there is a window later: `come_out`.
     if !b.options.window { return }
-    b.tabs[t].icon = []
     b.tabs[t].icon_data = []
     b.net.abort(number, ICON)
     if address.starts_with("data:") {

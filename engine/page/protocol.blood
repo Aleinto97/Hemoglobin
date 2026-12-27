@@ -41,6 +41,9 @@ pub enum In {
     Mouse(Mouse)
     /// In CSS pixels; positive scrolls down and right.
     Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: u8 }
+    /// Two fingers made the page so many times as large, around that place: `Phone`. Or somebody tapped there twice, to see that larger or all again.
+    Pinch { x: f32, y: f32, by: f32 }
+    TapTwice { x: f32, y: f32 }
     MouseLeft
     /// The mouse was there already when this page came, and hasn't moved.
     MouseRests { x: f32, y: f32 }
@@ -63,8 +66,8 @@ pub enum In {
     /// Text of an input method, with the caret behind so many of its characters. Until it is `done`, each is a draft that takes the
     /// place of the one before.
     Compose { text: str, at: u32, done: bool }
-    /// `document.cookie` as scripts of this page may see it, after someone changed it.
-    Cookies(str)
+    /// The cookies of this page, after someone changed them, and after each `Out.SetCookie`, whatever became of that.
+    Cookies(SeenCookies)
     /// A tab that this page opened shows this address now. Empty text: something of another origin.
     WindowAt { id: u32, url: str }
     /// It is closed; or, for `OPENER`, the page that opened this one is gone.
@@ -223,10 +226,13 @@ pub enum In {
     Room(u64)
     Taken(f64)
     /// So many pixels fit into other memory of that kind, for a film below the page: `below.blood`. `planes`: it can lie there as it was unpacked.
-    Trays { room: u64, planes: bool }
+    /// `sized`: nobody makes its pictures larger, so they have to be as large as they show.
+    Trays { room: u64, planes: bool, sized: bool }
     /// What `Out.Navigate` asked for doesn't come: it was a download, had nothing to show, or was refused. This
     /// page stays.
     Stay
+    /// Nobody wants to wait for the rest of this page any longer: `Page.halt`.
+    Halt
     /// For the interface and plugins only: the answer to `Out.Ask`, or news with the number 0.
     Told { id: u32, text: str }
     /// Something an agent, a plugin or the command line wants. `Out.Reply` answers it.
@@ -452,8 +458,8 @@ pub enum Out {
     DroppedAbove(str)
     /// The user drags this from now on, and the browser may take it out of the window. Or it is over.
     Drags(Option<Dragged>)
-    /// The wheel turned so far with Ctrl, and no script wants that for itself. 0: two fingers on the screen go apart or together, as far as
-    /// the browser saw.
+    /// The wheel turned so far with Ctrl, or two fingers on the touchpad went apart, and no script wants that for itself. 0: two on the screen did, as far
+    /// as the browser saw.
     Zooms(f32)
     /// With `SWIPE` the wheel turned so far to the right, and nothing here scrolls that way.
     Swipes(f32)
@@ -520,6 +526,8 @@ pub enum Out {
     Awake(bool)
     /// The film or song that was heard here last, as long as somebody could go on with it.
     Media(Option<Media>)
+    /// The picture that belongs to it, with so many pixels in a row, premultiplied as `0xAARRGGBB`, or none any more.
+    Cover { across: u32, pixels: Vec<u32> }
     /// New words in a field that the user types into: `In.Spelled` says which are wrong. `language` is that of the field, or empty.
     Spell { language: str, words: Vec<str> }
     SocketOpen { id: u32, url: str, protocols: Vec<str> }
@@ -548,10 +556,34 @@ pub struct Media {
     /// The page knows what to do for `Previous` and `Next`.
     pub has_previous: bool = false
     pub has_next: bool = false
+    /// How many seconds it has, or 0 if it has no end or nobody knows.
+    pub length: f64 = 0.0
+    /// Where it was at `since`, in seconds, and how fast it goes on from there: not at all while it stands still or waits for more.
+    pub at: f64 = 0.0
+    pub since: f64 = 0.0
+    pub rate: f64 = 0.0
+    /// Somebody may send it elsewhere: `MediaKey.Seek`.
+    pub can_seek: bool = false
+    /// The number that the browser gave its picture, or 0 for none.
+    pub cover: u32 = 0
 }
 
+/// Where in it it is by now, in seconds.
+pub fn Media.now(m: Media, now: f64) -> f64 { (m.at + (now - m.since).max(0.0) / 1000.0 * m.rate).max(0.0).min(if m.length > 0.0 { m.length } else { 1.0e9 }) }
+
+/// The width and the height of a cover have at most so many pixels.
+pub const MOST_COVER: u32 = 512
+
 @derive(Copy, Eq, bind.Pack)
-pub enum MediaKey { Play, Pause, Stop, Previous, Next }
+pub enum MediaKey {
+    Play
+    Pause
+    Stop
+    Previous
+    Next
+    /// To this second of it.
+    Seek(f64)
+}
 
 @derive(bind.Pack)
 pub struct Child {
@@ -598,11 +630,19 @@ pub struct Capture {
     /// Which ones, by the names that this website has for them, best first and with a space between. `=` in front: no others.
     pub ear_names: str
     pub eye_names: str
+    /// What the sound shall be without.
+    pub without: Without = Without {}
     /// How large the pictures should be, and how many a second. 0: whatever fits to the rest.
     pub width: f64
     pub height: f64
     pub pace: f64
+    /// `eye` is for a screen or a window, which the user picks from the list of the desktop.
+    pub is_screen: bool = false
 }
+
+/// What a page doesn't want of the sound of a microphone: what comes from the loudspeakers, and noise.
+@derive(Copy, Eq, bind.Pack)
+pub struct Without { pub echo: bool = true, pub noise: bool = true }
 
 /// A microphone or a camera. Each website has other names for the same one, and none before the user let it.
 @derive(bind.Pack)
@@ -654,6 +694,8 @@ pub struct View {
     /// Device pixels per CSS pixel.
     pub scale: f32
     pub dark: bool
+    /// The user wants pages dark that have no such look, too.
+    pub night: bool = false
     pub reduced_motion: bool
     /// The user finds it hard to tell things apart.
     pub contrast: bool = false
@@ -680,7 +722,7 @@ pub struct View {
     pub follows_height: bool = false
     /// That element is drawn for a dark page. `dark` can be the wish of the user where nobody said anything.
     pub on_dark: bool = false
-    /// How much of `scale` is because a phone shows the page smaller or larger. Pages don't notice in `devicePixelRatio`.
+    /// How much of `scale` is because a phone shows the page smaller or larger, or two fingers do. Pages don't notice in `devicePixelRatio`.
     pub zoomed: f32 = 1.0
     /// How many pictures a second the screen shows.
     pub rate: f32 = 60.0
@@ -722,13 +764,24 @@ pub fn uuid_of(move b: Vec<u8>) -> str {
     "${id[..8]}-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..]}"
 }
 
+/// The cookies that scripts of a page may see.
+@derive(bind.Pack, Eq)
+pub struct SeenCookies {
+    /// `document.cookie`
+    pub text: str = ""
+    /// Where each of them belongs: `a.example/folder` for one host, `.a.example/folder` with all below it. There can be one of the same name in both.
+    pub homes: Vec<str> = []
+    /// How many `Out.SetCookie` of the page came before.
+    pub heard: u64 = 0
+}
+
 @derive(bind.Pack)
 pub struct Opening {
     pub url: str
     /// The origin of a frame or a Worker, whose address doesn't always tell. Empty for the page of a tab.
     pub origin: str = ""
     pub referrer: str
-    pub cookies: str
+    pub cookies: SeenCookies
     pub local: Vec<(str, str)>
     pub session: Vec<(str, str)>
     /// Pages of one process with the same name for one of them have it together.
@@ -784,6 +837,8 @@ pub struct Opening {
     pub is_foreign: bool = false
     /// It keeps apart from all other websites, so its scripts may share memory.
     pub isolated: bool = false
+    /// The user can show it a screen or a window, so there is `getDisplayMedia`.
+    pub shows_screens: bool = false
     /// Milliseconds since somebody asked for this page: where `performance.now()` begins.
     pub waited: f64 = 0.0
     pub came: Came = .Anew

@@ -134,9 +134,19 @@ test "the desktop hears of the song that was heard last, and of one in a private
             assert b.media() is .Some((_, m)) && m.title == "A private window" && m.artist == ""
             b.options.private_of = ""
             b.close_tab(id)
-            assert b.media() is .Some((n, m)) && n == one && !m.plays
+            assert b.media() is .Some((n, m)) && n == one && !m.plays && m.cover == 0
+            // Its picture, if it is one, and numbers that make sense.
+            for (across, count, is_one) in [(2u32, 6u64, true), (3, 4, false), (0, 4, false), (513, 513, false), (1, 513, false), (512, 512 * 512, true)] {
+                b.say(one, .Cover { across, pixels: Vec.filled(count, 7u32) })
+                assert (b.media() is .Some((_, m)) && m.cover != 0) == is_one && b.cover(one) is .Some(c) && c.pixels.len() == if is_one { count } else { 0 }
+            }
+            b.options.private_of = "x"
+            assert b.media() is .Some((_, m)) && m.cover == 0
+            b.options.private_of = ""
+            b.say(one, .Media(.Some(page.Media { length: std.f64.INFINITY, at: std.f64.NAN, rate: 1.0e300, ..song.clone() })))
+            assert b.media() is .Some((_, m)) && m.length == 0.0 && m.at == 0.0 && m.now(1.0e300) == 1.0e9
             b.say(one, .Media(.None))
-            assert b.media().is_none()
+            assert b.media().is_none() && b.cover(one) is .Some(c) && c.pixels.is_empty()
         }
     } }
 }
@@ -289,7 +299,7 @@ test "the film of a frame shows where the page around it has a hole for that" {
         with_lab(true) { mut b =>
             let (_, top) = b.pretend_tab("https://a.example/")
             let frame = b.pretend(.Child(top), 5, "https://b.example/")
-            for n in [top, frame] { if b.page(n) is .Some(i) { b.pages[i].trays = Sheet.of_trays() } }
+            for n in [top, frame] { if b.page(n) is .Some(i) { b.pages[i].trays = Sheet.of_trays(true) } }
             let h = page.Hole { left: 1.0, top: 2.0, width: 3.0, height: 4.0, seen: page.Patch { x: 1, y: 2, width: 3, height: 4 } }
             b.say(frame, .Below(.Wants))
             assert b.sent(top).any({ m => m is .ChildBelow { id: 5, shine: .Wants } })
@@ -995,9 +1005,9 @@ test "only the hands of a person let in a device with a certificate of its own" 
 
 /// Puts a child into a page. Its server answers with this policy, unless the page made it itself. Answers its number, or 0 when it doesn't get in, and
 /// whether its scripts may share memory.
-priv fn child_with(mut b: Browser, parent: u32, id: u32, kind: page.PageKind, url: str, policy: str, shared: bool) -> (u32, bool) needs { Machine } {
+priv fn child_with(mut b: Browser, parent: u32, id: u32, kind: page.PageKind, url: str, policy: str, shared: bool, allow: str = "") -> (u32, bool) needs { Machine } {
     let is_made = !url.starts_with("https:")
-    b.say(parent, .Child(page.Child { id, kind, url: url.clone(), source: if is_made { .Some(page.Made { type: "text/javascript", data: [] }) } else { .None }, module: false, sandbox: .None, name: "", view: DEFAULT_VIEW, shared }))
+    b.say(parent, .Child(page.Child { id, kind, url: url.clone(), source: if is_made { .Some(page.Made { type: "text/javascript", data: [] }) } else { .None }, module: false, sandbox: .None, name: "", view: DEFAULT_VIEW, shared, allow: allow.clone() }))
     let i = b.pages.find_index({ p => p.role == .Child(parent) && p.child == id }) ?? return (0, false)
     let new = b.pages[i].number
     if !is_made {
@@ -1014,14 +1024,14 @@ test "only a document that keeps apart from other websites may share memory with
             for (address, opener, embedder, want) in [
                 ("https://a.example/", "same-origin", "credentialless", true), ("https://a.example/", "", "require-corp", false), ("https://a.example/", "same-origin-allow-popups", "require-corp", false),
                 ("https://a.example/", "same-origin", "unsafe-none", false), ("http://a.example/", "same-origin", "require-corp", false), ("http://localhost:3000/", "same-origin", "require-corp", true),
-                ("https://a.example/", "same-origin", "require-corp; report-to=x", true),
+                ("https://a.example/", "same-origin", "require-corp; report-to=x;", false), ("https://a.example/", "same-origin", "require-corp; report-to=x", true),
             ] {
                 let (id, _) = b.pretend_tab("https://a.example/start")
                 top = b.arrived(id, address, page.Head { headers: [("cross-origin-opener-policy", opener.clone()), ("cross-origin-embedder-policy", embedder.clone())], ..text_head(address, "") })
                 assert b.sent(top).any({ m => m is .Open(o) && o.isolated == want })
             }
-            // What is in it keeps apart, too, or doesn't get in. Another origin may not share memory, nor what is in a frame of it. Who does
-            // is in the same process.
+            // What is in it keeps apart, too, or doesn't get in. Another origin may not share memory, nor what is in a frame of it, unless the page
+            // lets it. Who does is in the same process as its Workers.
             let (own, may_own) = child_with(mut b, top, 1, .Worker, "blob:https://a.example/1", "", false)
             assert may_own && b.host_of(own) == top && b.pages[b.page(own) ?? 0].process.is_none() && child_with(mut b, top, 2, .Worker, "https://a.example/w.js", "require-corp", false).1
             assert child_with(mut b, top, 3, .Worker, "https://a.example/w.js", "", false).0 == 0 && b.sent(top).any({ m => m is .ChildEnded { id: 3, .. } })
@@ -1032,6 +1042,9 @@ test "only a document that keeps apart from other websites may share memory with
             let (other, may_other) = child_with(mut b, top, 7, .Frame, "https://b.example/", "require-corp", false)
             let (inner, may_inner) = child_with(mut b, other, 8, .Frame, "https://b.example/f", "require-corp", false)
             assert other != 0 && !may_other && inner != 0 && !may_inner
+            let (guest, may_guest) = child_with(mut b, top, 9, .Frame, "https://c.example/", "credentialless", false, "cross-origin-isolated")
+            let (help, may_help) = child_with(mut b, guest, 10, .Worker, "blob:https://c.example/1", "", false)
+            assert may_guest && b.host_of(guest) == guest && may_help && b.host_of(help) == guest
         }
     } }
 }
@@ -2463,14 +2476,12 @@ priv fn wild_trays(mut r: std.rand.Rng, address: u64) needs { Paper } {
 }
 
 test "whatever a film says of its trays and hole, the browser stays" (seed: u64) {
-    // Films have such memory only where they can lie below the window.
-    if !std.os.linux() { return }
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(seed % 2 == 0) { mut b =>
-            let r = std.rand.seeded(seed)
+            let (r, row) = (std.rand.seeded(seed), [0u32; 40])
             let (_, number) = b.pretend_tab("https://a.example/film")
             let i = b.page(number) ?? return
-            b.pages[i].trays = Sheet.of_trays()
+            b.pages[i].trays = Sheet.of_trays(true)
             let (vw, vh) = page.pixels_of(DEFAULT_VIEW)
             let good = page.Hole { left: 0.0, top: 0.0, width: vw.to_f32(), height: vh.to_f32(), seen: page.Patch { x: 0, y: 0, width: vw, height: vh } }
             for _ in 0..120u64 {
@@ -2493,6 +2504,7 @@ test "whatever a film says of its trays and hole, the browser stays" (seed: u64)
                         let _ = b.next_film(number, r.below(2) == 0)
                         if b.film(number) is .Some(x) {
                             assert x.width >= 1 && x.width <= 16384 && x.height >= 1 && x.height <= 16384 && x.from >= page.TRAYS_AT && x.from + x.width.to_u64() * x.height.to_u64() <= 1 << 27
+                            if b.hole(number) is .Some(h) { b.film_row(x, (h.left, h.top, h.width, h.height), r.below(16384).to_u32(), r.below(16384).to_u32(), mut row[..]) }
                         }
                         for (from, tray) in b.film_over(number) { b.film_read(from, tray) }
                     }

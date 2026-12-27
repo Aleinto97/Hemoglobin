@@ -33,6 +33,7 @@ ruby { display: ruby } rt { display: ruby-text; font-size: 50% } .hi { line-heig
 .pe { perspective: 90px; perspective-origin: 9px 0 } .tz { transform: translateZ(20px) } .kd { transform-style: preserve-3d } .bh { backface-visibility: hidden }
 .lt::first-letter { font-size: 40px; padding: 2px } .lf::first-letter { float: left; font-size: 50px } .mid td { vertical-align: middle }
 .vr { writing-mode: vertical-rl } .vl { writing-mode: vertical-lr } .up { writing-mode: sideways-lr } .hz { writing-mode: horizontal-tb } .tu { text-orientation: upright }
+.se::-webkit-search-cancel-button { position: absolute; right: 0 }
 .tg { text-combine-upright: all } .sr { display: grid; grid-row: span 2; grid-template-rows: subgrid } .sk { display: grid; grid-column: span 2; grid-template-columns: subgrid }
 """
 
@@ -241,6 +242,10 @@ priv fn Trial.apply(mut t: Trial, x: Turn) -> Turn {
             let k = t.d.control(if x.on == "" { t.d.html() } else { n })
             t.d.controls[k].scroll_y = (std.num.parse_u64(x.text) ?? 0).to_f32()
         }
+        "fill" => {
+            while t.d.nodes[n.i].first.is_some() { t.d.remove(t.d.nodes[n.i].first) }
+            out.text = t.add(n, x.text, dom.NONE)
+        }
         "unset" => t.d.remove_attr(n, x.name)
         _ => t.d.set_attr(n, x.name, x.text.clone())
     }
@@ -257,8 +262,13 @@ priv fn Trial.look(mut t: Trial) -> str {
     t.c.rewritten.clear()
     t.c.restyled.clear()
     t.c.reordered.clear()
-    let found = difference(t.t, layout(t.d, t.c, mut t.fonts, t.images, PAGE_VIEW))
+    t.c.glowing.clear()
+    t.c.resized.clear()
+    let (fresh, known) = (Tree.new(), Memory.new())
+    let _ = fresh.update(mut known, mut t.d, t.c, mut t.fonts, t.images, PAGE_VIEW)
+    let found = difference(t.t, fresh)
     if found == "" { found = strays(t.t) }
+    if found == "" { found = misplaced(t.t, t.m, known) }
     if found != "" { return found }
     // The order of painting stays as well, for as long as it can.
     let g = t.t.take_stage(t.d, t.c)
@@ -439,6 +449,20 @@ priv fn strays(t: Tree) -> str {
     ""
 }
 
+/// The first box that has its lines, runs or pieces elsewhere than it should. Nobody sees that of an empty one until something comes into it.
+priv fn misplaced(t: Tree, a: Memory, b: Memory) -> str {
+    for i in 1..a.info.len() {
+        // Neither these nor what only the layout made is ever laid out alone.
+        if t.boxes[i].kind == .Inline || t.boxes[i].node.is_none() { continue }
+        let (x, y) = (a.info[i].made, b.info[i].made)
+        for (name, one, two) in [("pieces", x.pieces, y.pieces), ("lines", x.lines, y.lines), ("runs", x.runs, y.runs)] {
+            if one.from != two.from || one.len != two.len { return "box $i has ${one.len} $name from ${one.from} on, not ${two.len} from ${two.from} on" }
+        }
+        if a.info[i].size != b.info[i].size { return "box $i is ${a.info[i].size} boxes, not ${b.info[i].size}" }
+    }
+    ""
+}
+
 /// What isn't the same in two layouts: the first few things.
 priv fn difference(a: Tree, b: Tree) -> str {
     let out: Vec<str> = []
@@ -555,6 +579,44 @@ test "what is placed in an element whose lines go through columns stays in its c
     let page = "<div style='column-count: 4; column-fill: auto; column-gap: 0; height: 100px; width: 100px; font: 20px/1 One'><div style='height: 400px; width: 25px'><div style='height: 100px'></div><span k=1 style='position: relative; font: 22px/20px One'> AA AA AA AA A <div style='position: absolute; width: 25px; height: 200px; bottom: 0'></div> AA AA A AA A AA A AA AA A <div style='position: absolute; width: 25px; height: 200px; top: -100px'></div></span></div></div>"
     let look = Turn { what: "look", on: "", name: "", text: "" }
     assert after(page, [look.clone(), Turn { what: "font", on: "", name: "One", text: "750" }, look, Turn { what: "set", on: "1", name: "style", text: "position: relative" }], false) == ""
+}
+
+test "a field with many lines keeps them while something beside it changes" {
+    for seed in 1..80u64 {
+        let t = Trial.blank(seed, seed % 9 == 0)
+        let fields = ["<textarea class='${t.classes()}' cols=${t.any(30) + 1} rows=2>${t.words()}\n${t.words()} ${t.words()}</textarea>" for _ in 0..3]
+        let _ = t.add(t.d.body(), "<section class='${t.classes()}'>${fields[0]}<div class='${t.classes()}'>${t.markup(2)}</div>${fields[1]}<div class='${t.classes()}' style='position: relative'>${fields[2]}${t.markup(1)}</div></section>", dom.NONE)
+        for _ in 0..6 {
+            assert "$seed ${t.look()}" == "$seed "
+            let x = t.turn()
+            let _ = t.apply(x)
+        }
+    }
+    // The lines are the same ones, and not made anew.
+    let t = shown_page("<div id=a><p id=b>abc</p><textarea id=c cols=9>abc def ghi jkl mno pqr stu vwx yz</textarea></div>")
+    let glyphs = t.t.glyphs.len()
+    t.d.set_text(t.d.nodes[t.d.by_id("b", dom.DOCUMENT).i].first, "ab")
+    assert t.look() == "" && t.t.glyphs.len() == glyphs + 2
+}
+
+test "a light that follows the mouse changes the page only where it was and where it is" {
+    let t = shown_page("<p>abc</p><div id=a></div>")
+    let light = "position: fixed; inset: 0; background: radial-gradient(10px at"
+    let (was, seen): (str, Vec<str>) = ("", [])
+    for more in ["20px 30px, #f008, transparent 80%)", "60px 30px, #f008, transparent 80%)", "60px 30px, #f008, transparent 80%), red", "60px 40px, #f008, transparent 80%)", "60px 50px, #f008, #0f01)", "60px 50px, #f008, #0f02)"] {
+        t.d.set_attr(t.d.by_id("a", dom.DOCUMENT), "style", "$light $more")
+        t.c.now += 7.0
+        let effect = t.c.update(mut t.d, mut t.fonts, PAGE_VIEW)
+        if effect == .Paint {
+            let (boxes, areas) = t.t.restyle(mut t.m, t.d, t.c, true)
+            seen.push("${boxes.len()} boxes")
+            if boxes.is_empty() { for a in areas { seen.push("${a.left.to_i32()} ${a.top.to_i32()} ${a.right.to_i32()} ${a.bottom.to_i32()}") } }
+        } else { t.t.update(mut t.m, mut t.d, t.c, mut t.fonts, t.images, PAGE_VIEW) }
+        t.c.rewritten.clear()
+        t.c.restyled.clear()
+        let _ = t.t.take_stage(t.d, t.c)
+    }
+    assert seen == ["0 boxes", "12 22 28 38", "52 22 68 38", "1 boxes", "1 boxes", "1 boxes", "1 boxes"]
 }
 
 test "lines that fit are laid out again as they were" {
@@ -790,6 +852,29 @@ test "after a small change only what it is about is looked at again before paint
     assert t.t.stage is .Some(g) && g.difference(Stack.arranged(t.t, t.d, t.c)) == ""
 }
 
+test "a shadow that grows, a filter and what moves in a drawing leave everything else where it is" {
+    let sheet = """
+        @keyframes spin { to { transform: rotate(360deg) } } @keyframes far { 50% { transform: translate(60px) } } @keyframes ring { from { box-shadow: 0 0 red } to { box-shadow: 0 0 0 30px red } }
+        @keyframes blur { to { filter: blur(9px) } } #a { animation: spin 100ms linear infinite } #b { animation: far 100ms linear infinite } .o { overflow: visible }
+        .r::before { content: ''; width: 9px; height: 9px; animation: ring 100ms linear infinite } .r { float: left } #f { filter: blur(1px); animation: blur 100ms linear infinite }
+        """
+    let t = shown_page("<div style='position: relative; z-index: 0'><svg width=40 height=40><path id=a d='M5 5h9'/></svg><p class=r>text</p><p><b class=r>dot</b></p><svg class=o width=40 height=40><rect id=b width=20 height=20 /></svg></div><p id=f>dim</p>")
+    t.c.add_sheet(mut t.d, t.d.body(), sheet, "")
+    assert t.look() == ""
+    for _ in 0..40 {
+        // Each time all is as if it was looked at anew, and none of it is.
+        t.c.now += 7.0
+        assert t.c.update(mut t.d, mut t.fonts, PAGE_VIEW) == .Paint
+        let _ = t.t.restyle(mut t.m, t.d, t.c, true)
+        t.c.rewritten.clear()
+        t.c.restyled.clear()
+        t.c.reordered.clear()
+        t.c.glowing.clear()
+        t.c.resized.clear()
+        assert t.t.stage is .Some(g) && g.difference(Stack.arranged(t.t, t.d, t.c)) == ""
+    }
+}
+
 test "a marker of something generated gets its own new colour" {
     for more in ["", "x"] {
         let t = Trial.blank(0, false)
@@ -880,7 +965,89 @@ test "a small change is laid out in its place, and comes out as if everything we
     let whole: u32 = 0
     for seed in 90..150u64 { assert small_trial(seed, 20, seed % 7 == 0, mut whole) == "" }
     // Of 1,200 changes many go through all of such a page, but not most.
-    assert whole < 730
+    assert whole < 640
+}
+
+test "what moves by itself somewhere on the page doesn't make a small change a large one" {
+    let more = "<p>text</p>".repeat(300)
+    let t = shown_page("<div class=av>turns</div><i class=ax>glows</i><b class='dot ay'>dot</b><svg width=20 height=20><path class=av d='M2 2h9'/></svg><p id=a>one</p>$more")
+    let rounds = t.m.round
+    for k in 0..30 {
+        t.d.replace_children_with_text(t.d.by_id("a", dom.DOCUMENT), if k % 2 == 0 { "two" } else { "one" })
+        assert t.look() == "" && t.m.round == rounds
+    }
+}
+
+/// The same after boxes begin to turn or to blur, or stop, as many do under the mouse. What is placed in them may belong to others by that.
+priv fn turning_trial(seed: u64, mut whole: u32) -> str {
+    let t = Trial.blank(seed, seed % 7 == 0)
+    t.plain = true
+    let markup = t.markup(5)
+    let _ = t.add(t.d.body(), markup, dom.NONE)
+    let page = htm.serialize(t.d, t.d.body(), false)
+    let turns: Vec<Turn> = []
+    for round in 0..26u32 {
+        let found = t.look()
+        if found != "" { return "seed $seed, round $round\n${shrink(page, turns, seed % 7 == 0) ?? found}" }
+        turns.push(Turn { what: "look", on: "", name: "", text: "" })
+        let on = t.small_turn().on
+        let text = if round < 6 { ["position: absolute; top: 9px; right: 3px", "position: fixed; left: 20px; bottom: 9px", "position: relative"][t.any(3)] } else {
+            ["transform: scale(1.1)", "transform: translate(3px, -9px); box-shadow: 0 9px 9px", "filter: blur(1px)", "will-change: transform", "opacity: 0.9", "", "", ""][t.any(8)]
+        }
+        turns.push(t.apply(Turn { what: "set", on, name: "style", text: "$text" }))
+    }
+    whole += t.m.round
+    ""
+}
+
+test "a box that begins to turn, or stops, has only what is in it laid out" {
+    let whole: u32 = 0
+    for seed in 1..25u64 { assert turning_trial(seed, mut whole) == "" }
+    // Of 600 changes those of what holds something in place go through all of the page.
+    assert whole < 380
+}
+
+test "what is in space with others finds the pane around all of them once other panes are gone" {
+    let t = shown_page("<div id=a class=tt>a</div><div id=b class=tt>b</div><div class=tt><div class='tt kd'><div id=c class=tt>c</div></div></div><div class=tt>d</div>")
+    let rounds = t.m.round
+    for id in ["a", "b"] {
+        t.d.set_attr(t.d.by_id(id, dom.DOCUMENT), "class", "")
+        assert t.look() == ""
+        for text in ["e", "c"] {
+            t.d.replace_children_with_text(t.d.by_id("c", dom.DOCUMENT), text.clone())
+            assert t.look() == ""
+        }
+    }
+    assert t.m.round == rounds
+}
+
+/// The same in a page that is all placed on its own, with others of that kind in it, where boxes are emptied and get much at once, as the list of
+/// what a search found does.
+priv fn filling_trial(seed: u64) -> str {
+    let t = Trial.blank(seed, false)
+    t.plain = true
+    let markup = "<div class='${if t.any(4) == 0 { "" } else { "abs" }}'>${t.markup(3)}<div class=rel><input type=search class=se value=a>${t.markup(2)}<div class='abs o'><div></div></div></div>${t.markup(3)}<div class=fix><p></p></div></div>"
+    let _ = t.add(t.d.body(), markup, dom.NONE)
+    let page = htm.serialize(t.d, t.d.body(), false)
+    let turns: Vec<Turn> = []
+    for round in 0..16u32 {
+        let found = t.look()
+        if found != "" { return "seed $seed, round $round\n${shrink(page, turns, false) ?? found}" }
+        turns.push(Turn { what: "look", on: "", name: "", text: "" })
+        let x = t.small_turn()
+        if t.any(3) > 0 { x = Turn { what: "fill", name: "", text: match t.any(4) { 0 => "", 1 => t.markup(1), _ => "<div class=o>${t.markup(3)}</div>".concat(t.markup(2)) }, on: x.on } }
+        turns.push(t.apply(x))
+    }
+    ""
+}
+
+test "much that comes into a box at once has its place" { for seed in 90..130u64 { assert filling_trial(seed) == "" } }
+
+test "the cross of a search field that is placed on its own leaves everything else its place" {
+    let t = shown_page("<div class='rel h o'><input type=search class=se value=a><span id=a>one</span></div><p>two</p>")
+    let rounds = t.m.round
+    t.d.replace_children_with_text(t.d.by_id("a", dom.DOCUMENT), "three ".repeat(40))
+    assert t.look() == "" && t.m.round == rounds
 }
 
 /// The same with fonts that come one after the other, and boxes that are as wide as their letters and stand elsewhere than at the start.
@@ -949,6 +1116,31 @@ test "what is placed in an inline element in columns goes on in the next column 
     let (two, font) = ("<div style='columns: 2; column-fill: auto; column-gap: 0; height: 100px; width: 100px; font: 20px/1 One'>", Turn { what: "font", on: "", name: "One", text: "800" })
     let placed = "<b style='position: absolute; top: -80px; width: 10px; height: 200px'></b>"
     assert after("$two<div style='height: 200px; width: 50px'><div style='height: 60px'></div>B <span style='position: relative'>AA A AA A $placed</span></div></div>", [Turn { what: "look", on: "", name: "", text: "" }, font], false) == ""
+}
+
+test "a row that its neighbour stretched gets higher with what is in it" {
+    for (around, row) in [("flex", "flex"), ("grid; grid-template-columns: 1fr 1fr", "flex"), ("flex", "grid; grid-template-columns: 1fr 1fr"), ("flex", "block")] {
+        let page = "<div style='display: $around'><div style='display: $row'><div><p k=1>a</p></div><div><p k=2>b</p></div></div><div><p k=3>c</p></div></div><p>d</p>"
+        // The neighbour comes first, and then one in the row that needs more than that.
+        let found = after_styles(page, [("3", "height: 100px"), ("2", "height: 200px"), ("1", "height: 300px"), ("1", "")])
+        assert "$around, $row: $found" == "$around, $row: "
+    }
+    // What draws itself has a size of its own, too, though it is as large as the row at last.
+    for look in ["block", "inline"] {
+        let picture = "display: $look; width: 100%; height: 100%; aspect-ratio: 1"
+        let page = "<div style='display: flex'><div style='width: 100px'><img k=1 style='$picture'></div><div><p k=3>c</p></div></div><p>d</p>"
+        assert after_styles(page, [("3", "height: 150px"), ("1", "$picture / 2")]) == ""
+    }
+}
+
+/// What is wrong when these elements of a page get a style, one after the other.
+priv fn after_styles(page: str, all: [(str, str)]) -> str {
+    let turns: Vec<Turn> = []
+    for (on, style) in all {
+        turns.push(Turn { what: "look", on: "", name: "", text: "" })
+        turns.push(Turn { what: "set", on: on.clone(), name: "style", text: style.clone() })
+    }
+    after(page, turns, false)
 }
 
 /// What is wrong when these elements of a page get some more text, one after the other.

@@ -108,9 +108,13 @@ Two, three or four pages can stand side by side in one window. Drag a tab to the
 
 Your spaces, favourites, pinned tabs and folders from Arc can come along. An empty tab offers that where Arc has them, and so does "Import" in the list of bookmarks. On another computer take "From a file" there, and give it `StorableSidebar.json` from the folder `~/Library/Application Support/Arc` of your Mac. A space with a profile of its own keeps its sign-ins to itself here, too, but you sign in anew.
 
-A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that. There you can also have each of those open in a small window: look at it and close it, or "Move to my tabs" keeps it.
+`Ctrl+Shift+B` shows a bar of bookmarks below the address, as long as your tabs are above the page, and hides it again. Drag the button in front of an address there, or a link from a page. Folders open as menus, what doesn't fit is behind the `»` at the end, and the right button opens in a new tab, renames, deletes and makes folders. With "Import" in the list of bookmarks the bar of your other browser comes along, with its folders. It is the folder "Bookmark bar" of your bookmarks.
 
-On Linux a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it.
+"Dark" in the menu makes the window dark, and websites that have such a look. With "All pages" all others get one, too: light grounds turn dark and text light, blue stays blue, and photos, films and what a website draws itself stay as they are. The button at the front of the address says for a single website that it is always dark, or always light. Websites don't notice, and what you print and what agents see is the page as it was made.
+
+A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab. Your desktop shows its picture, too, and how far it is, and there you can go to another place in it. The screen stays on while a film runs. If links in other programs shall open here, "About" can see to that. There you can also have each of those open in a small window: look at it and close it, or "Move to my tabs" keeps it.
+
+A website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it. On a Mac macOS asks you as well, one time for all websites. On Linux it can show others your screen or one of your windows, too: your desktop asks you which, and "Stop sharing" ends it. Calls go from browser to browser, or over a server as in Jitsi, LiveKit and whatever is built on mediasoup, with sound, pictures and messages. Others hear Opus and see VP8 of you, and you see VP8, VP9 and H.264 of them. Without the camera or the microphone you still hear and see the others.
 
 Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. "Block ads and trackers" in the menu turns that off. On 58 news sites, shops and forums whose question about cookies got a yes, the page in the middle then asks for 178 files instead of 384, is through after 2.5 seconds instead of 7.3, and takes 344 MB instead of 679. Many of the empty places that ads leave behind close, too. Some websites ask you to allow their ads again: "Allow ads on" with the name of the website, in the menu, does that for this one alone. The button at the front of the address says how many requests were left out. Which companies these are stands in [`quiet_names.blood`](quiet_names.blood), a list of our own: we looked at whom 1,240 websites ask. Agents and test suites see websites as they are, with all of it.
 
@@ -118,11 +122,11 @@ When you sign in somewhere, it asks whether to save the password. From then on a
 
 Screen readers such as Orca read the pages and the window itself, over AT-SPI. Nothing of that runs until somebody has one. For the keys with which Orca goes through websites, and to hear what changes on them by itself, copy `packaging/Hemoglobin.py` to `~/.local/share/orca/orca-scripts`, or from version 49 on to `orca/scripts` where Python has Orca; 50 and later have most of the keys without.
 
-`Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data, `F12` developer tools.
+`Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` a bar of them, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data, `F12` developer tools.
 
 `F12` opens developer tools beside the page or below it: its elements with the CSS rules behind each, a console, and its requests with what went out and came back. "Inspect" in the menu of the right button goes to one element, and `Ctrl+Shift+C` picks one. An agent in the same tab knows what you picked: "make this one wider" is enough.
 
-On a touch screen a finger scrolls and taps, one that stays opens the menu, and two zoom. Pages find out that there is one, and hear of all fingers.
+Two fingers on a touchpad, or on a touch screen, bring a page as near as they go apart. It stays as it was laid out, two fingers move over it, and `Ctrl+0` shows all of it again. On a touch screen a finger scrolls and taps, one that stays opens the menu, and two quick taps on a text make that as wide as the window, or lead back. Pages find out that there is one, and hear of all fingers.
 
 ## Test with it
 
@@ -173,7 +177,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - **One process per document.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Workers and frames of other websites get processes of their own; frames of the same website share one, as their scripts reach into each other.
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
 - **What others keep in a page stays there.** A chat or a film from another website has cookies and storage for this one website only, so nobody can follow you with them from one website to the next.
-- **On a Mac the window is locked in, too.** It is in a process of its own, with much of the system's code around it. That process can't read your files or write any, reach the network, start programs or use the camera.
+- **On a Mac the window is locked in, too.** It is in a process of its own, with much of the system's code around it. That process can't read your files or write any, reach the network, start programs or use the camera. Each camera and microphone that a website uses has a process of its own, which can do nothing else and ends with that, so the light is out then.
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
@@ -184,7 +188,8 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 
 - Extensions of other browsers.
 - A graphics card: WebGL is drawn by the processor, in the process of the page.
-- Sound and pictures in calls (WebRTC has its data channels), the camera and the microphone on a Mac or on Windows, and films with copy protection.
+- Films with copy protection.
+- In calls: showing others your screen on Windows and Macs, the sound of what you show, AV1, and pictures of you in anything but VP8.
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
 - Dates before the time zones of today: `Temporal` and `Intl` know only the rules that hold now, and `Temporal` no calendars but `iso8601`, `gregory`, `buddhist` and `persian`.
 - In PDF files: filling in forms.
@@ -194,7 +199,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.24; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once, and Windows Clang and the C++ workload of the Visual Studio Build Tools.
+Needs [Blood](https://blood-lang.org) 0.0.25; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once, and Windows Clang and the C++ workload of the Visual Studio Build Tools.
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo

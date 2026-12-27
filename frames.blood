@@ -97,7 +97,10 @@ fn Browser.obey_child(mut b: Browser, id: u32, number: u32, move x: Letter) need
             b.pages[i].mark = Mark { key: cut(key, 100), id: cut(name, 100), origin: b.pages[i].origin.clone() }
             b.note_step(id, i, from, if replace { .Replace } else { .Push })
         }
-        .Halt => b.give_up_child(parent, child)
+        .Halt => {
+            b.give_up_child(parent, child)
+            for n in b.children_of(number) { b.halt(n) }
+        }
         .Go(n) => b.go_from_frame(id, number, n)
         .GoTo(key) => b.go_to_key(id, number, key)
         .KeepState { id: entry, state } => b.keep_state(id, number, entry, move state)
@@ -255,6 +258,17 @@ priv fn Browser.stay_in_frame(mut b: Browser, parent: u32, child: u32, saves: bo
     if b.page(parent) is .Some(p) { b.pages[p].send(.ChildStays { id: child, saves }) }
 }
 
+/// Nothing more comes for that page, nor for a frame that waits for it.
+fn Browser.halt(mut b: Browser, number: u32) needs { Machine } {
+    let i = b.page(number) ?? return
+    if b.pages[i].kind is .Worker { return }
+    if b.pages[i].is_open { return b.pages[i].send(.Halt) }
+    let .Child(parent) = b.pages[i].role else { return }
+    let child = b.pages[i].child
+    b.give_up_child(parent, child)
+    b.stay_in_frame(parent, child, false)
+}
+
 /// Whether a sandbox takes the origin of a page away. A Worker has that of its page anyway.
 fn Browser.is_opaque(b: Browser, number: u32) -> bool { b.page(number) is .Some(i) && !(b.pages[i].kind is .Worker) && b.is_forbidden(number, "allow-same-origin") }
 
@@ -357,7 +371,7 @@ priv fn Browser.commit_child(mut b: Browser, number: u32, address: str) needs { 
     // What the page around it made has the service worker of that.
     b.pages[i].controller = if address.starts_with("http") { b.controller_for(storage, scoped) } else if storage != "" && b.page(parent) is .Some(p) { b.pages[p].controller } else { 0 }
     let shared = b.shared.any({ w => w.page == number })
-    b.pages[i].is_isolated = !shared && origin != "null" && b.page(parent) is .Some(p) && b.pages[p].is_isolated && b.pages[p].origin == origin
+    b.pages[i].is_isolated = !shared && origin != "null" && b.page(parent) is .Some(p) && b.pages[p].is_isolated && b.lets_use(number, "cross-origin-isolated")
     // A Worker comes into no window.
     if !(b.pages[i].kind is .Worker) { driver.note(mut b, number, address, .Commits) }
     let costume = b.costume(t, i)
@@ -374,7 +388,7 @@ priv fn Browser.commit_child(mut b: Browser, number: u32, address: str) needs { 
         scripts: if kind is .Worker { [] } else { b.scripts_for(address) }, trusted: false, kind, module, credentials: b.pages[i].credentials, sandbox, name,
         shared, controller: b.controller_state(b.pages[i].controller), policies: b.pages[i].policies.clone(),
         waited: b.pages[i].waited(), place: b.place_for(i), top_is_near: b.top_is_near(i), may_fill: b.may_fill(number), driven: driver.words_for(b, number),
-        is_deep: b.page(parent) is .Some(p) && b.pages[p].role is .Child(_), ancestors: b.origins_around(number), is_foreign: b.net.is_among_others(number), may_open: b.lets_pages_open(), has_keys: b.has_keys(),
+        is_deep: b.page(parent) is .Some(p) && b.pages[p].role is .Child(_), ancestors: b.origins_around(number), is_foreign: b.net.is_among_others(number), may_open: b.lets_pages_open(), has_keys: b.has_keys(), shows_screens: b.shows_screens && b.has_window(t),
         window: far_number(b.pages[i].window), isolated: b.pages[i].is_isolated,
     }))
     if !(kind is .Worker) {
@@ -468,7 +482,8 @@ priv fn Browser.note_step(mut b: Browser, id: u32, i: u64, from: Showing, how: A
     let (child, to) = (b.pages[i].child, b.showing(i))
     match how {
         .Push => {
-            let cuts = b.tabs[t].can_forward()
+            let cuts = b.tabs[t].at + 1 < b.tabs[t].visits.len()
+            b.tabs[t].pass_on()
             b.tabs[t].step_frame(parent, child, from, to)
             b.tell_length(id)
             if cuts { b.tell_entries(id, b.pages[i].number) }

@@ -93,6 +93,9 @@ pub struct Page {
     trailed: [f64; 11]
     /// How many things the loop has done.
     turns: u64
+    /// When Web Audio began with its last bit, if that was the last thing, and until when others come first.
+    sounded: f64 = 0.0
+    sound_rests: f64 = 0.0
     pub loader: Loader
     pub children: Children
     pub films: Films
@@ -180,7 +183,7 @@ fn Page.bare(stack: u64) -> Page {
 /// What a page knows before the browser says anything.
 pub fn Opening.blank() -> Opening {
     Opening {
-        url: "about:blank", referrer: "", cookies: "", local: [], session: [], history_length: 1, state: .None,
+        url: "about:blank", referrer: "", cookies: SeenCookies {}, local: [], session: [], history_length: 1, state: .None,
         scroll_y: 0.0, user_agent: "", languages: ["en-US"], zone_offset: 0, zone_name: "UTC", scripts: [], trusted: false,
     }
 }
@@ -229,10 +232,7 @@ pub fn Page.viewport(p: Page) -> css.Viewport {
 }
 
 /// `devicePixelRatio`
-pub fn Page.density(p: Page) -> f32 {
-    // The last digits don't survive that a phone zooms.
-    if p.view.zoomed == 1.0 { p.view.scale } else { (p.view.scale / p.view.zoomed * 10000.0).round() / 10000.0 }
-}
+pub fn Page.density(p: Page) -> f32 { if p.paper.is_some() || p.view.zoomed == 1.0 { p.view.scale } else { p.phone.density } }
 
 /// The size of the screen. Where nobody said, the view fills it.
 pub fn Page.whole_screen(p: Page) -> (f32, f32) {
@@ -243,6 +243,7 @@ pub fn Page.whole_screen(p: Page) -> (f32, f32) {
 /// Brings the styles of all elements up to date. Whoever reads one calls it first.
 pub fn Page.update_styles(mut p: Page) {
     p.fit_view()
+    if p.css.is_full() { return p.update_layout() }
     p.take_styles()
     // Those in containers go by the layout.
     if !p.css.containers().is_empty() { p.update_layout() }
@@ -268,9 +269,10 @@ fn Page.take_styles(mut p: Page) {
     p.screen.lit_at = .None
 }
 
-/// What moves goes on from frame to frame. Whoever asks in between gets what the last one had.
+/// What moves goes on from frame to frame. Whoever asks in between gets what the last one had, and in the middle of one it stands still, however long
+/// that takes: a slow one would have to lay everything out twice.
 pub fn Page.tick_styles(mut p: Page) {
-    if p.since >= p.screen.ticked + p.frame_time() { p.css.now = p.shared_time(p.since) }
+    if p.screen.step == .Rest && p.since >= p.screen.ticked + p.frame_time() { p.css.now = p.shared_time(p.since) }
     // A script wants to know all of it, unless it only asks where something is.
     if !p.vm.exec.frames.is_empty() { p.css.overlooks = p.screen.asks_where && p.screen.picture != .None }
 }
@@ -325,7 +327,7 @@ pub fn Page.sees_all(p: Page) -> bool { p.agent.reads || p.access.on || p.finder
 pub fn Page.waits_for_fonts(mut p: Page) -> bool {
     p.tick_styles()
     p.fit_view()
-    if p.is_laid_out() { return false }
+    if p.is_laid_out() || p.css.is_full() { return false }
     p.take_styles()
     let now = (p.css.restarts, p.css.styles.len().to_u32())
     if p.fonts_for != now {
@@ -343,6 +345,11 @@ fn Page.is_laid_out(p: Page) -> bool {
 priv fn Page.place_boxes(mut p: Page) {
     p.access.moved = true
     p.behind = .None
+    // Only here, where a layout follows: until then boxes would look for theirs among the new ones.
+    if p.css.is_full() {
+        p.css.start_over()
+        p.effect = .Layout
+    }
     p.take_styles()
     if p.effect == .Layout || p.laid_out.1 != p.fonts.version {
         if p.anchors.is_empty() && p.paper.is_none() { p.anchors = web.find_anchors(p) }
@@ -357,6 +364,8 @@ priv fn Page.place_boxes(mut p: Page) {
     p.css.restyled.clear()
     p.css.cascade.redrawn.clear()
     p.css.reordered.clear()
+    p.css.glowing.clear()
+    p.css.resized.clear()
     p.laid_out = (p.dom.version, p.fonts.version)
 }
 
