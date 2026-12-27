@@ -80,6 +80,7 @@ pub struct Browser {
     installed: view std.sync.Channel<Vec<FontFile>>
     unpacker: view Unpacker
     writer: view Writer
+    chores: view Chores
     languages: Vec<str>
     zone_name: str
     runs: Vec<Run>
@@ -544,7 +545,7 @@ const MAX_ICON: u64 = 256 * 1024
 /// Pictures don't get larger than this, in device pixels.
 const MAX_SIDE: u32 = 16384
 
-pub const VERSION: str = "0.4.2"
+pub const VERSION: str = "0.4.3"
 
 /// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this is the string of the
 /// browser that most know, as in all others, with our own name in the first brackets: at the end WhatsApp takes none that it doesn't know.
@@ -580,14 +581,14 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             }
             let installed: std.sync.Channel<Vec<FontFile>> = std.sync.Channel.new(1)
             let (folders, list) = (font_folders(), "${cache_folder()}/fonts")
-            let (host, unpacker, writer) = (Host { listener: options.listener }, Unpacker.new(), Writer.new())
+            let (host, unpacker, writer, chores) = (Host { listener: options.listener }, Unpacker.new(), Writer.new(), Chores.new())
             let driver = std.mem.replace(mut options.driver, .None)
             let (is_driven, is_watched) = (driver.is_some(), driver is .Some(d) && d.talk.is_on)
             let all_shown = driver is .Some(d) && d.shows_all
             let closed = if options.window && !is_driven { profile.past_tabs() } else { [] }
             let grants = if options.window && !is_driven && profile.folder != "" { grants_in(profile.folder) } else { [] }
             let b = Browser {
-                tabs: [], fronts: [Front { id: 1, view: options.view, is_behind: !options.window }], last: 1, options: move options, poll: move poll, net: network, installed: installed, unpacker: unpacker, writer: writer, pages: [], news: [], watched: [],
+                tabs: [], fronts: [Front { id: 1, view: options.view, is_behind: !options.window }], last: 1, options: move options, poll: move poll, net: network, installed: installed, unpacker: unpacker, writer: writer, chores: chores, pages: [], news: [], watched: [],
                 profile: move profile, languages: move languages, zone_name: system_zone(), runs: [], agents: [Agent {}], host,
                 speaker: sound.Speaker.new(), databases: Databases {}, secret: seed(), driver: move driver, is_driven, is_watched, all_shown, users: [(ANYBODY, Guise {}), (0, Guise {})], closed: move closed, grants: move grants,
             }
@@ -599,21 +600,28 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 }
                 let packs: std.tasks.Task<(), std.tasks.NoError> = fork { unpacker.run() }
                 let writes: std.tasks.Task<(), std.tasks.NoError> = fork { while writer.write_next() { bell.wake() } }
+                let runs: std.tasks.Task<(), std.tasks.NoError> = fork { while chores.do_next() { bell.wake() } }
                 b.start_plugins(b.options.plugins.clone())
                 body(mut b)
                 b.say_goodbye()
                 b.net.stop()
                 unpacker.jobs.close()
                 std.tasks.scope_token().cancel()
-                let ends_all = b.ends_all
+                let (ends_all, is_placing) = (b.ends_all, b.newer.step == .Place)
                 b.close()
                 writer.jobs.close()
+                chores.jobs.close()
                 // A name server that doesn't answer holds whoever asks it for 20 seconds, and nobody can call them away. The user shouldn't wait for that.
-                if ends_all { std.sys.ProcSys._exit(0) }
+                if ends_all {
+                    // But for a moment nothing is in the place of a program that gets a newer one.
+                    if is_placing { while move chores.done.recv_timeout(20 * SECOND) is .Ok(x) { if x is .Placed(_) { break } } }
+                    std.sys.ProcSys._exit(0)
+                }
                 std.tasks.Task.join_ok(move hands)
                 std.tasks.Task.join_ok(move finder)
                 std.tasks.Task.join_ok(move packs)
                 std.tasks.Task.join_ok(move writes)
+                std.tasks.Task.join_ok(move runs)
             }
             network.close()
             installed.release()
@@ -621,6 +629,8 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             unpacker.done.release()
             writer.jobs.release()
             writer.done.release()
+            chores.jobs.release()
+            chores.done.release()
             bell.release()
         }
     }
@@ -705,7 +715,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     if b.show_shares() { b.flush() }
     let now = std.sys.Clock.now()
     let due = std.num.min(until ?? std.u64.MAX, b.next_due())
-    let busy = !b.news.is_empty() || b.pages.any({ p => p.is_behind && !p.is_ahead })
+    let busy = !b.news.is_empty() || b.pages.any({ p => p.is_behind && !p.is_ahead }) || !b.lends().is_empty() || !b.spelling.rest.is_empty()
     let timeout: Option<u64> = if busy { .Some(0) } else if due == std.u64.MAX { .None } else { .Some(due.saturating_sub(now)) }
     let events: Vec<std.sys.PollEvent> = []
     std.sys.Poll.wait(mut b.poll, mut events, timeout) ?? 0
@@ -723,6 +733,8 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     }
     let behind = [p.number for p in b.pages if p.is_behind && !p.is_ahead]
     for number in behind { b.obey_all(number) }
+    for k in b.lends() { b.lend_more(k) }
+    b.look_on()
     b.tick()
     b.answer_guests()
     if b.is_driven { driver.work(mut b) }
@@ -1784,6 +1796,7 @@ fn Browser.go_to(mut b: Browser, id: u32, to: u64, asked: bool = false) needs { 
 priv fn Browser.hear_network(mut b: Browser) needs { Machine } {
     b.take_fonts()
     b.hear_written()
+    b.hear_chores()
     let all = b.net.take()
     for (user, origin) in b.net.take_clearings() { b.forget_storage(.Of(if user == 0 { origin.clone() } else { "$user $origin" })) }
     // Of what is in there, somebody has seen the start.
