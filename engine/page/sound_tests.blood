@@ -58,7 +58,7 @@ test "sound goes through a stream: into another context, a file and an element" 
           k.enabled = true
           const r = new MediaRecorder(s), parts = [], said = []
           for (const e of ['start', 'dataavailable', 'pause', 'resume', 'stop']) r.addEventListener(e, x => { said.push(e); if (x.data) parts.push(x.data) })
-          out.push([r.state, fails(() => r.pause()), MediaRecorder.isTypeSupported('audio/wav'), MediaRecorder.isTypeSupported('video/webm'), fails(() => new MediaRecorder(s, { mimeType: 'video/webm' }))].join())
+          out.push([r.state, fails(() => r.pause()), MediaRecorder.isTypeSupported('audio/wav'), MediaRecorder.isTypeSupported('audio/webm; codecs="opus"'), MediaRecorder.isTypeSupported('audio/webm;codecs=vp8'), fails(() => new MediaRecorder(s, { mimeType: 'audio/wav' }))].join())
           r.start()
           out.push(fails(() => r.start()))
           await tick(600)
@@ -91,10 +91,35 @@ test "sound goes through a stream: into another context, a file and an element" 
     let _ = l.click("#b")
     l.run(8000.0)
     let want = [
-        "1,0,2,explicit,true,36,1,0,true,audio,MediaStreamAudioDestinationNode,true,live", "false,true,true,false,TypeError,TypeError,TypeError,InvalidStateError,TypeError", "0.5", "0.0", "inactive,InvalidStateError,true,false,NotSupportedError",
-        "InvalidStateError", "inactive audio/wav", "start dataavailable pause resume dataavailable stop", "true", "2", "0.5", "playing", "4,Infinity,true,false", "over", "ended,false,inactive",
+        "1,0,2,explicit,true,36,1,0,true,audio,MediaStreamAudioDestinationNode,true,live", "false,true,true,false,TypeError,TypeError,TypeError,InvalidStateError,TypeError", "0.5", "0.0", "inactive,InvalidStateError,false,true,false,NotSupportedError",
+        "InvalidStateError", "inactive audio/webm;codecs=opus", "start dataavailable pause resume dataavailable stop", "true", "2", "0.5", "playing", "4,Infinity,true,false", "over", "ended,false,inactive",
     ]
     assert l.eval("out.join('|')") == "\"${std.text.join(want.to_vec(), "|")}\""
+}
+
+test "sound out of a stream isn't late for good, whatever held it up" {
+    let l = lab(r##"<body><button id=b>x</button><script>
+        let c, other, tone, look, ms
+        const x = new Float32Array(256), loud = () => { look.getFloatTimeDomainData(x); return Math.max(...x) > 0.1 }
+        const time = async () => { const t = performance.now(); tone.gain.value = 1; while (!loud()) await new Promise(r => setTimeout(r, 5)); ms = performance.now() - t; tone.gain.value = 0 }
+        b.onclick = () => {
+          c = new AudioContext; other = new AudioContext; look = new AnalyserNode(other, { fftSize: 256 }); tone = new GainNode(c, { gain: 0 })
+          const from = new OscillatorNode(c), d = c.createMediaStreamDestination()
+          from.connect(tone).connect(d); from.start(); other.createMediaStreamSource(d.stream).connect(look)
+        }
+    </script>"##)
+    l.run(100.0)
+    let _ = l.click("#b")
+    // Nobody listens at first. Then the page is busy for a while.
+    for (begin, end) in [("1", "1"), ("other.suspend(); 1", "other.resume(); 1"), ("const t = performance.now(); 1", "1")] {
+        let _ = l.eval(begin)
+        if begin.starts_with("const") { l.now += 400.0 } else { l.run(1000.0) }
+        let _ = l.eval(end)
+        l.run(2500.0)
+        let _ = l.eval("time(); 1")
+        l.run(1000.0)
+        assert l.eval("ms > 20 && ms < 200") == "true"
+    }
 }
 
 test "scripts of worklets make sound in a scope of their own" {
