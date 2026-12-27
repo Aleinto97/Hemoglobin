@@ -424,6 +424,7 @@ fn Lab.hear(mut l: Lab) {
             .FullScreen(on) => l.p.hear(.FullScreen(on), l.now)
             .TakeMouse(on) => l.p.hear(.MouseTaken(on), l.now)
             .Focus(to) => l.said.push("focus ${FocusMove.name(FocusMove.index(to))}")
+            .Reveal(part) => l.said.push("reveal ${part.area.x} ${part.area.y} ${part.area.width}x${part.area.height}, ${part.down} ${part.across} ${part.pace}")
             .Post { to, data, target, ports } => {
                 l.ports = ports.clone()
                 l.said.push("post $to $target")
@@ -2786,11 +2787,18 @@ test "what positioned boxes inside belong to is their offsetParent" {
         const at = (style, inner) => { w.innerHTML = `<div class=o id=m style="${style}"><i id=t style="${inner}">x</i></div>`; return `${t.offsetParent?.id} ${t.offsetLeft}` }
         const say = s => console.log(s, at(s, ''), at(s, 'position: absolute'), at(s, 'position: fixed'))
         for (const s of ['transform: scale(1)', 'will-change: transform', 'filter: blur(1px)', 'perspective: 9px', 'contain: layout', 'content-visibility: auto', 'transform-style: preserve-3d', 'will-change: position', 'will-change: opacity', 'contain: size', 'display: contents']) say(s)
+        w.innerHTML = '<p id=t popover style="position: absolute; margin: 0; left: 40px">'; t.showPopover(); console.log(`on top ${t.offsetParent} ${t.offsetLeft}`)
         </script>
         "##)
     let held = "m 3 m 3 m 3"
     let free = "w 12 w 12 undefined 26"
-    assert l.log() == "transform: scale(1) $held\nwill-change: transform $held\nfilter: blur(1px) $held\nperspective: 9px $held\ncontain: layout $held\ncontent-visibility: auto $held\ntransform-style: preserve-3d $held\nwill-change: position m 3 m 3 undefined 26\nwill-change: opacity $free\ncontain: size $free\ndisplay: contents w 3 w 3 undefined 17"
+    assert l.log() == "transform: scale(1) $held\nwill-change: transform $held\nfilter: blur(1px) $held\nperspective: 9px $held\ncontain: layout $held\ncontent-visibility: auto $held\ntransform-style: preserve-3d $held\nwill-change: position m 3 m 3 undefined 26\nwill-change: opacity $free\ncontain: size $free\ndisplay: contents w 3 w 3 undefined 17\non top null 40"
+}
+
+test "what fills a slot lies among what is around the slot, and not around its host" {
+    let l = played(r##"<!doctype html><style>body { margin: 0 } b { position: absolute; z-index: -1; left: 100px; top: 5px; width: 20px; height: 20px }</style><x-a id=h><i slot=x>text</i><b id=b slot=x></b></x-a>
+        <script>h.attachShadow({ mode: 'open' }).innerHTML = '<div id=d style="isolation: isolate; position: relative; height: 30px"><slot name=x></slot></div>'</script>"##)
+    assert l.eval("h.shadowRoot.elementsFromPoint(105, 10).slice(0, 2).map(x => x.id).join()") == "\"b,d\""
 }
 
 test "a use takes shapes from another file" {
@@ -4334,6 +4342,18 @@ test "a page that goes answers whoever led it away in the same moment, before th
     }
 }
 
+test "a page that a script loads again comes from itself" {
+    let l = lab_of([("https://a.example/", "<script>setTimeout(() => location.reload(), 10)</script>")], Opening { referrer: "https://b.example/", ..Opening.blank() })
+    let from = ""
+    for _ in 0..500 {
+        l.now += 1.0
+        let _ = l.p.work(l.now)
+        for m in l.p.out { if m is .Navigate(n) { from = n.referrer.clone() } }
+        if from != "" { break }
+    }
+    assert from == "https://a.example/"
+}
+
 test "a form that a page sends while it loads takes the place of that page, but not of one in another window" {
     for (target, script, replaces) in [("", "go()", true), ("n", "go()", false), ("", "onload = go", true), ("", "onpageshow = go", true), ("", "onload = () => setTimeout(go, 50)", false)] {
         let l = lab("<iframe name=n></iframe><form action=/to target='$target'></form><script>const go = () => document.forms[0].submit(); $script</script>")
@@ -5182,6 +5202,26 @@ test "a frame says where the focus goes" {
         was.push(l.eval("document.activeElement.id"))
     }
     assert std.text.join(was, " ") == "\"f\" \"b\" \"a\""
+}
+
+test "what a frame brings into view shows in the page around it, too" {
+    let button = "position: absolute; top: 500px; left: 0; width: 90px; height: 20px"
+    let l = lab_of([("https://b.example/", "<button id=a style='$button'></button><p style='height: 2000px'>")], Opening { kind: .Frame, ..Opening.blank() })
+    l.run(200.0)
+    let _ = l.eval("a.focus(); a.scrollIntoView({ behavior: 'smooth' }); a.scrollIntoView({ container: 'nearest' })")
+    assert std.text.join([x.clone() for x in l.said if x.starts_with("reveal")], ", ") == "reveal 0.0 500.0 90.0x20.0, 4 5 1, reveal 0.0 0.0 90.0x20.0, 1 0 2"
+    let l = played("<body style='margin: 0'><iframe id=f style='display: block; border: 0; padding: 7px; margin: 1000px 0; height: 2000px' src='https://b.example/x'></iframe>")
+    let part = Reveal { area: ItemArea { x: 0.0, y: 1500.0, width: 90.0, height: 20.0 }, down: 1, across: 0, pace: 0 }
+    l.p.hear(.ChildReveal { id: l.p.children.all[0].id, part }, l.now)
+    assert l.eval("scrollY") == "2507"
+    // The same for one in this process.
+    let l = lab_with([
+        ("https://a.example/", "<div id=box style='height: 200px; overflow: auto'><iframe id=f style='display: block; border: 0; margin: 1000px 0; height: 2000px' src='/in'></iframe></div>"),
+        ("https://a.example/in", "<button style='${button.replace("500", "1500")}'></button>"),
+    ])
+    l.is_near = true
+    l.run(1000.0)
+    assert l.eval("const a = f.contentDocument.querySelector('button'), all = []; for (const show of [() => a.focus(), () => a.scrollIntoView(), () => a.scrollIntoView({ block: 'end' })]) { box.scrollTop = 0; show(); all.push(box.scrollTop) } all.join()") == "\"2410,2500,2320\""
 }
 
 test "scripts run in documents that are XML" {
