@@ -292,49 +292,11 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
         }
         b.look_for_newer()
         read(mut shells, mut d, mut b)
-        while !d.done {
-            let watches = d.display.watches()
-            if d.wishes.fd() >= 0 { watches.push(hemo.Watch { fd: d.wishes.fd(), write: d.wishes.flush() }) }
-            if d.keyring.fd() >= 0 { watches.push(hemo.Watch { fd: d.keyring.fd(), write: d.keyring.flush() }) }
-            if d.finder.fd() >= 0 { watches.push(hemo.Watch { fd: d.finder.fd(), write: d.finder.flush() }) }
-            if d.notices.bus.fd >= 0 { watches.push(hemo.Watch { fd: d.notices.bus.fd, write: d.notices.bus.flush() }) }
-            if d.remote.bus.fd >= 0 { watches.push(hemo.Watch { fd: d.remote.bus.fd, write: d.remote.bus.flush() }) }
-            for fd in d.choosers.fds() { watches.push(hemo.Watch { fd }) }
-            if ends >= 0 { watches.push(hemo.Watch { fd: ends }) }
-            let due = d.display.due
-            for s in mut shells {
-                watches.append_move(s.access.watches())
-                if s.method.fd >= 0 { watches.push(hemo.Watch { fd: s.method.fd, write: s.method.flush() }) }
-                due = std.num.min(due, s.due(d, b))
-            }
-            let news = b.wait(watches, .Some(due))
-            if news.any({ n => n is .Ready(fd) && fd == ends }) { break }
-            for n in move news { pass(mut shells, mut d, mut b, move n) }
-            if std.sys.Clock.now() >= d.display.due { read(mut shells, mut d, mut b) }
-            if std.mem.take(mut d.looks_new) { for s in mut shells { s.look_again(mut d, mut b) } }
-            for s in mut shells { s.work(mut d, mut b) }
-            let plays = b.media()
-            d.remote.show(if plays is .Some((_, m)) { .Some(m.clone()) } else { .None })
-            let its: Option<u64> = if plays is .Some((number, _)) { shells.find_index({ s => s.id == b.window_of(number) }) } else { .None }
-            d.display.show_media(if its is .Some(i) { shells[i].w } else { hemo.window.Window { id: 0 } }, if plays is .Some((_, m)) && its.is_some() { .Some(m.clone()) } else { .None })
-            let awake = shells.find_index({ s => !s.done && b.keeps_awake(s.id) })
-            if !d.display.stay_awake(if awake is .Some(i) { .Some(shells[i].w) } else { .None }) { d.wishes.stay_awake(awake.is_some()) }
-            if std.mem.take(mut d.let_go) is .Some((x, y)) { drop_tab(mut shells, mut d, mut b, x, y) }
-            for id in std.mem.take(mut d.wanted) {
-                let s = open_shell(mut d, has_agents, b.size_of(id), b.is_apart(id))
-                s.first = std.mem.take(mut d.first)
-                // The user did something for that, so it may come to the front.
-                d.display.raise(s.w, std.mem.take(mut d.token))
-                s.find_method(d)
-                s.begin(mut d, mut b, id)
-                s.follow(mut d, mut b)
-                if s.is_empty { s.focus(mut d, mut b, true) }
-                shells.push(move s)
-            }
-            // When all go at once, as docks do it, what was open there comes back the next time. Some pages take a moment to agree.
-            if !d.stays && shells.all({ s => s.done }) { break }
-            while !b.is_ending() && shells.find_index({ s => s.done }) is .Some(i) { if shells.try_remove(i) is .Some(s) { s.close(mut d, mut b) } }
-        }
+        b.look_at(ends)
+        go_on(mut shells, mut d, mut b, has_agents, { mut b, move n =>
+            if n is .Ready(fd) && fd == ends { b.end_now() }
+            .Some(n)
+        })
         goes_on = d.done && b.newer.again
         // Somebody may have moved it since.
         if shells.find_index({ s => s.id == b.front() }) is .Some(i) { shells[i].note_shape(mut d, b) }
@@ -344,6 +306,63 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
     ended?
     if d.lost != "" { fail hemo.window.NoDisplay { why: d.lost.clone() } }
     goes_on
+}
+
+/// Goes on until the last window is closed, or the browser ends. `hear` gets all news first, and leaves what isn't for it.
+priv fn go_on(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, has_agents: bool, hear: (mut hemo.Browser, move hemo.News) -> Option<hemo.News>) needs { Desk } {
+    while !d.done {
+        let watches = d.display.watches()
+        if d.wishes.fd() >= 0 { watches.push(hemo.Watch { fd: d.wishes.fd(), write: d.wishes.flush() }) }
+        if d.keyring.fd() >= 0 { watches.push(hemo.Watch { fd: d.keyring.fd(), write: d.keyring.flush() }) }
+        if d.finder.fd() >= 0 { watches.push(hemo.Watch { fd: d.finder.fd(), write: d.finder.flush() }) }
+        if d.notices.bus.fd >= 0 { watches.push(hemo.Watch { fd: d.notices.bus.fd, write: d.notices.bus.flush() }) }
+        if d.remote.bus.fd >= 0 { watches.push(hemo.Watch { fd: d.remote.bus.fd, write: d.remote.bus.flush() }) }
+        for fd in d.choosers.fds() { watches.push(hemo.Watch { fd }) }
+        let due = if d.wanted.is_empty() { std.num.min(d.display.due, b.idles_until()) } else { 0u64 }
+        for s in mut shells {
+            watches.append_move(s.access.watches())
+            if s.method.fd >= 0 { watches.push(hemo.Watch { fd: s.method.fd, write: s.method.flush() }) }
+            due = std.num.min(due, s.due(d, b))
+        }
+        for n in move b.wait(watches, .Some(due)) { if move hear(mut b, move n) is .Some(x) { pass(mut shells, mut d, mut b, move x) } }
+        if std.sys.Clock.now() >= d.display.due { read(mut shells, mut d, mut b) }
+        if std.mem.take(mut d.looks_new) { for s in mut shells { s.look_again(mut d, mut b) } }
+        for s in mut shells { s.work(mut d, mut b) }
+        let plays = b.media()
+        d.remote.show(if plays is .Some((_, m)) { .Some(m.clone()) } else { .None })
+        let its: Option<u64> = if plays is .Some((number, _)) { shells.find_index({ s => s.id == b.window_of(number) }) } else { .None }
+        d.display.show_media(if its is .Some(i) { shells[i].w } else { hemo.window.Window { id: 0 } }, if plays is .Some((_, m)) && its.is_some() { .Some(m.clone()) } else { .None })
+        let awake = shells.find_index({ s => !s.done && b.keeps_awake(s.id) })
+        if !d.display.stay_awake(if awake is .Some(i) { .Some(shells[i].w) } else { .None }) { d.wishes.stay_awake(awake.is_some()) }
+        if std.mem.take(mut d.let_go) is .Some((x, y)) { drop_tab(mut shells, mut d, mut b, x, y) }
+        for id in std.mem.take(mut d.wanted) {
+            let s = open_shell(mut d, has_agents, b.size_of(id), b.is_apart(id))
+            s.first = std.mem.take(mut d.first)
+            // The user did something for that, so it may come to the front.
+            d.display.raise(s.w, std.mem.take(mut d.token))
+            s.find_method(d)
+            s.begin(mut d, mut b, id)
+            s.follow(mut d, mut b)
+            if s.is_empty { s.focus(mut d, mut b, true) }
+            shells.push(move s)
+            b.answer_shown()
+        }
+        // When all go at once, as docks do it, what was open there comes back the next time. Some pages take a moment to agree.
+        if !d.stays && !b.lives_on() && shells.all({ s => s.done }) { break }
+        while !b.is_ending() && shells.find_index({ s => s.done }) is .Some(i) { if shells.try_remove(i) is .Some(s) { s.close(mut d, mut b) } }
+        if b.is_through() { break }
+    }
+}
+
+/// Gives the browser of an agent that began without a window this one, and others when it wants them, until it ends or the display does.
+pub fn show(mut b: hemo.Browser, id: u32, hear: (mut hemo.Browser, move hemo.News) -> Option<hemo.News>) needs { Desk } fails { hemo.window.NoDisplay } {
+    let d = Desktop { display: hemo.window.Display.open(false)?, wishes: hemo.window.Wishes.open(), wanted: [id] }
+    d.display.enlarge(d.wishes.larger())
+    let shells: Vec<Shell> = []
+    go_on(mut shells, mut d, mut b, true, hear)
+    if d.lost == "" { return }
+    b.stay_in(d.lost)
+    for s in shells { b.close_front(s.id) }
 }
 
 /// Opens a private window. On a Mac that is one app with the others.
@@ -1461,8 +1480,8 @@ priv fn place_of(what: str) -> str { match what { "website" => "https://hemoglob
 /// Closes the window, once no page objects or the user agrees to leave those that do. The last one ends the browser, but for a Mac.
 priv fn Shell.leave(mut s: Shell, d: Desktop, mut b: hemo.Browser) needs { Desk } { if d.stays || b.windows() > 1 { b.ask_to_end(s.id) } else { s.quit(mut b) } }
 
-/// Ends the browser, unless something speaks against it that the user has to know of.
-priv fn Shell.quit(mut s: Shell, mut b: hemo.Browser) needs { Desk } { if s.may_quit(mut b) { b.ask_to_end() } }
+/// Ends the browser, unless something speaks against it that the user has to know of. That of an agent goes on without its windows.
+priv fn Shell.quit(mut s: Shell, mut b: hemo.Browser) needs { Desk } { if b.lives_on() { b.go_in(true) } else if s.may_quit(mut b) { b.ask_to_end() } }
 
 /// With files on their way only when the user says so again.
 priv fn Shell.may_quit(mut s: Shell, mut b: hemo.Browser) -> bool needs { Desk } {
