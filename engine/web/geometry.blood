@@ -25,9 +25,12 @@ pub enum RectDo { @js.Builtins(name: "toJSON") ToJson }
 // --- Boxes --------------------------------------------------------------------------------------
 
 /// Lets something answer where it is although `content-visibility` or a closed `<details>` around it hides it. A layout with all of that takes the place of the
-/// page's until `hide_again`, and nobody may look at the page or change it before. Answers whether it did.
-fn show_hidden(mut p: page.Page, n: dom.NodeId) -> bool {
-    if n.is_none() || box_of(p, n).is_some() || !is_shown(p, n) || !is_skipped(p, n) { return false }
+/// page's until `hide_again`, and nobody may look at the page or change it before. `inside`: the question is about what is in it, which it may hide itself.
+/// Answers whether it did.
+fn show_hidden(mut p: page.Page, n: dom.NodeId, inside: bool = false) -> bool {
+    if n.is_none() || !is_shown(p, n) { return false }
+    let b = box_of(p, n)
+    if if b.is_some() { !inside || !p.tree.skips(p.css, b) } else { !is_skipped(p, n) } { return false }
     if p.behind.is_none() { p.behind = .Some(layout.layout(p.dom, p.css, mut p.fonts, p.images, p.viewport(), true)) }
     hide_again(mut p)
     true
@@ -278,7 +281,7 @@ priv fn offset_parent(p: page.Page, n: dom.NodeId) -> dom.NodeId {
 
 priv fn box_get(mut p: page.Page, x: BoxProp, n: dom.NodeId) -> js.Value {
     if !read_layout(mut p) { return js.ZERO }
-    let hides = show_hidden(mut p, n)
+    let hides = show_hidden(mut p, n, x is .ScrollWidth | .ScrollHeight | .ScrollLeft | .ScrollTop)
     let v = box_value(p, x, n)
     if hides { hide_again(mut p) }
     v
@@ -358,8 +361,10 @@ priv fn scroll_on(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, way: SnapWay,
     let now = scroll_of(p.dom, node)
     if !scrolls(p, n) { return now }
     forget_aim(mut p, node)
+    let hides = show_hidden(mut p, n, true)
     let to = snapped(mut p, n, now, (held_scroll(p, n, x, true), held_scroll(p, n, y, false)), way)
     go(mut p, n, to, pace)
+    if hides { hide_again(mut p) }
     to
 }
 
@@ -410,7 +415,7 @@ pub fn hold_scrolls(mut p: page.Page) {
             continue
         }
         p.rolled.push(target)
-        if is_page_scroller(p.dom, n) || box_of(p, n).is_some() && scrolls(p, n) { put_scroll(mut p, n, x, y + anchor_shift(p, target)) }
+        if is_page_scroller(p.dom, n) || box_of(p, n).is_some() && scrolls(p, n) && !p.tree.skips(p.css, box_of(p, n)) { put_scroll(mut p, n, x, y + anchor_shift(p, target)) }
     }
     p.anchors.clear()
     show_starts(mut p)
@@ -582,6 +587,7 @@ priv fn pace_of(mut p: page.Page, how: js.Value) -> Pace fails { js.Throw } {
 /// Scrolls everything around `n` so that it shows, with its `scroll-margin`. `block` and `inline` are `start`, `center`, `end`,
 /// `nearest`, or one of two that bring to the middle what is out of sight: for the rest `needed` is `nearest`, and `hidden` nothing.
 pub fn scroll_into_view(mut p: page.Page, n: dom.NodeId, block: str, inline: str, pace: Pace = .Now) {
+    bring_near(mut p, n)
     p.update_layout()
     // What is fixed doesn't move with anything.
     let s = p.css.style(n)
@@ -727,7 +733,8 @@ priv fn box_do(mut p: page.Page, x: BoxDo, n: dom.NodeId, a: js.Args) -> js.Valu
             let how = p.vm.arg(a, 0)
             let see = bool_option(mut p, how, "visibilityProperty")? || bool_option(mut p, how, "checkVisibilityCSS")?
             let opaque = bool_option(mut p, how, "opacityProperty")? || bool_option(mut p, how, "checkOpacity")?
-            if !can_show(p, n) || see && p.css.style(n).visibility != .Visible { return js.FALSE }
+            let is_near = bool_option(mut p, how, "contentVisibilityAuto")?
+            if !can_show(p, n) && (is_near || !is_away(p, n)) || see && p.css.style(n).visibility != .Visible { return js.FALSE }
             let at = n
             while at.is_some() {
                 if opaque && p.css.style(at).opacity == 0.0 { return js.FALSE }
