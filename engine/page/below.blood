@@ -27,6 +27,8 @@ priv const LEAST_TRAYS: u64 = 5
 const BELOW_AHEAD: f64 = 1.0
 /// So many milliseconds a film is painted for somebody who wants a picture of the page.
 const HELD: f64 = 5000.0
+/// So long a page waits for a frame that has to paint its film again.
+priv const REPAINTED: f64 = 100.0
 const MOST_BELOW: u32 = 130
 /// Smaller films are little work to paint, in pixels.
 priv const LEAST_BELOW: u64 = 200_000
@@ -184,6 +186,8 @@ struct Below {
     part: paint.Rect = paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     /// Until then the film is painted, as somebody wants a picture of the page with it.
     held: f64 = 0.0
+    /// Until then the last picture of the page stays, if a frame has to paint its film again.
+    waits: Option<f64> = .None
     /// Boxes over it change its pixels, as frosted glass does, and those that they have are of this time: these are painted, and only these.
     has_glass: bool = false
     glass_of: f64 = NEVER
@@ -250,13 +254,26 @@ priv fn Page.hole_in(mut p: Page, i: u64) -> Option<Hole> {
     let .Through(h) = p.children.all[i].shine else { return .None }
     let (child, n, (width, height)) = (p.children.all[i].id, p.children.all[i].node, pixels_of(p.children.all[i].view))
     let (all, seen) = p.place_below(n)?
-    let (kx, ky) = (all.w / width.to_f32(), all.h / height.to_f32())
+    // On a screen of another scale the last picture is as large as before until the next one comes.
+    let grown = p.view.scale / (if p.images.nodes.get_view(n.i) is .Some(b) { b.density } else { p.view.scale })
+    let (kx, ky) = (all.w / width.to_f32() * grown, all.h / height.to_f32() * grown)
     let (x, y) = (all.x + h.seen.x.to_f32() * kx, all.y + h.seen.y.to_f32() * ky)
     let a = paint.Area { x0: x.round().to_i32(), y0: y.round().to_i32(), x1: (x + h.seen.width.to_f32() * kx).round().to_i32(), y1: (y + h.seen.height.to_f32() * ky).round().to_i32() }.meet(seen)
     if a.is_empty() { return .None }
     p.films.below.frame = n
     p.films.below.part = paint.Rect { x: h.seen.x.to_f32(), y: h.seen.y.to_f32(), w: h.seen.width.to_f32(), h: h.seen.height.to_f32() }
     .Some(Hole { left: all.x + h.left * kx, top: all.y + h.top * ky, width: h.width * kx, height: h.height * ky, seen: patch_of(a), child })
+}
+
+/// Whether the last picture of the page better stays for a moment: something got in the way of the film in a frame, and that paints it again now.
+fn Page.awaits_film(mut p: Page) -> bool {
+    if !p.children.all.any({ c => c.shine is .Through(_) && c.in_view && !c.view.below }) {
+        p.films.below.waits = .None
+        return false
+    }
+    let until = p.films.below.waits ?? p.now + REPAINTED
+    p.films.below.waits = .Some(until)
+    p.now < until
 }
 
 /// Before a picture of the page: whether the film below it can still be there, and where.
