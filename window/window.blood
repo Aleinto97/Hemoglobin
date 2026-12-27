@@ -2,14 +2,16 @@
 namespace hemo.window
 
 /// Opens a window. The size is in device pixels and without the frame; the desktop may give it
-/// another one, and then `EventKind.Resized` comes. `large`: it has all the room that there is, and that size once it no longer does.
-pub fn Display.new_window(mut d: Display, title: str, width: u32, height: u32, large: bool = false) -> Window {
+/// another one, and then `EventKind.Resized` comes. `large`: it has all the room that there is, and that size once it no longer does. `above`: it is the small
+/// one that stays above all others, as far as the desktop can do that.
+pub fn Display.new_window(mut d: Display, title: str, width: u32, height: u32, large: bool = false, above: Option<Above> = .None) -> Window {
     let width = std.num.clamp(width, 1, 32767)
     let height = std.num.clamp(height, 1, 32767)
-    if std.os.target() is .MacOs | .Windows { return open_pane(mut d, title, width, height, large) }
-    if d.way.is_on { return open_top(mut d, title, width, height, large) }
+    if std.os.target() is .MacOs | .Windows { return open_pane(mut d, title, width, height, large, above) }
+    if d.way.is_on { return open_top(mut d, title, width, height, large, above is .Some(a) && !a.is_bare) }
     let (id, plate, k) = (new_id(mut d), new_id(mut d), d.manager)
-    let x = Shown { id, plate, width, height, scale: d.scale, rate: d.rate, own: [width, height], is_bare: k.leaves_frames, is_clear: k.leaves_frames && k.knows_rims && k.composes && d.clear.visual != 0 }
+    let is_bare = k.leaves_frames && above.is_none()
+    let x = Shown { id, plate, width, height, scale: d.scale, rate: d.rate, own: [width, height], is_bare, is_clear: is_bare && k.knows_rims && k.composes && d.clear.visual != 0, above }
     x.rim = rim_of(d, x)
     x.outer = [width + 2 * x.rim, height + 2 * x.rim]
     let ink = ink_of(d, x)
@@ -21,8 +23,9 @@ pub fn Display.new_window(mut d: Display, title: str, width: u32, height: u32, l
     // No background, so that nothing flashes when the window grows, or one that nobody sees around a shadow.
     let (rest, no_picture, no_colour): (u32, u32, u32) = (0x8 | 0x10 | 0x800 | 0x2000, 0x1, 0x2)
     let no_border = pair(0, 1)
+    let (left, top) = if above is .Some(a) { (a.x, a.y) } else { (0i32, 0i32) }
     request(mut d, CREATE_WINDOW, ink.depth, [
-        id, d.screen.root, 0, pair(x.outer[0].to_u16(), x.outer[1].to_u16()), no_border, ink.visual, rest | if x.is_clear { no_colour } else { no_picture }, 0, 0,
+        id, d.screen.root, left.cast_unsigned() & 0xFFFF | top.cast_unsigned() << 16, pair(x.outer[0].to_u16(), x.outer[1].to_u16()), no_border, ink.visual, rest | if x.is_clear { no_colour } else { no_picture }, 0, 0,
         copy_from_top_left, events, ink.colormap,
     ], [])
     request(mut d, CREATE_WINDOW, ink.depth, [
@@ -55,6 +58,7 @@ pub fn Display.new_window(mut d: Display, title: str, width: u32, height: u32, l
     let version: u32 = 5
     set_property(mut d, id, "XdndAware", "ATOM", 32, to_bytes([version]))
     if large { set_property(mut d, id, "_NET_WM_STATE", "ATOM", 32, to_bytes([atom(d, "_NET_WM_STATE_MAXIMIZED_VERT"), atom(d, "_NET_WM_STATE_MAXIMIZED_HORZ")])) }
+    if above is .Some(a) { stand_above(mut d, w, a) }
     request(mut d, MAP_WINDOW, 0, [id], [])
     w
 }
@@ -113,7 +117,7 @@ pub fn Display.set_min_size(mut d: Display, w: Window, width: u32, height: u32) 
     if d.way.is_on { return say(mut d, top_of(d, w), 8, [(width.to_f32() / scale).to_u32(), (height.to_f32() / scale).to_u32()]) }
     let i = find(d, w.id) ?? return
     d.windows[i].least = [width, height]
-    tell_hints(mut d, i)
+    tell_hints(mut d, w)
 }
 
 /// Covers the whole screen, or goes back to before. The window manager does it, so
@@ -196,8 +200,10 @@ pub fn Display.print(mut d: Display, w: Window, printer: str, title: str, sheet:
 
 /// Says that we are there to whoever gave this start its name, or the desktop shows until its patience ends that something is on its way. Nobody
 /// else ends that when the window was there before. The text goes to all, in pieces of 20 bytes and with a zero after it.
-priv fn end_start(mut d: Display, w: Window, name: str) {
-    let text = std.bytes.of_str("remove: ID=\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+priv fn end_start(mut d: Display, w: Window, name: str) { tell_starts(mut d, w, "remove: ID=\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\"") }
+
+priv fn tell_starts(mut d: Display, w: Window, what: str) {
+    let text = std.bytes.of_str(what)
     while text.len() % 20 != 19 { text.push(0) }
     text.push(0)
     let property_events: u32 = 0x40_0000
@@ -348,7 +354,7 @@ pub fn Display.open_menu(mut d: Display, w: Window, x: f32, y: f32) {
     if d.desk.on_windows { return want(mut d, .Menu { id: w.id, x, y }) }
     if d.way.is_on { return say(mut d, top_of(d, w), 4, [global(d, "wl_seat"), d.way.seat.serial, (x * d.larger).to_i32().cast_unsigned(), (y * d.larger).to_i32().cast_unsigned()]) }
     if !d.manager.has_menu { return }
-    let_go_of_mouse(mut d)
+    request(mut d, UNGRAB_POINTER, 0, [d.time], [])
     let any_device: u32 = 2
     tell_manager(mut d, w, "_GTK_SHOW_WINDOW_MENU", [any_device, d.pressed[0].cast_unsigned(), d.pressed[1].cast_unsigned(), 0, 0])
 }
