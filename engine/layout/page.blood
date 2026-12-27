@@ -338,6 +338,24 @@ pub fn Tree.rects(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId) -> Vec<paint.R
     out
 }
 
+/// The same as scripts hear it: an inline element with blocks in it has a line before them and one behind, even if nothing is on it.
+pub fn Tree.client_rects(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId) -> Vec<paint.Rect> {
+    let b = if n.i < t.of_node.len() { t.of_node[n.i] } else { NO_BOX }
+    if b.is_none() || t.boxes[b.i].kind != .Inline { return t.rects(d, c, n) }
+    let out: Vec<paint.Rect> = []
+    if t.beside_blocks(c, b, false) is .Some(at) { out.push(t.empty_at(d, c, b, at)) }
+    out.append_move(t.rects(d, c, n))
+    while t.boxes[b.i].more.is_some() { b = t.boxes[b.i].more }
+    if t.beside_blocks(c, b, true) is .Some(at) { out.push(t.empty_at(d, c, b, at)) }
+    out
+}
+
+/// An empty rectangle on the page at a point counted from the corner of `b`.
+priv fn Tree.empty_at(t: Tree, d: dom.Dom, c: css.Css, b: BoxId, at: (f32, f32)) -> paint.Rect {
+    let ((left, top), p) = (page_scroll(t, d), t.points_of(d, c, b, [at])[0])
+    paint.Rect { x: p.0 + left, y: p.1 + top, w: 0.0, h: 0.0 }
+}
+
 /// Whether the first box of an inline element has nothing in it but others that begin and that nobody sees, and doesn't show either.
 priv fn Tree.is_ahead(t: Tree, c: css.Css, b: BoxId) -> bool {
     let at = b
@@ -659,18 +677,23 @@ fn Tree.restyle_some(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, touched
     let (some, others) = (Vec.filled<bool>(d.nodes.len(), false), Vec.filled<bool>(d.nodes.len(), false))
     for i in 0..std.num.min(m.of_node.len(), c.of_node.len()) {
         let (a, b) = (m.of_node[i], c.of_node[i])
-        if a == b { continue }
+        if a == b {
+            if c.rewritten.contains(b) { if c.resized.contains(b) { others[i] = true } else { some[i] = true } }
+            continue
+        }
         if i < t.of_node.len() && t.of_node[i].is_some() && looks_same_size(c, a, b, is_control(d, i)) { some[i] = true } else { others[i] = true }
     }
     let (keys, styles) = (c.of_pseudo.keys_view(), c.of_pseudo.values_view())
     for i in 0..keys.len() {
         let a = m.of_pseudo.get_cloned(keys[i]) ?? 0
-        if a == styles[i] { continue }
-        if looks_same_size(c, a, styles[i], true) { some[keys[i].0] = true } else { others[keys[i].0] = true }
+        if a == styles[i] && !c.rewritten.contains(a) { continue }
+        let looks = if a == styles[i] { !c.resized.contains(a) } else { looks_same_size(c, a, styles[i], true) }
+        if looks { some[keys[i].0] = true } else { others[keys[i].0] = true }
     }
     for k in m.of_pseudo.keys_view() { if !c.of_pseudo.contains(k) && k.0 < others.len() { others[k.0] = true } }
     for n in touched { if n.i < others.len() { others[n.i] = true } }
-    let (news, was, any) = (Vec.filled<bool>(d.nodes.len(), false), m.of_node.clone(), false)
+    let (news, was, drawn) = (Vec.filled<bool>(d.nodes.len(), false), m.of_node.clone(), if c.rewritten.is_empty() && c.cascade.redrawn.is_empty() { [] } else { t.redrawn(m, d, c) })
+    let any = !drawn.is_empty()
     for i in 0..some.len() {
         if !some[i] || others[i] { continue }
         any = true
@@ -680,7 +703,7 @@ fn Tree.restyle_some(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, touched
     if !any { return ([], []) }
     for i in 0..keys.len() { if some[keys[i].0] && !others[keys[i].0] { m.of_pseudo.insert(keys[i], styles[i]) } }
     let g = std.mem.replace(mut t.stage, .None)
-    t.put_styles(mut m, d, c, sees, news, was, move g, [])
+    t.put_styles(mut m, d, c, sees, news, was, move g, move drawn)
 }
 
 /// Whether boxes with style `b` instead of `a` have the same size and place, in the order of painting as well. `strict`: it counts whether the
