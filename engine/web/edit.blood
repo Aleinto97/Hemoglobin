@@ -1069,10 +1069,10 @@ priv fn pick(mut p: page.Page, x: f32, y: f32, by: Unit, extend: bool) {
             let anchor = if p.dom.controls[c].backward { p.dom.controls[c].to } else { p.dom.controls[c].from }
             from = dom.Point { node: field, at: anchor }
         } else if ends(p) is .Some(s) {
-            from = s.0
             // After a double click it goes on by words, and those of the double click stay.
             let first = p.web.input.picking
             if first.by != .Character && s.0 != s.1 && (s.0 == first.from || s.0 == first.to) { return pick_to(mut p, x, y) }
+            from = s.0
         }
         to = from
         p.web.input.picking = Picking { from, to, by }
@@ -1199,7 +1199,7 @@ priv fn selected_text(mut p: page.Page) -> str {
         let (from, to) = field_range(p, field, text)
         return text[from..to].clone()
     }
-    text_on_page(mut p, selected(p) ?? return "")
+    text_on_page(mut p, selected(p) ?? return "", true)
 }
 
 /// What people have selected, and the element that this is in.
@@ -1232,7 +1232,10 @@ priv fn selected_html(mut p: page.Page) -> str {
         if p.dom.is_element(n) { to.push(n) }
         n = p.dom.following(n, made)
     }
-    if from.len() == to.len() { for i in 0..from.len() { if p.dom.nodes[from[i].i].tag == p.dom.nodes[to[i].i].tag { write_look(mut p, from[i], to[i]) } } }
+    if [p.dom.nodes[x.i].tag for x in from] == [p.dom.nodes[x.i].tag for x in to] {
+        for i in 0..from.len() { write_look(mut p, from[i], to[i]) }
+        for i in 0..from.len() { copy_what_shows(mut p, from[i], to[i], 0) }
+    }
     // The parts of a table need all of it. Items need their list, but one item alone is only its text.
     let whole = false
     while at.is_some() && (whole || !is_block(p, at) || p.dom.nodes[at.i].tag is .H1 | .H2 | .H3 | .H4 | .H5 | .H6 | .Pre | .Ul | .Ol | .Table | .Thead | .Tbody | .Tfoot | .Tr) {
@@ -1256,6 +1259,30 @@ priv fn selected_html(mut p: page.Page) -> str {
         n = p.dom.following(n, made)
     }
     htm.serialize(p.dom, made, false)
+}
+
+/// Takes from the copy of an element what nobody sees or can select, and puts in what is in its shadow tree: other programs know neither the rules
+/// of the page nor such trees.
+priv fn copy_what_shows(mut p: page.Page, n: dom.NodeId, copy: dom.NodeId, depth: u32) {
+    if is_left_out(p, n) || !is_selectable(p, n) && p.css.style(n).visibility == .Visible || p.dom.is_tag(n, .Title) { return p.dom.remove(copy) }
+    if p.css.style(n).visibility != .Visible { for x in p.dom.children(copy) { if p.dom.kind(x) == .Text { p.dom.remove(x) } } }
+    let (given, had) = (p.dom.children(n), p.dom.children(copy))
+    if p.dom.nodes[n.i].shadow.is_none() || given.len() != had.len() { return }
+    for x in had { p.dom.remove(x) }
+    for x in css.flat_children(p.dom, n) { copy_shadow(mut p, x, copy, given, had, depth + 1) }
+}
+
+/// Copies what a shadow tree shows into `to`. `given` stands in front of the tree, and `had` are the copies of that.
+priv fn copy_shadow(mut p: page.Page, n: dom.NodeId, to: dom.NodeId, given: Vec<dom.NodeId>, had: Vec<dom.NodeId>, depth: u32) {
+    if given.find_index({ x => x == n }) is .Some(i) { return p.dom.append(to, had[i]) }
+    // shortcut: what is deeper stays out, copy it without recursion once a page has that
+    if depth > 100 || is_left_out(p, n) { return }
+    let copy = p.dom.clone_node(n, false, p.dom.nodes[to.i].doc)
+    p.dom.append(to, copy)
+    if !p.dom.is_element(n) { return }
+    write_look(mut p, n, copy)
+    for x in css.flat_children(p.dom, n) { copy_shadow(mut p, x, copy, given, had, depth + 1) }
+    if !is_selectable(p, n) { p.dom.remove(copy) }
 }
 
 /// Whether rules of the page say how text in an element looks.
