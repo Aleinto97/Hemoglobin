@@ -283,8 +283,7 @@ const STOPPED: u32 = 64
 const HALTED: u32 = 128
 const CANCELED: u32 = 256
 
-/// `items` of a listener: the type, the function or object, its bits, and one more value. For a
-/// handler that is the text of the attribute when we last looked, for `CUT` whose listener it is.
+/// `items` of a listener: the type, the function or object, its bits and, for an attribute, the last text we saw on it.
 const LISTENER_TYPE: u64 = 0
 const LISTENER_CALL: u64 = 1
 const LISTENER_BITS: u64 = 2
@@ -297,7 +296,7 @@ const REMOVED: u32 = 8
 /// `onclick` in one of its forms. A text in place of the function isn't compiled yet, and null
 /// means that there is none now.
 const HANDLER: u32 = 16
-/// Hidden, on an AbortSignal: once it aborts, the listener in `LISTENER_CALL` goes.
+/// Hidden, on an AbortSignal: a weak map from each listener to its target, so neither stays for the signal alone.
 const CUT: u32 = 32
 
 const MOUSE_FLAGS: u32 = 7
@@ -1238,7 +1237,13 @@ priv fn listen(mut p: page.Page, f: ListenFn, this: js.Value, a: js.Args) fails 
     if !signal.is_undefined() {
         let l = find_listener(mut p, o, type, .Some(call), bits & CAPTURE)
         let abort = p.vm.new_str("abort")
-        add_listener(mut p, signal.as_obj(), abort, l.value(), CUT, o.value())
+        let cut = find_listener(mut p, signal.as_obj(), abort, .None, CUT)
+        let map = if cut.is_some() { p.vm.objs[cut.id].items[LISTENER_CALL].as_obj() } else {
+            let made = p.vm.new_table(.WeakMap, js.NO_OBJECT)
+            add_listener(mut p, signal.as_obj(), abort, made.value(), CUT, js.UNDEFINED)
+            made
+        }
+        let _ = p.vm.table_set(p.vm.table_of(map, .WeakMap), l.value(), o.value())
     }
 }
 
@@ -1857,7 +1862,11 @@ priv fn listeners_at(mut p: page.Page, o: js.Object, type: js.Str, is_down: bool
         if bits & CUT != 0 { cut.push(l) } else { out.push(l) }
     }
     for l in cut {
-        drop_listener(mut p, p.vm.objs[l.id].items[LISTENER_MORE].as_obj(), p.vm.objs[l.id].items[LISTENER_CALL].as_obj())
+        let id = p.vm.table_of(p.vm.objs[l.id].items[LISTENER_CALL].as_obj(), .WeakMap)
+        for i in 0..p.vm.tables.cells[id].entries.len() {
+            let e = p.vm.tables.cells[id].entries[i]
+            if e.key != js.EMPTY { drop_listener(mut p, e.value.as_obj(), e.key.as_obj()) }
+        }
         drop_listener(mut p, o, l)
     }
     out
