@@ -124,6 +124,14 @@ test "the cache" {
             assert ask(net, mut l, move r).body == "x"
             let before = count(seen).0
             assert ask(net, mut l, request(5, fresh)).body == "x" && count(seen).0 == before + 1
+            // Asking the server for a part, or with a condition, leaves the whole file in the cache.
+            for h in [("Range", "bytes=0-"), ("If-None-Match", "\"old\"")] {
+                let r = request(10, fresh)
+                r.headers = [h.clone()]
+                let before = count(seen).0
+                assert ask(net, mut l, move r).body == "x" && count(seen).0 == before + 1
+                assert ask(net, mut l, request(10, fresh)).body == "x" && count(seen).0 == before + 1
+            }
             // A request that says no-store forgets what was there.
             let r = request(11, fresh)
             r.headers = [("Cache-Control", "no-store")]
@@ -352,6 +360,12 @@ test "hosts that want https" {
         ] { assert goes(net, try Quest.document(trip(from), .None, .None)) == to }
         net.take_strictness("a.example", strictly("max-age=0"), now)
         assert !net.is_strict("a.example")
+        for (first, want) in [("max-age=1000", true), ("max-age=0", false), ("includeSubDomains", false)] {
+            let a = strictly(first)
+            a.headers.push(("strict-transport-security", "max-age=1000"))
+            net.take_strictness("a.example", a, now)
+            assert net.is_strict("a.example") == want
+        }
 
         // A page loaded over https: gets nothing over http:, but tries to find images.
         let secure = Document.of(at("https://website.example/"), .Public)
@@ -493,9 +507,21 @@ test "a server that closed the connection" {
             let r = request(2, "$site/")
             r.method = "POST"
             r.body = std.bytes.of_str("x")
-            assert ask(net, mut l, move r).body == "ok" && count(seen).1 == 3
+            assert ask(net, mut l, move r).failed != "" && count(seen).1 == 2
             let _ = ask(net, mut l, request(3, "$site${say([("close", "1")])}"))
             assert ask(net, mut l, request(4, "$site/")).body == "ok" && count(seen).1 == 4
+
+            // The server reads the whole request and hangs up without a word.
+            for (method, tries) in [("GET", 2u64), ("POST", 1)] {
+                for used in [true, false] {
+                    if used { let _ = ask(net, mut l, request(6, "$site/")) }
+                    let before = count(seen).0
+                    let r = request(7, "$site/say?raw=")
+                    r.method = method.clone()
+                    if method == "POST" { r.body = std.bytes.of_str("buy") }
+                    assert ask(net, mut l, move r).failed != "" && count(seen).0 == before + (if used { tries } else { 1 })
+                }
+            }
 
             // Nobody is there at all.
             let port = free_port()
