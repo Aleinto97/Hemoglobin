@@ -44,6 +44,14 @@ place() { events "get {position, size} of window 1 of $US" | tr -d ,; }
 # A place in the window in front, wherever that is now.
 at() { read -r x y w h <<< "$(place)"; echo $((x + $1)) $((y + $2)); }
 corner() { read -r x y w h <<< "$(place)"; echo $((x + w - $1)) $((y + h - $1)); }
+# Says yes to a question of macOS, once it is there.
+allow() {
+  for i in $(seq 24); do
+    for asks in UserNotificationCenter CoreServicesUIAgent universalAccessAuthWarn; do events "tell process \"$asks\" to click button \"Allow\" of window 1" | grep -q '^button' && { sleep 1; return; }; done
+    sleep 0.5
+  done
+  echo "nobody asked. Windows are of: $(events 'get name of every process whose (count of windows) > 0')"
+}
 # out/Hemoglobin.app, much as tools/pack.py makes it.
 make_app() {
   local app=out/Hemoglobin.app/Contents; mkdir -p $app/MacOS; cp hemo $app/MacOS/hemo
