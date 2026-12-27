@@ -72,7 +72,7 @@ struct Strip {
     spans: f32 = 0.0
     /// How far down something came that sticks out of a box with a height of its own.
     spill: Option<At> = .None
-    /// How far something uncut in the box at hand sticks out of its columns, by pane. The pieces of that box are higher by as much.
+    /// How far something uncut in the box at hand sticks out of its columns, by pane in their order. The pieces of that box are higher by as much.
     sticks: Vec<(u32, f32)> = []
     /// The pane that a box ends in which cuts off what is in it: there is nothing to see of that further on, so it isn't cut any more.
     stop: u32 = std.u32.MAX
@@ -212,20 +212,30 @@ fn Strip.next(mut s: Strip, a: At) -> At {
 fn Strip.stick(mut s: Strip, a: At) {
     let by = -s.left(a)
     if by <= SLACK || s.paper { return }
-    by = by.max(s.stuck(a.pane))
-    s.sticks.retain { x => x.0 != a.pane }
-    s.sticks.push((a.pane, by))
+    let i = s.sticks.view_of().partition_point({ x => x.0 < a.pane })
+    if i < s.sticks.len() && s.sticks[i].0 == a.pane { s.sticks[i] = (a.pane, s.sticks[i].1.max(by)) } else { let _ = try s.sticks.insert(i, (a.pane, by)) }
 }
 
-/// How far something in the box at hand sticks out of pane `k`.
-priv fn Strip.stuck(s: Strip, k: u32) -> f32 { (s.sticks.find({ x => x.0 == k }) ?? (k, 0.0)).1 }
+/// Notes the same for what stuck out of a box in this one.
+fn Strip.stick_all(mut s: Strip, all: Vec<(u32, f32)>) {
+    if s.sticks.is_empty() {
+        s.sticks = all.clone()
+        s.sticks.truncate(all.view_of().partition_point({ x => x.0 < s.stop }))
+    } else { for (pane, by) in all { s.stick(At { pane, y: s.edges[pane + 1] - s.lower(pane) + by }) } }
+}
+
+/// How far something sticks out of pane `k`, if `sticks` says so.
+fn stuck_out(sticks: Vec<(u32, f32)>, k: u32) -> f32 {
+    let i = sticks.view_of().partition_point({ x => x.0 < k })
+    if i < sticks.len() && sticks[i].0 == k { sticks[i].1 } else { 0.0 }
+}
 
 /// So much further down, over as many panes as that takes. `stuck`: what sticks out of those is part of that.
 fn Strip.down(mut s: Strip, a: At, by: f32, stuck: bool = false) -> At {
     let (at, rest) = (a, by)
     loop {
         // However much its edges take, something of a box is in each pane.
-        let room = s.left(at).max(if s.is_first(at) { 1.0 } else { 0.0 }) + if stuck { s.stuck(at.pane) } else { 0.0 }
+        let room = s.left(at).max(if s.is_first(at) { 1.0 } else { 0.0 }) + if stuck { stuck_out(s.sticks, at.pane) } else { 0.0 }
         if rest <= room + SLACK || at.pane + 2 >= MOST_PANES { return At { y: at.y + rest, ..at } }
         rest -= room
         s.miss(rest)
@@ -1081,10 +1091,10 @@ fn Work.break_up(mut w: Work, b: BoxId, top: At, tail: Tail) -> At {
     if w.strip.part == part && cuts(w.t, w.d, w.c, b).1 { w.strip.seen = std.num.max(seen, end.pane) }
     w.end_at(b, end, end.y - top.y)
     // What sticks out of it up to there sticks out of the box around it, too.
-    w.strip.sticks.retain { x => x.0 < end.pane }
+    w.strip.sticks.truncate(w.strip.sticks.view_of().partition_point({ x => x.0 < end.pane }))
     w.strip.stick(end)
     let own = std.mem.replace(mut w.strip.sticks, move sticks)
-    for (pane, by) in own { w.strip.stick(At { pane, y: w.strip.edges[pane + 1] - w.strip.lower(pane) + by }) }
+    w.strip.stick_all(own)
     if !own.is_empty() || w.sticks.contains(b.i) { w.sticks.insert(b.i, move own) }
     if end.y > top.y + SLACK && !w.is_out(b) && w.style_float(b) == .None { w.strip.begun = true }
     w.info[b.i].far_pane = if w.strip.part != part || w.strip.paper || cuts(w.t, w.d, w.c, b).1 { end.pane } else { std.num.max(content.pane, if w.strip.seen > seen { w.strip.seen } else { end.pane }) }
