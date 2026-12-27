@@ -1,10 +1,12 @@
-/// The same windows where a process of their own has them, as on macOS: the package `cocoa`. The functions of `Display` say there what they want
-/// by `want`, and what comes back becomes events here.
+/// The same windows where a process of their own has them: on macOS the package `cocoa`, on Windows `user32`. The functions of `Display` say there
+/// what they want by `want`, and what comes back becomes events here.
 namespace hemo.window
 
 /// What we know of that process.
 struct Desk {
     priv process: Option<hemo.Process> = .None
+    /// Which of the two it is.
+    on_windows: bool = std.os.windows()
     /// Its windows.
     priv panes: Vec<Pane> = []
     /// The screen that the next one comes to, and how the user wants programs to look.
@@ -48,21 +50,26 @@ priv struct Pane {
 }
 
 /// Starts the process with the windows, and waits until it knows the screen. The Dock and other programs speak to that one: macOS takes it for the
-/// app, whoever of us was started first. `is_guest`: that of another browser takes ours, too, and we have a socket to it already.
-priv fn open_desk(is_guest: bool) -> Display needs { std.sys.Env, std.os.Libc, Memory, hemo.Paper, std.sys.ProcSys, hemo.Sockets, std.Unsafe } fails { NoDisplay } {
-    let (sheet, pixels) = (if is_guest { hemo.Sheet { fd: hemo.SHEET } } else { hemo.Sheet.new() }, hemo.WHOLE_SHEET / 4)
+/// app, whoever of us was started first. On Windows menus, input methods and dialogs bring code of others into it, and none of that into the browser.
+/// `is_guest`: that of another browser takes ours, too, and we have a socket to it already.
+priv fn open_desk(is_guest: bool) -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc, Memory, hemo.Paper, std.sys.ProcSys, hemo.Sockets, std.Unsafe } fails { NoDisplay } {
+    // What nobody writes to takes no memory on macOS. On Windows it counts, so more comes when it is needed: `Display.begin`.
+    let (sheet, pixels) = (if is_guest { hemo.Sheet { fd: hemo.SHEET } } else { hemo.Sheet.new() }, if std.os.windows() { 1u64 << 22 } else { hemo.WHOLE_SHEET / 4 })
     if !sheet.map(pixels) { fail NoDisplay { why: "There is no memory for windows." } }
     let d = Display.new(hemo.DOOR)
     if is_guest { for fd in [hemo.SHEET, hemo.DOOR] { std.sys.close_on_exec(fd) ?? () } } else {
         let env = [("${x.0}=${x.1}") for x in std.sys.Env.vars()]
-        let p = hemo.Process.start(hemo.first_program(), "--cocoa", env, sheet.fd) catch { std.sys.IoError { kind, .. } => fail NoDisplay { why: "The process for windows could not start: ${kind.message()}" } }
+        let program = if std.os.target() is .Windows { hemo.program_for_windows() } else { hemo.first_program() }
+        let p = hemo.Process.start(program, if std.os.windows() { "--user32" } else { "--cocoa" }, env, sheet.fd) catch { std.sys.IoError { kind, .. } => fail NoDisplay { why: "The process for windows could not start: ${kind.message()}" } }
         d.fd = p.fd
         d.desk.process = .Some(p)
     }
     d.shared = Shared { memory: std.ffi.MutPtr.from_raw<u32>(sheet.address), size: pixels, ready: true, ..Shared.new() }
     d.desk.sheet = sheet
-    let (read_and_write, private_and_empty) = (3i32, 0x1002i32)
-    d.way.block = hemo.Paper.mmap(0, BLOCK_SIZE, read_and_write, private_and_empty, -1, 0)
+    if std.os.target() is .MacOs {
+        let (read_and_write, private_and_empty) = (3i32, 0x1002i32)
+        d.way.block = hemo.Paper.mmap(0, BLOCK_SIZE, read_and_write, private_and_empty, -1, 0)
+    }
     d.way.waits = true
     d.settle()?
     d
@@ -71,6 +78,7 @@ priv fn open_desk(is_guest: bool) -> Display needs { std.sys.Env, std.os.Libc, M
 /// Starts a browser of its own that has its windows in the process of ours. So the two are one app for the user of a Mac, but nothing of what it
 /// shows there and what somebody types comes through here.
 pub fn Display.start_guest(mut d: Display, words: Vec<str>) needs { std.sys.Env, std.os.Libc, hemo.Paper, std.sys.ProcSys, hemo.Sockets } {
+    if !(std.os.target() is .MacOs) { return }
     let argv = words.clone()
     let _ = try argv.insert(1, "--guest")
     let (status, no_wait) = (std.sys.SpawnStatus { value: 0 }, 1i32)
@@ -100,6 +108,14 @@ priv fn bring_guest(mut d: Display) -> bool needs { std.os.Libc, Memory } {
     let _ = d.desk.guests.try_remove(0)
     d.outbox.push_bytes(body.view_of())
     true
+}
+
+/// More memory for pictures, for whom a window needs it now. What is in there stays.
+fn grow_sheet(mut d: Display, pixels: u64) needs { std.Unsafe, hemo.Paper } {
+    let pixels = pixels + pixels / 2
+    if !d.desk.sheet.map(pixels) { return }
+    d.shared.memory = std.ffi.MutPtr.from_raw<u32>(d.desk.sheet.address)
+    d.shared.size = pixels
 }
 
 priv fn want(mut d: Display, o: desk.Order) {
@@ -250,9 +266,9 @@ fn hear_desk(mut d: Display, mut events: Vec<Event>, n: desk.News) {
         .Guest => for _ in 0..2u64 { if d.desk.passed.try_remove(0) is .Some(fd) { d.way.seat.spent.push(fd) } }
         .Beat { id, at } => add(d, mut events, id, .Beat(at))
         .Mouse { id, kind, x, y, button, clicks, held, flags } => {
-            let mods = mods_on_mac(flags)
-            // The left button with Control is the right one for whoever has no other, and stays it until it goes up.
-            let is_right = button == 1 || button == 0 && if kind == .Up { d.desk.held & 3 == 2 } else { mods & page.CONTROL != 0 }
+            let mods = d.desk.mods(flags)
+            // On a Mac the left button with Control is the right one for whoever has no other, and stays it until it goes up.
+            let is_right = button == 1 || button == 0 && !d.desk.on_windows && if kind == .Up { d.desk.held & 3 == 2 } else { mods & page.CONTROL != 0 }
             let (button, bit): (u8, u8) = if is_right { (2, 2) } else { match button { 0 => (0, 1), 2 => (1, 4), 3 => (3, 0), 4 => (4, 0), _ => return } }
             d.desk.held = match kind {
                 // Somebody else may have had the mouse when it was let go.
@@ -268,7 +284,7 @@ fn hear_desk(mut d: Display, mut events: Vec<Event>, n: desk.News) {
         .MouseLeft(id) => add(d, mut events, id, .MouseLeft)
         .Wheel { id, x, y, dx, dy, exact, flags, fingers, leads } => {
             // A mouse wheel counts in lines, and macOS makes more of them the quicker it turns.
-            let (far, mods): (f32, u8) = (if exact { -1.0 } else { -WHEEL_STEP / 3.0 }, mods_on_mac(flags) | if exact { 0 } else { page.NOTCH })
+            let (far, mods): (f32, u8) = (if exact { -1.0 } else { -WHEEL_STEP / 3.0 }, d.desk.mods(flags) | if exact { 0 } else { page.NOTCH })
             let k = pane_of(d, id) ?? return
             let (across, down) = if fingers == .Come { (0.0f32, 0.0f32) } else { (d.desk.panes[k].across, d.desk.panes[k].down) }
             d.desk.panes[k].across = across + dx.abs()
@@ -278,9 +294,14 @@ fn hear_desk(mut d: Display, mut events: Vec<Event>, n: desk.News) {
             if dx != 0.0 || dy != 0.0 { add(d, mut events, id, .Wheel { x, y, dx: dx * far, dy: dy * far, mods }) }
             if fingers == .Off { add(d, mut events, id, .Lifted) }
         }
-        .Pinch { id, x, y, by, flags } => add(d, mut events, id, .Wheel { x, y, dx: 0.0, dy: -(1.0 + by).max(0.01).ln() * 100.0, mods: mods_on_mac(flags) | page.CONTROL | page.PINCH })
+        .Pinch { id, x, y, by, flags } => add(d, mut events, id, .Wheel { x, y, dx: 0.0, dy: -(1.0 + by).max(0.01).ln() * 100.0, mods: d.desk.mods(flags) | page.CONTROL | page.PINCH })
         .Taps { id, x, y } => add(d, mut events, id, .Taps { x, y })
-        .Key { id, key } => take_mac_key(mut d, mut events, id, key)
+        .Touch { id, finger, kind, x, y, flags: _, time } => {
+            d.time = time
+            let kind: page.MouseKind = match kind { .Down => .Down, .Move => .Move, .Up => .Up, .Gone => .Gone }
+            take_finger(mut d, mut events, kind, finger, .Some((x, y)), Spot { window: id, x, y, time, state: 0 })
+        }
+        .Key { id, key } => if d.desk.on_windows { take_windows_key(d, mut events, id, key) } else { take_mac_key(mut d, mut events, id, key) }
         .Draft { id, text, at } => draft_there(mut d, mut events, id, text, at)
         .Text { id, text, back } => {
             for _ in 0..std.num.min(back, 100) { for down in [true, false] { add(d, mut events, id, .Key { press: page.KeyPress { down, key: "Backspace", code: "Backspace", text: "", mods: 0, repeat: false }, raw: NO_KEY }) } }
@@ -288,6 +309,7 @@ fn hear_desk(mut d: Display, mut events: Vec<Event>, n: desk.News) {
         }
         .Pasted { id, text, html, image } => add(d, mut events, id, .Pasted(page.Clip { text: text.clone(), html: html_in(html), image: image.clone() }))
         .Chosen { id, paths } => add(d, mut events, id, .Chose(paths.clone()))
+        .Printed { id, ok } => add(d, mut events, id, .Printed(ok))
         .Files { id, x, y, paths, text, dropped } => add(d, mut events, id, .Files { x, y, paths: paths.clone(), text: text.clone(), dropped })
         .Asks { id, ask, of, name, with } => if pane_of(d, id).is_some() { add(d, mut events, id, .Asks { ask, of, name: name.clone(), with: with.clone() }) } else { want(mut d, .Says { ask, all: [] }) }
         .Does { id, of, name, with } => add(d, mut events, id, .Does { of, name: name.clone(), with: with.clone() })
@@ -305,8 +327,12 @@ priv fn pick(d: Display, mut events: Vec<Event>, what: str) {
     events.push(Event { window: Window { id: if k < d.desk.panes.len() { d.desk.panes[k].id } else { 0 } }, kind: .Picked(what.clone()) })
 }
 
+/// The keys that are held together with others, as the web has them.
+priv fn Desk.mods(d: Desk, flags: u32) -> u8 { if d.on_windows { mods_on_windows(flags) } else { mods_on_mac(flags) } }
+
 priv fn know_screen(mut d: Display, a: desk.About) {
     d.desk.about = a
+    d.touches = a.touch
     d.scale = a.scale
     d.rate = a.rate.clamp(20.0, 1000.0)
 }
@@ -339,6 +365,14 @@ priv fn know_pane(mut d: Display, mut events: Vec<Event>, id: u32, a: desk.About
 // --- The keyboard -------------------------------------------------------------------------------
 
 const NO_KEY: RawKey = RawKey { symbol: 0, code: 0, state: 0, down: false }
+
+/// A key on Windows. What an input method makes of it comes by itself: `desk.News.Draft`, `desk.News.Text`.
+priv fn take_windows_key(d: Display, mut events: Vec<Event>, id: u32, k: desk.Key) {
+    let press = press_on_windows(k)
+    // A page may know that there was a key, but not what it would have typed.
+    if k.taken { press.key = "Process"; press.text = "" }
+    add(d, mut events, id, .Key { press, raw: NO_KEY })
+}
 
 /// The input method wrote this for good.
 priv fn write_there(mut d: Display, mut events: Vec<Event>, id: u32, text: str) {

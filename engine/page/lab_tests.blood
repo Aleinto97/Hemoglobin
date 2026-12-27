@@ -139,16 +139,32 @@ fn Lab.run(mut l: Lab, ms: f64) {
 fn Lab.unpack(mut l: Lab) -> bool {
     let hands = std.mem.replace(mut l.hands, .None)
     let .Some(u) = move hands else { return false }
-    for x in move std.mem.take(mut l.p.near.packed) { u.take(move x) }
+    for x in move std.mem.take(mut l.p.near.packed) { u.reads.take(move x) }
     let made: Option<Unpacked> = .None
-    // The first job of a film only reads.
     while made.is_none() {
-        let next = u.begin(l.now)
-        let .Some(job) = move next else { break }
+        let read = u.reads.next(l.now)
+        let .Some(some) = move read else { break }
+        u.makes.take(move some)
+        let next = u.makes.begin(l.now)
+        let .Some(job) = move next else { continue }
         let plan = std.mem.replace(mut job.plan, .None)
-        for w in mut job.workers { w.work(plan) }
-        job.plan = move plan
-        made = u.end(move job)
+        if plan is .Some(x) {
+            for step in 0..x.steps() { for late in [false, true] { for m in mut job.makers {
+                for plane in 0..3u64 {
+                    let strips = m.lend_strips(x, step, late, plane)
+                    for t in mut strips { m.make_strip(x, step, late, plane, mut t) }
+                    m.take_strips(plane, move strips)
+                    let lent = m.lend(x, step, late, plane)
+                    let .Some(some) = move lent else { continue }
+                    let media.Lent { plane: all, from, to, size } = move some
+                    for k in 0..(to - from) / size { m.make_band(x, step, late, plane, k, mut all[from + k * size..from + k * size + size]) }
+                    m.give_back(plane, move all)
+                }
+                m.finish(x, step, late, job.wants)
+            } } }
+        }
+        if move plan is .Some(x) { u.reads.take_back(job.round, move x) }
+        made = .Some(u.makes.end(move job))
     }
     l.hands = .Some(move u)
     let .Some(x) = move made else { return false }
@@ -302,7 +318,7 @@ fn Lab.hear(mut l: Lab) {
             .Found { count, at, .. } => l.said.push("found $at of $count")
             .Child(c) => l.said.push("child ${c.id} ${c.url}${if c.source is .Some(m) { " with ${if m.type.starts_with("text/html") { "" } else { "${m.type} " }}${std.text.from_utf8_lossy(m.data)}" } else { "" }} ${c.view.width.to_u32()}x${c.view.height.to_u32()}")
             .ChildView { id, view } => l.said.push("view $id ${view.width.to_u32()}x${view.height.to_u32()}")
-            .ChildInput { id, input } => l.said.push("input $id ${match input { .Mouse(m) => "mouse ${m.x.to_i32()} ${m.y.to_i32()}", .Focused(on) => "focus $on", .Key(k) => "key ${k.key}", _ => "other" }}")
+            .ChildInput { id, input } => l.said.push("input $id ${match input { .Mouse(m) => "mouse ${m.x.to_i32()} ${m.y.to_i32()}", .Focused(on) => "focus $on", .Key(k) => "key ${k.key}", .InView(on) => "in view $on", _ => "other" }}")
             .ChildGone(id) => l.said.push("gone $id")
             .Dragged { dx, dy } if l.is_near => {
                 let i = l.numbers.find_index({ x => x.2 == by }) ?? continue
@@ -1859,6 +1875,17 @@ test "a script stands still until the system has looked for every font it measur
         console.log(pen.measureText('a').width > 0)
     </script>"##)
     assert l.log() == "true\ntrue\ntrue" && l.p.fonts.awaited == 0
+}
+
+test "the interface doesn't stand still for long when the system has yet to look for its fonts" {
+    for (trusted, want) in [(true, "true"), (false, "")] {
+        let l = lab_of([("https://a.example/", "<p id=p style=\"font: 20px One\">text</p><script>console.log(p.offsetWidth > 0)</script>")], Opening { trusted, ..Opening.blank() })
+        l.keeps_fonts = true
+        l.run(200.0)
+        assert l.log() == ""
+        l.run(400.0)
+        assert l.log() == want
+    }
 }
 
 test "each script says that it is loaded before the next one runs" {
@@ -5008,4 +5035,21 @@ test "left and top of what is placed in a grid count from its area" {
 test "automatic margins read back as the room they have, also of captions and where lines run down" {
     let l = played("<style>table { width: 300px; height: 200px } caption, p { width: 120px; height: 50px; margin: auto }</style><table><caption id=a></caption><tr><td></table><table style='writing-mode: vertical-lr'><caption id=b></caption><tr><td></table><div style='writing-mode: vertical-rl; height: 90px'><p id=c></p></div>")
     assert l.eval("[a, b, c].map(e => getComputedStyle(e).margin).join()") == "\"0px 90px,75px 0px,20px 0px\""
+}
+
+test "a snapshot says what a person typed, and not an agent or a script" {
+    let l = lab("<label>Name <input id=a></label><label>Code <input id=b></label><script>b.value = 'x'</script>")
+    l.run(300.0)
+    assert l.eval("a.focus()") == "undefined"
+    for key in ["4", "7"] { l.p.hear(.Key(KeyPress { down: true, key: key.clone(), code: "", text: key.clone(), mods: 0, repeat: false }), l.now) }
+    l.run(100.0)
+    let said = l.ask(.Snapshot { target: "" })
+    assert said.contains("= \"47\"$BY_HAND") && said.contains("= \"x\"") && !said.contains("\"x\"$BY_HAND")
+    // Whoever writes something else there did it then.
+    assert l.ask(.Fill { target: "#a", text: "Ada" }).contains("= \"Ada\"") && !l.ask(.Snapshot { target: "" }).contains(BY_HAND)
+    l.p.hear(.Paste(Clip { text: "y" }), l.now)
+    l.run(100.0)
+    assert l.ask(.Snapshot { target: "" }).contains(BY_HAND)
+    let _ = l.eval("a.value = 'z'")
+    assert !l.ask(.Snapshot { target: "" }).contains(BY_HAND)
 }
