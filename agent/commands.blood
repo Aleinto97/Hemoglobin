@@ -730,6 +730,8 @@ priv fn has_failed(e: net.Entry) -> bool { !(e.purpose is .Other && e.url.ends_w
 const MOST_IN_FULL: u64 = 5
 const MOST_OF_BODY: u64 = 2000
 const MOST_OLDER: u64 = 30
+/// What a list has after its first two things is told if it is no longer than that.
+const MOST_OF_LIST: u64 = 300
 
 /// `network slow 2000 /api`, `network fail /api`, and `network ok` for none of that.
 priv fn Browser.hinder(mut b: Browser, k: u64, p: Params) fails { Wrong } {
@@ -801,11 +803,45 @@ priv fn network_text(all: Vec<net.Entry>, find: str, full: bool = false) -> str 
             if text == "" { continue }
             let is_same = text.len() > MAX_BRIEF && last.get_cloned("$what ${e.url}") is .Some(x) && x == text
             last.insert("$what ${e.url}", text.clone())
-            lines.push(if is_same { "  $what: the same as the time before" } else if full || text.len() <= MOST_OF_BODY { "  $what: ${one_line(text)}" } else { "  $what: ${one_line(cut(text, MOST_OF_BODY))}… (${text.len()} characters: \"network ${one_line(find)} full\" has more)" })
+            let short = if full || is_same { text.clone() } else { short_lists(text) }
+            let told = if full || short.len() <= MOST_OF_BODY { short.clone() } else { "${cut(short, MOST_OF_BODY)}…" }
+            lines.push(if is_same { "  $what: the same as the time before" } else if told == text { "  $what: ${one_line(text)}" } else { "  $what: ${one_line(told)} (${text.len()} characters: \"network ${one_line(find)} full\" has more)" })
         }
         for m in e.messages { lines.push("  ${one_line(m)}") }
     }
     std.text.join(lines, "\n")
+}
+
+/// JSON with the first two things of each long list, and how many come after them.
+priv fn short_lists(text: str) -> str {
+    let bytes: [u8] = text
+    if !text.starts_with("{") && !text.starts_with("[") { return text.clone() }
+    // What is open: whether it is a list, and the commas in it so far.
+    let open: Vec<(bool, u64)> = []
+    // `out` has the text up to `done`. `rest`: where the third thing of a list begins, and how deep that list is.
+    let (out, done, rest, i, in_text): (str, u64, Option<(u64, u64)>, u64, bool) = ("", 0, .None, 0, false)
+    while i < bytes.len() {
+        let c = bytes[i]
+        if in_text {
+            if c == '\\' { i += 1 }
+            in_text = c != '"'
+        } else if c == '"' { in_text = true } else if c == '[' || c == '{' { open.push((c == '[', 0)) } else if c == ',' && !open.is_empty() {
+            let k = open.len() - 1
+            open[k].1 += 1
+            if rest.is_none() && open[k].0 && open[k].1 == 2 { rest = .Some((i, k)) }
+        } else if c == ']' || c == '}' {
+            let (_, commas) = open.pop() ?? return text.clone()
+            if rest is .Some((from, k)) && k == open.len() {
+                rest = .None
+                if i - from > MOST_OF_LIST {
+                    out.push("${text[done..from]}, … ${commas - 1} more")
+                    done = i
+                }
+            }
+        }
+        i += 1
+    }
+    "$out${text[done..]}"
 }
 
 /// Why a request failed, with what the server says to that.
@@ -1533,6 +1569,10 @@ test "requests are told by what matters of them" {
     assert network_text(all, "api") == "POST http://a/api/people  500 application/json 20 B 3 ms\n  sent: {\"name\":\"Ada\"}\n  got: {\"error\":   \"no\"}"
     let long: Vec<net.Entry> = [net.Entry { got: "x".repeat(3000), ..own.clone() }]
     assert network_text(long, "api").ends_with("x… (3000 characters: \"network api full\" has more)") && network_text(long, "api", true).ends_with("xxx")
+    // Of a long list two things show what the others are like, and what comes after it is told, too.
+    let list = "{\"a\":[${"{\"b\":[1,2,3],\"c\":\"],\\\"[\"},".repeat(40)}{}],\"all\":41}"
+    assert short_lists(list) == "{\"a\":[{\"b\":[1,2,3],\"c\":\"],\\\"[\"},{\"b\":[1,2,3],\"c\":\"],\\\"[\"}, … 39 more],\"all\":41}"
+    for odd in ["[1,2,3]", "]", "[}]", "[1,2,${"3,".repeat(300)}", "{\"a\\", "ä,ä", ""] { assert short_lists(odd) == odd }
     // What came twice is told once.
     let twice = network_text([long[0].clone(), long[0].clone(), own.clone()], "api").lines()
     assert twice.len() == 9 && twice[5] == "  got: the same as the time before" && twice[8] == "  got: {\"error\":   \"no\"}"
