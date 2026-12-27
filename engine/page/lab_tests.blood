@@ -44,11 +44,17 @@ struct Lab {
     is_near: bool = false
     /// What stands in for the thread that unpacks films, if there is one and it works.
     hands: Option<Unpacker> = .None
+    /// What the film below the page is made for, and what went into trays. The browser here has done with each at once.
+    aim: FilmAim = FilmAim {}
+    trays: Vec<Tray> = []
+    done: [u32; 16] = [0; 16]
     frames: u32 = 0
     /// Of each of those: the page around it, what that calls it, and its number.
     numbers: Vec<(u32, u32, u32)> = []
     /// The same of the Workers that come into this process.
     workers: Vec<(u32, u32, u32)> = []
+    /// `Out.Credential`
+    wishes: Vec<(u32, CredentialAsk)> = []
     /// Where they said that they went without another document.
     moves: Vec<str> = []
     /// What assistive programs hear.
@@ -139,13 +145,16 @@ fn Lab.run(mut l: Lab, ms: f64) {
 fn Lab.unpack(mut l: Lab) -> bool {
     let hands = std.mem.replace(mut l.hands, .None)
     let .Some(u) = move hands else { return false }
+    if std.mem.replace(mut l.p.near.film_aim, .None) is .Some(a) { l.aim = a }
+    u.makes.trays.room = l.p.films.below.room
     for x in move std.mem.take(mut l.p.near.packed) { u.reads.take(move x) }
     let made: Option<Unpacked> = .None
+    let place: Goes = .Nowhere
     while made.is_none() {
-        let read = u.reads.next(l.now)
+        let read = u.reads.next(l.now, l.aim)
         let .Some(some) = move read else { break }
         u.makes.take(move some)
-        let next = u.makes.begin(l.now)
+        let next = u.makes.begin(l.now, l.aim)
         let .Some(job) = move next else { continue }
         let plan = std.mem.replace(mut job.plan, .None)
         if plan is .Some(x) {
@@ -164,14 +173,22 @@ fn Lab.unpack(mut l: Lab) -> bool {
             } } }
         }
         if move plan is .Some(x) { u.reads.take_back(job.round, move x) }
-        made = .Some(u.makes.end(move job))
+        let x = u.makes.end(move job)
+        place = u.makes.place(mut x, l.now, l.aim, l.done)
+        made = .Some(move x)
     }
     l.hands = .Some(move u)
     let .Some(x) = move made else { return false }
-    let (w, h) = x.wants()
-    let pixels = Vec.filled<u32>(w.to_u64() * h.to_u64(), 0)
-    x.rows(0, mut pixels)
-    x.finish(move pixels)
+    if place is .Tray(k, t) {
+        x.lies_in(t)
+        l.trays.push(t)
+        l.done[k] = t.serial
+    } else if x.sizes() is .Some(s) {
+        let (w, h) = x.wants()
+        let pixels = Vec.filled<u32>(w.to_u64() * h.to_u64(), 0)
+        x.rows(s, 0, mut pixels)
+        x.finish(move pixels)
+    }
     l.now += 5.0
     l.p.unpacked(move x)
     true
@@ -254,7 +271,7 @@ fn Lab.hear(mut l: Lab) {
             .ChildInput { id, input } if l.is_near => {
                 let i = l.numbers.find_index({ x => x.0 == by && x.1 == id }) ?? continue
                 l.p.hear(.For(l.numbers[i].2), l.now)
-                l.p.hear(move input, l.now)
+                l.p.hear(unpacked(input), l.now)
             }
             .Fetch(r) => if l.holds { l.waiting.push(r) } else { l.answer(r) }
             .Font { id, name } => {
@@ -323,7 +340,7 @@ fn Lab.hear(mut l: Lab) {
             .Found { count, at, .. } => l.said.push("found $at of $count")
             .Child(c) => l.said.push("child ${c.id} ${c.url}${if c.source is .Some(m) { " with ${if m.type.starts_with("text/html") { "" } else { "${m.type} " }}${std.text.from_utf8_lossy(m.data)}" } else { "" }} ${c.view.width.to_u32()}x${c.view.height.to_u32()}")
             .ChildView { id, view } => l.said.push("view $id ${view.width.to_u32()}x${view.height.to_u32()}")
-            .ChildInput { id, input } => l.said.push("input $id ${match input { .Mouse(m) => "mouse ${m.x.to_i32()} ${m.y.to_i32()}", .Focused(on) => "focus $on", .Key(k) => "key ${k.key}", .InView(on) => "in view $on", _ => "other" }}")
+            .ChildInput { id, input } => l.said.push("input $id ${match unpacked(input) { .Mouse(m) => "mouse ${m.x.to_i32()} ${m.y.to_i32()}", .Focused(on) => "focus $on", .Key(k) => "key ${k.key}", .InView(on) => "in view $on", _ => "other" }}")
             .ChildGone(id) => l.said.push("gone $id")
             .Dragged { dx, dy } if l.is_near => {
                 let i = l.numbers.find_index({ x => x.2 == by }) ?? continue
@@ -416,11 +433,18 @@ fn Lab.hear(mut l: Lab) {
                 l.locks.retain { x => x.0 != id }
                 l.pass_locks()
             }
+            .Credential { id, ask } => l.wishes.push((id, ask))
             .ListLocks(id) => l.p.hear(.Locks { id, all: [KnownLock { name: x.1.clone(), shared: x.2, held: x.3, client: "me" } for x in l.locks] }, l.now)
             _ => {}
         }
         l.p.hear(.For(0), l.now)
     }
+}
+
+/// Back from `In.packed`.
+fn unpacked(bytes: Vec<u8>) -> In {
+    let r = bind.reader_with_limit(bytes, 1_000_000) catch { bind.TooLarge { .. } => return .MouseLeft }
+    bind.Pack.unpack(bytes, mut r) catch { std.Malformed { .. } => .MouseLeft }
 }
 
 fn Lab.pass_locks(mut l: Lab) {
