@@ -104,7 +104,7 @@ Your spaces, favourites, pinned tabs and folders from Arc can come along. An emp
 
 A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that.
 
-On Linux a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it.
+On Linux and Windows a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it.
 
 Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. "Block ads and trackers" in the menu turns that off. On 58 news sites, shops and forums whose question about cookies got a yes, the page in the middle then asks for 178 files instead of 384, is through after 2.5 seconds instead of 7.3, and takes 344 MB instead of 679. Many of the empty places that ads leave behind close, too. Some websites ask you to allow their ads again: "Allow ads on" with the name of the website, in the menu, does that for this one alone. The button at the front of the address says how many requests were left out. Which companies these are stands in [`quiet_names.blood`](quiet_names.blood), a list of our own: we looked at whom 1,240 websites ask. Agents and test suites see websites as they are, with all of it.
 
@@ -180,7 +180,7 @@ Two to use and to learn from are in `plugin/examples`. `others` adds `hemo other
 
 - Extensions of other browsers.
 - A graphics card: WebGL is drawn by the processor, in the process of the page.
-- Sound and pictures in calls (WebRTC has its data channels), the camera and the microphone on a Mac or on Windows, and films with copy protection.
+- Sound and pictures in calls (WebRTC has its data channels), the camera and the microphone on a Mac, and films with copy protection.
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
 - Dates before the time zones of today: `Temporal` and `Intl` know only the rules that hold now, and `Temporal` no calendars but `iso8601`, `gregory`, `buddhist` and `persian`.
 - In PDF files: filling in forms.
