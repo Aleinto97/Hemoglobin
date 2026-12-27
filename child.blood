@@ -8,8 +8,8 @@ const TURN: u64 = 2_000_000
 priv const BROWSER: std.sys.Token = std.sys.Token { raw: 0 }
 priv const HANDS: std.sys.Token = std.sys.Token { raw: 1 }
 
-/// Runs a page until the browser closes the socket. Answers the exit status. `sheet`: on Windows the handle of its `Sheet`.
-fn page_main(sheet: str) -> u8 needs { Jail, Seatbelt, Win32, Paper, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+/// Runs a page until the browser closes the socket. Answers the exit status. `sheet` and `trays`: on Windows the handles of those.
+fn page_main(sheet: str, trays: str) -> u8 needs { Jail, Seatbelt, Win32, Paper, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     if std.os.target() is .Windows {
         // The browser did it before this process began.
         if (try find_locks()) is .Err(_) {
@@ -19,7 +19,7 @@ fn page_main(sheet: str) -> u8 needs { Jail, Seatbelt, Win32, Paper, std.Unsafe,
         wait_exactly()
         // With nothing behind it: `Poll` waits for sockets only there, and a page has none.
         let poll = std.sys.test_poller()
-        live(mut poll, .None, (std.num.parse_i64(sheet) ?? -1).to_i32(), true)
+        live(mut poll, .None, (std.num.parse_i64(sheet) ?? -1).to_i32(), (std.num.parse_i64(trays) ?? -1).to_i32(), true)
         return 0
     }
     // Whatever is opened next could be called that, too.
@@ -37,17 +37,17 @@ fn page_main(sheet: str) -> u8 needs { Jail, Seatbelt, Win32, Paper, std.Unsafe,
             if locked is .Err(e) {
                 std.sys.Stdio.eprintln("The page process can't be locked in: error ${e.code}")
                 bell.release()
-            } else { live(mut poll, .Some(move bell), SHEET, is_roomy) }
+            } else { live(mut poll, .Some(move bell), SHEET, TRAYS, is_roomy) }
             if locked.is_ok() { 0 } else { 1 }
         }
     }
 }
 
-priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: i32, is_roomy: bool) needs { Jail, Win32, Paper, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: i32, trays: i32, is_roomy: bool) needs { Jail, Win32, Paper, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     let p = page.Page.new()
     p.near.has_hands = true
     if is_roomy { p.vm.parse_depth = 4500 }
-    let (sheet, trays) = (Sheet { fd: sheet }, Sheet {})
+    let (sheet, trays) = (Sheet { fd: sheet }, Sheet { fd: trays })
     let inbox = std.bytes.Bytes.new()
     // The clock on the wall can jump. The page's starts there and only goes forward.
     let ahead = std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()
@@ -421,6 +421,8 @@ priv const ROWS: u64 = 32
 
 /// Makes the pixels of a picture in its tray, with so many threads, or puts its planes there, and says so in the table.
 priv fn Trays.fill(t: Trays, x: page.Unpacked, k: u64, to: page.Tray, hands: u64) needs { Paper, std.tasks.Tasks } {
+    let s = Sheet { address: t.at, room: t.room }
+    if !s.back(to.from, to.size()) { return }
     if to.planes {
         let p: view media.Picture = x.picture() ?? return
         let (at, colours) = (t.at + to.from * 4, p.y.len())
@@ -448,9 +450,13 @@ priv fn Trays.fill(t: Trays, x: page.Unpacked, k: u64, to: page.Tray, hands: u64
 
 /// Gives the system back all of it that is behind the table.
 priv fn give_trays(t: Trays) needs { Paper } {
-    if std.os.target() is .Windows { return }
-    let remove = 9i32
-    let _ = Paper.madvise(t.at + page.TRAYS_AT * 4, (t.room - page.TRAYS_AT) * 4, remove)
+    // Windows takes only what somebody asked for, so it gets one part after the other.
+    let (s, step) = (Sheet { address: t.at, room: t.room }, if std.os.target() is .Windows { 1u64 << 18 } else { t.room })
+    let from = page.TRAYS_AT
+    while from < t.room {
+        s.give_back(Lies { across: std.num.min(step, t.room - from).to_u32(), high: 1, from })
+        from += step
+    }
 }
 
 /// Unpacks films in other threads, as long as something comes for that. It rings for each picture, and at the end for `None`.
@@ -628,10 +634,7 @@ priv fn hear_browser(mut p: page.Page, mut sheet: Sheet, mut trays: Sheet, door:
         }
         match m {
             .Room(pixels) => { let _ = sheet.map(pixels) }
-            .Trays { room, .. } => {
-                trays = Sheet { fd: TRAYS }
-                if !trays.map(room) { m = .Trays { room: 0, planes: false } }
-            }
+            .Trays { room, .. } => if !trays.map(room, page.TRAYS_AT) { m = .Trays { room: 0, planes: false, sized: false } }
             .Taken(beat) => {
                 if p.near.hearing == 0 { sheet.forget_old() }
                 if beat > 0.0 { m = .Taken(beat + ahead.to_f64() / 1.0e6) }
