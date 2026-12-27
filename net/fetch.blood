@@ -233,8 +233,9 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outs
     // Websites can't find out from the cache what others loaded.
     let owner = "${q.who.user} ${from.top} ${from.site} ${from.space}${if from.embedder == .WithoutCookies { " bare" } else { "" }}"
     let says = if q.headers.find({ x => std.text.eq_ignore_ascii_case(x.0, "cache-control") }) is .Some(x) { x.1.clone() } else { "" }
-    let forgets = q.cache is .NoStore || directive_in(says, "no-store").is_some()
-    let known: Option<Stored> = if q.method == "GET" && !forgets && !(q.cache is .Reload) { n.stored(owner, address, sent) } else { .None }
+    let forgets = directive_in(says, "no-store").is_some()
+    let bypass = q.cache is .NoStore || forgets
+    let known: Option<Stored> = if q.method == "GET" && !bypass && !(q.cache is .Reload) { n.stored(owner, address, sent) } else { .None }
     if known is .Some(s) {
         let good = q.is_past && s.is_recent(now) || match q.cache { .ForceCache | .OnlyIfCached => true, .Default => s.will_do(says, now) || directive_in(says, "only-if-cached").is_some(), _ => false }
         if good { return s.reply() }
@@ -299,7 +300,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outs
     }
     n.take_cookies(q, a, now)
     // Cookies that came with that go, too.
-    if reach is .Some(r) && n.clear_site(q, a, owner, r.1) { forgets = true }
+    if reach is .Some(r) && n.clear_site(q, a, owner, r.1) { bypass = true }
     if q.to.scheme == "https" { n.take_strictness(q.to.host ?? "", a, now) }
     let space = conn.space
     let begun = try Body.of(a, q.method)
@@ -321,9 +322,10 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outs
         if has_directive(fresh.answer, "no-store") { n.forget_stored(owner, address) } else { n.store(move fresh) }
         return again
     }
-    if q.method == "GET" && !forgets {
-        r.keep = Stored.of(owner, address, r.answer, sent, space, now, q.mode is .Navigate)
-        if r.keep.is_none() && has_directive(r.answer, "no-store") { n.forget_stored(owner, address) }
+    if q.method == "GET" {
+        // A request for part of a file goes past the cache, but doesn't change the file (RFC 9111, 4.4).
+        if !bypass { r.keep = Stored.of(owner, address, r.answer, sent, space, now, q.mode is .Navigate) }
+        if r.keep.is_none() && (forgets && r.answer.status < 400 || has_directive(r.answer, "no-store")) { n.forget_stored(owner, address) }
     } else if q.method != "HEAD" && q.method != "OPTIONS" && r.answer.status < 400 {
         n.forget_stored(owner, address)
         // What it names as changed is stale, too, if it may say so.
