@@ -107,3 +107,34 @@ test "which microphones and cameras there are" {
         assert l.eval("JSON.stringify(all)") == "\"${want.replace("\"", "\\\"")}\""
     }
 }
+
+test "what a script draws on a canvas goes into a stream" {
+    for (kind, paint) in [("2d", "x => { g.fillStyle = `rgb($${x} $${x} $${x})`; g.fillRect(0, 0, 4, 2) }"), ("webgl", "x => { g.clearColor(x / 255, x / 255, x / 255, 1); g.clear(g.COLOR_BUFFER_BIT) }")] {
+        for place in ["document.body.append(c)", "0"] {
+            let l = lab("<video id=v autoplay muted></video>")
+            l.run(50.0)
+            let color = "(() => { const c = new OffscreenCanvas(1, 1).getContext('2d'); c.drawImage(v, 0, 0, 1, 1); return c.getImageData(0, 0, 1, 1).data.join() })()"
+            assert l.eval("const c = document.createElement('canvas'), g = c.getContext('$kind'), paint = $paint; c.width = 4; c.height = 2; $place; const seen = []; v.onresize = () => seen.push(v.videoWidth + 'x' + v.videoHeight); paint(255); const stream = c.captureStream(), [track] = stream.getTracks(); v.srcObject = stream; 1") == "1"
+            l.run(100.0)
+            assert l.eval("seen.join()") == "\"4x2\"" && l.eval(color) == "\"255,255,255,255\""
+            assert l.eval("[track.kind, track.canvas === c, track.constructor.name, track.getSettings().width, track.clone().canvas === c, track.readyState].join()") == "\"video,true,CanvasCaptureMediaStreamTrack,4,true,live\""
+            for x in [0u32, 255, 0] {
+                let _ = l.eval("paint($x); 1")
+                l.run(60.0)
+                assert l.eval(color) == "\"$x,$x,$x,255\""
+            }
+            // Or only when a script asks for it.
+            let _ = l.eval("for (const x of stream.getTracks()) x.stop(); const few = c.captureStream(0), [slow] = few.getTracks(); v.srcObject = few; 1")
+            l.run(60.0)
+            let _ = l.eval("paint(255); 1")
+            l.run(200.0)
+            assert l.eval(color) == "\"0,0,0,255\""
+            let _ = l.eval("slow.requestFrame(); 1")
+            l.run(60.0)
+            assert l.eval(color) == "\"255,255,255,255\"" || kind == "webgl"
+        }
+    }
+    let l = lab("<canvas id=c></canvas>")
+    l.run(50.0)
+    assert l.eval("try { c.captureStream(-1) } catch (e) { e.name }") == "\"NotSupportedError\"" && l.eval("c.captureStream().getVideoTracks().length") == "1"
+}
