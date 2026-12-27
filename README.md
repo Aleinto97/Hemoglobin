@@ -186,7 +186,7 @@ Two to use and to learn from are in `plugin/examples`. `others` adds `hemo other
 - Extensions of other browsers.
 - A graphics card: WebGL is drawn by the processor, in the process of the page.
 - The camera and the microphone on a Mac, and films with copy protection.
-- In calls: showing others your screen, encryption on top of that of the connection, AV1, and pictures of you in anything but VP8.
+- In calls: showing others your screen, AV1, and pictures of you in anything but VP8.
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
 - Dates before the time zones of today: `Temporal` and `Intl` know only the rules that hold now, and `Temporal` no calendars but `iso8601`, `gregory`, `buddhist` and `persian`.
 - In PDF files: filling in forms.
