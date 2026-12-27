@@ -371,6 +371,7 @@ struct Page {
     /// The page around it lets it fill the screen: `Child.may_fill`. And `In.InView`, as that said it last.
     may_fill: bool = false
     out_of_view: bool = false
+    seen: Option<page.Glimpse> = .None
     /// What its server lets it use, and what the page around a frame does: `allows.blood`.
     permits: str = ""
     allow: Allowance = Allowance {}
@@ -472,6 +473,7 @@ struct Page {
     came: page.Came = .Anew
     kind: page.PageKind = .Page
     module: bool = false
+    credentials: page.Credentials = .SameOrigin
     sandbox: Option<str> = .None
     name: str = ""
     /// What a Worker was told before its script came.
@@ -1656,7 +1658,7 @@ fn Browser.revisit(mut b: Browser, id: u32, at: u64, reload: bool) needs { Machi
     let t = b.tab(id) ?? return
     if !reload && b.resting_at(id, at).is_some() { return b.set_out(id, b.tabs[t].live, 0, false, .Return(at)) }
     let v = b.tabs[t].visits.get_cloned(at) ?? return
-    let n = page.Navigation { reload, ..typed(v.url) }
+    let n = page.Navigation { reload, referrer: v.referrer.clone(), ..typed(v.url) }
     n.source = v.source.clone()
     if v.form is .Some((kind, body)) {
         if b.has_window(t) && !b.is_driven && b.tabs[t].again != .Some(at) {
@@ -1680,15 +1682,18 @@ pub fn Browser.go(mut b: Browser, id: u32, n: i32) needs { Machine } {
     b.go_to(id, b.entry_from(t, n) ?? return)
 }
 
-/// To the entry at that place.
-fn Browser.go_to(mut b: Browser, id: u32, to: u64) needs { Machine } {
+/// To the entry at that place. `asked`: the frames that go elsewhere with it don't object.
+fn Browser.go_to(mut b: Browser, id: u32, to: u64, asked: bool = false) needs { Machine } {
     let t = b.tab(id) ?? return
+    // There may be fewer by now.
+    if to >= b.tabs[t].visits.len() { return }
     let (was, v) = (b.tabs[t].visits[b.tabs[t].at].document, b.tabs[t].visits[to].clone())
     if v.document != was || b.tabs[t].crashed != "" {
         if b.page(b.tabs[t].live) is .Some(i) { b.pages[i].send(.Passes(v.mark.key.clone())) }
         return b.revisit(id, to, false)
     }
     let (frames, moves) = b.steps_to(t, to)
+    if !asked && b.first_to_ask(t, to, frames) is .Some(number) { return b.set_out(id, number, 0, false, .Step(to)) }
     for (parent, child) in frames { if b.child(parent, child) is .Some(i) { b.tabs[t].note_frame(parent, child, b.showing(i)) } }
     b.tabs[t].at = to
     // The page of the tab first: it can know what happens in its frames.
@@ -1908,6 +1913,8 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
     // After a redirect it is no answer to a form any more.
     if !redirected { b.tabs[t].keep_form(g.form) }
     b.tabs[t].keep_made(g.source)
+    let referrer = b.pages[i].referrer.clone() ?? referrer_of(b.pages[i].made_at, address)
+    if b.tabs[t].at < b.tabs[t].visits.len() { b.tabs[t].visits[b.tabs[t].at].referrer = referrer.clone() }
     b.tabs[t].live = number
     b.tabs[t].stale_until = std.sys.Clock.now() + STALE
     b.forget_notes(t, address)
@@ -1950,7 +1957,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
     let (entries, entry) = b.entries(t, number)
     b.pages[i].send(.Open(page.Opening {
         entries, entry, before: entry_before(before, origin), replaces: g.how is .Replace,
-        url: address.clone(), referrer: b.pages[i].referrer.clone() ?? referrer_of(b.pages[i].made_at, address), cookies: b.net.page_cookies(number),
+        url: address.clone(), referrer, cookies: b.net.page_cookies(number),
         local: b.profile.storage(storage), session: b.tabs[t].session.get_cloned(storage) ?? [], local_shelf: storage.clone(), session_shelf: "$id $storage",
         history_length: b.tabs[t].visits.len().to_u32(), state: if v is .Some(x) { x.state.clone() } else { .None },
         scroll_y: if v is .Some(x) { x.scroll_y } else { 0.0 }, typed: move typed, user_agent: costume.user_agent.clone(), languages: costume.languages.clone(),
