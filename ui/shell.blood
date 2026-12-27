@@ -162,6 +162,9 @@ priv struct Shell {
     is_over: bool = false
     /// How high the caret is, in device pixels.
     caret_height: i32 = 0
+    /// What the user drags in the page, as long as they do, and where the mouse button went down.
+    drags: Option<page.Dragged> = .None
+    pressed_at: (f32, f32)
     /// Files from another program are over the page, or a tab over the window.
     carries: bool = false
     carries_tab: bool = false
@@ -318,7 +321,7 @@ priv fn open_shell(mut d: Desktop, has_agents: bool, size: Option<(f32, f32)>, i
     let process = std.num.parse_u64(std.sys.Fs.read_link("/proc/self") ?? "") ?? 0
     // 0 would stand for whoever wants to end us.
     if process != 0 { d.display.set_owner(w, process.to_u32(), std.sys.Env.hostname() ?? "localhost") }
-    let s = Shell { w, width, height, has_agents, whole_by: std.sys.Clock.now() + FOR_BAR, look: d.look(), icons: Map.new(), mouse_at: (0.0, 0.0), went: (0.0, 0.0), lock_from: (0.0, 0.0), access: if std.os.macos() { hemo.access.Access.of_window(w.id) } else { hemo.access.Access.open() } }
+    let s = Shell { w, width, height, has_agents, whole_by: std.sys.Clock.now() + FOR_BAR, look: d.look(), icons: Map.new(), mouse_at: (0.0, 0.0), went: (0.0, 0.0), lock_from: (0.0, 0.0), pressed_at: (0.0, 0.0), access: if std.os.macos() { hemo.access.Access.of_window(w.id) } else { hemo.access.Access.open() } }
     if d.display.frame(w).0 { s.top += STRIP }
     s
 }
@@ -558,6 +561,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             // A page made this link, so it can't lead to files of this computer.
             if hemo.scheme_of(address) is "http" | "https" { let _ = b.open_tab(address, true, 0, b.active_in(s.id)) }
         }
+        .Drags { page, what } => if b.window_of(page) == s.id { s.drags = what }
         .ReadsClipboard(number) => {
             s.paste_to = number
             s.is_read = true
@@ -806,7 +810,9 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
                 let _ = b.row(s.face, part.x0, y, mut row)
                 picture.append_move(row)
             }
-            if !d.display.carry(s.w, part.x1 - part.x0, part.y1 - part.y0, picture) { return "{\"result\":false}" }
+            let (across, scale) = (part.x1 - part.x0, s.scale(d))
+            let spot = desk.Spot { x: part.x0.to_f32() / scale, y: part.y0.to_f32() / scale, width: across.to_f32() / scale, height: (part.y1 - part.y0).to_f32() / scale }
+            if !d.display.give(s.w, desk.Load { is_tab: true }, spot, across, [faded(c) for c in picture]) && !d.display.carry(s.w, across, part.y1 - part.y0, picture) { return "{\"result\":false}" }
             s.is_held = false
             return "{\"result\":true}"
         }
@@ -870,6 +876,14 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         }
         "ui.reopen" => s.reopen(mut b)
         "ui.file" => s.do_file(mut d, mut b, number(p.get_view("id")).to_u32(), word(p, "do"))
+        // Files on their way into another program, if the desktop takes them from here.
+        "ui.give_file" => if b.downloads.find_index({ x => x.id == number(p.get_view("id")).to_u32() && x.done }) is .Some(k) {
+            let at = [number(p.get_view(name)) for name in ["x", "y", "width", "height"]]
+            if d.display.give(s.w, desk.Load { files: [b.downloads[k].path.clone()] }, desk.Spot { x: at[0], y: at[1], width: at[2], height: at[3] }, 0, []) {
+                s.is_held = false
+                b.send(s.face, .MouseLeft)
+            }
+        }
         "ui.site" => {
             let (cookies, bytes) = b.kept_for(s.site(b))
             let grants = ["[${quote(what)},${said == "granted"}]" for (what, said) in b.grants_of(s.site(b))]
@@ -1452,6 +1466,52 @@ priv fn Shell.open_beside(s: Shell, mut b: hemo.Browser, address: str) needs { D
     if b.active_in(s.id) != empty && b.tabs.any({ t => t.id == empty && t.is_fresh() }) { b.close_tab(empty) }
 }
 
+priv fn Shell.is_outside(s: Shell, d: Desktop, x: f32, y: f32) -> bool {
+    let v = s.view(d)
+    x < 0.0 || y < 0.0 || x >= v.width || y >= v.height
+}
+
+/// The mouse left the window with something from the page, and the system takes that to other programs from here on, where it does. Answers whether it does.
+priv fn Shell.give_away(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) -> bool needs { Desk } {
+    let .Some(x) = std.mem.take(mut s.drags) else { return false }
+    if !std.os.macos() { return false }
+    let (file, (at, across, pixels)) = (b.file_to_give(x.url, x.file), s.look_of(d, b, x.area, x.url == ""))
+    if !d.display.give(s.w, desk.Load { text: x.text.clone(), html: x.html.clone(), url: x.url.clone(), name: x.name.clone(), files: if file == "" { [] } else { [file] } }, at, across, pixels) { return false }
+    // The page is through with it, and hears of the mouse once that comes back.
+    s.is_held = false
+    b.send(s.under(), .MouseLeft)
+    true
+}
+
+/// How something in the page looks, for the mouse to take along: where that picture is in the window, how many pixels it has in a row, and they. `area`: where the
+/// thing is, counted from where the mouse button went down. What is large becomes smaller, but of a text only what is around the mouse goes along.
+priv fn Shell.look_of(s: Shell, d: Desktop, b: hemo.Browser, area: page.ItemArea, is_text: bool) -> (desk.Spot, u32, Vec<u32>) needs { Desk } {
+    let (v, zoom, scale, (x, y)) = (s.view(d), s.zoom(b), s.scale(d), s.pressed_at)
+    let nothing = desk.Spot { x: x - 8.0, y: y - 8.0, width: 16.0, height: 16.0 }
+    // The page chose these numbers.
+    for n in [area.x, area.y, area.width, area.height] { if !(n.abs() < 1.0e6) { return (nothing, 0, []) } }
+    let far: f32 = if is_text { 160.0 } else { 1.0e6 }
+    let (left, top) = ((x + area.x * zoom).max(x - far).max(0.0), (y + area.y * zoom).max(y - far).max(s.top))
+    let (right, bottom) = ((x + (area.x + area.width) * zoom).min(x + far).min(v.width), (y + (area.y + area.height) * zoom).min(y + far).min(v.height))
+    if right - left < 1.0 || bottom - top < 1.0 { return (nothing, 0, []) }
+    let every = ((right - left).max(bottom - top) / 320.0).ceil().max(1.0)
+    let (from, upper, step) = ((left * scale).to_u32(), (top * scale).to_u32(), every.to_u32())
+    let (across, down) = (((right - left) * scale).to_u32() / step, ((bottom - top) * scale).to_u32() / step)
+    let (out, row) = (Vec.new<u32>(), Vec.filled<u32>((across * step).to_u64(), 0))
+    for k in 0..down {
+        let _ = b.row(s.shown, from, (upper + k * step).saturating_sub(s.top_row(d)), mut row)
+        for i in 0..across { out.push(faded(row[i * step])) }
+    }
+    (desk.Spot { x: x - (x - left) / every, y: y - (y - top) / every, width: across.to_f32() / scale, height: down.to_f32() / scale }, across, out)
+}
+
+/// A pixel that lets some of what is below it through.
+priv fn faded(c: u32) -> u32 {
+    let (out, alpha) = (0xC0u32 << 24, 0xC0u32)
+    for shift in [0u32, 8, 16] { out |= (c >> shift & 0xFF) * alpha / 255 << shift }
+    out
+}
+
 /// The files are elsewhere now.
 priv fn Shell.leave_files(mut s: Shell, mut b: hemo.Browser) needs { Desk } { if std.mem.replace(mut s.carries, false) { b.send(s.shown, .MouseLeft) } }
 
@@ -1549,7 +1609,11 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: p
     s.follow_mouse(mut d, mut b, m.x, m.y)
     s.is_held = m.buttons != 0
     if s.is_held { s.note_hint(mut b, "") } else if s.hint_at != std.u64.MAX { s.hint_at = std.sys.Clock.now() + HINT_AFTER }
-    if m.kind == .Down { s.press_on(mut d, mut b, s.over_face) }
+    if m.kind == .Down {
+        s.pressed_at = s.mouse_at
+        s.press_on(mut d, mut b, s.over_face)
+    }
+    if m.kind == .Move && s.is_held && s.drags.is_some() && s.is_outside(d, m.x, m.y) && s.give_away(mut d, mut b) { return }
     let (x, y) = s.place(b, m.x, m.y)
     b.send(s.under(), .Mouse(page.Mouse { x, y, ..m }))
 }

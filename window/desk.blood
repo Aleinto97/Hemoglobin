@@ -26,6 +26,9 @@ struct Desk {
     priv started: Vec<i32> = []
     /// The screen stays on.
     is_awake: bool = false
+    /// What the user drags out of a window is a tab, and where on the screen they let go of the last one, for the window that it gets.
+    priv gives_tab: bool = false
+    priv let_go: Option<(f32, f32)> = .None
 }
 
 /// One of the windows.
@@ -118,6 +121,8 @@ priv fn open_pane(mut d: Display, title: str, width: u32, height: u32, large: bo
     let (wide, high) = (width.to_f32() / scale, height.to_f32() / scale)
     want(mut d, .Open { id, title: title.clone(), width: wide, height: high, dark: d.is_private })
     if large { want(mut d, .Zoom(id)) }
+    // The mouse had the tab by about its middle.
+    if std.mem.take(mut d.desk.let_go) is .Some((x, y)) { want(mut d, .Move { id, left: x - 150.0, top: y - 18.0, width: wide, height: high }) }
     d.desk.panes.push(Pane { id, about: d.desk.about, shape: (wide, high, large) })
     d.windows.push(Shown { id, width, height, scale, rate: d.rate })
     Window { id }
@@ -136,6 +141,18 @@ fn show_panes(mut d: Display) {
 /// The user left what the input method was writing, in whatever window that is.
 priv fn leave_drafts(mut d: Display) {
     for k in 0..d.desk.panes.len() { if std.mem.replace(mut d.desk.panes[k].has_draft, false) { want(mut d, .Leave(d.desk.panes[k].id)) } }
+}
+
+/// The user drags something out of a window, whose mouse button is still down. The other process takes it from here, with these pixels to go along with the
+/// mouse. Answers whether there is such a process.
+// shortcut: only on a Mac; Wayland can do the same with `start_drag`, and X with XDND, once somebody misses it there
+pub fn Display.give(mut d: Display, w: Window, move what: desk.Load, at: desk.Spot, across: u32, pixels: [u32]) -> bool {
+    if !(std.os.target() is .MacOs) { return false }
+    let bytes = Vec.zeroed_u8(pixels.len * 4)
+    for i in 0..pixels.len { std.bytes.store_u32_le_slice(mut bytes, i * 4, pixels[i]) }
+    d.desk.gives_tab = what.is_tab
+    want(mut d, .Give { id: w.id, what, at, across, pixels: bytes })
+    true
 }
 
 /// Whether programs shall be dark, and whether nothing shall move, where the display knows that.
@@ -224,6 +241,7 @@ fn hear_desk(mut d: Display, mut events: Vec<Event>, n: desk.News) {
             events.push(Event { window: Window { id: 0 }, kind: .Noticed { page, id: number, what: what.clone() } })
         }
         .Shown(_) => d.shared.finished(0)
+        .Guest => for _ in 0..2u64 { if d.desk.passed.try_remove(0) is .Some(fd) { d.way.seat.spent.push(fd) } }
         .Beat { id, at } => add(d, mut events, id, .Beat(at))
         .Mouse { id, kind, x, y, button, clicks, held, flags } => {
             let mods = mods_on_mac(flags)
@@ -241,7 +259,6 @@ fn hear_desk(mut d: Display, mut events: Vec<Event>, n: desk.News) {
             let mouse = page.Mouse { kind: match kind { .Move | .Go => .Move, .Down => .Down, .Up => .Up }, x, y, button: if kind is .Move | .Go { 0 } else { button }, buttons: d.desk.held, clicks, mods }
             add(d, mut events, id, .Mouse(mouse))
         }
-        .Guest => for _ in 0..2u64 { if d.desk.passed.try_remove(0) is .Some(fd) { d.way.seat.spent.push(fd) } }
         .MouseLeft(id) => add(d, mut events, id, .MouseLeft)
         .Wheel { id, x, y, dx, dy, exact, flags, fingers, leads } => {
             // A mouse wheel counts in lines, and macOS makes more of them the quicker it turns.
@@ -267,6 +284,11 @@ fn hear_desk(mut d: Display, mut events: Vec<Event>, n: desk.News) {
         .Files { id, x, y, paths, text, dropped } => add(d, mut events, id, .Files { x, y, paths: paths.clone(), text: text.clone(), dropped })
         .Asks { id, ask, of, name, with } => if pane_of(d, id).is_some() { add(d, mut events, id, .Asks { ask, of, name: name.clone(), with: with.clone() }) } else { want(mut d, .Says { ask, all: [] }) }
         .Does { id, of, name, with } => add(d, mut events, id, .Does { of, name: name.clone(), with: with.clone() })
+        .Gave { id, taken, x, y } => if std.mem.replace(mut d.desk.gives_tab, false) && !taken {
+            d.desk.let_go = .Some((x, y))
+            add(d, mut events, id, .LetGo)
+        }
+        .Carried { id, x, y, dropped } => if d.desk.gives_tab { add(d, mut events, id, .Carried { x, y, dropped }) }
     }
 }
 
