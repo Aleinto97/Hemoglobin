@@ -122,7 +122,7 @@ Screen readers such as Orca read the pages and the window itself, over AT-SPI. N
 
 `F12` opens developer tools beside the page or below it: its elements with the CSS rules behind each, a console, and its requests with what went out and came back. "Inspect" in the menu of the right button goes to one element, and `Ctrl+Shift+C` picks one. An agent in the same tab knows what you picked: "make this one wider" is enough.
 
-On a touch screen a finger scrolls and taps, one that stays opens the menu, and two zoom. Pages find out that there is one, and hear of all fingers.
+Two fingers on a touchpad, or on a touch screen, bring a page as near as they go apart. It stays as it was laid out, two fingers move over it, and `Ctrl+0` shows all of it again. On a touch screen a finger scrolls and taps, one that stays opens the menu, and two quick taps on a text make that as wide as the window, or lead back. Pages find out that there is one, and hear of all fingers.
 
 ## Test with it
 
