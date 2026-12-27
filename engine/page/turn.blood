@@ -44,8 +44,10 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         .For(_) | .Drop | .Sleep(_) => {}
         .Met { window } => { p.opening.window = window }
         .Start { view, seed, picture, .. } => {
-            p.phone = Phone.new(view)
             p.view = view
+            // The page around it may have given its frame another size since the browser said this. Nobody was here to hear it: `fit_frames`.
+            if p.from_around(p.realm) is .Some((_, now)) { p.view = now }
+            p.phone = Phone.new(p.view)
             p.styled = std.u64.MAX
             p.screen.picture = picture
             // Agents want to see where things end up, not on their way there.
@@ -73,8 +75,13 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
             if p.find_load(id) is .Some(i) { p.load_body(i, move data, done) } else if !p.stream_body(id, data, done) && !p.film_body(id, data, done) { let _ = web.got_body(mut p, id, move data, done) }
         }
         .Failed { id, message } => {
+            let url = p.url_asked(id)
             p.note_body(id, 0, true)
-            if p.find_load(id) is .Some(i) { p.load_failed(i, move message) } else if !p.stream_failed(id) && !p.film_failed(id, message) { let _ = web.got_failed(mut p, id, message) }
+            if p.find_load(id) is .Some(i) { p.load_failed(i, move message) } else if !p.stream_failed(id) && !p.film_failed(id, message) {
+                // The script hears nothing of why.
+                if url != "" { p.say(.Error, "Failed to load ${shortest(url)}: $message") }
+                let _ = web.got_failed(mut p, id, message)
+            }
         }
         .Font { id, data, like } => {
             let _ = p.loader.fonts.remove(id)
@@ -94,7 +101,8 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
             web.fire_later(mut p, document, "visibilitychange", js.UNDEFINED)
             if p.hidden && web.is_turning(p) { p.later(.Call { f: p.web.hooks[web.Hook.index(.Turns)], this: js.UNDEFINED, args: [js.TRUE] }) }
         }
-        .InView(on) => p.take_in_view(on)
+        // One that lives with the page around it goes by that. What was said before it moved in may come late, and then nothing would wake it.
+        .InView(on) => { if p.around.is_none() { p.take_in_view(on) } }
         .Sees(picture) => p.show_to(picture)
         .MoveWithin { url, replace } => web.led(mut p, Navigation {
             url, method: "GET", body: [], content_type: "", replace, new_tab: false, reload: false, by_user: false, referrer: web.own_referrer(p),
@@ -137,6 +145,11 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         .Dress(c) => p.dress(move c)
         .Answer(text) => web.got_answer(mut p, move text)
         .Allows { what, said, text } => web.allowed(mut p, what, said, text)
+        .Captured { id, why, ear, eye } => web.captured(mut p, id, why, ear, eye)
+        .Heard { id, samples } => web.sound_came(mut p, id, samples)
+        .Seen { id, kind, width, height, data } => web.sighted(mut p, web.Glimpse { id, kind, width, height, data: move data })
+        .CaptureEnds(id) => web.capture_ends(mut p, id)
+        .Devices { id, ears, eyes } => web.devices(mut p, id, ears, eyes)
         .Notified { id, what } => web.notified(mut p, id, what)
         .MediaKey(key) => web.press_media(mut p, key)
         .Spelled(words) => p.hear_spelled(words)
@@ -145,6 +158,7 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         .SocketText { id, text } => web.socket_text(mut p, id, move text)
         .SocketData { id, data } => web.socket_data(mut p, id, move data)
         .SocketClosed { id, code, reason, clean } => web.socket_closed(mut p, id, code, reason, clean)
+        .Call { id, news } => web.hear_call(mut p, id, news)
         .Do { id, command } => if command is .Drive { .. } { p.inbox.push_back(.Do { id, command }) } else { p.agent.queue.push_back((id, move command)) }
         .Undo(id) => p.undo(id)
         .FindBlob { id, url } => {
@@ -152,15 +166,20 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
             p.out.push(.Blob { id, found })
         }
         .ChildPicture { id, x, y, width, height, pixels } => p.child_picture(id, x, y, width, height, pixels)
+        .ChildBelow { id, shine } => p.child_below(id, shine)
         .ChildDrawn { id, width, height, ratio } => p.child_drawn(id, width, height, ratio)
         .ChildMissing(id) => if p.node_of_child(id) is .Some(n) && p.is_embedded(n) { p.turn_out(n, .Nothing) }
         .Room(_) => { p.screen.is_answered = true }
+        .Trays { room, planes } => p.take_trays(room, planes)
         .Taken(beat) => {
             p.screen.is_answered = true
             p.screen.waits = false
+            p.screen.is_quiet = beat <= 0.0
             if beat > 0.0 { p.screen.beat = beat }
         }
         .Paint => {
+            // Whoever asks needs all of it, also what a film shows.
+            p.films.below.held = p.now + HELD
             p.make_ready()
             p.screen.whole = true
             p.show()
@@ -184,6 +203,7 @@ priv fn Page.dress(mut p: Page, move c: Costume) {
         let window = p.vm.global.value()
         web.fire_later(mut p, window, if was.is_offline { "online" } else { "offline" }, js.UNDEFINED)
     }
+    if was.grants != p.opening.costume.grants { web.regrant(mut p) }
 }
 
 fn Page.tick(mut p: Page, now: f64) {
@@ -328,10 +348,11 @@ priv fn Page.next_thing(mut p: Page) -> bool {
         p.frame_step()
         return true
     }
+    if web.tick_calls(mut p) { return true }
     p.space_frames()
     p.turns = p.turns.wrapping_add(1)
     // Films go on while scripts are busy, but leave them every other turn.
-    if p.turns % 2 == 0 && (p.film_step() || p.sound_step()) { return true }
+    if p.turns % 2 == 0 && (web.unpack_glimpse(mut p) || p.film_step() || p.sound_step()) { return true }
     // Agents get their turn even when frames take longer than there is time for them, but not before what the user did.
     if p.turns % 4 == 0 && (p.tools_step() || p.inbox.is_empty() && p.agent_step()) { return true }
     let due = web.next_due(p) ?? std.f64.INFINITY
@@ -371,7 +392,7 @@ priv fn Page.next_thing(mut p: Page) -> bool {
     if due <= p.now { return p.fire_timer() }
     // The other pages of this process have their share, too.
     if frame <= p.now && (p.near.away.is_empty() || p.screen.fair <= p.now) { return p.begin_frame() }
-    if p.agent_step() || p.film_step() || p.sound_step() { return true }
+    if p.agent_step() || web.unpack_glimpse(mut p) || p.film_step() || p.sound_step() { return true }
     if p.loader.stage == .Loaded && p.loader.refresh is .Some((at, _)) && at <= p.now { return p.refresh() }
     if p.sheet_step() || p.wake_ahead() || p.access_step() || p.tools_step() { return true }
     // Whoever only looked has no turn less, so that nothing goes by how often that was.
@@ -412,7 +433,7 @@ priv fn Page.wakes_at(p: Page) -> Option<f64> {
     }
     if p.agent.busy { at = at.min(p.now + 10.0) }
     if p.moved_to(0).is_some() { at = at.min(p.move_due()) }
-    at = at.min(p.film_due()).min(web.sound_due(p)).min(p.access_due())
+    at = at.min(p.film_due()).min(web.sound_due(p)).min(web.calls_due(p)).min(p.access_due())
     if at.is_finite() { .Some(at) } else { .None }
 }
 

@@ -30,6 +30,8 @@ struct Lab {
     /// Requests that nobody answered yet, when `holds` is set.
     holds: bool = false
     waiting: Vec<Request> = []
+    /// What it wants of microphones and cameras, and which question it asked about them last.
+    captures: Vec<Capture> = []
     /// Nobody answers when it wants a font.
     keeps_fonts: bool = false
     /// It wants to end.
@@ -44,11 +46,17 @@ struct Lab {
     is_near: bool = false
     /// What stands in for the thread that unpacks films, if there is one and it works.
     hands: Option<Unpacker> = .None
+    /// What the film below the page is made for, and what went into trays. The browser here has done with each at once.
+    aim: FilmAim = FilmAim {}
+    trays: Vec<Tray> = []
+    done: [u32; 16] = [0; 16]
     frames: u32 = 0
     /// Of each of those: the page around it, what that calls it, and its number.
     numbers: Vec<(u32, u32, u32)> = []
     /// The same of the Workers that come into this process.
     workers: Vec<(u32, u32, u32)> = []
+    /// `Out.Credential`
+    wishes: Vec<(u32, CredentialAsk)> = []
     /// Where they said that they went without another document.
     moves: Vec<str> = []
     /// What assistive programs hear.
@@ -139,13 +147,16 @@ fn Lab.run(mut l: Lab, ms: f64) {
 fn Lab.unpack(mut l: Lab) -> bool {
     let hands = std.mem.replace(mut l.hands, .None)
     let .Some(u) = move hands else { return false }
+    if std.mem.replace(mut l.p.near.film_aim, .None) is .Some(a) { l.aim = a }
+    u.makes.trays.room = l.p.films.below.room
     for x in move std.mem.take(mut l.p.near.packed) { u.reads.take(move x) }
     let made: Option<Unpacked> = .None
+    let place: Goes = .Nowhere
     while made.is_none() {
-        let read = u.reads.next(l.now)
+        let read = u.reads.next(l.now, l.aim)
         let .Some(some) = move read else { break }
         u.makes.take(move some)
-        let next = u.makes.begin(l.now)
+        let next = u.makes.begin(l.now, l.aim)
         let .Some(job) = move next else { continue }
         let plan = std.mem.replace(mut job.plan, .None)
         if plan is .Some(x) {
@@ -164,14 +175,22 @@ fn Lab.unpack(mut l: Lab) -> bool {
             } } }
         }
         if move plan is .Some(x) { u.reads.take_back(job.round, move x) }
-        made = .Some(u.makes.end(move job))
+        let x = u.makes.end(move job)
+        place = u.makes.place(mut x, l.now, l.aim, l.done)
+        made = .Some(move x)
     }
     l.hands = .Some(move u)
     let .Some(x) = move made else { return false }
-    let (w, h) = x.wants()
-    let pixels = Vec.filled<u32>(w.to_u64() * h.to_u64(), 0)
-    x.rows(0, mut pixels)
-    x.finish(move pixels)
+    if place is .Tray(k, t) {
+        x.lies_in(t)
+        l.trays.push(t)
+        l.done[k] = t.serial
+    } else if x.sizes() is .Some(s) {
+        let (w, h) = x.wants()
+        let pixels = Vec.filled<u32>(w.to_u64() * h.to_u64(), 0)
+        x.rows(s, 0, mut pixels)
+        x.finish(move pixels)
+    }
     l.now += 5.0
     l.p.unpacked(move x)
     true
@@ -254,9 +273,13 @@ fn Lab.hear(mut l: Lab) {
             .ChildInput { id, input } if l.is_near => {
                 let i = l.numbers.find_index({ x => x.0 == by && x.1 == id }) ?? continue
                 l.p.hear(.For(l.numbers[i].2), l.now)
-                l.p.hear(move input, l.now)
+                l.p.hear(unpacked(input), l.now)
             }
             .Fetch(r) => if l.holds { l.waiting.push(r) } else { l.answer(r) }
+            // Each connection has one socket, whose port goes by its number.
+            .Call { id, wish: .Open } => l.p.hear(.Call { id, news: .Sockets([(false, "x$id.local", (1000 + id).to_u16())]) }, l.now)
+            .Call { id, wish: .Find { ask, host, port, .. } } => l.p.hear(.Call { id, news: .Found { ask, all: if host.ends_with(".local") { [rtc.Place.four(0x7F00_0001, port)] } else { [] } } }, l.now)
+            .Call { id, wish: .Packet { line, to, data } } => l.p.hear(.Call { id: to.port.to_u32() - 1000, news: .Packet { line, from: rtc.Place.four(0x7F00_0001, (1000 + id).to_u16()), data } }, l.now)
             .Font { id, name } => {
                 if name is .Exact(own) { l.said.push("font $own") }
                 if !l.keeps_fonts { l.p.hear(.Font { id, data: [], like: .None }, l.now) }
@@ -311,6 +334,9 @@ fn Lab.hear(mut l: Lab) {
             .Menu(menu) => l.said.push("menu ${menu.link} ${menu.selected}${if menu.wrong == "" { "" } else { ", wrong" }}")
             .Spell { language, words } => l.said.push("spell $language ${std.text.join(words, " ")}")
             .Pick { accept, .. } => l.said.push("pick $accept")
+            .Capture(c) => l.captures.push(c)
+            .Release(source) => l.said.push("release $source")
+            .Devices(question) => l.said.push("devices $question")
             .Save { name, data, .. } => {
                 l.said.push("save $name ${data.len()}")
                 l.data = data
@@ -323,7 +349,7 @@ fn Lab.hear(mut l: Lab) {
             .Found { count, at, .. } => l.said.push("found $at of $count")
             .Child(c) => l.said.push("child ${c.id} ${c.url}${if c.source is .Some(m) { " with ${if m.type.starts_with("text/html") { "" } else { "${m.type} " }}${std.text.from_utf8_lossy(m.data)}" } else { "" }} ${c.view.width.to_u32()}x${c.view.height.to_u32()}")
             .ChildView { id, view } => l.said.push("view $id ${view.width.to_u32()}x${view.height.to_u32()}")
-            .ChildInput { id, input } => l.said.push("input $id ${match input { .Mouse(m) => "mouse ${m.x.to_i32()} ${m.y.to_i32()}", .Focused(on) => "focus $on", .Key(k) => "key ${k.key}", .InView(on) => "in view $on", _ => "other" }}")
+            .ChildInput { id, input } => l.said.push("input $id ${match unpacked(input) { .Mouse(m) => "mouse ${m.x.to_i32()} ${m.y.to_i32()}", .Focused(on) => "focus $on", .Key(k) => "key ${k.key}", .InView(on) => "in view $on", _ => "other" }}")
             .ChildGone(id) => l.said.push("gone $id")
             .Dragged { dx, dy } if l.is_near => {
                 let i = l.numbers.find_index({ x => x.2 == by }) ?? continue
@@ -416,11 +442,18 @@ fn Lab.hear(mut l: Lab) {
                 l.locks.retain { x => x.0 != id }
                 l.pass_locks()
             }
+            .Credential { id, ask } => l.wishes.push((id, ask))
             .ListLocks(id) => l.p.hear(.Locks { id, all: [KnownLock { name: x.1.clone(), shared: x.2, held: x.3, client: "me" } for x in l.locks] }, l.now)
             _ => {}
         }
         l.p.hear(.For(0), l.now)
     }
+}
+
+/// Back from `In.packed`.
+fn unpacked(bytes: Vec<u8>) -> In {
+    let r = bind.reader_with_limit(bytes, 1_000_000) catch { bind.TooLarge { .. } => return .MouseLeft }
+    bind.Pack.unpack(bytes, mut r) catch { std.Malformed { .. } => .MouseLeft }
 }
 
 fn Lab.pass_locks(mut l: Lab) {
@@ -878,6 +911,7 @@ TypeError
 TypeError
 TypeError
 TypeError
+Failed to load https://a.example/none: not found
 TypeError
 TypeError
 true true function"##
@@ -1768,6 +1802,16 @@ test "a document that a script writes is at rest although nobody closes it" {
     let l = played("<script>onload = () => { document.open(); document.write('<p>text') }</script>")
     let began = l.now
     assert l.ask(.Wait { condition: .Settled, timeout: 20_000 }) == "" && l.now - began < 1000.0 && l.eval("document.body.textContent") == "\"text\""
+}
+
+test "a document that a script begins anew is read ahead from its own start" {
+    // The old one waited for a script, too, and was longer.
+    let l = lab_with([
+        ("https://a.example/", "<script src=/a.js></script>${"text ".repeat(200)}<script>onload = () => { document.open(); document.write('<script src=/b.js><\\/script><script src=/c.js><\\/script>') }</script>"),
+        ("https://a.example/a.js", ""), ("https://a.example/b.js", "var b = 1"), ("https://a.example/c.js", "var c = b + 1"),
+    ])
+    l.run(5000.0)
+    assert l.eval("c") == "2"
 }
 
 test "a page that writes itself anew when it has loaded does that once" {
@@ -2679,6 +2723,18 @@ fn Lab.painted(mut l: Lab) -> u64 {
     out
 }
 
+test "pages and boxes end where their heights say, which are whole pixels" {
+    let l = played("<!DOCTYPE html><style>body { margin: 0 } #s { overflow: auto; margin-top: 900px } #b { width: 9px }</style><div id=s><div id=b></div></div>")
+    let out = l.eval("""
+        [[724.5, 100], [724.6, 100.4], [724.4, 100.4], [724.3, 100.5], [100.9, 100.4], [100.4, 100]].map(([high, shown]) => {
+            b.style.height = high + 'px'; s.style.height = shown + 'px'; s.scrollTop = 9999; scrollTo(0, 9999)
+            const e = document.documentElement
+            return [s.scrollTop, s.scrollHeight - s.clientHeight - s.scrollTop, e.scrollHeight - innerHeight - scrollY, (b.getBoundingClientRect().bottom - s.getBoundingClientRect().bottom).toFixed(1)].join(' ')
+        }).join()
+        """)
+    assert out == "\"625 0 0 -0.5,625 0 0 -0.8,624 0 0 0.0,623 0 0 0.8,1 0 0 -0.5,0 0 0 0.4\""
+}
+
 test "a picture painted in parts is the same as a new one" {
     let l = played("""
         <!DOCTYPE html><style>
@@ -2833,6 +2889,15 @@ test "a page goes on as it is when somebody begins to look at it, and when nobod
         let before = l.eval("n")
         l.run(300.0)
         assert l.painted() == 0 && l.eval("n") != before && l.eval("i.offsetLeft") == "0"
+    }
+}
+
+test "a Worker has nothing to do when somebody looks at the page around it" {
+    let w = lab_of([("https://a.example/w.js", "onmessage = () => {}")], Opening { kind: .Worker, ..Opening.blank() })
+    for picture in [Picture.None, .Frames, .None] {
+        w.p.hear(.Sees(picture), w.now)
+        w.run(100.0)
+        assert w.p.work(w.now) is .Idle(.None)
     }
 }
 
@@ -3372,7 +3437,7 @@ test "a snapshot says what is there" {
     for word in text.split(" ") { if !(word.starts_with("e") && (std.num.parse_u64(word[1..]) ?? 0) > 0) { plain.push("$word ") } }
     for line in [
         "link \"Home\" -> /x", "heading 1 \"Sign in\"", "Use your work account.", "textbox \"Email\" = \"a@b.c\" (required)",
-        "textbox \"Password\" = \"***\"", "combobox = \"Two\"", "checkbox \"Remember\" (checked)", "button \"Sign in\" (disabled)", "First\n", "row: Ada | 36",
+        "textbox \"Password\" = \"***\" (password)", "combobox = \"Two\"", "checkbox \"Remember\" (checked)", "button \"Sign in\" (disabled)", "First\n", "row: Ada | 36",
     ] {
         if !plain.contains(line) { std.test.assert_eq(plain, line, "a line is missing") }
     }
@@ -3586,9 +3651,24 @@ test "a snapshot says which step it is, what moves without words, and what there
         <select id=s aria-label=Sort><option>Name<option selected>Price</select><textarea id=t>one
 two</textarea><p id=p></p><div inert><button>In</button></div><button aria-disabled=true>Off</button>"##)
     let lines = [without_numbers(x) for x in l.ask(.Snapshot { target: "" }).split("\n")]
-    assert lines == ["Address", "Delivery (current)", "navigation:", "  link \"X\" e -> /x (current)", "animated .wait", "animated .wait.x", "Soon", "combobox \"Sort\" e = \"Price\"", "textbox e #t = \"one\\ntwo\"", "button \"In\" e (inert)", "button \"Off\" e (aria-disabled)"]
+    assert lines == ["Address", "Delivery (current)", "navigation:", "  link \"X\" e -> /x (current)", "animated .wait", "animated .wait.x", "Soon", "combobox \"Sort\" e = \"Price\"", "  choices: \"Name\", \"Price\"", "textbox e #t = \"one\\ntwo\"", "button \"In\" e (inert)", "button \"Off\" e (aria-disabled)"]
     assert without_numbers(l.ask(.Snapshot { target: "#s" }).replace("\n", " ")) == "combobox \"Sort\" e = \"Price\"   option \"Name\" e   option \"Price\" e (selected)"
     assert l.ask(.Text { target: "#t" }) == "one\ntwo" && l.ask(.Text { target: "#p" }) == "It is empty" && l.ask(.Fill { target: "In", text: "x" }).contains("something around it is inert")
+}
+
+test "a field says how it wants its text and a short list what is in it, and the beginning of a choice is enough" {
+    let l = played("<label>Born <input id=b placeholder='DD.MM.YYYY'></label><input placeholder=City><label>Size <select id=s><option>100 g, 8,90 €<option>500 g, 44,50 €<option>1000 g</select></label><select aria-label=Land id=n></select>")
+    let _ = l.eval("for (let i = 0; i < 99; i++) n.add(new Option('Land ' + i))")
+    let lines = [without_numbers(x) for x in l.ask(.Snapshot { target: "" }).split("\n")]
+    assert std.text.join(lines, "\n") == std.text.join(["textbox \"Born\" e placeholder \"DD.MM.YYYY\"", "textbox \"City\" e", "combobox \"Size\" e = \"100 g, 8,90 €\"", "  choices: \"100 g, 8,90 €\", \"500 g, 44,50 €\", \"1000 g\"", "combobox \"Land\" e = \"Land 0\""], "\n")
+    // Once there is something in it nobody sees that any more.
+    let filled = without_numbers(l.ask(.Fill { target: "#b", text: "1.2.2000" }))
+    assert filled.contains("textbox \"Born\" e = \"1.2.2000\" (focused)\n") && !filled.contains("placeholder")
+    for (words, value) in [("500 G", "500 g, 44,50 €"), ("100", "100 g, 8,90 €"), ("1000 g", "1000 g")] {
+        let _ = l.ask(.Select { target: "#s", values: [words.clone()] })
+        assert l.eval("s.value") == "\"$value\""
+    }
+    for (words, why) in [("10", "has no option \"10\". It has \"100 g, 8,90 €\""), ("Land", "has no option \"Land\"")] { assert l.ask(.Select { target: if words == "Land" { "#n" } else { "#s" }, values: [words.clone()] }).contains(why) }
 }
 
 test "of two things with one name an agent hears, and what is only a part of a name, or out of reach, is said to be so" {
@@ -4431,9 +4511,9 @@ test "pages of an origin find what others have behind their blob: addresses" {
     ])
     l.run(500.0)
     let said = l.log().split("\n")
-    assert said[0] == "theirs" && said[1] == "module" && said[2] == "TypeError" && said[3] == "mine" && said[5] == "TypeError"
+    assert said[0] == "theirs" && said[1] == "module" && said[2] == "Failed to load blob:https://a.example/7x: not found" && said[3] == "TypeError" && said[4] == "mine" && said[7] == "TypeError"
     let kept = l.eval("kept").replace("\"", "")
-    for url in [kept, said[4].clone()] { l.p.hear(.FindBlob { id: 9, url: url.clone() }, l.now) }
+    for url in [kept, said[5].clone()] { l.p.hear(.FindBlob { id: 9, url: url.clone() }, l.now) }
     let found: Vec<str> = []
     for m in l.p.out { if m is .Blob { id: 9, found: b } { found.push(if b is .Some((kind, data)) { "$kind ${std.text.from_utf8_lossy(data)}" } else { "none" }) } }
     assert found == ["text/x kept", "none"]
@@ -4570,7 +4650,8 @@ test "a frame shows its picture and gets the mouse and the keys" {
     l.said.clear()
     l.p.hear(.ChildPicture { id, x: 3, y: 4, width: 1, height: 1, pixels: [0, 255, 0, 255] }, l.now)
     l.run(100.0)
-    assert l.wrong_pixels() == 0 && l.painted() == 81 * 61
+    // One more on each side, as edges are drawn between pixels.
+    assert l.wrong_pixels() == 0 && l.painted() == 3 * 3
     l.said.clear()
     let mouse = Mouse { kind: .Down, x: 15.0, y: 17.0, button: 0, buttons: 1, clicks: 1, mods: 0 }
     l.p.hear(.Mouse(mouse), l.now)
@@ -5065,6 +5146,13 @@ test "a snapshot says what a person typed, and not an agent or a script" {
     l.p.hear(.Paste(Clip { text: "y" }), l.now)
     l.run(100.0)
     assert l.ask(.Snapshot { target: "" }).contains(BY_HAND)
+    // Nor is that forgotten when somebody comes back to the page.
+    l.p.hear(.Leave(.Go), l.now)
+    l.run(100.0)
+    let back = lab_of([("https://a.example/", "<label>Name <input id=a></label><label>Code <input id=b></label>")], Opening { typed: l.typed.clone(), ..Opening.blank() })
+    back.run(1000.0)
+    let said = back.ask(.Snapshot { target: "" })
+    assert said.contains("y\"$BY_HAND") && said.contains("= \"x\"") && !said.contains("\"x\"$BY_HAND")
     let _ = l.eval("a.value = 'z'")
     assert !l.ask(.Snapshot { target: "" }).contains(BY_HAND)
 }

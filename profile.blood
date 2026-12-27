@@ -18,8 +18,9 @@ pub struct Profile {
     places_changed: bool = false
     trails: Vec<Trail> = []
     cards: Vec<Card> = []
-    /// The lines of `bookmarks`.
+    /// The lines of `bookmarks`, and the folders in it that are shut at the side of the window.
     stars: Vec<str> = []
+    shut: Vec<str> = []
     /// Words that aren't misspelled, whatever the dictionaries say.
     words: Vec<str> = []
     /// Where searches go, with `%s` for the words.
@@ -66,8 +67,9 @@ pub struct Suggestion {
     pub tab: u32
     /// The picture of its site as a `data:` address, or nothing.
     pub icon: str = ""
-    /// It is a bookmark.
+    /// It is a bookmark, and this is the folder that it is in.
     pub starred: bool = false
+    pub folder: str = ""
     /// When somebody was there last, in seconds since 1970, if the history knows it.
     pub last: i64 = 0
 }
@@ -84,14 +86,12 @@ fn Profile.open(name: str, private_of: str) -> Profile needs { std.sys.Fs, std.s
     p.own = profile_folder(own)
     make_private(p.own)
     p.read_stars()
+    if p.own != "" { p.shut = [x.trim() for x in std.text.from_utf8_lossy(std.sys.Fs.read("${p.own}/folded") ?? []).lines() if x.trim() != ""] }
     if p.own != "" { p.words = [x.trim().clone() for x in std.text.from_utf8_lossy(std.sys.Fs.read("${p.own}/words") ?? []).lines() if x.trim() != ""] }
     p.search = search_in(p.own)
     p.zooms = zooms_in(p.own)
     p.quiet = quiet_in(p.own)
-    if name == "" {
-        p.quiet.asks = false
-        return p
-    }
+    if name == "" { return p }
     p.folder = p.own.clone()
     p.cookies = std.sys.Fs.read("${p.folder}/cookies") ?? []
     if (try unpack<Places>(std.sys.Fs.read("${p.folder}/history") ?? [])) is .Ok(x) { p.places = x.list.clone() }
@@ -105,9 +105,10 @@ fn profile_folder(name: str) -> str needs { std.sys.Env } { "${own_folder("XDG_D
 /// Where things are that can be made again.
 fn cache_folder() -> str needs { std.sys.Env } { own_folder("XDG_CACHE_HOME", ".cache", "Library/Caches", "/Cache") }
 
-/// Where a system wants programs to keep something for the user: Linux says so in a variable, or it is in their folder. On Windows all we have is in one place.
+/// Where a system wants programs to keep something for the user: Linux says so in a variable, or it is in their folder. One that is empty says
+/// nothing. On Windows all we have is in one place.
 fn own_folder(variable: str, linux: str, macos: str, windows: str) -> str needs { std.sys.Env } {
-    if std.sys.Env.var(variable) is .Some(x) { return "$x/hemo" }
+    if std.sys.Env.var(variable) is .Some(x) && x != "" { return "$x/hemo" }
     if std.os.windows() { "${std.sys.Env.var("LOCALAPPDATA") ?? "${home()}/AppData/Local"}/Hemoglobin$windows" } else { "${home()}/${if std.os.macos() { macos } else { linux }}/hemo" }
 }
 
@@ -235,21 +236,26 @@ fn Profile.forget_since(mut p: Profile, since: i64) -> Set<str> needs { std.sys.
     p.places_changed = true
     let left: Set<str> = Set.new()
     for x in p.places { let _ = left.insert(file_name(site_of(x.url))) }
-    for x in p.stars { let _ = left.insert(file_name(site_of(address_in(x)))) }
+    for x in p.stars { for of in [address_in(x), site_of(address_in(x))] { let _ = left.insert(file_name(of)) } }
     if p.folder != "" { for e in std.sys.Fs.list("${p.folder}/icons") ?? [] { if !left.contains(e.name) { std.sys.Fs.remove("${p.folder}/icons/${e.name}") ?? () } } }
     gone
 }
 
-/// Keeps the picture of a site. It is one that our interface has drawn, never what the server sent: a file that brings the
-/// interface down must not do that again at every start.
-fn Profile.keep_icon(p: Profile, address: str, icon: str) needs { std.sys.Fs, std.os.Libc } {
-    let site = site_of(address)
+/// Keeps the picture of a site, or only that of this address: some sites have several. It is one that our interface has drawn, never what the server sent: a file
+/// that brings the interface down must not do that again at every start.
+fn Profile.keep_icon(p: Profile, address: str, icon: str, alone: bool = false) needs { std.sys.Fs, std.os.Libc } {
+    let site = if alone { address.clone() } else { site_of(address) }
     if p.folder == "" || !site.starts_with("http") || !icon.starts_with("data:image/png;base64,") || icon.len() > MAX_SITE_ICON || p.icon(site) == icon { return }
     make_private("${p.folder}/icons")
     std.sys.Fs.write(p.icon_file(site), std.bytes.of_str(icon)) ?? ()
 }
 
-fn Profile.icon(p: Profile, site: str) -> str needs { std.sys.Fs } { if p.own == "" { "" } else { std.sys.Fs.read_text(p.icon_file(site)) ?? "" } }
+fn Profile.icon(p: Profile, site: str) -> str needs { std.sys.Fs } {
+    if p.own == "" { return "" }
+    let icon = std.sys.Fs.read_text(p.icon_file(site)) ?? return ""
+    if icon.len() > MAX_SITE_ICON || !icon.starts_with("data:image/png;base64,") { return "" }
+    icon
+}
 
 priv fn Profile.icon_file(p: Profile, site: str) -> str { "${p.own}/icons/${file_name(site)}" }
 
@@ -380,6 +386,21 @@ test "where the user often goes, and the pictures of those sites" {
         assert usual.len() == 2 && usual[1].url == "https://a.example/2" && usual[1].icon == icon
         p.forget("https://a.example/2")
         assert p.suggest("", 9).len() == 1 && p.icon("https://a.example") == ""
+        // What another program left there is read no further than what we write.
+        let file = p.icon_file("https://a.example")
+        std.sys.Fs.write(file, std.bytes.of_str("data:image/svg+xml,<svg/>")) ?? ()
+        assert p.icon("https://a.example") == ""
+        std.sys.Fs.write(file, std.bytes.of_str("data:image/png;base64,${"A".repeat(MAX_SITE_ICON)}")) ?? ()
+        assert p.icon("https://a.example") == ""
+        // One page can have its own. That goes with the history unless it is a bookmark.
+        p.keep_icon("https://b.example/x", icon, true)
+        assert p.icon("https://b.example/x") == icon && p.icon("https://b.example") == ""
+        p.stars = ["https://b.example/x X"]
+        let _ = p.forget_since(0)
+        assert p.icon("https://b.example/x") == icon
+        p.stars = []
+        let _ = p.forget_since(0)
+        assert p.icon("https://b.example/x") == ""
         dir.close()?
     }
 }
@@ -443,15 +464,24 @@ test "the history comes in portions, the last visit first" {
 
 // --- What the system says ------------------------------------------------------------------------
 
-/// The languages of the user, best first, as pages and servers want them: `sv-SE`, `sv`, `en`.
-fn system_languages() -> Vec<str> needs { std.sys.Env, Sockets } {
+/// The languages of the user, best first, as pages and servers want them: `sv-SE`, `sv`, `en`. `known`: as a Mac has them, where nobody else says it to
+/// a program from the Dock.
+fn system_languages(known: [str]) -> Vec<str> needs { std.sys.Env, Sockets } {
     let found = (std.sys.Env.var("LC_ALL") ?? std.sys.Env.var("LANG") ?? "").split(".")[0].split("@")[0].replace("_", "-")
     let names: Vec<str> = if found is "" | "C" | "POSIX" { ["en-US"] } else { [found] }
     if std.os.target() is .Windows { names = languages_on_windows() }
+    // With the script, `zh-Hans-CN`, few servers know what is meant.
+    if !known.is_empty() { names = [x.replace("zh-Hans-", "zh-").replace("zh-Hant-", "zh-") for x in known] }
     let out: Vec<str> = []
     for name in names { for x in [name.clone(), name.split("-")[0].clone()] { if !out.contains(x) { out.push(x.clone()) } } }
     if !out.contains("en") { out.push("en") }
     out
+}
+
+test "the languages of the user" {
+    provide { std.sys.Host, Sockets } { provide { std.sys.Env.Test } {
+        assert system_languages(["sv-SE", "en-SE", "zh-Hans-CN"]) == ["sv-SE", "sv", "en-SE", "en", "zh-CN", "zh"] && system_languages(["de"]) == ["de", "en"]
+    } }
 }
 
 /// The IANA name of the time zone.

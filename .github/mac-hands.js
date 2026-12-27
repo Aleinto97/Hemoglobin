@@ -1,8 +1,10 @@
 // The hands of somebody at a Mac, for mac-window.sh: osascript -l JavaScript .github/mac-hands.js STEP...
 //   move X Y   by DX DY   click X Y [TIMES]   press X Y [cmd] [shift] [alt] [ctrl]   down X Y   drag X Y   up X Y   right X Y   wheel DX DY
-//   fingers DX DY TIMES   off   pinch BY TIMES   key CODE [cmd] [shift] [alt] [ctrl]   hold CODE MS   type TEXT   writes SOURCE   wait MS
+//   fingers DX DY TIMES   off   pinch BY TIMES   taps   key CODE [cmd] [shift] [alt] [ctrl]   hold CODE MS   type TEXT   writes SOURCE   wait MS
+//   media CODE
 // Places count from the top left of the screen, in points. CODE is the number of a key on Apple's keyboards. `fingers` scroll on a touchpad until
-// they are `off`. SOURCE is the beginning of what the system calls an input method.
+// they are `off`, and `taps` are two of them twice. SOURCE is the beginning of what the system calls an input method. The keys for what plays have
+// numbers of their own: 16 to play and to pause, 17 for the next and 18 for the one before.
 ObjC.import('Cocoa')
 ObjC.import('Carbon')
 ObjC.bindFunction('TISCreateInputSourceList', ['id', ['id', 'bool']])
@@ -12,7 +14,8 @@ ObjC.bindFunction('TISSelectInputSource', ['int', ['id']])
 const FLAGS = { shift: 1 << 17, ctrl: 1 << 18, alt: 1 << 19, cmd: 1 << 20 }
 const [DOWN, UP, RIGHT_DOWN, RIGHT_UP, MOVE, DRAG] = [1, 2, 3, 4, 5, 6]
 // The keys of an American keyboard, and which of them need shift for that.
-const CODES = { ' ': [49], '.': [47], '/': [44], '<': [43, 1], '>': [47, 1], '(': [25, 1], ')': [29, 1], _: [27, 1] }
+const CODES = { ' ': [49], '.': [47], '/': [44], '<': [43, 1], '>': [47, 1], '(': [25, 1], ')': [29, 1], _: [27, 1], '-': [27], ',': [43], ':': [41, 1], '?': [44, 1], '=': [24] }
+;[29, 18, 19, 20, 21, 23, 22, 26, 28, 25].forEach((code, i) => { CODES[i] = [code] })
 ;[...'asdfhgzxcv bqweryt'].forEach((c, i) => { if (c !== ' ') CODES[c] = [i] })
 Object.assign(CODES, { o: [31], u: [32], i: [34], p: [35], l: [37], j: [38], k: [40], n: [45], m: [46] })
 const post = e => { $.CGEventPost(0, e); delay(0.02) }
@@ -45,6 +48,19 @@ const pinch = (by, phase) => {
   $.CGEventSetDoubleValueField(e, 113, by)
   $.CGEventSetIntegerValueField(e, 132, phase)
   post(e)
+}
+// Two fingers that tap twice.
+const taps = () => {
+  const e = $.CGEventCreate($()), gesture = 29, zoom = 22
+  $.CGEventSetType(e, gesture)
+  $.CGEventSetIntegerValueField(e, 110, zoom)
+  post(e)
+}
+const media = code => {
+  const system = 14, keys = 8
+  for (const state of [10, 11]) {
+    post($.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2(system, { x: 0, y: 0 }, state << 8, 0, 0, $(), keys, code << 16 | state << 8, -1).CGEvent)
+  }
 }
 const writes = source => {
   const all = $.TISCreateInputSourceList($(), true), name = s => ObjC.unwrap($.TISGetInputSourceProperty(s, $('TISPropertyInputSourceID'))) ?? ''
@@ -83,6 +99,8 @@ function run(words) {
     else if (step === 'fingers') { const dx = number(), dy = number(); scroll(0, 0, 1); for (let i = number(); i > 0; i--) scroll(dx, dy, 2) }
     else if (step === 'off') scroll(0, 0, 4)
     else if (step === 'pinch') { const by = number(); pinch(0, 1); for (let i = number(); i > 0; i--) pinch(by, 2); pinch(0, 4) }
+    else if (step === 'taps') taps()
+    else if (step === 'media') media(number())
     else if (step === 'writes') writes(words.shift())
     else if (step === 'press') { place(); const held = names(); mouse(MOVE, x, y, 1, held); mouse(DOWN, x, y, 1, held); mouse(UP, x, y, 1, held) }
     else if (step === 'key') { const code = number(); key(code, names()) }

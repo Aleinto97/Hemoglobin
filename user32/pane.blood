@@ -62,6 +62,8 @@ struct Pane {
     dragged: u64 = 0
     /// What a printer is getting, or 0.
     paper: u64 = 0
+    /// Another number whenever what the browser said of things in here is no longer so: `access.blood`.
+    stamp: u32 = 0
 }
 
 /// A picture, in memory that Windows can copy to the screen.
@@ -86,26 +88,28 @@ fn find(head: u64, id: u32) -> Option<u64> needs { std.Unsafe } {
 /// A window with a title, a frame that one can pull at, and all its buttons. `USUAL` without them is one that fills the screen.
 priv const USUAL: u64 = 0xCF_0000
 
-/// Opens a window. It shows itself with its first picture.
-fn open_window(head: u64, id: u32, title: str, width: f32, height: f32, dark: bool) needs { System } {
+/// Opens a window. It shows itself with its first picture. `at`: where it shall be, by the corner of what is ours.
+fn open_window(head: u64, id: u32, title: str, width: f32, height: f32, dark: bool, at: Option<(i32, i32)>) needs { System } {
     let (program, anywhere) = (kernel(c"GetModuleHandleW", [0]), 0x8000_0000u64)
     let (class, name) = (lend_text(SHOWN), lend_text(title))
-    let w = user(c"CreateWindowExW", [0, class, name, USUAL, anywhere, 0, 640, 480, 0, 0, program, 0])
+    let (left, top): (u64, u64) = if at is .Some((x, y)) { (n(x), n(y)) } else { (anywhere, 0) }
+    let w = user(c"CreateWindowExW", [0, class, name, USUAL, left, top, 640, 480, 0, 0, program, 0])
     for at in [class, name] { Kit.free(at) }
     if w == 0 { return }
     let (scale, arrow) = (scale_of(w), 32512u64)
     let (wide, high) = (pixels(width, scale), pixels(height, scale))
-    let at = lend(Pane { id, head, window: w, next: see<Head>(head).first, is_private: dark, width: wide.to_u32(), height: high.to_u32(), cursor: user(c"LoadCursorW", [0, arrow]) })
-    set(head, Head { first: at, ..see<Head>(head) })
-    let _ = user(c"SetWindowLongPtrW", [w, n(OWN), at])
-    set(at, Pane { drops: take_drops(w), ..see<Pane>(at) })
+    let own_at = lend(Pane { id, head, window: w, next: see<Head>(head).first, is_private: dark, width: wide.to_u32(), height: high.to_u32(), cursor: user(c"LoadCursorW", [0, arrow]) })
+    set(head, Head { first: own_at, ..see<Head>(head) })
+    let _ = user(c"SetWindowLongPtrW", [w, n(OWN), own_at])
+    set(own_at, Pane { drops: take_drops(w), ..see<Pane>(own_at) })
     wear(w)
-    // Where Windows would put it, but so that all of it is on the screen.
+    // Otherwise it is where Windows would put it, and in any case so that all of it is on the screen.
     let (r, free, edge, stays, frame_is_new) = (lend(Rect {}), screen_of(w).free, frame_of(w), 0x14u64, 0x20u64)
     let _ = user(c"GetWindowRect", [w, r])
     let r: Rect = back(r)
-    let (left, top) = (std.num.max(std.num.min(r.left, free.right - wide - edge), free.left - edge), std.num.max(std.num.min(r.top, free.bottom - high), free.top))
-    let _ = user(c"SetWindowPos", [w, 0, n(left), n(top), n(wide + 2 * edge), n(high + edge), stays | frame_is_new])
+    let (left, top) = at ?? (r.left + edge, r.top)
+    let (left, top) = (std.num.max(std.num.min(left, free.right - wide), free.left), std.num.max(std.num.min(top, free.bottom - high), free.top))
+    let _ = user(c"SetWindowPos", [w, 0, n(left - edge), n(top), n(wide + 2 * edge), n(high + edge), stays | frame_is_new])
     tell_about(w)
 }
 
@@ -120,6 +124,8 @@ fn close_window(head: u64, w: u64) needs { System } {
     let at = own(w)
     let p = see<Pane>(at)
     end_drops(w, p)
+    hide_things(w)
+    if see<Head>(head).plays_in == w { show_media(head, 0, .None) }
     end_print(p.paper)
     let _ = user(c"SetWindowLongPtrW", [w, n(OWN), 0])
     let h = see<Head>(head)
@@ -134,7 +140,16 @@ fn close_window(head: u64, w: u64) needs { System } {
     Kit.free(at)
 }
 
+/// Windows lets only those come to the front with whom the user did something last. Where that was another program, which `Head.may_come` knows, the
+/// mouse goes nowhere at all here, which counts, too.
 fn bring(w: u64) needs { System } {
+    let head = see<Pane>(own(w)).head
+    if see<Head>(head).may_come {
+        let (a_mouse, size) = (Kit.calloc(1, 40), 40u64)
+        let _ = user(c"SendInput", [1, a_mouse, size])
+        Kit.free(a_mouse)
+        set(head, Head { may_come: false, ..see<Head>(head) })
+    }
     if low(user(c"IsIconic", [w])) != 0 { let _ = user(c"ShowWindow", [w, RESTORE]) }
     let _ = user(c"SetForegroundWindow", [w])
 }
@@ -184,7 +199,7 @@ fn about(w: u64) -> desk.About needs { System } {
     let scale = if w == 0 { std.num.max(low(user(c"GetDpiForSystem", [])), 48).to_f32() / 96.0 } else { scale_of(w) }
     let out = desk.About {
         scale, screen_width: points(s.all.right - s.all.left, scale), screen_height: points(s.all.bottom - s.all.top, scale), free_width: points(s.free.right - s.free.left, scale), free_height: points(s.free.bottom - s.free.top, scale),
-        dark: is_dark(), still: !moves(), touch: takes_fingers(),
+        dark: is_dark(), still: setting(ANIMATIONS, 1) == 0, contrast: wants_contrast(), stripes: stripes(), letter_contrast: letters(s, "EnhancedContrastLevel", 100).min(100.0) / 100.0, letter_gamma: letters(s, "GammaLevel", 2200).max(1000.0).min(2200.0) / 1000.0, touch: takes_fingers(), is_read: setting(READER, 0) != 0,
     }
     if w == 0 { return desk.About { rate: rate_of(s), ..out } }
     let (at, nearest) = (own(w), 2u64)
@@ -215,20 +230,44 @@ fn tell_about(w: u64) needs { System } {
     tell(.Is { id: p.id, about: now })
 }
 
-/// Whether the user wants programs to be dark.
+/// Whether the user wants programs to be dark. Themes with more contrast only say so by their colours.
 priv fn is_dark() -> bool needs { System } {
-    let (key, name) = (lend_text("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), lend_text("AppsUseLightTheme"))
-    let (user, a_number, value, size) = (0xFFFF_FFFF_8000_0001u64, 0x10u64, lend(1u32), lend(4u32))
-    let _ = call("advapi32.dll", c"RegGetValueW", [user, key, name, a_number, 0, value, size])
-    for at in [key, name, size] { Kit.free(at) }
-    back<u32>(value) == 0
+    if wants_contrast() {
+        let (of_windows, green) = (5u64, 8u64)
+        return user(c"GetSysColor", [of_windows]) >> green & 0xFF < 128
+    }
+    number_of("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", 1) == 0
 }
 
-/// Whether they want things to move by themselves.
-priv fn moves() -> bool needs { System } {
-    let (animations, value) = (0x1042u64, lend(1u32))
-    let _ = user(c"SystemParametersInfoW", [animations, 0, value, 0])
-    back<u32>(value) != 0
+/// A number that the registry has for the user.
+priv fn number_of(key: str, name: str, usual: u32) -> u32 needs { System } {
+    let (user, a_number, key, name, value, size) = (0xFFFF_FFFF_8000_0001u64, 0x10u64, lend_text(key), lend_text(name), lend(usual), lend(4u32))
+    let _ = advapi(c"RegGetValueW", [user, key, name, a_number, 0, value, size])
+    for at in [key, name, size] { Kit.free(at) }
+    back(value)
+}
+
+/// Whether things may move by themselves, and whether something reads windows to the user: `setting`.
+priv const ANIMATIONS: u64 = 0x1042
+priv const READER: u64 = 0x46
+
+/// `desk.About.stripes`: Windows calls it ClearType.
+priv fn stripes() -> u8 needs { System } {
+    let (smooth, kind, order, cleartype, red_first) = (0x4Au64, 0x200Au64, 0x2012u64, 2u32, 1u32)
+    if setting(smooth, 1) == 0 || setting(kind, cleartype) != cleartype { 0 } else if setting(order, red_first) == red_first { 1 } else { 2 }
+}
+
+/// What the user picked for a screen where Windows asks which text is easiest to read, or what Edge takes otherwise.
+priv fn letters(s: Screen, name: str, usual: u32) -> f32 needs { System } {
+    // Its name is as `\\.\DISPLAY1`.
+    number_of("Software\\Microsoft\\Avalon.Graphics\\${text_of(s.name).replace("\\\\.\\", "")}", name, usual).to_f32()
+}
+
+/// Whether one of the themes with more contrast is on: `HIGHCONTRASTW`.
+priv fn wants_contrast() -> bool needs { System } {
+    let (contrast, size, about) = (0x42u64, 16u64, lend([16u32, 0, 0, 0]))
+    let _ = user(c"SystemParametersInfoW", [contrast, size, about, 0])
+    back<[u32; 4]>(about)[1] & 1 != 0
 }
 
 /// Whether there is a screen for fingers, and it is ready.

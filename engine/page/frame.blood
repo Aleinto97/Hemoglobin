@@ -24,6 +24,8 @@ pub struct Screen {
     /// When the screen began with a picture, as far as somebody said, and the time that what moves went by in the last frame.
     beat: f64 = 0.0
     pub time: f64 = 0.0
+    /// It said nothing for the last picture: it is off, or shows other windows.
+    is_quiet: bool = false
     /// A script waits for it.
     asked: bool
     /// There was one already, or scripts heard that the first comes: `pagereveal`.
@@ -60,6 +62,8 @@ pub struct Screen {
     /// Since the last picture boxes got other places, something scrolled or a picture came. Otherwise things only got another look, or
     /// moved where they are.
     fresh: bool = true
+    /// How many layouts there were.
+    placed: u32 = 0
     /// This frame looks around: `Page.takes_stock`. When one did that last, and whether another one has to do it for those that didn't.
     looks: bool = true
     looked: f64 = 0.0
@@ -126,7 +130,7 @@ const FONT_WAIT: f64 = 300.0
 /// The same before the layout, which can do without them, but would have to be done again.
 const FONT_MOMENT: f64 = 30.0
 /// A picture may have this many pixels.
-const MAX_PIXELS: u64 = 64 * 1024 * 1024
+pub const MAX_PIXELS: u64 = 64 * 1024 * 1024
 
 fn Screen.new() -> Screen {
     Screen {
@@ -424,7 +428,8 @@ priv fn Page.finish_frame(mut p: Page) {
         p.screen.parts.films.push(n)
         p.screen.fresh = p.screen.fresh || !p.timings.known.contains(n.i)
     }
-    p.flip()
+    p.note_glass()
+    if p.screen.looks || p.flips_at() <= p.now { p.flip() }
     let sees = p.sees()
     let was = p.screen.seen
     if was.focus != sees.focus || was.selection != sees.selection || was.dom != sees.dom || was.focused != sees.focused {
@@ -467,7 +472,7 @@ priv fn Page.finish_frame(mut p: Page) {
     p.light_up()
     if !p.looks_different() { return }
     if p.web.cast.shows {
-        p.web.cast.is_old = p.web.cast.is_old || p.screen.changed || !p.screen.parts.boxes.is_empty() || !p.screen.parts.films.is_empty() || p.scroll_pixels() != p.screen.at
+        p.web.cast.is_old = p.web.cast.is_old || p.screen.changed || !p.screen.parts.boxes.is_empty() || !p.screen.parts.films.is_empty() || !p.screen.parts.frames.is_empty() || p.scroll_pixels() != p.screen.at
         // Its pictures reach into each other.
         p.screen.changed = true
     }
@@ -476,20 +481,26 @@ priv fn Page.finish_frame(mut p: Page) {
         p.screen.changed = false
         p.screen.parts = Parts.new()
         p.screen.at = p.scroll_pixels()
-    } else { p.show() }
+    } else if p.awaits_film() { return } else { p.show() }
     if std.mem.replace(mut p.screen.fresh, false) || p.screen.picture == .None || !p.timings.content { p.note_showing() }
 }
 
 /// Somebody looks at the page from now on, or nobody does any more. It goes on as it is.
 // shortcut: an SVG file that came as a picture while nobody looked stands still, read it again once somebody misses its motion
 fn Page.show_to(mut p: Page, picture: Picture) {
-    if std.mem.replace(mut p.screen.picture, picture) == picture { return }
+    // A Worker would try to paint for ever.
+    if std.mem.replace(mut p.screen.picture, picture) == picture || p.opening.kind == .Worker { return }
     p.css.set_still(mut p.dom, picture == .None && p.opening.driven.is_none())
     // Nobody has anything of what was painted before, and until the first `In.Taken` nobody says that they took a picture.
     p.screen.whole = true
     p.screen.changed = true
     p.screen.is_answered = false
     p.screen.waits = false
+    // Of a frame the page around it keeps the last picture, and this with it.
+    if p.opening.kind != .Frame {
+        p.films.below.hole = .None
+        p.films.below.said = .Nothing
+    }
 }
 
 /// Finds the texts that highlights are on, if that may be others than before. Styles have to be up to date.
@@ -506,6 +517,8 @@ fn Page.light_up(mut p: Page) {
 /// Paints the parts of the view that look different, and sends them.
 fn Page.show(mut p: Page) {
     let (width, height) = pixels_of(p.phone.glass)
+    let hole = p.settle_below()
+    let glass: Option<(paint.Bitmap, paint.Rect)> = if hole is .Some(h) { p.glaze(h) } else { .None }
     let at = p.scroll_pixels()
     let seen = p.shows()
     let (right, down) = (p.screen.at.0.saturating_sub(at.0), p.screen.at.1.saturating_sub(at.1))
@@ -526,6 +539,7 @@ fn Page.show(mut p: Page) {
     let caret = p.has_caret() && (p.screen.caret || p.caret_is_still())
     let canvas = std.mem.replace(mut p.screen.canvas, paint.Canvas.new(0, 0))
     if (canvas.bitmap.width, canvas.bitmap.height) != (width, height) { canvas = paint.Canvas.new(width, height) }
+    canvas.beneath = move glass
     let changes: Vec<paint.Area> = []
     if parts is .Some(areas) {
         for a in areas {
@@ -533,7 +547,8 @@ fn Page.show(mut p: Page) {
             canvas.clip_rect(a.rect())
             p.draw(mut canvas, seen.x, seen.y, p.view.scale, caret, false)
             canvas.restore()
-            p.screen.prints.note(canvas.bitmap, a)
+            // What is large is a film, or something else that is new each time. To know it is more work than to send it once too often.
+            if pixels_in(a) * 3 > pixels_in(all) { p.screen.prints.forget(a) } else { p.screen.prints.note(canvas.bitmap, a) }
             if pixels_in(a) * 32 > pixels_in(all) { p.screen.painted = p.now }
         }
         changes = areas.clone()
@@ -542,19 +557,24 @@ fn Page.show(mut p: Page) {
         p.screen.painted = p.now
         changes = p.screen.prints.changes(canvas.bitmap)
     }
+    canvas.beneath = .None
     p.screen.canvas = move canvas
+    let is_elsewhere = std.mem.replace(mut p.films.below.hole, hole) != hole
+    // Whether a frame still wants one, `choose_below` says.
+    if is_elsewhere { p.say_below(if hole is .Some(h) { .Through(h) } else if p.opening.kind == .Frame { .Wants } else { .Nothing }) }
     for a in changes {
         let Patch { x, y, width, height } = patch_of(a)
         p.out.push(.Frame { x, y, width, height })
     }
-    if moves || !changes.is_empty() {
+    if moves || !changes.is_empty() || is_elsewhere {
         p.out.push(.Painted)
         p.screen.waits = p.screen.is_answered
     }
+    p.choose_below()
 }
 
 /// As the browser gets it.
-priv fn patch_of(a: paint.Area) -> Patch { Patch { x: a.x0.to_u32(), y: a.y0.to_u32(), width: a.width().to_u32(), height: a.height().to_u32() } }
+fn patch_of(a: paint.Area) -> Patch { Patch { x: a.x0.to_u32(), y: a.y0.to_u32(), width: a.width().to_u32(), height: a.height().to_u32() } }
 
 /// A view in device pixels, within reason.
 pub fn pixels_of(v: View) -> (u32, u32) {
@@ -564,7 +584,7 @@ pub fn pixels_of(v: View) -> (u32, u32) {
 }
 
 /// What letters are made for in a window.
-pub fn Page.grid(p: Page) -> paint.Grid { paint.Grid { scale: p.view.scale, sharp: p.view.sharp, stripes: p.view.stripes } }
+pub fn Page.grid(p: Page) -> paint.Grid { paint.Grid { scale: p.view.scale, sharp: p.view.sharp, stripes: p.view.stripes, strength: p.view.strength } }
 
 /// Paints the page as it is now, with the point `(x, y)` of the view at the top left. `alone`: nothing is behind it, and it isn't for the screen.
 fn Page.draw(mut p: Page, mut canvas: paint.Canvas, x: f32, y: f32, scale: f32, caret: bool, alone: bool) {
@@ -572,6 +592,7 @@ fn Page.draw(mut p: Page, mut canvas: paint.Canvas, x: f32, y: f32, scale: f32, 
     canvas.save()
     canvas.transform(paint.Matrix { a: scale, b: 0.0, c: 0.0, d: scale, e: -x * scale, f: -y * scale })
     let state = p.paint_state(caret, p.is_clear() && !alone, if alone { paint.Grid {} } else { p.grid() })
+    if !alone { p.open_below(mut state) }
     layout.paint_page(mut p.tree, p.dom, p.css, mut p.fonts, p.images, state, mut canvas)
     // Again, if there were pictures whose pixels weren't there, or that scripts draw.
     if p.images.wake_drawn(std.mem.take(mut canvas.files), p.now) { layout.paint_page(mut p.tree, p.dom, p.css, mut p.fonts, p.images, state, mut canvas) }
@@ -588,7 +609,7 @@ fn Page.draw(mut p: Page, mut canvas: paint.Canvas, x: f32, y: f32, scale: f32, 
 /// Has scripts draw what `paint()` in styles asks for. Nothing keeps them from changing the page meanwhile, so there is another state to paint
 /// it with.
 fn Page.fulfil(mut p: Page, wishes: Vec<paint.Wish>, move state: layout.PaintState) -> layout.PaintState {
-    let (caret, clear, grid) = (state.caret, state.clear, state.grid)
+    let (caret, clear, grid, through, part) = (state.caret, state.clear, state.grid, state.through, state.part)
     p.screen.lit = std.mem.replace(mut state.lit, layout.Lights {})
     for w in wishes {
         let context = web.draw_wish(mut p, w)
@@ -598,15 +619,18 @@ fn Page.fulfil(mut p: Page, wishes: Vec<paint.Wish>, move state: layout.PaintSta
         web.take_painted(mut p, w, context)
     }
     p.update_layout()
-    p.paint_state(caret, clear, grid)
+    let again = p.paint_state(caret, clear, grid)
+    again.through = through
+    again.part = part
+    again
 }
 
-/// The page around a frame shows through it, but not through a dark one: its text is light.
-// shortcut: in a dark page a dark frame hides what is behind it as well, tell frames about the page if that shows
-priv fn Page.is_clear(p: Page) -> bool { p.screen.picture == .Clear || p.opening.kind == .Frame && !p.css.style(p.dom.html()).scheme.dark }
+/// The page around a frame shows through it, unless one of them is dark and the other isn't: nobody could read the text.
+priv fn Page.is_clear(p: Page) -> bool { p.screen.picture == .Clear || p.opening.kind == .Frame && p.css.style(p.dom.html()).scheme.dark == p.view.on_dark }
 
 /// Paints one element for a view transition, with that many pixels at most.
 pub fn Page.capture(mut p: Page, n: dom.NodeId, most: f32) -> (layout.Shot, paint.Bitmap) {
+    if p.films.of(p.shows_below()) is .Some(i) { p.fill_below(i) }
     let state = p.paint_state(p.screen.caret && p.has_caret(), p.is_clear(), p.grid())
     let (shot, canvas) = p.tree.capture(p.dom, p.css, mut p.fonts, p.images, state, n, p.view.scale, most)
     if p.images.wake_drawn(std.mem.take(mut canvas.files), p.now) {
