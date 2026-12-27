@@ -66,6 +66,8 @@ echo '--- What the system does with a text, and the menu of the right button'
 swiftc -o /tmp/things .github/mac-things.swift 2>&1 | grep error
 through() { hands right $(at 60 166) wait 700; [ -n "${3:-}" ] && shot "$3"; echo "$1: $(/tmp/things press AXMenuItem "$1" | tail -1)"; sleep 2; shot "$2"; hands key 53 wait 400 key 53 wait 400; }
 open out/Hemoglobin.app; sleep 4; go http://127.0.0.1:8765/drag.html; sleep 1; through 'Look up' look-up text-menu; through Services services; through Share share
+# The keys for what three fingers do on a word: https://support.apple.com/102650
+hands click $(at 300 400) move $(at 98 166) wait 300 key 2 cmd ctrl wait 2500; shot 'look-up-by-fingers'; hands key 53 wait 400
 events "click menu bar item \"File\" of menu bar 1 of $US" > /dev/null & sleep 1; shot 'menu-of-the-system'; hands key 53; wait $!; sleep 0.5
 go http://127.0.0.1:8765/; title 'a page'; hands move $(at 300 500) taps wait 900; title 'two fingers tapped twice'; hands taps wait 900; title 'and again'; hands key 12 cmd wait 2500
 
