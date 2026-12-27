@@ -43,6 +43,8 @@ struct Way {
     /// It takes pictures in the format `PLANES`, and it is GNOME.
     knows_planes: bool = false
     is_gnome: bool = false
+    /// It can't put windows away, so it lays them all out itself, as sway does. People there want no bar but that of their desktop, if any.
+    lays_out: bool = false
     tops: Vec<Top> = []
     /// The window for which the screen stays on, and what the compositor made for that.
     priv awake: u32 = 0
@@ -73,6 +75,8 @@ struct Top {
     priv most: (u32, u32)
     priv wish: (u32, u32, u32)
     state: u32 = 0
+    /// What the desktop can do with it, a bit for each of `xdg_toplevel.wm_capabilities`. Older ones don't say.
+    can: u32 = std.u32.MAX
     /// The wish that the next picture answers, by its number, and one that came meanwhile.
     priv answers: Option<u32> = .None
     priv later: Option<((u32, u32, u32), u32)> = .None
@@ -94,10 +98,11 @@ struct Top {
     priv fresh: Vec<hemo.ui.Part> = []
     has_frame: bool = false
     priv shade: Shade = Shade {}
-    /// What lies below it, where its pictures have a hole: `below.blood`, `through.blood`. And its size and that hole, as the compositor knows what is opaque.
+    /// What lies below it, where its pictures have a hole: `below.blood`, `through.blood`. And its size, that hole and whether it has round corners, as the
+    /// compositor knows what is opaque.
     film: Film = Film {}
     through: Through = Through {}
-    solid: Option<(u32, u32, [i32; 4])> = .None
+    solid: Option<(u32, u32, [i32; 4], bool)> = .None
     /// The compositor says the scale itself, so nobody has to guess it from the screens.
     priv knows_scale: bool = false
 }
@@ -146,11 +151,26 @@ const LARGE: u32 = 1 << 1
 const FULL: u32 = 1 << 2
 /// The desktop chose the size: also where the window lies at an edge of the screen.
 const PLACED: u32 = 0x1E6
+/// It lies at both edges of the screen, above and below, or at the sides.
+const TALL: u32 = 3 << 7
+const WIDE: u32 = 3 << 5
 /// Nobody sees it.
 const SUSPENDED: u32 = 1 << 9
+/// Bits of `Top.can`.
+const CAN_LARGE: u32 = 1 << 2
+const CAN_PUT_AWAY: u32 = 1 << 4
+/// Who draws the frame, by the numbers of `zxdg_toplevel_decoration_v1.mode`.
+const WE_DO: u32 = 1
+const DESKTOP_DOES: u32 = 2
+
+/// Which edges of a window in this state aren't at the edge of the screen or at another window: 1 above, 2 below, 4 at the left, 8 at the right.
+priv fn free_in(state: u32) -> u32 { if state & (LARGE | FULL) != 0 { 0 } else { 15 & ~(state >> 7 & 3 | (state >> 5 & 3) << 2) } }
 
 /// No window is larger, in CSS pixels as well as in those of the screen.
 const MOST: u32 = 16_384
+
+/// Whether the desktop draws a frame around window `t`. Plasma says so of one that fills the screen as well, and means that it has none.
+priv fn is_framed(d: Display, t: u64) -> bool { d.way.tops[t].has_frame && (d.way.lays_out || d.way.tops[t].state & FULL == 0) }
 
 // --- Messages -----------------------------------------------------------------------------------
 
@@ -220,6 +240,13 @@ priv fn version(d: Display, name: str) -> u32 { (d.way.globals.get_cloned(name) 
 priv fn fixed(word: u32) -> f32 { word.to_i32().to_f32() / 256.0 }
 
 priv fn to_fixed(x: f32) -> u32 { (x * 256.0).to_i32().cast_unsigned() }
+
+/// A list of small numbers in a message, a bit for each.
+priv fn bits_at(m: [u8], at: u64) -> u32 {
+    let out: u32 = 0
+    for i in 0..std.num.min(word_at(m, at) / 4, 32).to_u64() { out |= 1 << (word_at(m, at + 4 + i * 4) & 31) }
+    out
+}
 
 /// A text in a message, where it ends with a zero.
 priv fn words_at(m: [u8], at: u64) -> str { text_at(m, at).replace("\0", "") }
@@ -313,17 +340,20 @@ priv fn hear_top(mut d: Display, mut events: Vec<Event>, t: u64, kind: Kind, wha
         .Shell => take_wish(mut d, mut events, t, d.way.tops[t].wish, a)
         .Handle => d.way.tops[t].handle = words_at(m, 8)
         .Top => match what {
-            0 => { // configure
-                let state: u32 = 0
-                for i in 0..std.num.min(word_at(m, 16) / 4, 32).to_u64() { state |= 1 << (word_at(m, 20 + i * 4) & 31) }
-                d.way.tops[t].wish = (std.num.min(a, MOST), std.num.min(b, MOST), state)
-            }
+            0 => d.way.tops[t].wish = (std.num.min(a, MOST), std.num.min(b, MOST), bits_at(m, 16)) // configure
             1 => add(d, mut events, us, .Close)
             2 => d.way.tops[t].most = (a, b) // configure_bounds
+            3 => { // wm_capabilities
+                let (can, frame) = (bits_at(m, 8), d.way.tops[t].frame)
+                d.way.tops[t].can = can
+                d.way.lays_out = can & CAN_PUT_AWAY == 0
+                if d.way.lays_out && frame != 0 { say(mut d, frame, 1, [DESKTOP_DOES]) } // set_mode
+                add(d, mut events, us, .Framed)
+            }
             _ => {}
         }
         .Frame => {
-            d.way.tops[t].has_frame = a == 2
+            d.way.tops[t].has_frame = a == DESKTOP_DOES
             add(d, mut events, us, .Framed)
         }
         .Scale => {
@@ -407,9 +437,9 @@ priv fn open_top(mut d: Display, title: str, width: u32, height: u32, large: boo
     x.shell = get_from(mut d, global(d, "xdg_wm_base"), 2, .Shell, [surface])
     x.top = get_from(mut d, x.shell, 1, .Top, [])
     x.frame = get_from(mut d, global(d, "zxdg_decoration_manager_v1"), 1, .Frame, [x.top])
-    // Until it says something else.
-    x.has_frame = x.frame != 0
-    if x.frame != 0 { say(mut d, x.frame, 1, [2]) } // set_mode: the desktop shall draw it
+    x.has_frame = x.frame != 0 && d.way.lays_out
+    // Our bar has all that the desktop's own would have, and one is enough.
+    if x.frame != 0 { say(mut d, x.frame, 1, [if x.has_frame { DESKTOP_DOES } else { WE_DO }]) } // set_mode
     x.exported = get_from(mut d, global(d, "zxdg_exporter_v2"), 1, .Handle, [surface])
     // Desktops look for the app of a window by the name of its file: `packaging/hemoglobin.desktop`.
     say_text(mut d, x.top, 3, [], "hemoglobin", [])
@@ -692,7 +722,7 @@ priv fn turn_leaf(mut d: Display, t: u64, width: u32, height: u32, new: [hemo.ui
     let last = d.way.tops[t].front
     let i = if other || d.way.tops[t].leaves[last].is_taken { 1 - last } else { last }
     if d.way.tops[t].leaves[i].is_taken { return false }
-    let format = if d.way.tops[t].film.spot.is_some() || d.way.tops[t].through.shown.is_some() { SEE_THROUGH } else { OPAQUE }
+    let format = if d.way.tops[t].film.spot.is_some() || d.way.tops[t].through.shown.is_some() || has_corners(d, t) { SEE_THROUGH } else { OPAQUE }
     if (d.way.tops[t].leaves[i].width, d.way.tops[t].leaves[i].height, d.way.tops[t].leaves[i].format) != (width, height, format) {
         let size = width.to_u64() * height.to_u64()
         if d.way.tops[t].leaves[i].sheet.fd < 0 { d.way.tops[t].leaves[i].sheet = hemo.Sheet.new() }

@@ -462,6 +462,71 @@ test "wayland: a window without a frame has a shadow, and is made larger by that
     }
 }
 
+@target(os: "linux")
+test "wayland: Plasma's word for a window that fills the screen isn't a frame, and the shadow goes when there is one" {
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        let (w, frame, shell) = (window_of(d), d.way.tops[0].frame, d.way.tops[0].shell)
+        let _ = hear(mut d, wish(d, 1, 800, 600, []))
+        let _ = show_one(mut d)
+        // It fills the screen, comes back, and then the user wants a frame of the desktop around it.
+        for (serial, mode, size, states, bare) in [(2u32, DESKTOP_DOES, (1920u32, 1080u32), [2u32], true), (3, WE_DO, (800, 600), [4], true), (4, DESKTOP_DOES, (820, 640), [4], false)] {
+            let _ = hear(mut d, [event(frame, 0, [mode])])
+            let _ = hear(mut d, wish(d, serial, size.0, size.1, states))
+            let _ = said(mut d)
+            let all = show_one(mut d)
+            // The desktop has to know how large it is without the shadow, which is attached or taken away.
+            assert d.frame(w).0 == bare && all.contains((shell, 3, [0, 0, size.0, size.1]))
+            assert all.count({ x => x.1 == 1 && x.2 == [d.way.tops[0].shade.buffer, 0, 0] }) == if mode == WE_DO { 8 } else { 0 }
+            assert all.count({ x => x.1 == 1 && x.2 == [0, 0, 0] }) == if mode == WE_DO { 0 } else { 8 }
+        }
+        for l in mut d.way.tops[0].leaves { l.sheet.close() }
+    }
+}
+
+/// The desktop can do these with windows, by the numbers of `xdg_toplevel.wm_capabilities`.
+priv fn tell_can(mut d: Display, t: u64, all: [u32]) -> Vec<Event> {
+    let words: Vec<u32> = [all.len().to_u32() * 4]
+    for x in all { words.push(x) }
+    hear(mut d, [event(d.way.tops[t].top, 3, words)])
+}
+
+@target(os: "linux")
+test "wayland: we draw the frame, but not where the desktop lays the windows out" {
+    let d = desk()
+    let (w, frame) = (window_of(d), d.way.tops[0].frame)
+    // Plasma asks who does it, and hears that we do.
+    let two = d.new_window("Two", 300, 200)
+    assert said(mut d).contains((d.way.tops[1].frame, 1, [WE_DO])) && d.frame(two) == (true, false)
+    let events = tell_can(mut d, 0, [1, 2, 3, 4])
+    assert events.len() == 1 && events[0].kind is .Framed && said(mut d).is_empty() && d.can(w, "minimize") && d.can(w, "maximize")
+    // In sway a window can only fill the screen. What it says about the frame counts, and the next one hears of it at once.
+    let _ = tell_can(mut d, 0, [3])
+    assert said(mut d) == [(frame, 1, [DESKTOP_DOES])] && !d.can(w, "minimize") && !d.can(w, "maximize") && d.frame(Window { id: 0 }) == (false, false)
+    let _ = hear(mut d, [event(frame, 0, [DESKTOP_DOES])])
+    assert d.frame(w) == (false, false) && d.free_edges(w) == 0
+    let three = d.new_window("Three", 300, 200)
+    assert said(mut d).contains((d.way.tops[2].frame, 1, [DESKTOP_DOES])) && d.frame(three) == (false, false)
+}
+
+@target(os: "linux")
+test "wayland: a window has round corners between edges that are free, and says that they let something through" {
+    // Alone, in the left half of the screen, in the quarter below at the right, and large.
+    let cases: Vec<(Vec<u32>, u32)> = [([], 15), ([5, 7, 8], 8), ([6, 8], 5), ([1], 0)]
+    for (states, free) in cases {
+        provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+            let d = desk()
+            let w = window_of(d)
+            let _ = hear(mut d, wish(d, 1, 800, 600, states))
+            let _ = said(mut d)
+            let all = show_one(mut d)
+            assert d.free_edges(w) == free && all.any({ x => (x.0, x.1) == (w.id, 4) }) == (free != 0) && d.way.tops[0].leaves[d.way.tops[0].front].format == if free != 0 { SEE_THROUGH } else { OPAQUE }
+            assert all.count({ x => x.1 == 2 && x.2.len() == 4 && x.2.view_of()[2..] == [ROUND, ROUND] }) == if free != 0 { 4 } else { 0 }
+            for l in mut d.way.tops[0].leaves { l.sheet.close() }
+        }
+    }
+}
+
 /// A keymap with a German key, a Russian one after it, a number pad and the keys for the modifiers.
 const SMALL_KEYMAP: str = """
     xkb_keymap {
@@ -733,6 +798,8 @@ test "wayland: a film has a surface below the window, and moves together with th
         let d = desk()
         let _ = hear(mut d, wish(d, 1, 4, 3, []))
         let (w, sheet) = (window_of(d), hemo.Sheet.new())
+        // One without round corners, which let something through, too.
+        d.way.tops[0].state = LARGE
         assert d.shows_below() && sheet.grow(64)
         let spot = FilmSpot { left: 1.0, top: 1.0, width: 2.0, height: 4.0, seen: hemo.ui.Part { x0: 1, y0: 1, x1: 3, y1: 3 } }
         let x = hemo.FilmPicture { page: 5, tray: 2, fd: sheet.fd, from: 8, width: 2, height: 2 }
@@ -776,7 +843,8 @@ test "wayland: a page below the window shows what is in its memory however it sc
     if !std.os.linux() { return }
     provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
         let d = desk()
-        let _ = hear(mut d, wish(d, 1, 9, 16, []))
+        // One without round corners, which let something through, too.
+        let _ = hear(mut d, wish(d, 1, 9, 16, [1]))
         let (w, sheet, r) = (window_of(d), hemo.Sheet.new(), std.rand.seeded(5))
         assert d.shows_page(w) && sheet.grow(64)
         // Twelve rows of three pixels: as the page shows them, as they lie in its memory, and what the compositor has of that for each of the two surfaces.
