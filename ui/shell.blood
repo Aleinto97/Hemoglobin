@@ -23,8 +23,9 @@ priv struct Desktop {
     /// How the window is that the user had last, for the next one, and where its tabs are.
     last: Option<hemo.Shape> = .None
     side: hemo.Side = hemo.Side {}
-    /// The user wants it dark or light, whatever the desktop says, and the windows have to hear of that.
+    /// The user wants it dark or light, whatever the desktop says, and pages without a dark look, too. The windows have to hear of that.
     dark: Option<bool> = .None
+    night: bool = false
     looks_new: bool = false
     /// The tab that the user carries to another window, and where on the screen they let go of it, in device pixels, where the display doesn't
     /// tell the window there.
@@ -276,7 +277,9 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
     if !has_agents {
         d.last = hemo.last_shape(options)
         d.side = hemo.last_side(options)
-        d.dark = hemo.last_dark(options)
+        let (dark, night) = hemo.last_dark(options)
+        d.dark = dark
+        d.night = night
     }
     // Others go beside the one that is there.
     if !is_private && d.last is .Some(x) { d.display.begin_at(x.at) }
@@ -789,7 +792,7 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
     }
     let newer = "[${quote(b.newer())},\"${b.update_goes()}\"]"
     if std.mem.replace(mut s.newer, newer.clone()) != newer { s.tell(mut b, "newer", newer) }
-    let state = describe(s.id, b.tabs, [t.id for t in b.tabs if b.is_starred(t.url)], active, s.lacks_place() || full, b.can_reopen(), b.is_driven, agents, b.quiet(), b.space_of(s.id), [b.tabs[t].id for t in 0..b.tabs.len() if !b.is_here(t)], !full)
+    let state = describe(s.id, b.tabs, [t.id for t in b.tabs if b.is_starred(t.url)], active, s.lacks_place() || full, b.can_reopen(), b.is_driven, agents, b.quiet(), b.space_of(s.id), [b.tabs[t].id for t in 0..b.tabs.len() if !b.is_here(t)], !full, s.look.night)
     if state != s.told {
         s.tell(mut b, "state", state)
         s.told = state
@@ -831,8 +834,8 @@ priv fn describe_wish(w: Option<hemo.KeySheet>, tab: u32) -> str {
 }
 
 /// The state of the tabs of a window, for its interface. `starred`: those with a bookmark. `is_driven`: by a test suite, which may write into
-/// empty tabs. `agents`: what `agent_in` says of each, as JSON. `quiet`: `Browser.quiet`. `has_rows`: no page fills the screen alone.
-priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, full_screen: bool, can_reopen: bool, is_driven: bool, agents: [str], quiet: str = "", space: u32 = 0, elsewhere: Vec<u32> = [], has_rows: bool = true) -> str {
+/// empty tabs. `agents`: what `agent_in` says of each, as JSON. `quiet`: `Browser.quiet`. `has_rows`: no page fills the screen alone. `night`: `Look.night`.
+priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, full_screen: bool, can_reopen: bool, is_driven: bool, agents: [str], quiet: str = "", space: u32 = 0, elsewhere: Vec<u32> = [], has_rows: bool = true, night: bool = false) -> str {
     let all: Vec<str> = []
     for t in tabs {
         if t.window != window { continue }
@@ -855,7 +858,7 @@ priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, ful
         let how = "\"fresh\":${!is_driven && t.is_fresh()},\"crashed\":${quote(t.crashed)},\"stuck\":${t.is_stuck},\"failed\":${t.is_failed()},\"heard\":${t.is_heard},\"captures\":${quote(t.captures)},\"silent\":${t.is_silent},\"starred\":${starred.any({ id => id == t.id })},\"apart\":${!hemo.is_ours(t.user)},\"asks\":${quote_some(t.asked())},\"home\":${quote(t.home)},\"gone\":${t.is_gone()},\"space\":${t.space},\"everywhere\":${t.is_everywhere()},\"row\":${if has_rows { t.row } else { 0 }},\"part\":${t.part},\"here\":${!elsewhere.contains(t.id)},\"agent\":${if all.len() < agents.len() { agents[all.len()].clone() } else { "null" }}"
         all.push("{$what,$how,\"loading\":${t.loading},\"can_back\":${t.can_back()},\"can_forward\":${t.can_forward()},\"safety\":\"$safety\",\"zoom\":${t.zoom}}")
     }
-    "{\"tabs\":[${std.text.join(all, ",")}],\"active\":$active,\"full_screen\":$full_screen,\"can_reopen\":$can_reopen,\"quiet\":\"$quiet\",\"space\":$space}"
+    "{\"tabs\":[${std.text.join(all, ",")}],\"active\":$active,\"full_screen\":$full_screen,\"can_reopen\":$can_reopen,\"quiet\":\"$quiet\",\"space\":$space,\"night\":$night}"
 }
 
 /// What stays at the side, for the interface, and the spaces.
@@ -1010,9 +1013,11 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             // Whoever wants what the desktop has anyway goes on with that.
             d.dark = .None
             if d.look().dark != is_on(p, "on") { d.dark = .Some(is_on(p, "on")) }
-            b.keep_dark(d.dark)
+            d.night = is_on(p, "pages")
+            b.keep_dark(d.dark, d.night)
             d.looks_new = true
         }
+        "ui.dark_here" => b.set_night(b.active_in(s.id), is_on(p, "on"))
         "ui.focus" => s.focus(mut d, mut b, word(p, "to") == "interface")
         "ui.frame" => match word(p, "do") {
             "move" => d.display.drag_window(s.w)
@@ -1148,7 +1153,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             let (cookies, bytes) = b.kept_for(s.site(b))
             let grants = ["[${quote(who)},${quote(what)},${said == "granted"}]" for (who, what, said) in b.grants_in(b.active_in(s.id))]
             let quiet = if b.quiet_here(b.active_in(s.id)) is .Some((on, count)) { "{\"on\":$on,\"count\":$count,\"site\":${quote(hemo.website_of(hemo.owner_parts(s.site(b)).1))}}" } else { "null" }
-            return "{\"result\":{\"cookies\":$cookies,\"data\":${quote(if bytes == 0 { "" } else { hemo.bytes_text(bytes) })},\"grants\":[${std.text.join(grants, ",")}],\"quiet\":$quiet}}"
+            return "{\"result\":{\"cookies\":$cookies,\"data\":${quote(if bytes == 0 { "" } else { hemo.bytes_text(bytes) })},\"grants\":[${std.text.join(grants, ",")}],\"quiet\":$quiet,\"dark\":${b.looks_dark(b.active_in(s.id))}}}"
         }
         "ui.forget_site" => {
             let site = s.site(b)
@@ -1174,6 +1179,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             if is_on(p, "data") && seconds == 0 {
                 b.forget_grants("")
                 b.forget_zooms()
+                b.forget_nights()
                 b.forget_quiet()
             }
         }
@@ -2239,7 +2245,7 @@ priv fn Shell.sight(s: Shell, d: Desktop, b: hemo.Browser) -> hemo.access.Sight 
 /// What pages see: the window without what is above and beside them.
 priv fn Shell.page_view(s: Shell, d: Desktop) -> page.View {
     let v = s.view(d)
-    page.View { width: std.num.max(v.width - s.start_at - s.edge, 1.0), height: std.num.max(v.height - s.top - s.edge, 1.0), ..v }
+    page.View { width: std.num.max(v.width - s.start_at - s.edge, 1.0), height: std.num.max(v.height - s.top - s.edge, 1.0), night: s.look.dark && s.look.night, ..v }
 }
 
 /// The page has another place in the window, together with those beside it. Answers whether that is so.
@@ -2562,6 +2568,8 @@ fn frame_buttons() -> str needs { std.sys.Fs, std.sys.Env } {
 @derive(Copy, Eq)
 struct Look {
     dark: bool = false
+    /// Pages without a dark look get one while it is dark.
+    night: bool = false
     /// Without movements.
     still: bool = false
     contrast: bool = false
@@ -2572,7 +2580,7 @@ priv fn Desktop.look(d: Desktop) -> Look needs { std.sys.Fs, std.sys.Env } {
         let ((dark, still), (contrast, _)) = (d.display.look(), d.display.colours())
         Look { dark, still, contrast }
     } else { Look.now(d.wishes) }
-    Look { dark: d.dark ?? look.dark, ..look }
+    Look { dark: d.dark ?? look.dark, night: d.night, ..look }
 }
 
 fn Look.now(wishes: hemo.window.Wishes) -> Look needs { std.sys.Fs, std.sys.Env } {
