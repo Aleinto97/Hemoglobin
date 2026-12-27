@@ -19,10 +19,16 @@ pub struct Options {
     pub view: page.View
     /// Someone sees the pages and can answer them. Otherwise dialogs end at once, as `answers` says.
     pub window: bool = false
+    /// The windows can show a film below a page: `Display.shows_below`.
+    pub below: bool = false
     /// Where cookies, storage and history are kept. Without a name nothing is.
     pub profile: str = ""
     /// A private window shows the bookmarks and settings of this profile, but keeps nothing there.
     pub private_of: str = ""
+    /// It is a guest of the browser whose app it is on a Mac: `Display.start_guest`.
+    pub is_guest: bool = false
+    /// The first window of that app is such a guest, with these addresses.
+    pub starts_private: Option<Vec<str>> = .None
     /// Folders of plugins besides the user's own.
     pub plugins: Vec<str> = []
     /// A socket for commands from outside, or -1. This closes it.
@@ -100,6 +106,8 @@ pub struct Browser {
     ending: Vec<(u32, u32)> = []
     host: Host
     speaker: sound.Speaker
+    /// The folder with the picture that the user dragged out last, or nothing: `file_to_give`.
+    given: str = ""
     /// `Options.driver`, except while it works, and what pages answered it.
     driver: Option<driver.Driver> = .None
     is_driven: bool = false
@@ -148,6 +156,8 @@ pub enum News {
     /// The picture of a page may have moved. Then these parts of it changed: from x and y, up to x and y. `painted` says that all that is on
     /// the screen.
     Frame { page: u32, slid: Option<Slid>, parts: Vec<(u32, u32, u32, u32)> }
+    /// The film below a page has another picture, or another place, or goes on otherwise: `Browser.next_film`, `Browser.hole`.
+    Film(u32)
     Cursor { page: u32, cursor: css.Cursor }
     /// The user can type at another place of this page, or nowhere any more: `caret_in`. `left`: they couldn't for a moment, so a draft of
     /// an input method is over.
@@ -187,8 +197,12 @@ pub enum News {
     Zooms { page: u32, by: f32 }
     /// Two fingers went so far to the right in the measure of the wheel, where nothing in the page scrolls that way.
     Swipes { page: u32, by: f32 }
-    /// The user dropped a link or a text from the page above it.
+    /// The user dropped a link or a text from the page above it or beside it.
     DroppedAbove { page: u32, text: str }
+    /// The user drags this in a page, which other programs may get, too. Or that is over.
+    Drags { page: u32, what: Option<page.Dragged> }
+    /// Which of these words are wrong in these languages: `spelled`. Only on Windows, where only the system knows that.
+    Spell { ask: u32, by: Vec<str>, words: Vec<str> }
     /// A page may see what is on the clipboard: `give_clipboard`.
     ReadsClipboard(u32)
     /// A page shows a notification, which takes the place of one with the same key, or takes it back. `notified` says what became of it.
@@ -205,6 +219,8 @@ pub enum News {
     /// Somebody opened an address from outside, or went to a tab in another window: the window of `front` should come to the front, by the
     /// right of this token of the desktop, if there is one.
     Raise(str)
+    /// Somebody wants a private window with these addresses, at a terminal: `private_words`. Only on a Mac, where it belongs to the app that is there.
+    Private(Vec<str>)
     /// There is a window with this number now, which has to come to the screen.
     Opens(u32)
     /// The browser shall end, or only this window: `ask_to_end`.
@@ -222,9 +238,9 @@ pub enum News {
 pub fn News.page(n: News) -> u32 {
     match n {
         .Frame { page, .. } | .Cursor { page, .. } | .Caret { page, .. } | .Menu { page, .. } | .Pick { page, .. } | .Choose { page, .. } | .TakeMouse { page, .. } | .Found { page, .. }
-        | .Asked { page, .. } | .Popup { page, .. } | .Took { page, .. } | .Zooms { page, .. } | .Swipes { page, .. } | .DroppedAbove { page, .. } | .Hint { page, .. } | .Complaint { page, .. } | .Aims { page, .. }
+        | .Asked { page, .. } | .Popup { page, .. } | .Took { page, .. } | .Zooms { page, .. } | .Swipes { page, .. } | .DroppedAbove { page, .. } | .Drags { page, .. } | .Hint { page, .. } | .Complaint { page, .. } | .Aims { page, .. }
         | .Access { page, .. } | .Logins { page, .. } => page
-        .WantsSelected(page) | .ReadsClipboard(page) => page
+        .WantsSelected(page) | .ReadsClipboard(page) | .Film(page) => page
         _ => 0
     }
 }
@@ -291,6 +307,9 @@ struct Page {
     /// Its picture is in one of these: in the sheet once that lies there.
     picture: paint.Bitmap
     sheet: Sheet = Sheet {}
+    /// Pictures of the film below it: `below.blood`.
+    trays: Sheet = Sheet {}
+    below: Below = Below {}
     /// What its process knows of that: `page.In.Sees`.
     sees: page.Picture = .None
     /// How it moved since it was complete the last time, and what changed of it then: `News.Frame`.
@@ -467,7 +486,7 @@ const MAX_ICON: u64 = 256 * 1024
 /// Pictures don't get larger than this, in device pixels.
 const MAX_SIDE: u32 = 16384
 
-pub const VERSION: str = "0.3.1"
+pub const VERSION: str = "0.3.2"
 
 /// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this is the string of the
 /// browser that most know, as in all others, with our own name in the first brackets: at the end WhatsApp takes none that it doesn't know.
@@ -537,6 +556,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
 priv fn Browser.close(move b: Browser) needs { Machine } {
     b.save()
     b.end_downloads()
+    b.forget_given()
     for t in 0..b.tabs.len() { b.end_print(t) }
     for p in mut b.pages { p.stop() }
     b.speaker.close(0.0)
@@ -547,8 +567,13 @@ priv fn Browser.close(move b: Browser) needs { Machine } {
 pub fn Browser.is_private(b: Browser) -> bool { b.options.private_of != "" }
 
 /// Opens a private window: a browser of its own, which knows nothing of this one.
-pub fn Browser.open_private(b: Browser) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, Sockets } {
-    let _ = start_alone(first_program(), ["hemo", "--session", "", "--private", "--profile", if b.is_private() { b.options.private_of.clone() } else { b.options.profile.clone() }])
+pub fn Browser.open_private(b: Browser) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, Sockets } { let _ = start_alone(first_program(), b.private_words([])) }
+
+/// How it is started.
+pub fn Browser.private_words(b: Browser, addresses: [str]) -> Vec<str> {
+    let out: Vec<str> = ["hemo", "--session", "", "--private", "--profile", if b.is_private() { b.options.private_of.clone() } else { b.options.profile.clone() }]
+    for a in addresses { out.push(a.clone()) }
+    out
 }
 
 /// Opens addresses in the browser that is the user's, whether that is there already or not.
@@ -755,13 +780,17 @@ fn Browser.add_page(mut b: Browser, role: Role, view: page.View) -> u32 needs { 
 fn Browser.give_process(mut b: Browser, number: u32, picture: page.Picture) -> bool needs { Machine } {
     let i = b.page(number) ?? return false
     b.pages[i].sheet.close()
+    b.pages[i].trays.close()
     // Where there are windows, a page that nobody sees may come into one. Until then its sheet has no room.
-    if picture == .Frames || b.options.window && b.top_of(number).is_some() { b.pages[i].sheet = Sheet.new() }
+    if picture == .Frames || b.options.window && b.top_of(number).is_some() {
+        b.pages[i].sheet = Sheet.new()
+        if b.options.below { b.pages[i].trays = Sheet.of_trays() }
+    }
     b.pages[i].sees = picture
     // Nothing else of the environment: what the user keeps there is none of a page's business. It has threads for films and WebGL, and on Windows one that
     // reads what we say.
     let hands = std.num.clamp(std.os.cpu_count(), 5, MOST_HANDS) + if std.os.windows() { 1u64 } else { 0 }
-    let c = Process.start(page_program(b.options.program), "--page", ["BLOOD_THREADS=$hands"], b.pages[i].sheet.fd) catch {
+    let c = Process.start(page_program(b.options.program), "--page", ["BLOOD_THREADS=$hands"], b.pages[i].sheet.fd, b.pages[i].trays.fd) catch {
         std.sys.IoError { kind, .. } => {
             b.news.push(.Notice("A page could not start: ${kind.message()}"))
             return false
@@ -773,6 +802,7 @@ fn Browser.give_process(mut b: Browser, number: u32, picture: page.Picture) -> b
         return false
     }
     c.send(page.In.Start { view: b.pages[i].view, seed: seed(), picture, around: .None })
+    if b.pages[i].trays.room > 0 { c.send(page.In.Trays(TRAYS_ROOM)) }
     b.pages[i].process = .Some(c)
     true
 }
@@ -818,6 +848,7 @@ fn Page.see(mut p: Page, picture: page.Picture) {
     p.sheet.lies = Lies {}
     p.slid = .None
     p.fresh = []
+    p.below.hole = .None
     p.send(.Sees(picture))
 }
 
@@ -906,6 +937,7 @@ fn Browser.drop_page(mut b: Browser, number: u32) needs { Machine } {
     b.end_process(i)
     if b.page(number) is .Some(i) {
         b.pages[i].sheet.close()
+        b.pages[i].trays.close()
         let _ = b.pages.try_remove(i)
     }
 }
@@ -943,6 +975,7 @@ fn Browser.retire(mut b: Browser, i: u64) needs { Machine } {
     if b.pages[i].fd() >= 0 { std.sys.Poll.deregister(mut b.poll, b.pages[i].fd()) ?? () }
     b.pages[i].stop()
     b.pages[i].sheet.close()
+    b.pages[i].trays.close()
     let _ = b.pages.try_remove(i)
 }
 
@@ -1193,6 +1226,7 @@ pub fn Browser.close_tab(mut b: Browser, id: u32) needs { Machine } {
     b.note_past(t)
     b.end_print(t)
     b.end_plea(t)
+    b.forget_words(id)
     if b.agents[0].run != 0 && b.agents[0].tab == id && b.options.only_opens { b.refuse_step(0, CLOSED) }
     let opener = b.forget_opener(id)
     if opener is .Some(o) {
@@ -1595,7 +1629,7 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
     match move m {
         .Head(h) => {
             if h.status == 204 || h.status == 205 {
-                let why = "${start_of(h.url)} answered without a new page (${h.status})"
+                let why = "${if b.tab(id) is .Some(t) && !b.is_told(t, h.url) { joined_site(h.url) } else { start_of(h.url) }} answered without a new page (${h.status})"
                 driver.note(mut b, number, h.url, .Fails(why.clone()))
                 b.give_up(id)
                 return b.stay(id, why, false)

@@ -19,10 +19,12 @@ priv struct Order {
     joins: bool = false
     /// They open addresses, which go into a window of their own.
     window: bool = false
+    /// Or into a private one.
+    private: bool = false
 }
 
-/// The first step of an order for tabs behind the window has this name, and that of the agent as its parameters. It is no field of its own, so that
-/// a browser from before an update, which knows nothing of it, can still read the order and say no.
+/// The first step of an order for tabs behind the window has this name, that of the agent as its parameters, and what the agent calls itself as its
+/// file. These are no fields of their own, so that a browser from before an update, which knows nothing of them, can still read the order.
 const BEHIND: str = "behind"
 
 struct Host {
@@ -109,7 +111,7 @@ fn go_to_session(way: Way, ends: bool) -> Option<i32> needs { Machine, std.sys.U
 /// Gives the steps to the browser at the other end, and tells what it says to each. The next ones may go the same way.
 fn order_there(fd: i32, way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told) -> ()) needs { Machine } fails { Wrong } {
     let gone = if way.window { "The window was closed" } else { "The browser in the background went away" }
-    let all: Vec<Step> = if way.behind { [Step { name: BEHIND, params: way.session.clone() }] } else { [] }
+    let all: Vec<Step> = if way.behind { [Step { name: BEHIND, params: way.session.clone(), file: way.title.clone() }] } else { [] }
     all.append_move(steps.clone())
     write_block(fd, pack(Order { steps: all, ends, profile: way.profile.clone(), joins: way.window && !way.behind })) catch { std.os.Errno { .. } => fail Wrong { why: gone.clone() } }
     let inbox = std.bytes.Bytes.new()
@@ -127,12 +129,12 @@ fn order_there(fd: i32, way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told
 fn start_token() -> str needs { std.sys.Env } { std.sys.Env.var("XDG_ACTIVATION_TOKEN") ?? std.sys.Env.var("DESKTOP_STARTUP_ID") ?? "" }
 
 /// Opens addresses in the browser that has the socket, or an empty tab, which gets a window. Answers false if none has.
-fn open_there(path: str, addresses: [str], window: bool) -> bool needs { std.sys.Unix, std.os.Libc, std.sys.Env, Sockets } {
+fn open_there(path: str, addresses: [str], window: bool, private: bool = false) -> bool needs { std.sys.Unix, std.os.Libc, std.sys.Env, Sockets } {
     let there = try enter(path)
     let raw = if move there is .Ok(fd) { std.os.into_raw(move fd) } else { return false }
     if std.os.target() is .Windows { let_come_forward() }
     let steps = [Step { name: "new", params: "{\"url\":${quoted(a)}}" } for a in if addresses.is_empty() { ["about:blank"][..] } else { addresses }]
-    let sent = try write_block(raw, pack(Order { steps, ends: false, profile: "", token: start_token(), window: window || addresses.is_empty() }))
+    let sent = try write_block(raw, pack(Order { steps, ends: false, profile: "", token: start_token(), window: window || addresses.is_empty(), private }))
     std.sys.close_raw(raw)
     sent.is_ok()
 }
@@ -218,11 +220,10 @@ fn Browser.hear_guest(mut b: Browser, fd: i32) needs { Machine } {
     }
     if b.options.only_opens && !order.joins {
         // Whoever sent these doesn't wait.
+        let addresses = [(Params { all: std.json.Value.parse(s.params) ?? std.json.Value.Null }).text("url") ?? "about:blank" for s in order.steps]
+        if order.private { return b.news.push(.Private([a.clone() for a in addresses if a != "about:blank"])) }
         let window = if order.window { b.add_front(.None) } else { 0 }
-        for s in order.steps {
-            let p = Params { all: std.json.Value.parse(s.params) ?? std.json.Value.Null }
-            let _ = b.open_tab(p.text("url") ?? "about:blank", true, 0, 0, window)
-        }
+        for a in addresses { let _ = b.open_tab(a, true, 0, 0, window) }
         return b.news.push(.Raise(order.token.clone()))
     }
     b.host.guests[i].script = .Some(Script { steps: order.steps.clone() })
@@ -232,7 +233,7 @@ fn Browser.hear_guest(mut b: Browser, fd: i32) needs { Machine } {
 
 /// An agent behind the windows says something: what its name is, and then the steps.
 fn Browser.hear_agent(mut b: Browser, i: u64, move order: Order) needs { Machine } {
-    let name = order.steps[0].params.clone()
+    let (name, title) = (order.steps[0].params.clone(), one_line(cut(order.steps[0].file, MOST_CALLED)))
     let _ = order.steps.try_remove(0)
     if order.ends {
         if b.agents.find_index({ a => name != "" && a.name == name }) is .Some(k) { b.end_agent(b.agents[k].id) }
@@ -241,7 +242,8 @@ fn Browser.hear_agent(mut b: Browser, i: u64, move order: Order) needs { Machine
     // A connection stays with its agent.
     if b.agent(b.host.guests[i].agent).is_none() { b.host.guests[i].agent = b.agent_named(name) }
     let agent = b.host.guests[i].agent
-    if agent == 0 { return b.refuse_guest(i, "There are $MOST_AGENTS agents behind this window already.") }
+    let k = b.agent(agent) ?? return b.refuse_guest(i, "There are $MOST_AGENTS agents behind this window already.")
+    b.agents[k].title = title
     b.host.guests[i].script = .Some(Script { steps: order.steps.clone(), agent })
     b.host.guests[i].waits = true
     b.begin_waiting()
@@ -271,7 +273,10 @@ fn Browser.lose_guest(mut b: Browser, i: u64) needs { Machine } {
         b.runs.retain({ r => r.id != s.run })
         if b.doing(s.run) is .Some(k) {
             // Nobody waits for the user's word any more either.
-            if b.agents[k].until != 0 && b.host.joined.asks is .Some((tab, _)) && tab == b.agents[k].tab { b.host.joined.asks = .None }
+            if b.agents[k].until != 0 {
+                b.end_asking(k)
+                if b.agents[k].step.is_as_user() { b.close_tab(b.agents[k].tab) }
+            }
             if b.agents[k].step.name == "show" && b.tab(b.agents[k].tab) is .Some(t) { b.end_plea(t) }
             b.end_step(k)
         }
