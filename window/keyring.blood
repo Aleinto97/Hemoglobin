@@ -14,6 +14,8 @@ pub struct Keyring {
     place: str = ""
     is_new: bool = false
     is_made: bool = false
+    /// Nobody answered yet, so we started `COMPAT`.
+    is_woken: bool = false
     /// The question that the keyring asks the user.
     prompt: str = ""
     /// What it gets if it has none.
@@ -21,10 +23,12 @@ pub struct Keyring {
 }
 
 @derive(Copy, Eq)
-enum KeyStep { Session, Search, Default, Collection, Unlock, Prompt, Secret, Create, Runs, Starts }
+enum KeyStep { Wakes, Session, Search, Default, Collection, Unlock, Prompt, Secret, Create, Runs, Starts }
 
 priv const SECRETS: str = "org.freedesktop.secrets"
 priv const SECRET: str = "org.freedesktop.Secret"
+/// The same one in KDE since Plasma 6.4, which has its usual name only once somebody started it by this one.
+priv const COMPAT: str = "org.kde.secretservicecompat"
 
 priv fn bytes_in(hex: str) -> Vec<u8> { std.enc.hex_decode_vec(hex) catch { _ => [] } }
 
@@ -34,6 +38,11 @@ pub fn Keyring.ask(mut k: Keyring, fresh: [u8]) needs { std.sys.Env, std.sys.Fs,
     let v = Values.new()
     v.text("type='signal',sender='$SECRETS',interface='$SECRET.Prompt'")
     let _ = k.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", v.bytes)
+    k.open()
+}
+
+priv fn Keyring.open(mut k: Keyring) {
+    k.step = .Session
     // What goes over the bus of the user nobody else can read.
     let v = Values.new()
     v.text("plain")
@@ -82,9 +91,17 @@ fn Keyring.hear(mut k: Keyring, l: Letter) -> Option<Vec<u8>> {
         return if k.is_nowhere() { .Some([]) } else { k.go_on() }
     }
     if l.answers != k.call || k.call == 0 { return .None }
-    if l.kind == FAILED { return .Some([]) }
+    if l.kind == FAILED {
+        if k.step != .Session || std.mem.replace(mut k.is_woken, true) { return .Some([]) }
+        let v = Values.new()
+        v.text(COMPAT)
+        v.word(0)
+        k.ask_bus(.Wakes, "StartServiceByName", "su", v)
+        return .None
+    }
     if l.kind != ANSWERED { return .None }
     match k.step {
+        .Wakes => k.open()
         .Session => {
             // The answer to "plain" is an empty text, or nothing at all.
             if g.type() == "s" { let _ = g.text() } else { let _ = g.word() }
@@ -146,7 +163,10 @@ fn Keyring.hear(mut k: Keyring, l: Letter) -> Option<Vec<u8>> {
         }
         .Starts => {
             let end = g.list(4)
-            while g.at < end { if g.text() == SECRETS { return .Some([1]) } }
+            while g.at < end {
+                let name = g.text()
+                if name == SECRETS || name == COMPAT { return .Some([1]) }
+            }
             return .Some([])
         }
         .Prompt => {}
