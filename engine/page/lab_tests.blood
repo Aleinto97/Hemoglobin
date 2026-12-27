@@ -2350,6 +2350,46 @@ test "tasks run by how urgent they are" {
     assert l.log() == "background to user-blocking, true\n[true, 'user-blocking', true, 0]\nAbortError\nTypeError\nchanged\nblocking\nblocking done\nvisible\none\ntwo\nthree\nbackground\nlate"
 }
 
+test "the important pictures and a sheet go first in a batch, in order" {
+    let l = lab(r##"<img src=/a fetchpriority=low><img src=/b><img src=/c fetchpriority=high>
+        <link rel=stylesheet href=/d><img fetchpriority=HIGH src=/e>
+        <meta name=referrer content=no-referrer><img src=/f fetchpriority=high>"##)
+    l.holds = true
+    l.run(1000.0)
+    assert [r.url[18..].clone() for r in l.waiting] == ["c", "d", "e", "a", "b", "f"]
+}
+
+test "an important picture starts with the script before it, and only once" {
+    let l = lab_with([
+        ("https://a.example/", r##"<script src=/wait.js></script>
+            <img fetchpriority=HIGH crossorigin referrerpolicy=no-referrer src=/other.svg srcset="/one.svg 1x, /two.svg 2x">
+            <img loading=lazy fetchpriority=high src=/lazy><picture><source srcset=/chosen><img fetchpriority=high src=/fallback></picture>
+            <img src=/ordinary><img fetchpriority=high srcset="http://b.example/p.png 1x">"##),
+        ("https://a.example/wait.js", ""), ("https://a.example/one.svg", "<svg xmlns='http://www.w3.org/2000/svg'/>")
+    ])
+    l.holds = true
+    l.run(1000.0)
+    assert [r.url.clone() for r in l.waiting] == ["https://a.example/wait.js", "https://a.example/one.svg"]
+    assert l.waiting[1].mode == .Cors && l.waiting[1].referrer_policy == "no-referrer"
+    for r in std.mem.take(mut l.waiting) { l.answer(r) }
+    l.run(1000.0)
+    assert !l.waiting.any({ r => r.url.ends_with(".svg") })
+    for text in ["<script src=/wait.js></script><meta http-equiv=Content-Security-Policy content=\"img-src 'none'\">", "<picture><source srcset=/chosen><script src=/wait.js></script>"] {
+        let blocked = lab("$text<img fetchpriority=high src=/blocked>")
+        blocked.holds = true
+        blocked.run(1000.0)
+        assert blocked.waiting.len() == 1
+    }
+    // A policy may have come since the early answer was asked for.
+    let later = lab_with([
+        ("https://a.example/", r##"<link rel=preload as=image href=/early.svg><meta http-equiv=Content-Security-Policy content="img-src 'none'"><img src=/early.svg onload="console.log('shown')" onerror="console.log('blocked')">"##),
+        ("https://a.example/early.svg", "<svg xmlns='http://www.w3.org/2000/svg'/>")
+    ])
+    later.run(1000.0)
+    let said = later.log()
+    assert said.contains("blocked") && !said.contains("shown")
+}
+
 test "what is preloaded is loaded once" {
     let l = lab_with([
         ("https://a.example/", r##"<script>
