@@ -51,7 +51,7 @@ def main():
     if missing:
         sys.exit('Hemoglobin: the folder lacks ' + ', '.join(missing))
     for name in FILES:
-        run(['gh', 'attestation', 'verify', str(folder / name), '-R', REPO])
+        run(['gh', 'attestation', 'verify', str(folder / name), '-R', REPO, '--source-ref', f'refs/tags/v{version}'])
     lines = [f'# version {version}\n']
     for name in FILES:
         digest = hashlib.sha256((folder / name).read_bytes()).hexdigest()
