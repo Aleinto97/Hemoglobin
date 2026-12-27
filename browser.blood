@@ -29,6 +29,8 @@ pub struct Options {
     pub is_guest: bool = false
     /// The first window of that app is such a guest, with these addresses.
     pub starts_private: Option<Vec<str>> = .None
+    /// The languages of the user, best first, if somebody knows them already: `Display.languages`.
+    pub languages: Vec<str> = []
     /// Folders of plugins besides the user's own.
     pub plugins: Vec<str> = []
     /// A socket for commands from outside, or -1. This closes it.
@@ -124,6 +126,9 @@ pub struct Browser {
     /// Permissions that test suites gave or refused: the user, the origin, the name and the state.
     grants: Vec<(u32, str, str, str)> = []
     vault: Vault = Vault {}
+    /// What pages want of passkeys and security keys: `credentials.blood`. And who answers in the place of a user: `driver/authenticators.blood`.
+    ceremonies: Vec<Ceremony> = []
+    authenticators: Vec<driver.Authenticator> = []
     happened: Vec<driver.Event> = []
     /// Where requests that suites heard of began, and on which way: some end only after their page.
     asked_at: Map<u64, (driver.Place, u32)> = Map.new()
@@ -131,6 +136,13 @@ pub struct Browser {
     preloads: Vec<driver.Preload> = []
     /// The users, and how their tabs are: `Tab.user`. The first is for all of them.
     users: Vec<(u32, Guise)>
+    /// The windows have the tabs at their side, and how often something changed about what stays there: `pins.blood`.
+    has_side: bool = false
+    pub kept_at: u64 = 1
+    /// The tabs that the user cleared away together, the one of them that showed, and how many of those are closed by now.
+    clears: Vec<u32> = []
+    cleared_from: u32 = 0
+    cleared: u64 = 0
     /// Tabs that were, the one that closed last at the end, and where each was in the strip: `past.blood`.
     closed: Vec<(PastTab, u64)> = []
 }
@@ -201,7 +213,7 @@ pub enum News {
     DroppedAbove { page: u32, text: str }
     /// The user drags this in a page, which other programs may get, too. Or that is over.
     Drags { page: u32, what: Option<page.Dragged> }
-    /// Which of these words are wrong in these languages: `spelled`. Only on Windows, where only the system knows that.
+    /// Which of these words are wrong in these languages: `spelled`. Not on Linux, where we read the dictionaries.
     Spell { ask: u32, by: Vec<str>, words: Vec<str> }
     /// A page may see what is on the clipboard: `give_clipboard`.
     ReadsClipboard(u32)
@@ -335,6 +347,9 @@ struct Page {
     /// The page around it lets it fill the screen: `Child.may_fill`. And `In.InView`, as that said it last.
     may_fill: bool = false
     out_of_view: bool = false
+    /// What its server lets it use, and what the page around a frame does: `allows.blood`.
+    permits: str = ""
+    allow: Allowance = Allowance {}
     /// Its last frame isn't on the screen yet, so it can wait with the next one.
     is_ahead: bool = false
     /// What `poll` thinks of that.
@@ -489,7 +504,7 @@ const MAX_ICON: u64 = 256 * 1024
 /// Pictures don't get larger than this, in device pixels.
 const MAX_SIDE: u32 = 16384
 
-pub const VERSION: str = "0.3.2"
+pub const VERSION: str = "0.3.3"
 
 /// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this is the string of the
 /// browser that most know, as in all others, with our own name in the first brackets: at the end WhatsApp takes none that it doesn't know.
@@ -502,7 +517,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
     needs { Machine, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
-    let languages = system_languages()
+    let languages = system_languages(options.languages)
     let made = try poll.waker(NETWORK)
     match move made {
         .Err(e) => {
@@ -580,10 +595,11 @@ pub fn Browser.private_words(b: Browser, addresses: [str]) -> Vec<str> {
 }
 
 /// Opens addresses in the browser that is the user's, whether that is there already or not.
-pub fn Browser.open_for_user(b: Browser, addresses: Vec<str>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, Sockets } {
-    let argv: Vec<str> = ["hemo", "--session", "", "--profile", b.options.private_of.clone()]
-    for a in addresses { argv.push(a.clone()) }
-    let _ = start_alone(first_program(), argv)
+pub fn Browser.open_for_user(b: Browser, addresses: Vec<str>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, Sockets } { let _ = start_alone(first_program(), b.words_for_user(addresses)) }
+pub fn Browser.words_for_user(b: Browser, addresses: [str]) -> Vec<str> {
+    let out: Vec<str> = ["hemo", "--session", "", "--profile", b.options.private_of.clone()]
+    for a in addresses { out.push(a.clone()) }
+    out
 }
 
 /// Writes down what the profile keeps.
@@ -852,7 +868,8 @@ fn Page.see(mut p: Page, picture: page.Picture) {
     p.shows = Lies {}
     p.slid = .None
     p.fresh = []
-    p.below.hole = .None
+    // Of a frame the page around it keeps the last picture.
+    if !(p.role is .Child(_)) { p.below.shine = .Nothing }
     p.send(.Sees(picture))
 }
 
@@ -1119,6 +1136,7 @@ fn Browser.add_tab(mut b: Browser, select: bool, user: u32 = 0, from: u32 = 0, w
         // Whoever only wanted to look something up in a tab at the end comes back to this one.
         if from == 0 { b.fronts[k].came_from = old }
     }
+    b.sort_tabs()
     b.news.push(.Tabs)
     id
 }
@@ -1289,6 +1307,7 @@ pub fn Browser.move_tab(mut b: Browser, id: u32, to: u64) {
         let mine = [i for i in 0..b.tabs.len() if b.tabs[i].window == x.window]
         let _ = try b.tabs.insert(if to < mine.len() { mine[to] } else { b.tabs.len() }, x)
     }
+    b.sort_tabs()
     b.news.push(.Tabs)
 }
 
@@ -1672,6 +1691,7 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
             }
             if b.page(number) is .Some(i) {
                 b.pages[i].sandbox = page.both_allow(page.sandbox_in(h.headers), b.pages[i].sandbox)
+                b.pages[i].permits = permits_in(h.headers)
                 b.pages[i].referrer = h.referrer.clone()
                 b.pages[i].coop = opener_policy(h)
                 b.pages[i].embedder = net.Embedder.of(h.url, h.headers)
@@ -1865,7 +1885,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
         scroll_y: if v is .Some(x) { x.scroll_y } else { 0.0 }, typed: move typed, user_agent: costume.user_agent.clone(), languages: costume.languages.clone(),
         zone_offset: zone_minutes(), zone_name: costume.zone_name.clone(), costume, scripts: b.scripts_for(address), trusted: false,
         waited: b.pages[i].waited(), came, place: b.place_in(t), name: b.pages[i].name.clone(), has_opener: b.tabs[t].opener.is_some(),
-        may_open: b.lets_pages_open(), driven: driver.words_for(b, number), controller: b.controller_state(b.pages[i].controller),
+        may_open: b.lets_pages_open(), has_keys: b.is_driven, driven: driver.words_for(b, number), controller: b.controller_state(b.pages[i].controller),
         seen: if b.options.window && !b.is_driven && b.profile.folder != "" && b.tabs[t].user == 0 { .Some(b.profile.seen_from(origin)) } else { .None },
         sandbox: b.pages[i].sandbox.clone(), policies: b.pages[i].policies.clone(), isolated: b.pages[i].is_isolated,
     }))
@@ -2005,4 +2025,9 @@ pub fn Browser.forget(mut b: Browser, address: str) needs { Machine } {
 }
 
 /// Keeps a small picture for the site of an address, as a `data:` address that the interface made. Only for what the user has open themselves.
-pub fn Browser.keep_icon(b: Browser, address: str, icon: str) needs { Machine } { if b.tabs.any({ t => t.is_own() && site_of(t.url) == site_of(address) }) { b.profile.keep_icon(address, icon) } }
+pub fn Browser.keep_icon(b: Browser, address: str, icon: str) needs { Machine } {
+    // What is pinned may lead to another site.
+    if !b.tabs.any({ t => t.is_own() && (t.home == address || site_of(t.url) == site_of(address)) }) { return }
+    b.profile.keep_icon(address, icon)
+    if b.is_at_side(address) { b.profile.keep_icon(address, icon, true) }
+}
