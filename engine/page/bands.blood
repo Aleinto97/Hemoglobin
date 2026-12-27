@@ -1,10 +1,11 @@
 /// Large pictures in bands: several threads paint one each, at once. The page says what is to be painted and puts it together, and whoever has the threads
 /// calls `paint_band` for each of them, which only looks at the page. What they can't do, as with letters of a font that is still to come, the page does by
-/// itself afterwards.
+/// itself afterwards. Canvases that a script has much to draw on go the same way, right before the picture.
 namespace page
 
-/// A part of the picture that somebody paints beside others.
+/// A part of the picture that somebody paints beside others, or of the canvas with this number in `web.Drawing`.
 pub struct Band {
+    board: Option<u32> = .None
     area: paint.Area
     /// As large as that, with so many rows above it, and maybe some below, that glass in it needs.
     canvas: paint.Canvas
@@ -111,33 +112,60 @@ fn Page.plan_bands(mut p: Page, parts: Option<Vec<paint.Area>>, left: f32, top: 
         p.screen.lit = std.mem.replace(mut state.lit, layout.Lights {})
         return false
     }
-    let stage = p.fonts.stage()
     let old = std.mem.take(mut p.screen.bands)
     for a in areas {
-        let b = old.try_remove(0) ?? Band { area: a, canvas: paint.Canvas.new(0, 0), fonts: font.Fonts.nothing(), stage: [std.u64.MAX; 8] }
-        if b.stage != stage {
-            b.fonts = p.fonts.for_painters(std.mem.replace(mut b.fonts, font.Fonts.nothing()))
-            b.stage = stage
-        }
-        b.fonts.now = p.fonts.now
+        let b = p.new_band(.None, a)
+        if old.try_remove(0) is .Some(last) { std.mem.swap(mut b.canvas, mut last.canvas) }
         let (around, all) = (p.rows_around(a, glass), p.screen.prints.area())
         b.above = std.num.min(around, a.y0)
         let rows = b.above + a.y1 - a.y0 + std.num.min(around, all.y1 - a.y1)
         if (b.canvas.bitmap.width, b.canvas.bitmap.height) != (a.width().to_u32(), rows.to_u32()) { b.canvas = paint.Canvas.new(a.width().to_u32(), rows.to_u32()) }
         b.canvas.whole = .Some(paint.Area { x0: -a.x0, y0: b.above - a.y0, x1: all.x1 - a.x0, y1: all.y1 - a.y0 + b.above })
-        b.area = a
         p.screen.bands.push(move b)
     }
     p.screen.showing = .Some(Showing { state: move state, left, top, parts: parts.clone(), news })
     true
 }
 
-/// The bands of a picture that is due. Whoever takes them has each painted by `paint_band`, and gives them to `join_bands` before anything else happens to
-/// the page. Empty if there is none.
-pub fn Page.take_bands(mut p: Page) -> Vec<Band> { if p.screen.showing.is_some() { std.mem.take(mut p.screen.bands) } else { [] } }
+/// Gets a canvas ready to be drawn on in bands. Answers whether there is one that is worth it.
+fn Page.plan_canvas(mut p: Page) -> bool {
+    if p.near.hands < 2 || p.realm != 0 || p.opening.kind == .Frame || p.screen.picture == .None || p.fonts.weight() > MANY_LETTERS { return false }
+    let (id, all) = web.busy_canvas(mut p) ?? return false
+    let n = p.near.hands.to_i32()
+    for k in 0..n { p.screen.sketches.push(p.new_band(.Some(id), paint.Area { y0: all.y1 * k / n, y1: all.y1 * (k + 1) / n, ..all })) }
+    true
+}
+
+/// A band with fonts as they are now, from an earlier one if there is one.
+priv fn Page.new_band(mut p: Page, board: Option<u32>, area: paint.Area) -> Band {
+    let stage = p.fonts.stage()
+    let (fonts, known) = p.screen.lent.try_remove(0) ?? (font.Fonts.nothing(), [std.u64.MAX; 8])
+    if known != stage { fonts = p.fonts.for_painters(move fonts) }
+    fonts.now = p.fonts.now
+    Band { board, area, canvas: paint.Canvas.new(0, 0), fonts: move fonts, stage }
+}
+
+/// Takes the fonts back. Answers whether something was missing in them.
+priv fn Page.lent_back(mut p: Page, mut bands: Vec<Band>) -> bool {
+    let lacks = false
+    for b in mut bands {
+        let is_same = b.fonts.stage() == b.stage
+        lacks = lacks || !is_same
+        p.screen.lent.push((std.mem.replace(mut b.fonts, font.Fonts.nothing()), if is_same { b.stage } else { [std.u64.MAX; 8] }))
+    }
+    lacks
+}
+
+/// The bands of a canvas or a picture that is due. Whoever takes them has each painted by `paint_band`, and gives them to `join_bands` before anything else
+/// happens to the page. Empty if there is none.
+pub fn Page.take_bands(mut p: Page) -> Vec<Band> { if p.screen.showing.is_some() { std.mem.take(mut p.screen.bands) } else { std.mem.take(mut p.screen.sketches) } }
 
 /// Paints one of them. Several threads can do that at once.
 pub fn Page.paint_band(p: Page, mut b: Band) {
+    if b.board is .Some(id) {
+        b.canvas = web.draw_rows(p, id, b.area, mut b.fonts)
+        return
+    }
     let .Some(x) = p.screen.showing else { return }
     let (k, top, canvas) = (p.view.scale, b.area.y0 - b.above, std.mem.replace(mut b.canvas, paint.Canvas.new(0, 0)))
     canvas.save()
@@ -148,15 +176,20 @@ pub fn Page.paint_band(p: Page, mut b: Band) {
     b.prints = if x.parts.is_none() { prints_of(b.canvas.bitmap, b.above.to_u32(), (b.above + b.area.y1 - b.area.y0).to_u32()) } else { [] }
 }
 
-/// Makes a picture of them, and sends what is new in it.
+/// Makes a picture of them, and sends what is new in it. Or a canvas, and the frame goes on after that.
 pub fn Page.join_bands(mut p: Page, move bands: Vec<Band>) {
+    let lacks = p.lent_back(mut bands)
+    if bands.get_view(0) is .Some(b) && b.board is .Some(id) {
+        if lacks { web.draw_now(mut p, id) } else { web.join_rows(mut p, id, bands) }
+        return
+    }
     let x = std.mem.replace(mut p.screen.showing, .None) ?? return
     let Showing { state, left, top, parts, news } = move x
     p.screen.lit = std.mem.replace(mut state.lit, layout.Lights {})
-    let (files, lacks): (Vec<u32>, bool) = ([], false)
+    let files: Vec<u32> = []
     for b in mut bands {
         for f in std.mem.take(mut b.canvas.files) { if !files.contains(f) { files.push(f) } }
-        lacks = lacks || !b.canvas.wishes.is_empty() || b.fonts.stage() != b.stage
+        lacks = lacks || !b.canvas.wishes.is_empty()
         b.canvas.wishes.clear()
     }
     p.screen.bands = move bands
@@ -175,7 +208,6 @@ pub fn Page.join_bands(mut p: Page, move bands: Vec<Band>) {
     if p.wake_drawn(files, true) || lacks {
         // That was in vain, and may be so next time.
         p.stay_alone()
-        for b in mut p.screen.bands { b.stage = [std.u64.MAX; 8] }
         return p.show_alone(parts, left, top, state.caret, .None, news)
     }
     for i in 0..p.screen.bands.len() { for (n, size) in std.mem.take(mut p.screen.bands[i].canvas.films) { if p.films.of(n) is .Some(k) { p.films.players[k].size = size } } }

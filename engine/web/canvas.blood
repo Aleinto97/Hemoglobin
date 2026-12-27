@@ -1124,33 +1124,92 @@ fn draw_now(mut p: page.Page, id: u32) {
     if p.web.api.drawing.boards.cells[id].later.is_empty() { return }
     let b = std.mem.take(mut p.web.api.drawing.boards.cells[id])
     for x in move std.mem.take(mut b.later) {
-        match x {
-            .Shape { path, rule, stroke, matrix, color } => if stroke is .Some(style) {
-                let back = matrix.inverse() ?? continue
-                b.canvas.save()
-                b.canvas.transform(matrix)
-                b.canvas.stroke_path(pruned(moved_path(path, back)), style, .Color(color))
-                b.canvas.restore()
-            } else { b.canvas.fill_path(path, rule, .Color(color)) }
-            .Text { glyphs, size, place, color } => {
-                b.canvas.save()
-                b.canvas.transform(place)
-                b.canvas.draw_glyphs(mut p.fonts, glyphs, size, 0.0, 0.0, color)
-                b.canvas.restore()
-            }
-            .Clip { path, rule } => b.canvas.clip_path(path, rule)
-            .Save => b.canvas.save()
-            .Restore => b.canvas.restore()
-            .Clear(open) => {
-                b.canvas.restore_all()
-                for _ in 0..open { b.canvas.save() }
-                b.canvas.clear(if b.opaque { css.BLACK } else { css.TRANSPARENT })
-            }
-        }
+        draw_one(mut b.canvas, mut p.fonts, x, b.opaque)
         let part = b.canvas.take_drawn()
         b.note(part)
     }
     b.waiting = 0
+    p.web.api.drawing.boards.cells[id] = move b
+}
+
+/// Draws one thing that waits. `top`: only the rows from there on are on `c`.
+priv fn draw_one(mut c: paint.Canvas, mut fonts: font.Fonts, x: Later, opaque: bool, top: Option<i32> = .None) {
+    match x {
+        .Shape { path, rule, stroke, matrix, color } => if stroke is .Some(style) {
+            let back = matrix.inverse() ?? return
+            c.save()
+            c.transform(matrix)
+            c.stroke_path(pruned(moved_path(path, back)), style, .Color(color))
+            c.restore()
+        } else { c.fill_path(path, rule, .Color(color)) }
+        .Text { glyphs, size, place, color } => {
+            c.save()
+            c.transform(place)
+            c.draw_glyphs(mut fonts, glyphs, size, 0.0, 0.0, color)
+            c.restore()
+        }
+        .Clip { path, rule } => c.clip_path(path, rule)
+        .Save => c.save()
+        .Restore => c.restore()
+        .Clear(open) => {
+            c.restore_all()
+            if top is .Some(y) {
+                c.save()
+                c.translate(0.0, -y.to_f32())
+            }
+            for _ in 0..open { c.save() }
+            c.clear(if opaque { css.BLACK } else { css.TRANSPARENT })
+        }
+    }
+}
+
+/// Several threads draw together what needs at least so many numbers.
+const MUCH_TO_DRAW: u64 = 6_000
+
+/// A canvas on the page that starts over and has much to draw, and how large it is.
+pub fn busy_canvas(mut p: page.Page) -> Option<(u32, paint.Area)> {
+    clear_canvases(mut p)
+    for i in 0..p.web.api.drawing.boards.cells.len() {
+        let b: view Board = p.web.api.drawing.boards.cells[i]
+        if b.waiting >= MUCH_TO_DRAW && b.later.get_view(0) is .Some(.Clear(_)) && b.canvas.bitmap.height >= 128 && p.dom.is_connected(b.node) { return .Some((i.to_u32(), b.canvas.bitmap.area())) }
+    }
+    .None
+}
+
+/// Draws these rows of it, each time on another canvas. Several threads can do that at once, and `join_rows` puts them together.
+pub fn draw_rows(p: page.Page, id: u32, rows: paint.Area, mut fonts: font.Fonts) -> paint.Canvas {
+    let (b, c): (view Board, paint.Canvas) = (p.web.api.drawing.boards.cells[id], paint.Canvas.new(rows.width().to_u32(), rows.height().to_u32()))
+    c.grid = b.canvas.grid
+    for i in 0..b.later.len() { draw_one(mut c, mut fonts, b.later[i], b.opaque, .Some(rows.y0)) }
+    c
+}
+
+pub fn join_rows(mut p: page.Page, id: u32, all: Vec<page.Band>) {
+    let (b, still): (Board, Vec<Later>) = (std.mem.take(mut p.web.api.drawing.boards.cells[id]), [])
+    // Of what it was told, only what holds from now on is left: what is clipped, and what `save` keeps.
+    for x in move std.mem.take(mut b.later) {
+        if x is .Shape { .. } | .Text { .. } { continue }
+        if !(x is .Restore) {
+            still.push(move x)
+            continue
+        }
+        while still.try_pop() is .Some(last) {
+            if last is .Clear(open) { still.push(.Clear(open.saturating_sub(1))) }
+            if !(last is .Clip { .. }) { break }
+        }
+    }
+    for x in still {
+        if x is .Clear(open) {
+            b.canvas.restore_all()
+            for _ in 0..open { b.canvas.save() }
+        } else { draw_one(mut b.canvas, mut p.fonts, x, b.opaque) }
+    }
+    for x in all {
+        let at = x.area.y0.to_u64() * x.area.width()
+        let _ = std.slice.copy_from(mut b.canvas.bitmap.pixels.slice_mut(at, at + x.canvas.bitmap.pixels.len()), x.canvas.bitmap.pixels)
+    }
+    b.waiting = 0
+    b.note(b.canvas.bitmap.area())
     p.web.api.drawing.boards.cells[id] = move b
 }
 
