@@ -51,8 +51,8 @@ pub enum CoderHelper {
     LastOnes
     /// `(codec, bytes, setup)`: whether pictures can begin with this sample.
     IsKeySample
-    /// `(codec, setup, rate, channels)`: a coder, or nothing. And `(coder, bytes)`: `[numbers from -1 to 1, one channel after the other, how many channels, their rate or 0]`, or nothing if it
-    /// is broken.
+    /// `(codec, setup, rate, channels)`: a coder, or nothing. And `(coder, bytes, isPlanar)`: `[numbers from -1 to 1, how many channels, their rate or 0]`, or nothing if it is broken.
+    /// The channels come in turns, or one after the other.
     MakeVoice
     ReadVoice
     /// `(profile, level)` of H.264, or `(0)` for VP8: `[coder, number]`. And `(coder, raw, width, height, bits, isKey, inPieces)`: whether that can be. The hook `packed`
@@ -63,7 +63,7 @@ pub enum CoderHelper {
     /// rest, with silence behind it.
     MakeSpeaker
     WriteSound
-    /// `(bytes)` of an image file: `[coder, for how many milliseconds each of its pictures shows, how often it repeats them]`, or nothing. And `(coder, i)`: one of them, as
+    /// `(bytes, isAll)` of an image file: `[coder, for how many milliseconds each of its pictures shows, how often it repeats them]`, or nothing. And `(coder, i)`: one of them, as
     /// `FrameHelper.ImageFrame` has it, or nothing if it is broken.
     MakeBook
     OpenPage
@@ -118,7 +118,7 @@ priv fn coder_help(mut p: page.Page, f: CoderHelper, a: js.Args) -> js.Value fai
         .ReadVoice => {
             let bytes = need_bytes(mut p, p.vm.arg(a, 1))?
             let i = p.web.api.coders.voices.find_index({ v => v.0 == id }) ?? return js.UNDEFINED
-            let .Some((numbers, channels, rate)) = p.web.api.coders.voices[i].1.read(bytes) else { return js.UNDEFINED }
+            let .Some((numbers, channels, rate)) = p.web.api.coders.voices[i].1.read(bytes, p.vm.to_bool(p.vm.arg(a, 2))) else { return js.UNDEFINED }
             return p.vm.new_array([buffer_of(mut p, numbers), js.Value.int(channels.to_u64()), js.Value.int(rate.to_u64())]).value()
         }
         .MakeWriter => {
@@ -154,6 +154,8 @@ priv fn coder_help(mut p: page.Page, f: CoderHelper, a: js.Args) -> js.Value fai
             if book.is_none() && paint.Bitmap.measure(file).is_none() { return js.UNDEFINED }
             let (times, again): (Vec<f64>, f64) = if book is .Some((b, _)) { (b.times(), if b.runs() is .Some(n) { n.to_f64() - 1.0 } else { std.f64.INFINITY }) } else { ([0.0], 0.0) }
             if times.len() < 2 { again = 0.0 }
+            // The last one may not be whole yet. In a GIF an empty block says that it is.
+            if !p.vm.to_bool(p.vm.arg(a, 1)) && (file[0] != 'G' || file[file.len() - 1] != 0) { times.truncate(times.len() - 1) }
             let all = p.vm.new_array([js.Value.num(x) for x in times]).value()
             let (coder, number, _) = new_coder(mut p)
             p.web.api.coders.books.push((number, ImageBook { file: move file, book: move book, at: 0 }))
@@ -231,7 +233,8 @@ priv fn is_key_sample(codec: media.Codec, d: [u8]) -> bool {
                     for k in 0..prefix { size = size << 8 | d[i + k].to_u64() }
                     fits = size > 0 && size <= d.len - i - prefix
                     if !fits { break }
-                    found = found || d[i + prefix] & 31 == 5
+                    // One after which nothing before it matters, or a message that says so of another: clause D.1.8.
+                    found = found || d[i + prefix] & 31 == 5 || d[i + prefix] & 31 == 6 && size > 1 && d[i + prefix + 1] == 6
                     i += prefix + size
                 }
                 if fits && i == d.len { return found }
@@ -241,8 +244,8 @@ priv fn is_key_sample(codec: media.Codec, d: [u8]) -> bool {
     }
 }
 
-/// Unpacks a packet: numbers from -1 to 1 as bytes, one channel after the other, how many channels there are, and their rate if that is known.
-priv fn VoiceReader.read(mut v: VoiceReader, bytes: [u8]) -> Option<(Vec<u8>, u32, u32)> {
+/// Unpacks a packet: numbers from -1 to 1 as bytes, how many channels there are, and their rate if that is known.
+priv fn VoiceReader.read(mut v: VoiceReader, bytes: [u8], is_planar: bool) -> Option<(Vec<u8>, u32, u32)> {
     let from: u64 = 0
     if v.is_marked {
         let (setup, head) = media.adts_setup(bytes)?
@@ -252,7 +255,7 @@ priv fn VoiceReader.read(mut v: VoiceReader, bytes: [u8]) -> Option<(Vec<u8>, u3
     let pcm = (try v.voice[0].push(bytes[from..])).ok()?
     let (channels, out) = (v.voice[0].channels().to_u64(), Vec<u8>.with_capacity(pcm.len() * 4))
     if channels == 0 { return .Some(([], 0, 0)) }
-    for c in 0..channels { for i in 0..pcm.len() / channels { out.push_u32_le(pcm[i * channels + c].to_bits()) } }
+    if is_planar { for c in 0..channels { for i in 0..pcm.len() / channels { out.push_u32_le(pcm[i * channels + c].to_bits()) } } } else { for x in pcm { out.push_u32_le(x.to_bits()) } }
     .Some((move out, channels.to_u32(), v.voice[0].rate()))
 }
 

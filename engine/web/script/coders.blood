@@ -13,7 +13,7 @@ const { parseInt } = globalThis
 // What scripts ask of one waits in a line, and is done one after the other, in turns of its own so that the page can do other things between two. `work` has:
 // - `start(config)`: gets ready. Without an answer that isn't possible.
 // - `take(it)`: does one thing. If that goes on elsewhere, it answers true, and says `isDone(wentWrong)` once it is over.
-// - `finish()`: gives what is left. `stop()`: nobody needs what is on its way.
+// - `finish()`: gives what is left, if it ever began. `stop()`: nobody needs what is on its way.
 const MOST_AWAY = 8
 const newMachine = (owner, { output, error }, work) => {
   let state = 'unconfigured', count = 0, line = [], isGoing = false, isTelling = false, away = 0, flushes = []
@@ -47,13 +47,17 @@ const newMachine = (owner, { output, error }, work) => {
     isGoing = false
     if (!line.length) return
     const [what, it] = line[0]
-    if (what === 'flush' ? away : what === 'work' && away >= MOST_AWAY) return
+    // Another configuration is only for what comes after it.
+    if (what === 'work' ? away >= MOST_AWAY : away) return
     line.shift()
     if (what === 'start') {
+      const before = line
+      work.finish()
+      // Somebody who got the last ones may have ended it.
+      if (line !== before) return
       if (!work.start(it)) return close($.domError('NotSupportedError', 'Unsupported configuration.'))
     } else if (what === 'flush') {
       work.finish()
-      // Somebody who got the last ones may have ended it.
       if (flushes.includes(it)) {
         flushes.splice(flushes.indexOf(it), 1)
         $.resolve(it)
@@ -130,7 +134,7 @@ const support = (read, isGood) => function isConfigSupported(config) {
   try {
     need(arguments, 1, 'execute \'isConfigSupported\'')
     const its = read(config)
-    return resolved({ supported: !!isGood(its), config: its })
+    return resolved({ supported: isGood(its), config: its })
   } catch (error) {
     return rejected(error)
   }
@@ -151,7 +155,7 @@ const h264 = codec => {
 }
 const plays = type => $.plays(type) === 2
 // The places of codecs in `web.CODERS`.
-const filmCodec = ({ codec }) => codec === 'vp8' ? 1 : new RegExp('^vp09(\\.\\d\\d){3,8}$').test(codec) && plays(`video/webm; codecs="${codec}"`) ? 2 : h264(codec) && plays(`video/mp4; codecs="${codec}"`) ? 0 : -1
+const filmCodec = ({ codec }) => codec === 'vp8' ? 1 : new RegExp('^vp09(\\.\\d\\d){3}(\\.0[01](\\.\\d\\d){0,4})?$').test(codec) && plays(`video/webm; codecs="${codec}"`) ? 2 : h264(codec) && plays(`video/mp4; codecs="${codec}"`) ? 0 : -1
 const readFilmConfig = configOf('VideoDecoderConfig', [
   ['codec', TEXT], ['codedHeight', u32, null], ['codedWidth', u32, null], ['colorSpace', colorInit, null], ['description', bytes, null], ['displayAspectHeight', u32, null], ['displayAspectWidth', u32, null],
   ['flip', truth, () => false], HARDWARE, ['optimizeForLatency', truth, () => false], ['rotation', double, () => 0],
@@ -213,6 +217,7 @@ class VideoDecoder extends EventTarget {
         return coder
       },
       take: chunk => {
+        if (!chunk.data.byteLength) return null
         chunks.set(++serial, chunk)
         // Somebody hears it, also if nobody has this one any more.
         if (!pending++) readers.set(round, hear)
@@ -221,7 +226,7 @@ class VideoDecoder extends EventTarget {
       },
       finish: () => {
         // Nobody says anything more of those that gave no picture.
-        if (give($.lastOnes(coder))) chunks.clear()
+        if (coder && give($.lastOnes(coder))) chunks.clear()
       },
       stop,
     })
@@ -248,9 +253,13 @@ class VideoDecoder extends EventTarget {
     this.#machine.add(its)
   }
   flush() {
-    const p = this.#machine.flush()
-    if (this.state === 'configured') this.#needsKey = true
-    return p
+    try {
+      const p = this.#machine.flush()
+      if (this.#machine.state === 'configured') this.#needsKey = true
+      return p
+    } catch (error) {
+      return rejected(error)
+    }
   }
   reset() { this.#machine.reset() }
   close() { this.#machine.close() }
@@ -325,7 +334,7 @@ class VideoEncoder extends EventTarget {
         if (!$.writeFilm(coder, rawOf({ ...its, rotation: 0, flip: false }), width, height, bits, keyFrame, inPieces)) return null
         const now = {
           codec, codedWidth: width, codedHeight: height, ...displayWidth && displayHeight ? { displayAspectWidth: displayWidth, displayAspectHeight: displayHeight } : {},
-          colorSpace: colorSpace.matrix === 'rgb' ? { primaries: 'smpte170m', transfer: 'smpte170m', matrix: 'smpte170m', fullRange: false } : colorSpace.toJSON(), ...rotation ? { rotation } : {}, ...flip ? { flip } : {},
+          colorSpace: colorSpace.matrix === 'rgb' ? { primaries: 'smpte170m', transfer: 'smpte170m', matrix: 'smpte170m', fullRange: false } : colorSpace.toJSON(), rotation, flip,
         }
         if (line.push({ timestamp, duration, now }) === 1) writers.set(number, hear)
         return true
@@ -352,11 +361,11 @@ class VideoEncoder extends EventTarget {
     if (turned !== (this.#turned ??= turned)) $.fail('DataError', 'Failed to execute \'encode\' on \'VideoEncoder\': The frame is turned in another way than those before it.')
     this.#machine.add([its, how])
   }
-  flush() { return this.#machine.flush() }
+  flush() { try { return this.#machine.flush() } catch (error) { return rejected(error) } }
   reset() { this.#machine.reset() }
   close() { this.#machine.close() }
 }
-VideoEncoder.isConfigSupported = support(writeFilmConfig, filmWriter)
+VideoEncoder.isConfigSupported = support(writeFilmConfig, config => !!filmWriter(config))
 
 // --- Sound ---------------------------------------------------------------------------------------
 
@@ -366,7 +375,8 @@ const readSoundConfig = configOf('AudioDecoderConfig', [['codec', TEXT], ['descr
 // What samples are that aren't packed: their kind in `media.Pcm`, and their bits.
 const PLAIN = { 'pcm-u8': [0, 8], 'pcm-s16': [0, 16], 'pcm-s24': [0, 24], 'pcm-s32': [0, 32], 'pcm-f32': [1, 32], alaw: [2, 8], ulaw: [3, 8] }
 const isText = (data, text, at = 0) => [...text].every((c, i) => data[at + i] === c.charCodeAt(0))
-// The place of a codec in `web.CODERS`, and what its decoder has to know. Nothing if there is none.
+const hearsCodec = codec => !!PLAIN[codec] || ['opus', 'flac', 'vorbis', 'mp3', 'mp4a.69', 'mp4a.6B', 'mp4a.6b', 'mp4a.67', 'mp4a.40.2', 'mp4a.40.02', 'mp4a.40.5', 'mp4a.40.05', 'mp4a.40.29'].includes(codec)
+// The place of a codec in `web.CODERS`, and what its decoder has to know. Nothing if there is none, or the description is missing that it can't do without.
 const soundCodec = ({ codec, description, numberOfChannels: channels }) => {
   const setup = description && new Uint8Array(description)
   if (PLAIN[codec]) return channels < 33 && [8, new Uint8Array([...PLAIN[codec], channels])]
@@ -377,7 +387,7 @@ const soundCodec = ({ codec, description, numberOfChannels: channels }) => {
   if (codec === 'flac') return setup && [7, isText(setup, 'fLaC') ? setup.slice(8, 42) : setup]
   if (codec === 'vorbis') return setup && [6, setup]
   if (['mp3', 'mp4a.69', 'mp4a.6B', 'mp4a.6b'].includes(codec)) return [4, NOTHING]
-  return ['mp4a.40.2', 'mp4a.40.02', 'mp4a.40.5', 'mp4a.40.05', 'mp4a.40.29', 'mp4a.67'].includes(codec) && [3, setup ?? NOTHING]
+  return hearsCodec(codec) && [3, setup ?? NOTHING]
 }
 class AudioDecoder extends EventTarget {
   #machine
@@ -401,22 +411,14 @@ class AudioDecoder extends EventTarget {
         return coder
       },
       take: ({ data, timestamp }) => {
-        const made = $.readVoice(coder, data)
+        // As Chrome has it, channels come in turns with Opus, and one after the other with others.
+        const isOpus = config.codec === 'opus', made = $.readVoice(coder, data, !isOpus)
         if (!made) return null
-        let [numbers, channels, rate] = made
-        rate ||= config.sampleRate
-        let frames = channels ? numbers.byteLength / 4 / channels : 0
+        const [numbers, channels, known] = made, rate = known || config.sampleRate, all = channels ? numbers.byteLength / 4 / channels : 0
         // Only at the start of a song, and not where somebody goes on in the middle.
-        const cut = timestamp > 0 ? 0 : Math.min(skips, frames)
+        const cut = timestamp > 0 ? 0 : Math.min(skips, all), frames = all - cut
         skips = timestamp > 0 ? 0 : skips - cut
-        if (cut) {
-          const rest = frames - cut, out = new ArrayBuffer(rest * channels * 4)
-          $.copyRows(numbers, cut * 4, frames * 4, out, 0, rest * 4, rest * 4, channels)
-          numbers = out
-          frames = rest
-          timestamp += Math.round(cut * 1e6 / rate)
-        }
-        if (frames) this.#machine.give(newSound({ data: numbers, format: 'f32-planar', channels, frames, rate, timestamp }))
+        if (frames) this.#machine.give(newSound({ data: cut ? numbers.slice(cut * channels * 4) : numbers, format: isOpus ? 'f32' : 'f32-planar', channels, frames, rate, timestamp: timestamp + Math.round(cut * 1e6 / rate) }))
       },
       finish() {},
       stop,
@@ -438,28 +440,32 @@ class AudioDecoder extends EventTarget {
     this.#machine.add(its)
   }
   flush() {
-    const p = this.#machine.flush()
-    if (this.state === 'configured') this.#needsKey = true
-    return p
+    try {
+      const p = this.#machine.flush()
+      if (this.#machine.state === 'configured') this.#needsKey = true
+      return p
+    } catch (error) {
+      return rejected(error)
+    }
   }
   reset() { this.#machine.reset() }
   close() { this.#machine.close() }
 }
-AudioDecoder.isConfigSupported = support(readSoundConfig, soundCodec)
+AudioDecoder.isConfigSupported = support(readSoundConfig, config => hearsCodec(config.codec))
 
-const DURATIONS = [2500, 5000, 10000, 20000, 40000, 60000, 80000, 100000, 120000]
 const writeSoundConfig = configOf('AudioEncoderConfig', [
   ['bitrate', u64, null], ['bitrateMode', oneOf(['constant', 'variable'], 'BitrateMode'), () => 'variable'], ['codec', TEXT], ['numberOfChannels', u32], ['opus', dictionary('OpusEncoderConfig', [
-    ['application', oneOf(['voip', 'audio', 'lowdelay'], 'OpusApplication'), () => 'audio'], ['complexity', u32, null], ['format', oneOf(['opus', 'ogg'], 'OpusBitstreamFormat'), () => 'opus'], ['frameDuration', u64, () => 20000],
+    ['application', oneOf(['voip', 'audio', 'lowdelay'], 'OpusApplication'), () => 'audio'], ['complexity', u32, () => 9], ['format', oneOf(['opus', 'ogg'], 'OpusBitstreamFormat'), () => 'opus'], ['frameDuration', u64, () => 20000],
     ['packetlossperc', u32, () => 0], ['signal', oneOf(['auto', 'music', 'voice'], 'OpusSignal'), () => 'auto'], ['usedtx', truth, () => false], ['useinbandfec', truth, () => false],
   ]), null], ['sampleRate', u32],
 ], ({ numberOfChannels, sampleRate, bitrate, codec, opus }, wrong) => {
   if (!numberOfChannels || !sampleRate) wrong('numberOfChannels and sampleRate can\'t be 0.')
-  if (bitrate === 0 || bitrate > 4294967295) wrong('bitrate is outside the range.')
-  if (codec === 'opus' && opus && (!DURATIONS.includes(opus.frameDuration) || opus.complexity > 10 || opus.packetlossperc > 100)) wrong('What it says of Opus can\'t be.')
+  if (bitrate === 0 || codec === 'opus' && (bitrate < 6000 || bitrate > 510000)) wrong('bitrate is outside the range.')
+  if (codec !== 'opus' || !opus) return
+  const { frameDuration: lasts, complexity, packetlossperc } = opus
+  if (!lasts || lasts % 2500 || lasts > 120000 || complexity > 10 || packetlossperc > 100) wrong('What it says of Opus can\'t be.')
 })
-const speaks = ({ codec, numberOfChannels, sampleRate, bitrate = 64000, opus }) =>
-  codec === 'opus' && numberOfChannels < 3 && sampleRate >= 3000 && sampleRate <= 768000 && bitrate >= 6000 && bitrate <= 510000 && (opus?.frameDuration ?? 20000) === 20000 && opus?.format !== 'ogg'
+const speaks = ({ codec, numberOfChannels, sampleRate, opus }) => codec === 'opus' && numberOfChannels < 3 && sampleRate >= 3000 && sampleRate <= 768000 && (opus?.frameDuration ?? 20000) === 20000 && opus?.format !== 'ogg'
 class AudioEncoder extends EventTarget {
   #machine
   constructor(init) {
@@ -498,7 +504,7 @@ class AudioEncoder extends EventTarget {
         write($.convertSound(data, SOUNDS.indexOf(format), channels, frames, 3, 0, 0, frames))
       },
       finish: () => {
-        write(undefined)
+        if (coder) write(undefined)
         since = undefined
       },
       stop,
@@ -518,7 +524,7 @@ class AudioEncoder extends EventTarget {
     this.#machine.check('encode')
     this.#machine.add(its)
   }
-  flush() { return this.#machine.flush() }
+  flush() { try { return this.#machine.flush() } catch (error) { return rejected(error) } }
   reset() { this.#machine.reset() }
   close() { this.#machine.close() }
 }

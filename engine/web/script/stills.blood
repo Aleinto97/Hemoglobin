@@ -1,7 +1,6 @@
 namespace web
 
 /// `ImageDecoder`: the pictures in an image file, one after the other, each as a VideoFrame. https://www.w3.org/TR/webcodecs/#image-decoding
-/// shortcut: what a stream brings is read once all of it is there; look at the first pictures sooner if a page shows files that never end
 pub const SOURCE_STILLS: str = r##"
 const { Object, Uint8Array, TypeError, RangeError, Infinity, word, dictionary, need, KEY, illegal, resolved, rejected, transfer, define } = $.use('base')
 const { newFrame, VideoColorSpace, bytes, buffers, checkBuffers, u32, truth, oneOf, copyOf, SRGB } = $.use('frames')
@@ -24,7 +23,7 @@ class ImageTrack {
   get frameCount() { return this.#its.times.length }
   get repetitionCount() { return this.#its.again }
   get selected() { return this.#its.isSelected }
-  set selected(on) { this.#its.isSelected = !!on }
+  set selected(on) { this.#its.choose(!!on) }
 }
 class ImageTrackList {
   #its
@@ -32,7 +31,7 @@ class ImageTrackList {
     illegal(key)
     this.#its = its
   }
-  get ready() { return this.#its.ready }
+  get ready() { try { return this.#its.ready } catch (error) { return rejected(error) } }
   get length() { return this.#its.track ? 1 : 0 }
   get selectedIndex() { return this.#its.track && this.#its.isSelected ? 0 : -1 }
   get selectedTrack() { return this.#its.isSelected ? this.#its.track : null }
@@ -45,7 +44,14 @@ class ImageDecoder {
   #isClosed = false
   #list
   // What is known of the only track, and the file once that is read: `track`, `isSelected`, the milliseconds of each picture in `times`, and how often they come `again`.
-  #its = { ready: $.promise(), track: null, isSelected: false, times: [], again: 0 }
+  #its = {
+    ready: $.promise(), track: null, isSelected: false, times: [], again: 0,
+    choose: on => {
+      if (!this.#its.track || on === this.#its.isSelected) return
+      this.#its.isSelected = on
+      this.reset()
+    },
+  }
   #book = null
   #line = []
   constructor(init) {
@@ -60,37 +66,41 @@ class ImageDecoder {
     if (!TYPES.includes(type.trim().toLowerCase())) {
       $.later(() => { if (!this.#isClosed) this.#close($.domError('NotSupportedError', `Images of type ${type} can't be read.`)) })
     } else if (isReadable(data)) {
-      const parts = []
+      // `next`: with so many bytes it is worth it to look at them again, unless somebody waits for a picture.
+      let parts = [], size = 0, next = 0
+      const look = isAll => {
+        const all = new Uint8Array(size)
+        let at = 0
+        for (const x of parts) {
+          all.set(new Uint8Array(x), at)
+          at += x.byteLength
+        }
+        parts = [all.buffer]
+        next = size * 1.5
+        this.#read(all, isAll)
+      }
       $.handled(pipe(readableOf(data), innerWritable({
         write: chunk => {
           if (this.#isClosed) return
           if (!(chunk instanceof Uint8Array)) return this.#close($.domError('DataError', 'The stream gave something other than a Uint8Array.'))
           parts.push(copyOf(chunk))
+          size += chunk.byteLength
+          if (size >= next || this.#line.length) look(false)
         },
-        close: () => {
-          let size = 0
-          for (const x of parts) size += x.byteLength
-          const whole = new Uint8Array(size)
-          size = 0
-          for (const x of parts) {
-            whole.set(new Uint8Array(x), size)
-            size += x.byteLength
-          }
-          this.#read(whole)
-        },
+        close: () => { look(true) },
         abort: () => { if (!this.#isClosed) this.#close($.domError('NotReadableError', 'The stream ended with an error.')) },
       }), {}))
     } else {
       const own = copyOf(data)
       this.#isComplete = true
       $.resolve(this.#completed)
-      $.later(() => { this.#read(own) })
+      $.later(() => { this.#read(own, true) })
     }
     for (const x of all) transfer(x)
   }
-  get type() { return this.#type }
+  get type() { return this.#isClosed ? '' : this.#type }
   get complete() { return this.#isComplete }
-  get completed() { return this.#completed }
+  get completed() { try { return this.#completed } catch (error) { return rejected(error) } }
   get tracks() { return this.#list }
   decode(given = undefined) {
     try {
@@ -118,30 +128,36 @@ class ImageDecoder {
     }
   }
 
-  #read(data) {
+  // What there is of the file. Of one that moves the first pictures can be seen before the rest is there.
+  #read(data, isAll) {
     if (this.#isClosed) return
-    if (!this.#isComplete) {
+    if (isAll && !this.#isComplete) {
       this.#isComplete = true
       $.resolve(this.#completed)
     }
-    const [book, times, again] = $.makeBook(data) ?? []
+    const [book, times, again] = $.makeBook(data, isAll) ?? [], its = this.#its
+    if (!isAll && !(times?.length > 1)) return
     if (!book) return this.#close($.domError('EncodingError', 'The source image can\'t be decoded.'))
+    if (this.#book) $.dropCoder(this.#book)
     this.#book = book
-    const its = this.#its
     its.times = times
     its.again = again
-    its.track = new ImageTrack(KEY, its)
-    its.isSelected = true
-    define(this.#list, '0', { value: its.track, enumerable: true, configurable: true })
-    $.resolve(its.ready)
+    if (!its.track) {
+      its.track = new ImageTrack(KEY, its)
+      its.isSelected = true
+      define(this.#list, '0', { value: its.track, enumerable: true, configurable: true })
+      $.resolve(its.ready)
+    }
     this.#go()
   }
   // One after the other.
   #go() {
     if (!this.#book || !this.#line.length) return
     $.later(() => {
-      if (!this.#line.length) return
-      const [p, i] = this.#line.shift(), { times } = this.#its
+      if (!this.#line.length || !this.#book) return
+      const [p, i] = this.#line[0], { times } = this.#its
+      if (!this.#isComplete && i >= times.length) return
+      this.#line.shift()
       const made = i < times.length ? $.openPage(this.#book, i) : undefined
       if (i >= times.length) $.reject(p, new RangeError('Failed to execute \'decode\' on \'ImageDecoder\': The frame index is out of range.'))
       else if (!made) {

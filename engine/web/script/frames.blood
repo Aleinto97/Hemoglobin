@@ -8,7 +8,7 @@ namespace web
 pub const SOURCE_FRAMES: str = r##"
 const { ArrayBuffer, Object, Math, Number, Set, TypeError, RangeError, Infinity, isObject, options, word, cannot, list, dictionary, double, need, KEY, illegal, resolved, rejected, transfer, isDetached } = $.use('base')
 // Workers have no videos.
-const { DOMRectReadOnly, HTMLVideoElement } = globalThis
+const { DOMRectReadOnly, HTMLVideoElement, origin } = globalThis
 const MOST = Number.MAX_SAFE_INTEGER
 
 // --- What dictionaries read ----------------------------------------------------------------------
@@ -110,10 +110,7 @@ const checkRect = (part, width, height, format) => {
   if (format) for (const [across, down] of FORMATS[format].planes) if (x % across || y % down) throw new TypeError('The rectangle begins between two samples of colour.')
   return part
 }
-const turnOf = degrees => {
-  const n = Math.round(degrees / 90) * 90
-  return n - Math.floor(n / 360) * 360
-}
+const turnOf = degrees => ((Math.round(degrees % 360 / 90) * 90) % 360 + 360) % 360
 
 // Inside of a VideoFrame: `data` has its planes without gaps as `format` says, `width` and `height` are those of all of it, `part` is what one sees. `raw` is what
 // `$.setFrame` takes.
@@ -133,23 +130,25 @@ const checkSizes = ({ displayWidth, displayHeight }) => {
   if (displayWidth === 0 || displayHeight === 0) throw new TypeError('displayWidth and displayHeight can\'t be 0.')
 }
 
-const fromBytes = (data, given) => {
-  const init = bufferInit(given), { format, codedWidth: width, codedHeight: height, visibleRect, layout, displayWidth, displayHeight, rotation, flip, timestamp, duration, transfer: all, colorSpace, metadata } = init
+const fromBytes = (data, wants) => {
+  const init = bufferInit(wants), { format, codedWidth: width, codedHeight: height, visibleRect, layout, displayWidth, displayHeight, rotation, flip, timestamp, duration, transfer: all, colorSpace, metadata } = init
   if (!width || !height) throw new TypeError('Failed to construct \'VideoFrame\': codedWidth and codedHeight can\'t be 0.')
-  const part = visibleRect ? checkRect(visibleRect, width, height, format) : { x: 0, y: 0, width, height }
+  const given = visibleRect ? checkRect(visibleRect, width, height, format) : { x: 0, y: 0, width, height }
   checkSizes(init)
-  const there = layoutOf({ x: 0, y: 0, width, height }, format, layout), here = tight(width, height, format)
+  // Only what one sees of it is kept.
+  const seen = { x: Math.trunc(given.x), y: Math.trunc(given.y), width: Math.trunc(given.width), height: Math.trunc(given.height) }
+  const there = layoutOf({ x: 0, y: 0, width, height }, format, layout), part = layoutOf(seen, format), here = tight(seen.width, seen.height, format)
   if (data.byteLength < there.size) throw new TypeError('Failed to construct \'VideoFrame\': data is not large enough.')
   checkBuffers(all, 'Failed to construct \'VideoFrame\'')
-  let own
-  if (layout) {
-    own = new ArrayBuffer(here.size)
-    for (const [i, from] of there.planes.entries()) $.copyRows(data, from.offset, from.stride, own, here.planes[i].offset, here.planes[i].stride, from.wide, from.rows)
-  } else own = copyOf(data, here.size)
+  let kept
+  if (layout || visibleRect) {
+    kept = new ArrayBuffer(here.size)
+    for (const [i, { offset, stride }] of there.planes.entries()) $.copyRows(data, offset + part.planes[i].top * stride + part.planes[i].left, stride, kept, here.planes[i].offset, here.planes[i].stride, here.planes[i].wide, here.planes[i].rows)
+  } else kept = copyOf(data, here.size)
   for (const x of all) transfer(x)
-  const turn = turnOf(rotation), seen = { x: Math.trunc(part.x), y: Math.trunc(part.y), width: Math.trunc(part.width), height: Math.trunc(part.height) }
+  const turn = turnOf(rotation)
   return {
-    data: own, format, width, height, part: seen, rotation: turn, flip, timestamp, duration: duration ?? null, metadata: copied(metadata ?? {}),
+    data: kept, format, width: seen.width, height: seen.height, part: { ...seen, x: 0, y: 0 }, rotation: turn, flip, timestamp, duration: duration ?? null, metadata: copied(metadata ?? {}),
     displayWidth: displayWidth ?? (turn % 180 ? seen.height : seen.width), displayHeight: displayHeight ?? (turn % 180 ? seen.width : seen.height),
     colorSpace: new VideoColorSpace(colorSpace ?? (isColors(format) ? SRGB : REC709)),
   }
@@ -236,7 +235,7 @@ class VideoFrame {
       if (to.byteLength < size) throw new TypeError('Failed to execute \'copyTo\' on \'VideoFrame\': destination is not large enough.')
       let { data } = its, from = tight(its.width, its.height, its.format).planes
       // shortcut: `display-p3` gets the numbers of sRGB, as our canvases have them; make others of them here once canvases know that space
-      if (format !== its.format && !(ALPHAS[its.format] === format && isColors(format))) {
+      if (format !== its.format || format.endsWith('X')) {
         data = $.frameColors(rawOf({ ...its, part }), format[0] === 'B')
         from = [{ offset: 0, stride: part.width * 4 }]
         for (const x of planes) x.top = x.left = 0
@@ -375,21 +374,24 @@ const newChunk = (kind, its) => new (kind === 'Video' ? EncodedVideoChunk : Enco
 // --- To other pages ------------------------------------------------------------------------------
 
 const FRAME_PARTS = ['data', 'format', 'width', 'height', 'part', 'rotation', 'flip', 'displayWidth', 'displayHeight', 'timestamp', 'duration', 'metadata']
+// They go to frames and Workers of the same website, but not to those that others can share.
+const isShared = globalThis.SharedWorkerGlobalScope !== undefined || globalThis.ServiceWorkerGlobalScope !== undefined
+const own = make => ([from, ...parts]) => from === origin && !isShared ? make(...parts) : null
 const closed = name => $.fail('DataCloneError', `${name} is closed and could not be cloned.`)
 $.part({
   VideoFrame, VideoColorSpace, AudioData, EncodedVideoChunk, EncodedAudioChunk, newFrame, newSound, newChunk, insideFrame: x => insideFrame(x), insideSound: x => insideSound(x), insideChunk,
   fromPlanes, rawOf, SOUNDS, SRGB, u32, i64, u64, bytes, buffers, checkBuffers, colorInit, truth, oneOf, copyOf,
   frameParts: x => {
     const its = insideFrame(x) ?? closed('A VideoFrame')
-    return [FRAME_PARTS.map(name => its[name]), its.colorSpace.toJSON()]
+    return [origin, FRAME_PARTS.map(name => its[name]), its.colorSpace.toJSON()]
   },
-  frameFrom: ([all, colors]) => newFrame({ ...Object.fromEntries(FRAME_PARTS.map((name, i) => [name, all[i]])), colorSpace: new VideoColorSpace(colors) }),
-  soundParts: x => ({ ...insideSound(x) ?? closed('An AudioData') }),
-  soundFrom: newSound,
-  videoParts: x => ({ ...insides.Video(x) }),
-  videoFrom: its => newChunk('Video', its),
-  audioParts: x => ({ ...insides.Audio(x) }),
-  audioFrom: its => newChunk('Audio', its),
+  frameFrom: own((all, colors) => newFrame({ ...Object.fromEntries(FRAME_PARTS.map((name, i) => [name, all[i]])), colorSpace: new VideoColorSpace(colors) })),
+  soundParts: x => [origin, { ...insideSound(x) ?? closed('An AudioData') }],
+  soundFrom: own(newSound),
+  videoParts: x => [origin, { ...insides.Video(x) }],
+  videoFrom: own(its => newChunk('Video', its)),
+  audioParts: x => [origin, { ...insides.Audio(x) }],
+  audioFrom: own(its => newChunk('Audio', its)),
   // Whoever hands one over has none any more.
   portsOf: x => {
     const its = insideFrame(x) ?? insideSound(x)

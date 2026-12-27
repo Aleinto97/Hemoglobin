@@ -7,7 +7,7 @@ pub const FRAME: u16 = 61
 
 @derive(Copy, js.Builtins)
 pub enum FrameHelper {
-    /// `(VideoFrame, raw)`: what canvases draw for it, or nothing any more. `raw` is a list: its bytes, the seven parts of `media.RawKind`, its width and height, the
+    /// `(VideoFrame, raw)`: what canvases draw for it, or nothing once it is closed. `raw` is a list: its bytes, the seven parts of `media.RawKind`, its width and height, the
     /// left, top, width and height of what one sees, its matrix, whether its numbers go from 0 to 255, how large it looks, by how many quarters it is turned to the
     /// right, and whether it is the other way round after that.
     SetFrame
@@ -32,12 +32,9 @@ priv fn frame_help(mut p: page.Page, f: FrameHelper, a: js.Args) -> js.Value fai
     let x = p.vm.arg(a, 0)
     match f {
         .SetFrame => {
-            p.vm.objs[x.as_obj().id].items = []
-            let raw = p.vm.arg(a, 1).obj_or_none()
-            if raw.is_none() { return js.UNDEFINED }
-            let o = p.vm.add_obj(js.NO_OBJECT, .Host { class: FRAME, id: 0 }, 0)
-            p.vm.objs[o.id].items = p.vm.objs[raw.id].items.clone()
-            p.vm.objs[x.index()].items.push(o.value())
+            let (raw, o) = (p.vm.arg(a, 1).obj_or_none(), p.vm.add_obj(js.NO_OBJECT, .Host { class: FRAME, id: 0 }, 0))
+            if raw.is_some() { p.vm.objs[o.id].items = p.vm.objs[raw.id].items.clone() }
+            p.vm.objs[x.index()].items = [o.value()]
         }
         .ImageFrame => {
             let source = need_picture(mut p, x)?
@@ -114,6 +111,12 @@ priv fn raw_of(mut p: page.Page, o: js.Object) -> Option<media.Raw> fails { js.T
     if raw.is_whole() { .Some(move raw) } else { .None }
 }
 
+/// Whether it is a VideoFrame that is closed.
+priv fn is_closed_frame(p: page.Page, v: js.Object) -> bool {
+    let o = item_of(p, v, FRAME)
+    o.is_some() && p.vm.objs[o.id].items.is_empty()
+}
+
 /// What a VideoFrame shows, as large as it looks. `None` for anything else.
 priv fn frame_bitmap(mut p: page.Page, v: js.Object) -> Option<paint.Bitmap> {
     let o = item_of(p, v, FRAME)
@@ -167,10 +170,12 @@ priv fn convert_sound(bytes: [u8], format: u64, channels: u64, frames: u64, want
                 }
             }
             if !(x == x) { x = 0.0 }
+            // Whole numbers lose what is behind the point.
+            let whole: fn(f64, bool) -> f64 = { x, cuts => if cuts { x.floor() } else { x.round() } }
             match to {
-                0 => out.push(((x * 128.0).round() + 128.0).clamp(0.0, 255.0).to_u8())
-                1 => out.push_u16_le((x * 32768.0).round().clamp(-32768.0, 32767.0).to_i16().to_u16())
-                2 => out.push_u32_le((x * 2_147_483_648.0).round().clamp(-2_147_483_648.0, 2_147_483_647.0).to_i32().to_u32())
+                0 => out.push((whole(x * 128.0, from < 3) + 128.0).clamp(0.0, 255.0).to_u8())
+                1 => out.push_u16_le(whole(x * 32768.0, from < 3).clamp(-32768.0, 32767.0).to_i16().to_u16())
+                2 => out.push_u32_le(whole(x * 2_147_483_648.0, from < 3).clamp(-2_147_483_648.0, 2_147_483_647.0).to_i32().to_u32())
                 _ => out.push_u32_le(x.to_f32().to_bits())
             }
         }
