@@ -12,11 +12,17 @@ struct Plan {
     inks: u64
     shapes: (u64, u64)
     tests: Tests
-    /// The numbers from one set of planes to the next.
+    /// How many numbers come from the corners, rounded up, and all of them from one set of planes to the next.
+    wide: u64
     plane: u64
-    /// The rows that the shapes are in.
+    /// Where the shapes are, and how many pixels they cover together, in parts of 256.
+    left: i32
+    right: i32
     low: i32
     high: i32
+    area: u64
+    /// It hides what is behind it, whoever comes first, and leaves nothing of that.
+    is_solid: bool
     /// Depth and stencil are looked at before the shader runs, or only after it.
     is_early: bool
     /// Somebody asks for the depth of fragments.
@@ -45,8 +51,8 @@ struct Pass {
     targets: Targets
     strokes: Vec<Stroke>
     shapes: Vec<Patch>
-    /// For each shape: where it is, which side it shows, and for depth, 1 / w and each number that comes from the corners the
-    /// value there and what it grows by, to the right and up.
+    /// For each shape: where it is, which side it shows, and for depth and 1 / w the value there and what it grows by, to the right
+    /// and up. Then what comes from the corners: all values there, all that they grow by to the right, and up.
     planes: Vec<f32>
     inks: Vec<Ink>
     brushes: Vec<Brush>
@@ -74,8 +80,20 @@ priv const MANY: u64 = 1 << 20
 
 fn Pass.is_full(p: Pass) -> bool { p.planes.len() + p.words > MANY }
 
-/// An empty one for the same images.
-fn Pass.next(p: Pass) -> Pass { Pass { number: p.number + 1, targets: p.targets.clone(), fuel: p.fuel, ..Pass.default() } }
+/// Another one for the same images. It keeps the room that it has.
+fn Pass.clear(mut p: Pass) {
+    p.number += 1
+    p.strokes.clear()
+    p.shapes.clear()
+    p.planes.clear()
+    p.inks.clear()
+    p.brushes.clear()
+    p.seen.clear()
+    p.reads.clear()
+    p.textures.clear()
+    p.words = 0
+    p.work = 0
+}
 
 /// Notes the shader for fragments and what it sees, unless that is there from the last draw. Answers their places.
 fn Pass.note(mut p: Pass, mut l: Linked) -> (u32, u32) {
@@ -152,13 +170,17 @@ fn Gl.go_on(mut g: Gl, least: u64) {
 fn Gl.start(mut g: Gl) {
     if g.pass.strokes.is_empty() {
         // Draws that nobody sees anything of leave something, too.
-        if g.pass.is_full() { g.pass = g.pass.next() }
+        if g.pass.is_full() { g.pass.clear() }
         return
     }
     // One after the other.
     g.collect()
-    let pass = std.mem.take(mut g.pass)
-    g.pass = pass.next()
+    let next = std.mem.take(mut g.spare)
+    next.number = std.num.max(next.number, g.pass.number)
+    next.clear()
+    next.targets = g.pass.targets.clone()
+    next.fuel = g.pass.fuel
+    let pass = std.mem.replace(mut g.pass, move next)
     pass.wipes = g.must_wipe && pass.targets.colors.any({ c => c.0 == .Canvas }) && (pass.targets.depth.0 == .CanvasDepth || !g.screen_depth.is_there())
     if pass.wipes { g.must_wipe = false }
     let (colors, depth) = g.take_surfaces(pass.targets)
@@ -205,6 +227,8 @@ priv fn Gl.put_back(mut g: Gl, move away: Away, mut painters: Vec<Painter>, mut 
     g.spent += taken
     for k in 0..a.reads.len() { g.textures[a.reads[k]].come_back(mut pass.textures[k]) }
     g.give_back(move a.colors, move a.depth)
+    pass.clear()
+    std.mem.swap(mut g.spare, mut pass)
 }
 
 /// Takes the images of a texture along, but for those that are drawn on. Their shapes stay.
@@ -239,7 +263,7 @@ priv fn share_out(mut colors: Vec<Surface>, mut depth: Surface, fuel: u64, worth
         let low = i.to_u32() * ROWS
         out.push(Painter {
             surfaces: move surfaces, depth: Surface { image: depth.image.take_part(i), of: depth.of, from: depth.from }, low: low.to_i32(), high: (if count == 1 { height } else { std.num.min(low + ROWS, height) }).to_i32(),
-            kits: [], regs: [], batch: Batch { count: 0, x: [0; 4], y: [0; 4], cover: [0; 4], of: [0; 4], z: EMPTY }, course: Course { killed: EMPTY, covered: EMPTY, fuel }, passed: 0, counts: [], is_tired: false,
+            kits: [], regs: [], batch: NO_BATCH, course: Course { killed: EMPTY, covered: EMPTY, fuel }, passed: 0, counts: [], is_tired: false,
         })
     }
     out
@@ -273,16 +297,41 @@ fn Painter.paint(mut d: Painter, pass: Pass) {
         for s in mut d.surfaces { s.image.start(true) }
         d.depth.image.start(true)
     }
-    for x in pass.strokes {
-        if d.is_tired { return }
-        match x {
-            .Plan(p) => if p.low < d.high && p.high > d.low { d.draw(pass, p) }
-            .Clear(c) => d.clear(pass.targets, c)
+    let i: u64 = 0
+    while i < pass.strokes.len() {
+        let (count, hides_much) = solids(pass.strokes, i)
+        let end = i + std.num.max(count, 1)
+        // What ends up in front is found out first. Then each pixel goes through a shader only once.
+        if hides_much { for k in i..end { if pass.strokes[k] is .Plan(p) { d.draw(pass, Plan { has_colors: false, ..p }) } } }
+        for k in i..end {
+            match pass.strokes[k] {
+                .Plan(p) => d.draw(pass, if hides_much { Plan { tests: Tests { depth_function: 0x0202, writes_depth: false, ..p.tests }, ..p } } else { p })
+                .Clear(c) => d.clear(pass.targets, c)
+            }
         }
+        i = end
     }
 }
 
+/// How many solid things come one after the other from here on, and whether it is worth it to look which of them is in front: if
+/// they cover one and a half times as much as there is room for.
+priv fn solids(all: [Stroke], from: u64) -> (u64, bool) {
+    let (n, area, function) = (0u64, 0u64, 0u32)
+    let (left, right, low, high) = (std.i32.MAX, std.i32.MIN, std.i32.MAX, std.i32.MIN)
+    while from + n < all.len && all[from + n] is .Plan(p) && p.is_solid && (n == 0 || p.tests.depth_function == function) {
+        function = p.tests.depth_function
+        area += p.area
+        left = std.num.min(left, p.left)
+        right = std.num.max(right, p.right)
+        low = std.num.min(low, p.low)
+        high = std.num.max(high, p.high)
+        n += 1
+    }
+    (n, n > 0 && area / 384 > (right - left).to_u64() * (high - low).to_u64())
+}
+
 priv fn Painter.draw(mut d: Painter, pass: Pass, x: Plan) {
+    if d.is_tired || x.low >= d.high || x.high <= d.low { return }
     let i = x.brush.to_u64()
     while d.kits.len() <= i { d.kits.push(([], NONE)) }
     d.regs = std.mem.take(mut d.kits[i].0)
