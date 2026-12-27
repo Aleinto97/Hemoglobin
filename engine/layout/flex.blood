@@ -25,6 +25,8 @@ priv struct FlexBox {
     priv rtl: bool
     priv align: css.Align
     priv inner: Inner
+    /// It is a `-webkit-box`.
+    priv old: bool
 }
 
 @derive(Copy)
@@ -109,7 +111,9 @@ priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32)
         flex_line_cross(mut l, items, f.row)
         crosses += l.cross
     }
-    let height = if f.row { inner.full() ?? inner.held ?? held_height(w, s, inner, crosses, down) } else { main }
+    // What the content has no say in is the line's height, too.
+    let content = if hides_height(s) { w.own_size(b, s).1 ?? 0.0 } else { crosses }
+    let height = if f.row { inner.full() ?? inner.held ?? held_height(w, s, inner, content, down) } else { main }
     if trial { return if !f.row { (crosses, longest) } else if f.wraps || inner.height is .Some(_) { (longest, crosses) } else { (longest, height) } }
     let cross = if f.row { height } else { inner.width }
     let left_over = cross - crosses
@@ -356,7 +360,7 @@ priv fn flex_box(s: css.Style, inner: Inner) -> FlexBox {
     let rtl = s.direction == .Rtl
     FlexBox {
         row, wraps: s.flex_wrap != .Nowrap, shared: if s.flex_wrap.balances() { s.flex_line_count.to_u64() } else { 0 }, part: .None, asks: false, reverse, wrap_reverse, main_back: reverse != (row && rtl),
-        cross_back: wrap_reverse != (!row && rtl), rtl, align: s.align_items, inner,
+        cross_back: wrap_reverse != (!row && rtl), rtl, align: s.align_items, inner, old: s.old_box,
     }
 }
 
@@ -382,7 +386,7 @@ priv fn flex_item(mut w: Work, b: BoxId, f: FlexBox) -> FlexItem {
     let replaced = w.t.boxes[b.i].kind == .Replaced
     let out = FlexItem {
         b, wish: x, autos, base: 0.0, bounds: Bounds { least: 0.0, most: 0.0 }, margins: 0.0, size: 0.0, grow: s.flex_grow.max(0.0).min(MAX_FACTOR),
-        shrink: s.flex_shrink.max(0.0).min(MAX_FACTOR), soft: 0.0, frozen: false, moved: 0.0, cross: 0.0, known: false, align, stretch, definite: true, based: false, far: false, ascent: 0.0,
+        shrink: if f.old && w.t.boxes[b.i].node.is_none() { 0.0 } else { s.flex_shrink.max(0.0).min(MAX_FACTOR) }, soft: 0.0, frozen: false, moved: 0.0, cross: 0.0, known: false, align, stretch, definite: true, based: false, far: false, ascent: 0.0,
     }
     if f.row {
         out.margins = x.margin.left + x.margin.right
@@ -396,11 +400,17 @@ priv fn flex_item(mut w: Work, b: BoxId, f: FlexBox) -> FlexItem {
             .MinContent | .FitContent if x.ratio > 0.0 && out.known => .None
             _ => item_width(mut w, b, s, .FlexBasis, .Some(f.inner.width), x)
         }
-        out.base = if basis is .Some(size) { size } else if x.ratio > 0.0 && out.known { ratio_width(x, out.cross) } else { shape_width(mut w, b, x, f.inner.width - out.margins) ?? asked_widths(mut w, b, s, x).max }
+        let shaped = if out.known { Option<f32>.None } else { shape_width(mut w, b, Wish { width: .None, ..x }, f.inner.width - out.margins) }
+        out.base = if basis is .Some(size) { size } else if x.ratio > 0.0 && out.known { ratio_width(x, out.cross) } else if shaped is .Some(all) { all } else {
+            let own = asked_widths(mut w, b, s, x)
+            // In the flex box of old each has all the room there is, and what doesn't fit beside the others sticks out.
+            if f.old { own.max.min((f.inner.width - out.margins).max(own.min)) } else { own.max }
+        }
         out.base = flex_calced(w, b, s, out.base, basis, .Width, .Some(f.inner.width), x.across)
         out.bounds = x.wide
-        if s.min_width is .Auto && !clips(s) {
-            out.bounds.least = flex_least(mut w, b, s, x, height)
+        if s.min_width is .Auto && !gives_all(s, clips(s)) {
+            // A picture that only has a shape doesn't make room for the others.
+            out.bounds.least = if shaped is .Some(all) { hold(x.wide, all.min(x.width ?? all)) } else { flex_least(mut w, b, s, x, height) }
         }
         // Tables are never narrower than their columns.
         if is_table(w.info[b.i].role) { out.bounds.least = out.bounds.least.max(inside_widths(mut w, b, s, .None).min + x.across) }
@@ -442,7 +452,7 @@ priv fn flex_item(mut w: Work, b: BoxId, f: FlexBox) -> FlexItem {
         bound_by_content(mut w, mut x, b, s, out.cross, basis_of)
         out.wish.high = x.high
         out.bounds = x.high
-        if s.min_height is .Auto && !clips_down(s) {
+        if s.min_height is .Auto && !gives_all(s, clips_down(s)) {
             // How much room the content needs isn't up to the ratio, or items that fill it would hide it.
             let least = if w.is_crossed(b) && w.follows(b, s.height) { w.least_length(b, s, s.height, x.down) } else if kind_of(w.d, w.t.boxes[b.i].node) is .Meter | .Progress || x.ratio > 0.0 && (replaced || x.height is .None && !w.outgrows_ratio(b, s)) { 0.0 } else if w.is_crossed(b) { w.heights_crossed(b).min } else { auto_height(mut w, b, if x.ratio > 0.0 { css.Style { aspect_ratio: .None, ..s } } else { s }, out.cross, basis_of) }
             if x.ratio > 0.0 {
@@ -495,6 +505,9 @@ priv fn Work.follows(w: Work, b: BoxId, length: css.Size) -> bool {
     let n = w.t.boxes[b.i].node
     w.t.boxes[b.i].kind == .Replaced && !w.is_picture(b) && (has_percent(length) && !(kind_of(w.d, n) is .Moment | .Check | .Radio) || w.d.nodes[n.i].tag is .Progress | .Meter)
 }
+
+/// Whether an item without a limit may shrink to nothing, whatever is in it: where that is cut off, or has no say.
+priv fn gives_all(s: css.Style, is_cut: bool) -> bool { is_cut || hides_height(s) }
 
 /// 4.5: `min-width: auto` for an item in a row.
 priv fn flex_least(mut w: Work, b: BoxId, s: css.Style, x: Wish, height: Option<f32>) -> f32 {
@@ -780,7 +793,7 @@ priv fn flex_widths_of(mut w: Work, b: BoxId, f: FlexBox) -> Widths {
     w.unsettle(b)
     let least = x.wide.least
     if f.row {
-        if s.min_width is .Auto && !clips(s) { x.wide.least = flex_least(mut w, b, s, x, height) }
+        if s.min_width is .Auto && !gives_all(s, clips(s)) { x.wide.least = flex_least(mut w, b, s, x, height) }
         let basis: Option<f32> = if s.flex_basis is .Auto { x.width } else { w.sized(s, s.flex_basis, .None, x.across) }
         if basis is .Some(size) {
             let held = Bounds { least: if s.flex_shrink == 0.0 { size } else { 0.0 }, most: if s.flex_grow == 0.0 { size } else { NO_LIMIT } }
@@ -822,10 +835,10 @@ priv fn flex_baseline(mut w: Work, b: BoxId, s: css.Style, last: bool) -> Option
                 let align = align_of(x, f)
                 if !(align is .Baseline | .LastBaseline) || x.margin.top is .Auto || x.margin.bottom is .Auto { continue }
                 let base = foot(mut w, items[n], s, align == .LastBaseline, false)
-                if ((align == .LastBaseline) != base.other) == far { return .Some(top_of(w, b, items[n]) + base.at) }
+                if ((align == .LastBaseline) != base.other) == far { return .Some(top_of(w, items[n]) + base.at) }
             }
         }
     }
     let found = items[if last != f.reverse { to - 1 } else { from }]
-    .Some(top_of(w, b, found) + item_baseline(mut w, found, goes_by_middle(s), last))
+    .Some(top_of(w, found) + item_baseline(mut w, found, goes_by_middle(s), last))
 }
