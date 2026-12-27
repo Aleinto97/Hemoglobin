@@ -27,7 +27,7 @@ pub enum WindowHelper {
     Address
     /// The origins of the pages around this frame, the nearest first.
     Ancestors
-    /// Whether the cookies that this page has are those of its website.
+    /// Whether this page may have cookies.
     HasCookies
     /// `(address, replace)`: goes there. Answers whether that is a place in this document.
     Navigate
@@ -57,7 +57,8 @@ pub enum WindowHelper {
     /// Width, height, scale, whether it is dark, calm, and touched, how far it is scrolled, and the size of the screen. Then the
     /// part that shows on a phone, and how large: x, y, width, height, scale.
     View
-    /// `(text)`: puts it on the clipboard.
+    /// `(text, html, picture)`: puts it on the clipboard: what the text looks like, if that is more, and the bytes of a picture. False if those
+    /// are none.
     CopyText
     /// `(number, text)`: `Out.Ask`
     AskBrowser
@@ -158,6 +159,9 @@ pub fn note_moment(mut p: page.Page, m: Moment) { p.web.api.moments[Moment.index
 /// Another document comes into the window, and `load` with it.
 pub fn load_anew(mut p: page.Page) { for m in [Moment.LoadStart, Moment.LoadEnd, Moment.Shown] { p.web.api.moments[Moment.index(m)] = 0.0 } }
 
+/// Whether where a script goes now takes the place of this page in the history: nobody wants to come back to one that leads on while it loads.
+fn leads_on(p: page.Page) -> bool { p.web.api.moments[Moment.index(.Shown)] == 0.0 && !user_is_active(p) }
+
 /// The same for what happens once. Answers whether it was now.
 pub fn note_first(mut p: page.Page, m: Moment) -> bool {
     let first = p.web.api.moments[Moment.index(m)] == 0.0
@@ -186,6 +190,12 @@ priv fn init_window(mut p: page.Page) {
     }
 }
 
+/// Whether the page wants nothing to do with others of its website: `Origin-Agent-Cluster`. It never has, here. Pages without an address of their
+/// own go by the one around them.
+priv fn stays_apart(p: page.Page) -> bool {
+    if p.opening.url.starts_with("about:") && p.around is .Some((home, _)) { p.of_realm(home).loader.is_alone } else { p.loader.is_alone }
+}
+
 priv fn window_get(mut p: page.Page, f: WindowGet) -> js.Value fails { js.Throw } {
     if f is .InnerWidth | .InnerHeight | .OuterWidth | .OuterHeight {
         // What is too wide for a phone makes the view wider.
@@ -202,7 +212,7 @@ priv fn window_get(mut p: page.Page, f: WindowGet) -> js.Value fails { js.Throw 
         .ScreenY | .ScreenTop => js.Value.num(v.top.to_f64())
         .Closed => js.Value.bool(!page.is_held(p, p.realm))
         .CrossOriginIsolated => js.Value.bool(p.opening.isolated)
-        .OriginAgentCluster => js.FALSE
+        .OriginAgentCluster => js.Value.bool(stays_apart(p))
         .Name => text_value(mut p, p.web.api.name.clone())
         .Origin => text_value(mut p, page_origin(p))
         .IsSecureContext => js.Value.bool(is_secure(p))
@@ -295,16 +305,14 @@ priv fn window_help(mut p: page.Page, f: WindowHelper, a: js.Args) -> js.Value f
             if x.is_obj() && p.vm.text(p.vm.element(x.as_obj(), 0).as_str()) == p.opening.url { return x }
             url_parts(mut p, parse_url(page_address(p)))
         }
-        .HasCookies => js.Value.bool(p.opening.origin != "null" && !p.opening.is_foreign)
+        .HasCookies => js.Value.bool(p.opening.origin != "null")
         .Ancestors => {
             let all = [text_value(mut p, x.clone()) for x in p.opening.ancestors.clone()]
             p.vm.new_array(move all).value()
         }
         .Navigate => {
             let u = parse_url(text_arg(mut p, a, 0)?) ?? return js.FALSE
-            // Nobody wants to come back to a page that leads on while it loads.
-            let leads_on = p.web.api.moments[Moment.index(.Shown)] == 0.0 && !user_is_active(p)
-            js.Value.bool(navigate(mut p, u, leads_on || p.vm.to_bool(p.vm.arg(a, 1))))
+            js.Value.bool(navigate(mut p, u, leads_on(p) || p.vm.to_bool(p.vm.arg(a, 1))))
         }
         .ShowText => {
             // The script went elsewhere, and only gave the address.
@@ -426,9 +434,15 @@ priv fn window_help(mut p: page.Page, f: WindowHelper, a: js.Args) -> js.Value f
         }
         .IsOffline => js.Value.bool(p.opening.costume.is_offline)
         .CopyText => {
-            let text = text_arg(mut p, a, 0)?
-            copy(mut p, text, if a.len > 1 { text_arg(mut p, a, 1)? } else { "" })
-            js.UNDEFINED
+            let (text, html) = (text_arg(mut p, a, 0)?, if a.len > 1 { text_arg(mut p, a, 1)? } else { "" })
+            let image: Vec<u8> = []
+            if bytes_in(p, p.vm.arg(a, 2)) is .Some(data) {
+                // Other programs get a file that we wrote, whatever is in this one.
+                let .Some(b) = paint.Bitmap.decode(data) else { return js.FALSE }
+                image = encode_picture(b, .None, "image/png", 1.0).0
+            }
+            copy(mut p, text, html, move image)
+            js.TRUE
         }
         .AskBrowser => {
             let id = js.to_uint32(mut p, x)?
@@ -582,13 +596,15 @@ priv fn is_safe(u: url.Url) -> bool {
 priv fn timing_value(mut p: page.Page, t: page.Timing) -> js.Value {
     let since = [js.Value.num(((x - p.started) * 10.0).floor() / 10.0) for x in [t.start, if t.head == 0.0 { p.started } else { t.head }, t.end]]
     let (url, by, type, coding) = (text_value(mut p, t.url.clone()), text_value(mut p, t.by.clone()), text_value(mut p, t.type.clone()), text_value(mut p, t.coding.clone()))
-    let (how, cached, said) = t.known.clone() ?? ("", false, "")
+    let known = t.known.clone() ?? page.Timed { protocol: "" }
     let times: Vec<js.Value> = []
-    for (name, ms, what) in page.server_times(said) { for v in [text_value(mut p, name.clone()), js.Value.num(ms), text_value(mut p, what.clone())] { times.push(v) } }
-    let protocol = if t.known.is_some() { text_value(mut p, move how) } else { js.NULL }
+    for (name, ms, what) in page.server_times(known.server) { for v in [text_value(mut p, name.clone()), js.Value.num(ms), text_value(mut p, what.clone())] { times.push(v) } }
+    let protocol = if t.known.is_some() { text_value(mut p, known.protocol.clone()) } else { js.NULL }
     let servers = p.vm.new_array(move times).value()
+    let steps = p.vm.new_array([js.Value.num(((x - p.started) * 10.0).floor() / 10.0) for x in t.steps()]).value()
     p.vm.new_array([
-        url, by, since[0], since[1], since[2], js.Value.int(t.status.to_u64()), type, coding, js.Value.int(t.size), js.Value.int(t.packed), protocol, js.Value.bool(cached), servers,
+        url, by, since[0], since[1], since[2], js.Value.int(t.status.to_u64()), type, coding, js.Value.int(t.size), js.Value.int(t.packed), protocol, js.Value.bool(known.from_cache), servers,
+        steps, js.Value.int(known.steps.leads.to_u64()), js.Value.bool(known.steps.told > 0.0),
     ]).value()
 }
 
@@ -756,10 +772,10 @@ priv fn permission(p: page.Page, name: str) -> Option<str> {
     .Some(p.opening.costume.grants[i].1.clone())
 }
 
-/// Puts a text on the clipboard, and how it looks in its page if that is more.
-priv fn copy(mut p: page.Page, text: str, html: str) {
+/// Puts a text on the clipboard, how it looks in its page if that is more, and a picture.
+priv fn copy(mut p: page.Page, text: str, html: str, move image: Vec<u8>) {
     p.web.input.copied = text.clone()
-    p.out.push(.Copy(page.Clip { text: text.clone(), html: html.clone() }))
+    p.out.push(.Copy(page.Clip { text: text.clone(), html: html.clone(), image }))
 }
 
 /// `In.CopyImage`
@@ -771,8 +787,10 @@ pub fn copy_image(mut p: page.Page, address: str) {
 }
 
 /// `In.Allows`
-pub fn allowed(mut p: page.Page, what: str, said: str, text: str) {
-    let args: Vec<js.Value> = [text_value(mut p, what.clone()), text_value(mut p, said.clone()), text_value(mut p, text.clone())]
+pub fn allowed(mut p: page.Page, what: str, said: str, clip: page.Clip) {
+    let html = if clip.html == "" { "" } else { harmless(mut p, clip.html) }
+    let args: Vec<js.Value> = [text_value(mut p, what.clone()), text_value(mut p, said.clone()), text_value(mut p, clip.text.clone()), text_value(mut p, move html)]
+    if !clip.image.is_empty() { args.push(new_bytes(mut p, clip.image.clone())) }
     tell_hook(mut p, .Allowed, move args)
 }
 
