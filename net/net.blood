@@ -63,6 +63,8 @@ struct State {
     jars: Vec<(u32, Jar)> = []
     cache: Cache = Cache {}
     strict: Vec<Strict> = []
+    /// Hosts for which trying HTTPS first didn't work, only until the browser ends.
+    plain: Vec<(str, i64)> = []
     consents: Vec<Consent> = []
     logins: Vec<Login> = []
     /// The certificates we trust. The first secure connection loads them. And those that count besides what the system has.
@@ -307,12 +309,12 @@ pub fn Net.close(move n: Net) needs { Outside } {
 /// Loads the document of page `tab`, a number that the caller picks. The answer comes as request 0.
 /// `from` is the page that leads there; `None` when the user typed the address, or an agent asked.
 /// `t.by_user` must be what the browser saw, not what a page claims. `is_inside`: `Quest.is_inside`.
-pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation, who: Who = Who {}, is_inside: bool = false) {
+pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation, who: Who = Who {}, is_inside: bool = false, https_first: bool = false) {
     let source: Option<Document> = if from is .Some(f) && n.key(f) is .Some(k) { n.document(k) } else { .None }
     let key = n.add_page(tab, who)
     let (method, address, size) = (t.method.clone(), t.url.clone(), t.body.len() + t.url.len())
     let lost = from.is_some() && source.is_none()
-    let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try { n.take_login(Quest { is_inside, ..Quest.document(move t, move source, .None)? }, who.user) } }
+    let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try { n.take_login(Quest { is_inside, ..Quest.document(move t, move source, .None, https_first)? }, who.user) } }
     n.begin(key, 0, method, address, size, move made)
 }
 
@@ -894,13 +896,38 @@ pub fn Net.strict_hosts(n: Net) -> Vec<Strict> needs { std.sys.Clock } {
 }
 
 /// When the user clears what sites keep.
-pub fn Net.clear_strict(n: Net, host: str, since: i64 = 0) {
-    std.sync.Shared.with_mutex(n.state, { mut s => s.strict.retain({ x => x.since < since || host != "" && !is_within(x.host, host) }) })
+pub fn Net.clear_https(n: Net, host: str, since: i64 = 0) {
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.strict.retain({ x => x.since < since || host != "" && !is_within(x.host, host) })
+        s.plain.retain({ x => x.1 < since || host != "" && !is_within(x.0, host) })
+    })
 }
 
 fn Net.is_strict(n: Net, host: str) -> bool needs { std.sys.Clock } {
     let now = wall_seconds()
     std.sync.Shared.with_mutex(n.state, { mut s => s.strict.any({ x => x.until > now && (if x.below { is_within(host, x.host) } else { host == x.host }) }) })
+}
+
+/// Tries the same address over HTTPS. Only this upgrade may go back to HTTP, with the original relation to the page that led there.
+fn Net.try_https(n: Net, mut q: Quest) -> Option<Relation> needs { std.sys.Clock } {
+    if !q.https_first || q.to.scheme != "http" || q.to.port.is_some() { return .None }
+    let host = q.to.host ?? return .None
+    let name = if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }
+    if !name.contains(".") || !can_be_strict(name) || name.ends_with(".local") || name.ends_with(".internal") || name.ends_with(".home.arpa") || n.is_strict(host) { return .None }
+    if std.sync.Shared.with_mutex(n.state, { mut s => s.plain.any({ x => x.0 == host }) }) { return .None }
+    // HTTPS itself sent us back here.
+    if q.led_by.any({ x => x.0 == "https://$host" }) { n.allow_http(host); return .None }
+    q.to.scheme = "https"
+    .Some(q.relation)
+}
+
+fn Net.allow_http(n: Net, host: str) needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.plain.retain({ x => x.0 != host })
+        if s.plain.len() >= MAX_STRICT { let _ = s.plain.try_remove(0) }
+        s.plain.push((host.clone(), now))
+    })
 }
 
 fn Net.remembered(n: Net, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.find(owner, address, sent) }) }
