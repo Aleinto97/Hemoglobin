@@ -16,8 +16,9 @@ pub struct H264Writer {
     priv bits: BitsOut
     priv codes: Codes
     /// The coefficients of the block at hand, in the order in which they are written: 16 squares of brightness, their averages, those of both colours, and four
-    /// squares of each of these.
+    /// squares of each of these. And a bit for each of the squares that has any.
     priv levels: [[i32; 16]; 27]
+    priv filled: u32
     /// How coarse the last block was, and how many came after it that say nothing.
     priv qp: i32
     priv skipped: u32
@@ -31,7 +32,7 @@ pub fn H264Writer.new() -> H264Writer {
     known.kept = [Frame.new(0, 0, 0)]
     known.lists[0] = [0]
     H264Writer {
-        draft: Draft.new(), known: move known, light: H264Maker.new(false), tints: H264Maker.new(true), last: 0, bits: BitsOut {}, codes: Codes.new(), levels: [[0; 16]; 27], qp: 0, skipped: 0, number: 0, keys: 0,
+        draft: Draft.new(), known: move known, light: H264Maker.new(false), tints: H264Maker.new(true), last: 0, bits: BitsOut {}, codes: Codes.new(), levels: [[0; 16]; 27], filled: 0, qp: 0, skipped: 0, number: 0, keys: 0,
     }
 }
 
@@ -111,7 +112,7 @@ priv fn H264Writer.code_block(mut w: H264Writer, m: Here, care: Care, coarse: u6
     let (b, by, least) = (Block { kind: .Inter, mode: 0, colour_mode: 0, big: false, pattern: 0, qp: qp_for(coarse) }, STILL, std.u32.MAX)
     // What a bit is worth, in samples that differ by one.
     let worth = (VP8_STEPS[coarse] / 8).to_u32() + 1
-    w.levels = [[0; 16]; 27]
+    w.clear(0, 27)
     w.known.clear_counts(m, 0)
     w.known.set_modes(m, 2)
     w.known.pic.coded[m.at] = 0
@@ -173,10 +174,10 @@ priv fn H264Writer.look_around(mut w: H264Writer, m: Here, mut b: Block, worth: 
     if own > 512 && own / 5 * 4 < least {
         if w.pack_pieces(m, b.qp, worth, best, mut light) {
             b.kind = .Pieces
-            for k in 0..16u64 { if w.levels[k] != [0; 16] { b.pattern |= 1 << (k / 4).to_u32() } }
+            for q in 0..4u32 { if w.filled >> q * 4 & 15 != 0 { b.pattern |= 1 << q } }
             return true
         }
-        w.levels = [[0; 16]; 27]
+        w.clear(0, 16)
         w.known.set_modes(m, 2)
     }
     if mode == 4 { return false }
@@ -210,52 +211,63 @@ priv fn H264Writer.pack_pieces(mut w: H264Writer, m: Here, qp: i32, worth: u32, 
         if sum >= most { return false }
         guess_block(mut light, to, stride, 4, best, left, up, corner, right)
         w.known.pic.modes[(m.y * 4 + y) * w.draft.cols * 4 + m.x * 4 + x] = best
-        let _ = w.coarsen(k, turned_4x4(w.draft.given[0], from, wide, light, to, stride), 0, qp, 3)
+        w.pack_piece(k, turned_4x4(w.draft.given[0], from, wide, light, to, stride), qp)
         w.put_square(k, 0, qp, mut light, to, stride)
     }
     true
 }
 
+@overflow(wrap)
+priv fn H264Writer.pack_piece(mut w: H264Writer, k: u64, x: [i32; 16], qp: i32) {
+    for i in 0..16u64 {
+        let place = SCAN_4X4[i].to_u64()
+        let n = coarse(x[place], KINDS_4X4[place], qp, 15, 3)
+        w.levels[k][i] = n
+        if n != 0 { w.filled |= 1 << k.to_u32() }
+    }
+}
+
 /// Packs what the brightness of a block lacks that comes from the last picture.
 @overflow(wrap)
 priv fn H264Writer.pack_moved(mut w: H264Writer, m: Here, mut b: Block, mut light: [u8]) {
-    let ((here, at), wide, stride, sum) = (w.places(m), w.draft.cols * 16, w.light.stride(), 0u32)
-    for q in 0..4u64 {
-        let weight: u32 = 0
-        for k in q * 4..q * 4 + 4 {
-            let (x, y) = ((PLACES[k] & 3).to_u64() * 4, (PLACES[k] >> 2).to_u64() * 4)
-            weight += w.coarsen(k, turned_4x4(w.draft.given[0], here + y * wide + x, wide, light, at + y * stride + x, stride), 0, b.qp, 6)
-        }
-        if weight >= 4 { b.pattern |= 1 << q.to_u32() }
-        sum += weight
+    let ((_, at), stride, worth) = (w.places(m), w.light.stride(), [0u32; 4])
+    for y in 0..4u64 {
+        let four = w.coarsen_four([ORDER[y * 4].to_u64(), ORDER[y * 4 + 1].to_u64(), ORDER[y * 4 + 2].to_u64(), ORDER[y * 4 + 3].to_u64()], w.lacks(m, y, light), 0, b.qp, 6)
+        for x in 0..4u64 { worth[y / 2 * 2 + x / 2] += four[x] }
     }
     // A few small numbers cost more than they are worth.
-    if sum < 6 { b.pattern = 0 }
-    for k in 0..16u64 {
-        if b.pattern >> (k / 4).to_u32() & 1 == 0 {
-            w.levels[k] = [0; 16]
-            continue
-        }
-        w.put_square(k, 0, b.qp, mut light, at + (PLACES[k] >> 2).to_u64() * 4 * stride + (PLACES[k] & 3).to_u64() * 4, stride)
+    let is_little = worth[0] + worth[1] + worth[2] + worth[3] < 6
+    for q in 0..4u64 { if is_little || worth[q] < 4 { w.clear(q * 4, q * 4 + 4) } else { b.pattern |= 1 << q.to_u32() } }
+    for k in 0..16u64 { w.put_square(k, 0, b.qp, mut light, at + (PLACES[k] >> 2).to_u64() * 4 * stride + (PLACES[k] & 3).to_u64() * 4, stride) }
+}
+
+/// What the brightness of four squares in a row lacks.
+@inline
+@overflow(wrap)
+priv fn H264Writer.lacks(w: H264Writer, m: Here, y: u64, light: [u8]) -> [simd<i32, 8>; 8] {
+    let ((here, at), a, b) = (w.places(m), [std.simd.u8x16.splat(0); 4], [std.simd.u8x16.splat(0); 4])
+    for i in 0..4u64 {
+        a[i] = std.simd.u8x16.load(w.draft.given[0], here + (y * 4 + i) * w.draft.cols * 16)
+        b[i] = std.simd.u8x16.load(light, at + (y * 4 + i) * w.light.stride())
     }
+    turned_fours(a, b)
 }
 
 /// Packs what the brightness of a block lacks that is made at once from what is around it. The averages of its squares go on their own.
 @overflow(wrap)
 priv fn H264Writer.pack_whole(mut w: H264Writer, m: Here, mut b: Block, mut light: [u8]) {
-    let ((here, at), wide, stride) = (w.places(m), w.draft.cols * 16, w.light.stride())
+    let ((_, at), stride) = (w.places(m), w.light.stride())
     let (c, back) = ([0i32; 16], [0i32; 16])
-    for k in 0..16u64 {
-        let (x, y) = ((PLACES[k] & 3).to_u64() * 4, (PLACES[k] >> 2).to_u64() * 4)
-        let lacks = turned_4x4(w.draft.given[0], here + y * wide + x, wide, light, at + y * stride + x, stride)
-        c[PLACES[k].to_u64()] = lacks[0]
-        let _ = w.coarsen(k, lacks, 1, b.qp, 3)
-        if w.levels[k] != [0; 16] { b.pattern = 15 }
+    for y in 0..4u64 {
+        let lacks = w.lacks(m, y, light)
+        for x in 0..4u64 { c[y * 4 + x] = std.simd.i32x8.lane(lacks[0], x * 2) }
+        let _ = w.coarsen_four([ORDER[y * 4].to_u64(), ORDER[y * 4 + 1].to_u64(), ORDER[y * 4 + 2].to_u64(), ORDER[y * 4 + 3].to_u64()], lacks, 1, b.qp, 3)
     }
+    if w.filled & 0xFFFF != 0 { b.pattern = 15 }
     c = turned_dc(c)
     for i in 0..16u64 {
         let place = SCAN_4X4[i].to_u64()
-        w.levels[16][i] = coarse_dc(c[place] >> 1, b.qp, 3)
+        w.levels[16][i] = coarse(c[place] >> 1, 0, b.qp, 16, 3)
         back[place] = w.levels[16][i]
     }
     back = turned_dc(back)
@@ -286,18 +298,25 @@ priv fn H264Writer.pack_tints(mut w: H264Writer, m: Here, mut b: Block, mut tint
             b.colour_mode = mode
         }
     }
-    let (averages, has_averages, has_more) = ([0i32; 8], false, false)
-    for p in 0..2u64 {
-        let (c, weight) = ([0i32; 4], 0u32)
-        for q in 0..4u64 {
-            let lacks = turned_4x4(w.draft.given[1 + p], here + (q / 2 * wide + q % 2) * 4, wide, tints, at + p * next + (q / 2 * stride + q % 2) * 4, stride)
-            c[q] = lacks[0]
-            weight += w.coarsen(19 + p * 4 + q, lacks, 1, qp, lean)
+    // Both rows of squares, each with two of the one colour and two of the other.
+    let (averages, has_averages, firsts, worth) = ([0i32; 8], false, [[0i32; 4]; 2], [0u32; 2])
+    for y in 0..2u64 {
+        let (a, g) = ([std.simd.u8x16.splat(0); 4], [std.simd.u8x16.splat(0); 4])
+        for i in 0..4u64 {
+            let from = here + (y * 4 + i) * wide
+            a[i] = std.simd.u8x16.select(before(8), std.simd.u8x16.load(w.draft.given[1], from), end(std.simd.u8x16.load(w.draft.given[2], from)))
+            g[i] = both(tints, at + (y * 4 + i) * stride, next)
         }
-        if weight >= (if b.kind == .Inter { 7 } else { 1 }) { has_more = true } else { for q in 0..4u64 { w.levels[19 + p * 4 + q] = [0; 16] } }
-        c = turned_averages(c)
+        let lacks = turned_fours(a, g)
+        for x in 0..4u64 { firsts[x / 2][y * 2 + x % 2] = std.simd.i32x8.lane(lacks[0], x * 2) }
+        let four = w.coarsen_four([19 + y * 2, 20 + y * 2, 23 + y * 2, 24 + y * 2], lacks, 1, qp, lean)
+        for x in 0..4u64 { worth[x / 2] += four[x] }
+    }
+    for p in 0..2u64 {
+        if b.kind == .Inter && worth[p] < 7 { w.clear(19 + p * 4, 23 + p * 4) }
+        let c = turned_averages(firsts[p])
         for q in 0..4u64 {
-            c[q] = coarse_dc(c[q], qp, lean)
+            c[q] = coarse(c[q], 0, qp, 16, lean)
             w.levels[17 + p][q] = c[q]
             if c[q] != 0 { has_averages = true }
         }
@@ -305,7 +324,7 @@ priv fn H264Writer.pack_tints(mut w: H264Writer, m: Here, mut b: Block, mut tint
         for q in 0..4u64 { averages[p * 4 + q] = c[q] * STEPS_4X4[(qp % 6).to_u64() * 3].to_i32() * 16 << qp / 6 >> 5 }
     }
     for i in 0..8u64 { w.put_square(19 + i, averages[i], qp, mut tints, at + i / 4 * next + (i % 4 / 2 * stride + i % 2) * 4, stride) }
-    b.pattern |= if has_more { 32 } else if has_averages { 16 } else { 0 }
+    b.pattern |= if w.filled >> 19 != 0 { 32 } else if has_averages { 16 } else { 0 }
 }
 
 /// The averages of the four squares of a colour, transformed forth or back.
@@ -319,7 +338,25 @@ priv fn turned_averages(c: [i32; 4]) -> [i32; 4] { [c[0] + c[1] + c[2] + c[3], c
 priv const PARTS_4X4: [i32; 18] = [13107, 5243, 8066, 11916, 4660, 7490, 10082, 4194, 6554, 9362, 3647, 5825, 8192, 3355, 5243, 7282, 2893, 4559]
 priv const KINDS_4X4: [u8; 16] = [0, 2, 0, 2, 2, 1, 2, 1, 0, 2, 0, 2, 2, 1, 2, 1]
 
-/// What 4 by 4 samples have more than their guess, as coefficients: what `add_4x4` turns back.
+/// What four squares that are side by side have more than their guesses, as coefficients: what `add_4x4` turns back. In the order of `turned_rows`, but for each row
+/// of coefficients the first two and the last two follow each other.
+@inline(always)
+@overflow(wrap)
+priv fn turned_fours(a: [simd<u8, 16>; 4], b: [simd<u8, 16>; 4]) -> [simd<i32, 8>; 8] {
+    let rows = turned_rows(a, b, [1, 1, -1, -2], [1, -1, 2, -1])
+    let out = rows
+    for k in 0..2u64 {
+        let i = k * 4
+        let (a, b, c, d) = (rows[i] + rows[i + 3], rows[i + 1] + rows[i + 2], rows[i + 1] - rows[i + 2], rows[i] - rows[i + 3])
+        out[k] = a + b
+        out[2 + k] = d + d + c
+        out[4 + k] = a - b
+        out[6 + k] = d - c - c
+    }
+    out
+}
+
+/// The same for one square, row by row.
 @inline
 @overflow(wrap)
 priv fn turned_4x4(given: [u8], from: u64, wide: u64, now: [u8], at: u64, stride: u64) -> [i32; 16] {
@@ -347,32 +384,55 @@ priv fn turned_4x4(given: [u8], from: u64, wide: u64, now: [u8], at: u64, stride
 /// What small numbers are worth, by how many zeros are before them.
 priv const WORTH: [u8; 16] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-/// Packs the coefficients of a square from the place `first` on. `lean`: which part of a step is rounded up. Answers how much they are worth: 9 or more if any is
-/// larger than 1, and maybe 0 for a lone 1 far behind.
+/// Packs the coefficients of four squares, from the place `first` of each on. `lean`: which part of a step is rounded up. Answers how much each of them is worth: 9 or
+/// more if any is larger than 1, and maybe 0 for a lone 1 far behind.
 @inline
 @overflow(wrap)
-priv fn H264Writer.coarsen(mut w: H264Writer, k: u64, x: [i32; 16], first: u64, qp: i32, lean: i32) -> u32 {
-    let (from, shift, zeros, weight) = ((qp % 6).to_u64() * 3, 15 + qp / 6, 0u64, 0u32)
-    let round = (1 << shift) / lean
-    for i in first..16 {
-        let place = SCAN_4X4[i].to_u64()
-        let n = x[place].abs() * PARTS_4X4[from + KINDS_4X4[place].to_u64()] + round >> shift
-        if n == 0 {
-            zeros += 1
-            continue
-        }
-        w.levels[k][i] = if x[place] < 0 { -n } else { n }
-        weight += if n > 1 { 9 } else { WORTH[zeros].to_u32() }
-        zeros = 0
+priv fn H264Writer.coarsen_four(mut w: H264Writer, squares: [u64; 4], x: [simd<i32, 8>; 8], first: u64, qp: i32, lean: i32) -> [u32; 4] {
+    let (from, shift, none) = ((qp % 6).to_u64() * 3, 15 + qp / 6, std.simd.i32x8.splat(0))
+    let (a, b, c) = (PARTS_4X4[from], PARTS_4X4[from + 1], PARTS_4X4[from + 2])
+    let (round, even, odd) = (std.simd.i32x8.splat((1 << shift) / lean), std.simd.i32x8.from_array([a, c, a, c, a, c, a, c]), std.simd.i32x8.from_array([c, b, c, b, c, b, c, b]))
+    let (all, sum) = ([0i32; 64], none)
+    for i in 0..8u64 {
+        let by = if i & 2 != 0 { odd } else if i == 0 && first > 0 { std.simd.i32x8.from_array([0, c, 0, c, 0, c, 0, c]) } else { even }
+        let size = x[i].max(none - x[i]) * by + round >> shift
+        sum = sum + size
+        std.simd.i32x8.select(x[i] < none, none - size, size).store_slice(mut all, i * 8)
     }
-    weight
+    let (sums, worth) = (sum.to_array(), [0u32; 4])
+    for k in 0..4u64 { if sums[k * 2] + sums[k * 2 + 1] != 0 { worth[k] = w.keep(squares[k], all, k, first) } }
+    worth
 }
 
-/// The same for an average, which has been transformed twice.
+/// Keeps what one of the four has, in the order of the scan.
 @overflow(wrap)
-priv fn coarse_dc(x: i32, qp: i32, lean: i32) -> i32 {
-    let shift = 16 + qp / 6
-    let n = x.abs() * PARTS_4X4[(qp % 6).to_u64() * 3] + (1 << shift) / lean >> shift
+priv fn H264Writer.keep(mut w: H264Writer, square: u64, all: [i32; 64], k: u64, first: u64) -> u32 {
+    let (zeros, worth) = (0u64, 0u32)
+    w.filled |= 1 << square.to_u32()
+    for i in first..16 {
+        let place = SCAN_4X4[i].to_u64()
+        let n = all[(place >> 2) * 16 + (place >> 1 & 1) * 8 + k * 2 + (place & 1)]
+        w.levels[square][i] = n
+        if n == 0 { zeros += 1 } else {
+            worth += if n > 1 || n < -1 { 9 } else { WORTH[zeros].to_u32() }
+            zeros = 0
+        }
+    }
+    worth
+}
+
+/// Forgets what is in some of the squares.
+priv fn H264Writer.clear(mut w: H264Writer, from: u64, to: u64) {
+    for k in from..to { if w.filled >> k.to_u32() & 1 != 0 { w.levels[k] = [0; 16] } }
+    w.filled &= ~((1 << to.to_u32()) - (1 << from.to_u32()))
+}
+
+/// Packs a coefficient of this kind. An average has been transformed twice, so it has a `shift` of 16 instead of 15.
+@inline
+@overflow(wrap)
+priv fn coarse(x: i32, kind: u8, qp: i32, shift: i32, lean: i32) -> i32 {
+    let by = shift + qp / 6
+    let n = x.abs() * PARTS_4X4[(qp % 6).to_u64() * 3 + kind.to_u64()] + (1 << by) / lean >> by
     if x < 0 { -n } else { n }
 }
 
@@ -380,16 +440,13 @@ priv fn coarse_dc(x: i32, qp: i32, lean: i32) -> i32 {
 @inline
 @overflow(wrap)
 priv fn H264Writer.put_square(w: H264Writer, k: u64, average: i32, qp: i32, mut to: [u8], at: u64, stride: u64) {
-    let (back, bytes, any) = ([0i16; 16], [0u8; 32], average != 0)
-    for i in 0..16u64 {
-        let n = w.levels[k][i]
-        if n == 0 { continue }
+    let (back, bytes, is_filled) = ([0i16; 16], [0u8; 32], w.filled >> k.to_u32() & 1 != 0)
+    if !is_filled && average == 0 { return }
+    if is_filled { for i in 0..16u64 {
         let place = SCAN_4X4[i].to_u64()
-        back[place] = (n * STEPS_4X4[(qp % 6).to_u64() * 3 + KINDS_4X4[place].to_u64()].to_i32() << qp / 6).to_i16()
-        any = true
-    }
+        back[place] = (w.levels[k][i] * STEPS_4X4[(qp % 6).to_u64() * 3 + KINDS_4X4[place].to_u64()].to_i32() << qp / 6).to_i16()
+    } }
     if average != 0 { back[0] = average.to_i16() }
-    if !any { return }
     std.simd.i16x16.from_array(back).store(mut bytes, 0)
     add_4x4(mut to, at, stride, bytes, 0)
 }
