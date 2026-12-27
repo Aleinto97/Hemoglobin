@@ -786,7 +786,8 @@ priv fn move_in_field(mut p: page.Page, n: dom.NodeId, by: str, back: bool, exte
     let backward = p.dom.controls[c].backward
     if by == "character" && !extend && from != to {
         // The first arrow only gives up the selection, on the side it points to. All other keys start where the selection went to.
-        let units = dom.unit_of(text, if back { from } else { to })
+        let (a, b) = (dom.unit_of(text, from), dom.unit_of(text, to))
+        let units = if back != run_against_line(p, dom.Point { node: n, at: a }, dom.Point { node: n, at: b }).is_some() { a } else { b }
         select_field(mut p, n, units, units, false)
         return
     }
@@ -1088,7 +1089,32 @@ priv fn pick_to(mut p: page.Page, x: f32, y: f32) {
     // What begins in an editing host stays there.
     let at = place_at(mut p, if p.dom.is_text_field(first.from.node) { first.from.node } else { editing_host(p, first.from.node) }, x, y) ?? return
     let (from, to) = unit_around(p, at, first.by)
-    if p.dom.cmp_points(from, first.from) == .Less { select_places(mut p, first.to, from) } else { select_places(mut p, first.from, to) }
+    let ways = if p.dom.cmp_points(from, first.from) == .Less { (first.to, from) } else { (first.from, to) }
+    let (anchor, focus) = if first.by == .Character { along_run(p, ways.0, ways.1) } else { ways }
+    select_places(mut p, anchor, focus)
+}
+
+/// What is pulled in letters that run against their line goes by these letters. A caret at their edge stands where the line goes on, which is behind
+/// all of them, so everything that wasn't pulled would be selected.
+priv fn along_run(p: page.Page, a: dom.Point, b: dom.Point) -> (dom.Point, dom.Point) {
+    let .Some((from, to)) = run_against_line(p, a, b) else { return (a, b) }
+    let (is_a_inside, is_b_inside) = (from < a.at && a.at < to, from < b.at && b.at < to)
+    if is_a_inside == is_b_inside { (a, b) } else if is_b_inside { (dom.Point { at: from + to - a.at, ..a }, b) } else { (a, dom.Point { at: from + to - b.at, ..b }) }
+}
+
+/// Where the letters begin and end that two places in text are in, if these run against their line.
+priv fn run_against_line(p: page.Page, a: dom.Point, b: dom.Point) -> Option<(u32, u32)> {
+    let is_field = p.dom.is_text_field(a.node)
+    if a.node != b.node || !is_field && p.dom.kind(a.node) != .Text { return .None }
+    let (root, is_back) = (if is_field { a.node } else { block_around(p, a.node) }, is_read_back(p, a.node))
+    if root.is_none() { return .None }
+    let text = if is_field { layout.shown_value(p.dom, p.css, a.node) } else { p.dom.nodes[a.node.i].text.clone() }
+    for s in spots(p, root) {
+        if s.node != a.node || s.back == is_back { continue }
+        let (from, to) = (dom.unit_of(text, s.from.to_u64()), dom.unit_of(text, s.to.to_u64()))
+        if from <= std.num.min(a.at, b.at) && std.num.max(a.at, b.at) <= to { return .Some((from, to)) }
+    }
+    .None
 }
 
 /// Selects from `anchor` to `focus`, both in the same field or both on the page.
