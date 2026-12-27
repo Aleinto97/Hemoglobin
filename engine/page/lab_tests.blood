@@ -149,8 +149,11 @@ fn Lab.run(mut l: Lab, ms: f64) {
             }
             l.p.join_bands(move bands)
         }
-        let news = !l.p.out.is_empty() || !l.p.near.sleepers.is_empty() && !l.reads_later || l.unpack()
-        if !l.reads_later { for s in move std.mem.take(mut l.p.near.sleepers) { l.p.woken((move s).wake()) } }
+        let news = !l.p.out.is_empty() || !(l.p.near.sleepers.is_empty() && l.p.near.unread.is_empty()) && !l.reads_later || l.unpack()
+        if !l.reads_later {
+            for s in move std.mem.take(mut l.p.near.sleepers) { l.p.woken((move s).wake()) }
+            l.read()
+        }
         l.hear()
         match status {
             .Busy => { l.now += 0.05 }
@@ -164,6 +167,14 @@ fn Lab.run(mut l: Lab, ms: f64) {
                 l.now = l.now.max(next)
             }
         }
+    }
+}
+
+/// Reads the scripts that wait for another thread.
+fn Lab.read(mut l: Lab) {
+    for u in move std.mem.take(mut l.p.near.unread) {
+        u.read()
+        l.p.has_read(move u)
     }
 }
 
@@ -717,6 +728,52 @@ test "a font that a script added goes by what the script changes about it, with 
     assert l.eval("[fonts.check('20px Two Words'), fonts.check('20px Nobody')].join()") == "\"false,true\""
 }
 
+test "the page forgets the fonts of rules it no longer has" {
+    let l = played(r##"<body><script>
+        function change(i) {
+            const s = document.createElement('style')
+            s.textContent = '@font-face{font-family: f' + i + '; src: url(/f)}'
+            document.body.append(s)
+            if (document.fonts.size !== 1) console.log('missing')
+            s.remove()
+            if (document.fonts.size) console.log('extra')
+        }
+        change(0)
+        </script>"##)
+    js.collect(mut l.p)
+    let before = l.p.vm.objs.len() - l.p.vm.free_objs.len()
+    let _ = l.eval("for (let i = 1; i <= 20; i++) change(i)")
+    js.collect(mut l.p)
+    assert l.log() == ""
+    assert l.p.vm.objs.len() - l.p.vm.free_objs.len() < before + 10
+}
+
+test "the hidden sheet forgets the fonts that scripts took out" {
+    let l = played(r##"<body><script>
+        const kept = new FontFace('Kept', 'local(test)')
+        document.fonts.add(kept)
+        for (let i = 0; i < 10; i++) {
+            const other = new FontFace('Other' + i, 'local(test)')
+            document.fonts.add(other)
+            document.fonts.delete(other)
+        }
+        console.log(document.fonts.has(kept), document.fonts.size)
+        </script>"##)
+    assert l.log() == "true 1"
+    let k: view css.Cascade = l.p.css.cascade
+    assert k.owned.len() == 1 && k.sheets[k.owned[0].sheet].rules.len() == 1
+}
+
+test "only fonts that someone keeps wait to be added to the document" {
+    let file = std.enc.base64_str(layout.even_font(500, 900), .Standard)
+    let l = played("<body><script>const load = name => new FontFace(name, 'url(data:font/ttf;base64,$file)').load(); const held = load('Held'); for (let i = 0; i < 10; i++) load('Other' + i)</script>")
+    js.collect(mut l.p)
+    let _ = l.eval("held.then(face => { document.fonts.add(face); console.log(document.fonts.has(face), face.status) })")
+    l.run(100.0)
+    assert l.log() == "true loaded"
+    assert l.p.fonts.declared().len() == 1
+}
+
 test "a font that isn't one of the document's yet can be loaded already" {
     let l = played(r##"<script>
         const say = (...x) => console.log(x.join(' ')), { fonts } = document
@@ -1045,6 +1102,23 @@ test "a page registers a service worker and hears how that goes" {
     l.p.hear(.Registration { state: RegistrationState { workers: [WorkerState { id: 2, url: "https://a.example/2.js", state: .Activated }], ..registered(scope, url, []) }, controls: true }, l.now)
     l.run(100.0)
     assert l.log() == "heard up true https://a.example\nredundant false false false\ncontrolled by activated"
+}
+
+test "the page forgets service workers and registrations once the last worker is gone" {
+    let l = played("<body><script>navigator.serviceWorker.ready</script>")
+    let before = 0u64
+    for i in 1..22u32 {
+        let state = RegistrationState { id: i, scope: "https://a.example/", imports: "imports", workers: [WorkerState { id: i, url: "https://a.example/sw.js", state: .Installing }] }
+        l.p.hear(.Registration { state: state.clone(), controls: false }, l.now)
+        l.p.hear(.Registration { state: RegistrationState { workers: [], ..state }, controls: false }, l.now)
+        l.run(100.0)
+        if i == 1 {
+            js.collect(mut l.p)
+            before = l.p.vm.objs.len() - l.p.vm.free_objs.len()
+        }
+    }
+    js.collect(mut l.p)
+    assert l.p.vm.objs.len() - l.p.vm.free_objs.len() < before + 10
 }
 
 test "an agent waits for promises, also for those of libraries" {
@@ -1605,6 +1679,15 @@ test "navigation knows the history of the window, and scripts can take over wher
     assert l.eval("n.traverseTo('none').committed.catch(e => e.name)") == "\"InvalidStateError\""
 }
 
+test "the network hears which pictures have a choice of files" {
+    let l = lab("<img src=a.png><img srcset=b.png><picture><source srcset=c.png><img></picture>")
+    l.holds = true
+    l.run(1000.0)
+    for name in ["a.png", "b.png", "c.png"] {
+        assert l.waiting.any({ r => r.url.ends_with(name) && r.from_set == (name != "a.png") })
+    }
+}
+
 test "with upgrade-insecure-requests pictures of http: come by https:" {
     let l = lab_with([
         ("https://a.example/", "<meta http-equiv=Content-Security-Policy content='upgrade-insecure-requests'><img id=i src=http://b.example/a.svg><p id=p style='background: url(http://b.example/a.svg)'>x"),
@@ -1845,6 +1928,23 @@ test "scripts in no order come before one that the document waits for if they we
     l.answer(all.remove(0)?)
     l.run(5.0)
     assert l.log() == "any\nnext"
+}
+
+test "scripts in no order that were there before the end of the document come before those that waited for it" {
+    let l = lab_with([
+        ("https://a.example/", "<script defer src=big.js></script><script async src=https://b.example/far.js></script><script async src=small.js></script><script src=held.js></script><p>text"),
+        ("https://a.example/big.js", "console.log('big')"), ("https://a.example/held.js", "console.log('held')"), ("https://a.example/small.js", "console.log('small')"), ("https://b.example/far.js", "console.log('far')"),
+    ])
+    l.holds = true
+    l.run(10.0)
+    let all = std.mem.take(mut l.waiting)
+    for name in ["far.js", "big.js", "small.js", "held.js"] {
+        for r in all { if r.url.ends_with(name) { l.answer(r.clone()) } }
+        l.run(10.0)
+    }
+    l.run(100.0)
+    // Scripts of the page's own server count on that order, as it is in Chrome.
+    assert l.log() == "held\nsmall\nbig\nfar"
 }
 
 test "scripts in no order don't wait for what holds up the body longer than they took" {
@@ -2354,6 +2454,7 @@ test "an important picture starts with the script before it, and only once" {
     l.run(1000.0)
     assert [r.url.clone() for r in l.waiting] == ["https://a.example/wait.js", "https://a.example/one.svg"]
     assert l.waiting[1].mode == .Cors && l.waiting[1].referrer_policy == "no-referrer"
+    assert l.waiting[1].from_set
     for r in std.mem.take(mut l.waiting) { l.answer(r) }
     l.run(1000.0)
     assert !l.waiting.any({ r => r.url.ends_with(".svg") })
@@ -2371,6 +2472,20 @@ test "an important picture starts with the script before it, and only once" {
     later.run(1000.0)
     let said = later.log()
     assert said.contains("blocked") && !said.contains("shown")
+}
+
+test "preconnect in a link and in a header asks for no file" {
+    let l = lab(r##"<link rel=PRECONNECT href=//b.example crossorigin><link rel=dns-prefetch href=//c.example>
+        <link rel=preconnect href=//d.example media=print><meta http-equiv=Content-Security-Policy content="connect-src 'self'">
+        <link rel=preconnect href=//e.example>"##)
+    while l.p.work(l.now) is .Busy { l.now += 0.05 }
+    l.p.take_link_header("</here>; rel=preconnect, <https://f.example/>; rel=preconnect")
+    let hints: Vec<str> = []
+    for m in l.p.out {
+        assert !(m is .Fetch(_))
+        if m is .Preconnect(to) { hints.push(to.clone()) }
+    }
+    assert hints == ["https://b.example/", "https://a.example/here"]
 }
 
 test "what is preloaded is loaded once" {
@@ -3867,6 +3982,14 @@ test "who has the focus already keeps it, and nothing scrolls" {
     assert l.eval("h.focus(); scrollTo(0, 0); h.focus(); [scrollY, heard, document.activeElement.id].join()") == "\"0,2,h\""
 }
 
+test "cancelling callbacks removes them from the current frame as well as the next" {
+    let l = played("<body>")
+    l.p.screen.calls.push(web.Frame { id: 100, call: js.UNDEFINED })
+    l.p.web.api.frames.push(web.Frame { id: 101, call: js.UNDEFINED })
+    let _ = l.eval("for (let i = 0; i < 200; i++) cancelAnimationFrame(i)")
+    assert l.p.screen.calls.is_empty() && l.p.web.api.frames.is_empty()
+}
+
 test "a sheet that a script fills one by one stays small, and goes when nobody has it" {
     let l = played("<div id=a>x</div><div id=b>y</div>")
     let sheets = l.p.css.cascade.sheets.filter({ s => !s.texts.is_empty() }).len()
@@ -4189,6 +4312,12 @@ test "names made of several parts are found, and whoever presses or waits hears 
     assert l.ask(.Press { key: "Enter" }).starts_with("The page prevented what Enter does here, and nothing came of it that can be read.")
     let _ = l.eval("own.focus()")
     assert !l.ask(.Press { key: "Enter" }).contains("prevented") && l.reply.contains("Gone")
+    // Nobody hears of a click there, unless somebody listens for all of them or to the form. A field needs no script.
+    l = played("<button id=a>Pay</button><input id=b><form onsubmit='return false'><button id=c>Send</button></form>")
+    assert l.click("#a").starts_with(UNHEARD) && !l.click("#b").contains(UNHEARD) && !l.click("#c").contains(UNHEARD) && l.click("#a").starts_with(UNHEARD)
+    let _ = l.eval("addEventListener('click', () => {})")
+    assert !l.click("#a").contains(UNHEARD)
+    l = played("<p>Ladders</p>")
     assert l.ask(.Wait { condition: .Text("Ladders"), timeout: 1000 }) == "That was so already."
     // Whoever waits for a button can press it then.
     let _ = l.eval("setTimeout(() => { document.body.append(Object.assign(document.createElement('button'), { id: 'late', textContent: 'Stay' })); setTimeout(() => late.onclick = () => late.textContent = 'Stays', 20) }, 200)", 50.0)
@@ -4445,6 +4574,16 @@ test "downloads leave the page where it is" {
     assert !l.click("#a").contains("Left for")
 }
 
+test "downloads made by a page get an ending only if the name lacks one" {
+    let l = played("<a id=a download=chart>a</a><a id=b download=notes href='data:text/plain,abc'>b</a><a id=c download=notes.md href='data:text/plain,abc'>c</a><script>a.href = URL.createObjectURL(new Blob(['<svg/>'], { type: 'image/svg+xml' }))</script>")
+    let _ = l.click("#a")
+    assert l.said.contains("save chart.svg 6")
+    let _ = l.click("#b")
+    assert l.said.contains("save notes.txt 3")
+    let _ = l.click("#c")
+    assert l.said.contains("save notes.md 3")
+}
+
 test "a page comes under a mouse that rests" {
     let l = played("<a href=/x id=a style='position: fixed; left: 0; top: 0; width: 50px; height: 20px'>link</a><script>for (const t of ['mousemove', 'mouseover']) addEventListener(t, e => console.log(t, e.target.id), true)</script>")
     l.p.hear(.MouseRests { x: 10.0, y: 10.0 }, l.now)
@@ -4588,6 +4727,28 @@ test "a new observer hears something soon, also when nobody looks at the page" {
     l.p.screen.picture = .None
     l.run(2000.0)
     assert l.log() == "true"
+}
+
+test "observers stay with their elements but don't keep them" {
+    let l = played(r##"<body><script>
+        const kept = document.createElement('div'), shared = new ResizeObserver(() => {})
+        let told = 0
+        for (const Class of [ResizeObserver, IntersectionObserver]) {
+            new Class(() => ++told).observe(kept)
+            for (let i = 0; i < 10; i++) {
+                const dead = document.createElement('div')
+                document.body.append(dead)
+                shared.observe(dead)
+                new Class(() => dead.id).observe(dead)
+                dead.remove()
+            }
+        }
+    </script>"##)
+    js.collect(mut l.p)
+    assert l.p.dom.nodes.filter({ n => n.tag == .Div }).len() == 1
+    let _ = l.eval("told = 0; kept.style.height = '20px'; document.body.append(kept); 0")
+    l.run(100.0)
+    assert l.eval("told") == "2"
 }
 
 test "a list that loads more at its end does so without a window, too, however fast somebody scrolls" {
@@ -5169,6 +5330,17 @@ test "scripts find the frames of other pages by their places and names" {
     l.p.hear(.Frames { window: 0, frames: [(SELF, "inner")] }, l.now)
     l.p.hear(.Frames { window: own, frames: [] }, l.now)
     assert l.eval("[next.closed, inside.closed, parent.closed, parent.length, own.contentWindow.length].join()") == "\"true,true,false,1,0\""
+    let before = l.p.web.api.windows_known.len()
+    for i in 1..16u32 {
+        l.p.hear(.Frames { window: own, frames: [(FAR + 50 + i, "deep")] }, l.now)
+        assert l.eval("own.contentWindow.deep.closed") == "false"
+    }
+    l.p.hear(.Frames { window: own, frames: [] }, l.now)
+    js.collect(mut l.p)
+    assert l.p.web.api.windows_known.len() <= before && l.eval("inside.closed") == "true"
+    let _ = l.eval("outerFrame = own.contentWindow; own.remove(); 0")
+    l.run(100.0)
+    assert !l.p.web.api.windows_known.contains(own) && l.eval("outerFrame.closed") == "true"
 }
 
 test "a page says which frames it has, and what they are called" {
@@ -5377,6 +5549,17 @@ test "forms and links go to the frame or the tab that their target names" {
     assert gone == ["POST https://a.example/x in $id", "GET https://a.example/y in $id", "GET https://a.example/z for help in $help", "GET https://a.example/z in $help"]
 }
 
+test "the last messages know the window that sent them even if it closed in the meantime" {
+    let l = played("<button id=k>k</button><script>let w; k.onclick = () => { w = open('https://b.example/'); w.postMessage('hi', '*') }; onmessage = e => console.log(e.source === w, e.source.closed)</script>")
+    let _ = l.click("#k")
+    let id = l.p.web.api.windows[0].id
+    for _ in 0..2 { l.p.hear(.Posted { from: id, data: l.posts[0].1.clone(), origin: "https://b.example", ports: [] }, l.now) }
+    l.p.hear(.WindowGone(id), l.now)
+    l.run(100.0)
+    assert l.log() == "true true\ntrue true"
+    assert !l.p.web.api.windows_known.contains(id)
+}
+
 test "a page and the tab that it opened know each other" {
     let l = played("<button id=k>k</button><script>let w; onmessage = e => console.log(e.data, e.source === w, e.origin); k.onclick = () => { w = open('https://b.example/', 'login', 'width=300'); console.log(w.closed, w.opener === window, w.parent === w); w.postMessage('hi', 'https://b.example') }</script>")
     assert l.eval("open('/x')") == "null"
@@ -5396,7 +5579,7 @@ test "a page and the tab that it opened know each other" {
     assert l.eval("['_self', '_top', '_parent'].map(x => open('', x, 'noopener') === window).join()") == "\"true,true,true\""
     assert l.eval("[open('https://b.example/2', 'login', 'noopener'), open('', 'login') === w, w.closed, w.close(), w.closed, open('', 'login')].join()") == "\",true,false,,true,\"" && l.said.contains("GET https://b.example/2 in $id")
     l.p.hear(.WindowGone(id), l.now)
-    assert l.eval("w.closed") == "true"
+    assert l.eval("w.closed") == "true" && !l.p.web.api.windows_known.contains(id)
 }
 
 test "a tab that a script opened reaches the page of that" {
