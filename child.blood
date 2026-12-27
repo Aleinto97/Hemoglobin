@@ -101,7 +101,7 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
             let timeout: Option<u64> = match status {
                 .Busy => .Some(0)
                 .Idle(.None) => .None
-                .Idle(.Some(at)) => .Some(((at - page_time(ahead)).max(0.0).min(3_600_000.0) * 1.0e6).to_u64())
+                .Idle(.Some(at)) => due_in(at - page_time(ahead))
             }
             let has_news = wait(mut poll, mut events, door, mut inbox, timeout, has_reader)
             // The computer slept, or somebody set the clock.
@@ -227,11 +227,22 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
     if move bell is .Some(b) { b.release() }
 }
 
+priv fn due_in(ms: f64) -> Option<u64> {
+    if ms == std.f64.INFINITY { .None } else { .Some((ms.max(0.0).min(3_600_000.0) * 1.0e6).to_u64()) }
+}
+
+/// With no deadline, even a long timed wait would wake the thread repeatedly on Linux.
+priv fn receive<T: std.Portable>(ch: std.sync.Channel<T>, timeout: Option<u64>) -> Result<T, std.sync.RecvTimeoutError> {
+    if timeout is .Some(ns) { return ch.recv_timeout(ns) }
+    let x = ch.recv() ?? return .Err(.Closed)
+    .Ok(move x)
+}
+
 /// Waits for the browser, a thread or the time. Answers whether it was the browser. What it said is in `inbox` then if a thread reads it, and otherwise
 /// still to be read.
 priv fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, door: std.sync.Channel<Vec<u8>>, mut inbox: std.bytes.Bytes, timeout: Option<u64>, has_reader: bool) -> bool needs { std.sys.Poll } {
     if std.os.target() is .Windows {
-        return match door.recv_timeout(timeout ?? 3600 * SECOND) {
+        return match receive(door, timeout) {
             .Ok(some) => {
                 inbox.push_bytes(some)
                 !some.is_empty()
@@ -324,7 +335,7 @@ priv fn keep_calls(deeds: std.sync.Channel<page.CallIn>, said: std.sync.Channel<
     scope {
         let hands: Vec<Hand> = Vec.new_linear()
         loop {
-            let got = deeds.recv_timeout(((c.next() - page_time(ahead)).max(0.0).min(3_600_000.0) * 1.0e6).to_u64())
+            let got = receive(deeds, due_in(c.next() - page_time(ahead)))
             match move got {
                 .Ok(x) => c.take(move x, page_time(ahead))
                 .Err(e) => if !(e is .Timeout) { break }
@@ -504,7 +515,7 @@ priv fn unpack_films(packed: std.sync.Channel<page.FilmWord>, unpacked: std.sync
         // So many milliseconds until pictures that have no place yet are tried again.
         let after = std.f64.INFINITY
         loop {
-            let heard = read.recv_timeout((after.min(3_600_000.0) * 1.0e6).to_u64())
+            let heard = receive(read, due_in(after))
             match move heard {
                 .Ok(x) => makes.take(move x)
                 .Err(e) => if e is .Closed { break }
@@ -584,11 +595,8 @@ priv fn read_films(packed: std.sync.Channel<page.FilmWord>, read: std.sync.Chann
             continue
         }
         // As long as pictures of what was read aren't done, there will be a word about those.
-        let heard = packed.recv_timeout(if f.is_ahead() { 3600 * SECOND } else { IDLE_FILMS })
-        match move heard {
-            .Ok(x) => f.hear(move x)
-            .Err(e) => if e is .Closed || !f.is_ahead() { break }
-        }
+        let x = receive(packed, if f.is_ahead() { .None } else { .Some(IDLE_FILMS) }).ok() ?? break
+        f.hear(move x)
     }
     let _ = hand.try_send(move f)
     read.close()
