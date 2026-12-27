@@ -350,21 +350,25 @@ test "hosts that want https" {
         let poller = std.sys.Poll.open()?
         let net = Net.new(poller.waker(CALL)?, "Tester/1.0", [])
         let now = wall_seconds()
-        net.take_strictness("a.example", strictly("max-age=1000; includeSubDomains"), now)
-        net.take_strictness("b.example", strictly("max-age=\"1000\""), now)
-        net.take_strictness("localhost", strictly("max-age=1000"), now)
-        net.take_strictness("1.2.3.4", strictly("max-age=1000"), now)
+        net.take_strictness(at("https://a.example"), strictly("max-age=1000; includeSubDomains"), now, .Public)
+        net.take_strictness(at("https://b.example"), strictly("max-age=\"1000\""), now, .Public)
+        net.take_strictness(at("https://localhost"), strictly("max-age=1000"), now, .Local)
+        net.take_strictness(at("https://1.2.3.4"), strictly("max-age=1000"), now, .Public)
+        let kept = net.strict_hosts()
+        assert kept.len() == 2 && kept[0].since == now && kept[0].until == now + 1000
+        net.clear_https("")
+        net.load_strict(kept)
         for (from, to) in [
             ("http://a.example/x", "https://a.example/x"), ("http://x.a.example:80/", "https://x.a.example/"), ("http://a.example:8080/", "https://a.example:8080/"),
             ("http://b.example/", "https://b.example/"), ("http://x.b.example/", "http://x.b.example/"), ("http://nota.example/", "http://nota.example/"),
             ("http://localhost:3000/", "http://localhost:3000/"), ("http://1.2.3.4/", "http://1.2.3.4/"),
         ] { assert goes(net, try Quest.document(trip(from), .None, .None)) == to }
-        net.take_strictness("a.example", strictly("max-age=0"), now)
-        assert !net.is_strict("a.example")
+        net.take_strictness(at("https://a.example"), strictly("max-age=0"), now, .Public)
+        assert !net.is_strict("a.example") && net.strict_hosts().len() == 1
         for (first, want) in [("max-age=1000", true), ("max-age=0", false), ("includeSubDomains", false)] {
             let a = strictly(first)
             a.headers.push(("strict-transport-security", "max-age=1000"))
-            net.take_strictness("a.example", a, now)
+            net.take_strictness(at("https://a.example"), a, now, .Public)
             assert net.is_strict("a.example") == want
         }
 
@@ -374,11 +378,46 @@ test "hosts that want https" {
         for (address, to) in [("http://cdn.example/x.png", "https://cdn.example/x.png"), ("http://1.2.3.4:8080/x.png", "")] {
             assert goes(net, try Quest.of(page.Request { mode: .NoCors, purpose: .Image, ..request(1, address) }, secure)) == to
         }
+        for (address, to) in [("http://cdn.example/a.png", ""), ("https://cdn.example/a.png", "https://cdn.example/a.png"), ("http://localhost/a.png", "http://localhost/a.png")] {
+            assert goes(net, try Quest.of(page.Request { mode: .NoCors, purpose: .Image, from_set: true, ..request(1, address) }, secure)) == to
+        }
         for (address, good) in [("http://cdn.example/x.js", false), ("http://localhost:3000/x.js", true), ("https://cdn.example/x.js", true)] {
             assert (goes(net, try Quest.of(request(1, address), secure)) == address) == good
         }
         net.close()
         std.sys.Poll.close(mut poller) ?? ()
+    }
+}
+
+test "the user's window tries https once for public http pages, and can forget who needs http" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32 } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let net = Net.new(poller.waker(CALL)?, "Tester/1.0", [])
+        defer net.close()
+        let now = wall_seconds()
+        net.take_strictness(at("https://strict.example"), strictly("max-age=1000"), now, .Public)
+        for (host, tries) in [("a.example", true), ("b.example:80", true), ("b.example:8080", false), ("one", false), ("one.", false), ("a.local", false), ("a.internal.", false), ("a.localhost", false), ("192.0.2.1", false), ("[2001:db8::1]", false), ("strict.example", false)] {
+            let q = Quest.document(trip("http://$host/x"), .None, .None)?
+            assert net.try_https(mut q).is_none()
+            q.https_first = true
+            assert net.try_https(mut q).is_some() == tries
+            assert (q.to.scheme == "https") == tries
+        }
+        let post = page.Navigation { method: "POST", ..trip("http://a.example/x") }
+        assert !Quest.document(move post, .None, .None, true)?.https_first
+        assert !Quest.document(trip("https://a.example/x"), .None, .None, true)?.https_first
+        let q = Quest.document(trip("http://a.example/x"), .None, .None, true)?
+        let again = q.clone()
+        assert net.try_https(mut q).is_some()
+        q.led_by.push((q.to.origin(), ""))
+        q.follow("http://a.example/x", Answer { status: 302, reason: "", headers: [], keeps: false })?
+        assert net.try_https(mut q).is_none() && net.try_https(mut again).is_none()
+        net.clear_https("b.example")
+        net.clear_https("", now + 60)
+        assert net.try_https(mut again).is_none()
+        net.clear_https("a.example")
+        assert net.try_https(mut again).is_some()
     }
 }
 
