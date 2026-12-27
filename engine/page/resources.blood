@@ -341,7 +341,10 @@ priv fn Page.show_picture(mut p: Page, n: dom.NodeId, url: str, density: f32, ho
     p.leave_out(n, state == .LeftOut)
     match state {
         .Loading => {}
-        .There => p.picture_ready(n, url, density)
+        .There => {
+            p.images.late.remove(url)
+            p.picture_ready(n, url, density)
+        }
         .Broken | .LeftOut => p.tell_picture(n, "error")
     }
 }
@@ -422,6 +425,7 @@ fn Page.picture_came(mut p: Page, address: str, l: Load) {
     p.loader.pictures.insert(address.clone(), if is_there { .There } else if is_left_out { .LeftOut } else { .Broken })
     let waiting: Vec<dom.NodeId> = []
     p.loader.shown.for_each { n, shown => if shown == address { waiting.push(dom.NodeId { i: n }) } }
+    if ok && waiting.all({ n => p.dom.is_connected(n) && !p.images.drawn.contains(n.i) }) { p.images.late.insert(address.clone()) }
     for n in waiting {
         // It had it already, and only somebody else wanted to read it, or a camera sends another size now.
         if p.images.drawn.get_view(n.i) is .Some(shown) && shown == address {
@@ -507,12 +511,60 @@ fn Page.rest_pictures(mut p: Page, ms: f64) {
     p.images.rest(p.now - ms, keep)
 }
 
+/// A picture whose pixels another thread reads from its file, since that takes longer than there is time from one picture of the screen to the next.
+pub struct Sleeper {
+    /// Of the page that wants it.
+    realm: u8
+    url: str
+    stamp: u32
+    file: Vec<u8>
+}
+
+pub struct Woken { realm: u8, url: str, stamp: u32, read: Option<paint.Bitmap> }
+
+pub fn Sleeper.wake(move s: Sleeper) -> Woken {
+    let read = paint.Bitmap.decode(s.file.view_of())
+    Woken { realm: s.realm, url: s.url, stamp: s.stamp, read: move read }
+}
+
+/// Has another thread read a large picture, if there is one for that. Answers whether it does.
+priv fn Page.read_aside(mut p: Page, url: str) -> bool {
+    if p.images.called.contains(url) { return true }
+    if !p.near.has_hands || !p.images.is_large(url) { return false }
+    let stamp = if p.images.urls.get_view(url) is .Some(b) { b.stamp } else { 0 }
+    let file = p.images.files.get_cloned(url) ?? return false
+    p.images.called.insert(url.clone())
+    p.near.sleepers.push(Sleeper { realm: p.realm, url: url.clone(), stamp, file: move file })
+    true
+}
+
+/// Has the pixels of the files ready that a picture of the page drew. If that `can_wait`, large ones that came only now show once another thread has
+/// read them. Answers whether there is more to draw at once.
+fn Page.wake_drawn(mut p: Page, files: Vec<u32>, can_wait: bool) -> bool {
+    let news = p.images.wake_drawn(files, p.now, can_wait && p.near.has_hands && !p.hidden)
+    for url in p.images.missed.items() { let _ = p.read_aside(url) }
+    news
+}
+
+/// Another thread has read a picture.
+pub fn Page.woken(mut p: Page, move x: Woken) {
+    if !p.near.seats[x.realm.to_u64()].held { return }
+    js.turn(mut p, x.realm)
+    let Woken { url, stamp, read, .. } = move x
+    p.images.was_read(url, stamp, move read)
+    if p.images.missed.remove(url) {
+        for n in p.images.drawn.keys() { if p.images.drawn.get_view(n) is .Some(shown) && shown == url { p.note_boxes(dom.NodeId { i: n }) } }
+        p.screen.parts.pictures.push(url)
+    }
+    js.turn(mut p, 0)
+}
+
 /// Reads the pixels of a picture that is near the view, so that nobody waits for it when it gets there. Answers whether there was one.
 fn Page.wake_ahead(mut p: Page) -> bool {
     if !p.screen.looks_ahead { return false }
     for n in p.images.drawn.keys() {
         let url = p.images.drawn.get_cloned(n) ?? continue
-        if p.images.sleeps(url) && p.is_near(dom.NodeId { i: n }) { return p.images.wake(url) }
+        if p.images.sleeps(url) && p.is_near(dom.NodeId { i: n }) && !p.read_aside(url) { return p.images.wake(url) }
     }
     p.screen.looks_ahead = false
     false
