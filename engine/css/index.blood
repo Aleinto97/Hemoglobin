@@ -39,6 +39,8 @@ priv struct Gathered {
     marked: Set<(u32, u64)>
     /// What an element has that the selector being collected may fit, as bits of a `Wanted`. Empty when that can be any.
     subjects: Vec<u16>
+    /// The rules of the sheet at hand are there already.
+    only_names: bool = false
 }
 
 /// A slot before all are sorted. Its rank has the number of the layer instead of the place.
@@ -138,7 +140,7 @@ pub fn Cascade.build(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fon
     for i in 0..k.stood.len() {
         // Nobody has this number any more.
         if i > 1 && k.stood[i].is_empty() { continue }
-        k.gather_tree(mut c, i.to_u32(), 0, true, mut g)
+        k.gather_tree(mut c, i.to_u32(), [], true, mut g)
         let named = std.mem.take(mut g.named)
         js.sort_by(mut named, { a, b => g.layers[a.0].place.cmp(g.layers[b.0].place) })
         for (_, x) in named {
@@ -312,8 +314,8 @@ fn Cascade.mark_of_browser(k: Cascade, d: dom.Dom) -> u64 {
     h
 }
 
-/// Collects the rules of tree `i`: those of its sheets from place `from` on and, if it `is_new`, those of the browser.
-fn Cascade.gather_tree(mut k: Cascade, mut c: Css, i: u32, from: u64, is_new: bool, mut g: Gathered) {
+/// Collects the rules of tree `i`: those of its sheets but for the ones that it `kept` and, if it `is_new`, those of the browser.
+fn Cascade.gather_tree(mut k: Cascade, mut c: Css, i: u32, kept: Vec<Option<u64>>, is_new: bool, mut g: Gathered) {
     g.tree = i
     g.layers = [LayerNode { parent: NOTHING, name: dom.NO_WORD, place: 0 }]
     if is_new {
@@ -322,8 +324,12 @@ fn Cascade.gather_tree(mut k: Cascade, mut c: Css, i: u32, from: u64, is_new: bo
             if x.slot.about != .Rule { let _ = g.marked.insert((i, x.slot.rank)) }
         }
     }
-    let (first, blocks) = (g.slots.len(), k.blocks.len())
-    for j in from..k.stood[i].len() {
+    let (first, blocks, has_names) = (g.slots.len(), k.blocks.len(), false)
+    for j in 0..k.stood[i].len() {
+        // Names in a sheet behind a new one count more than those in that.
+        g.only_names = j < kept.len() && kept[j].is_some()
+        has_names = has_names || !g.only_names && !k.stood[i][j].names.is_empty()
+        if g.only_names && (!has_names || k.stood[i][j].is_plain && k.stood[i][j].names.is_empty()) { continue }
         let sheet = k.stood[i][j].sheet
         // shortcut: of trees that share their sheets, the element around those of the first; tell them apart when a page has an
         // `@scope` without selectors deep in a shadow tree
@@ -335,8 +341,9 @@ fn Cascade.gather_tree(mut k: Cascade, mut c: Css, i: u32, from: u64, is_new: bo
         let before = k.blocks.len()
         k.gather(mut c, sheet, PAGE, 0, mut g)
         g.scope = 0
-        k.stood[i][j].blocks = span(before, k.blocks.len())
+        if !g.only_names { k.stood[i][j].blocks = span(before, k.blocks.len()) }
     }
+    g.only_names = false
     let next: u64 = 0
     place_layers(mut g.layers, 0, mut next)
     g.layers[0].place = LAYER_MASK
@@ -439,11 +446,11 @@ priv fn Cascade.gather_rule(mut k: Cascade, mut c: Css, sheet: u32, r: u32, leve
             let text = rule.text
             let decls = rule.decls
             let serial = std.num.max(rule.serial, k.sheets[sheet].serial)
-            if list != NO_LIST && (decls.from < decls.to || k.sheets[sheet].is_given(r)) { k.gather_style(c, sheet, serial, text, decls, list, level, layer, mut g) }
+            if !g.only_names && list != NO_LIST && (decls.from < decls.to || k.sheets[sheet].is_given(r)) { k.gather_style(c, sheet, serial, text, decls, list, level, layer, mut g) }
         }
         .Media | .Supports => if !rule.on { return }
-        .Container => { g.within = k.add_contained(c, sheet, rule.head_text, head, g.within) }
-        .Scope => {
+        .Container => if !g.only_names { g.within = k.add_contained(c, sheet, rule.head_text, head, g.within) }
+        .Scope => if !g.only_names {
             let (start, end) = (rule.start, rule.end)
             g.scope = k.add_scope(start, end, g.owner, g.scope)
             k.gather_limits(start, mut g)
