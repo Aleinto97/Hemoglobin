@@ -392,7 +392,7 @@ fn Lab.hear(mut l: Lab) {
                     if s.meant.any({ x => x != "" }) { l.said.push("meant ${numbered(std.text.join(s.meant, " | "))}") }
                 }
                 .Left { note, to } => { l.reply = "${numbered(note)}\nLeft for $to" }
-                .Did { note, sight, focus, lost, meanwhile, .. } => { l.passed = meanwhile; l.reply = numbered("$note\n${sight.lines}${if focus == "" { "" } else { "\nfocus: $focus" }}${if lost { "\nlost" } else { "" }}") }
+                .Did { note, sight, focus, lost, meanwhile, due, .. } => { l.passed = meanwhile; l.reply = numbered("$note\n${sight.lines}${if focus == "" { "" } else { "\nfocus: $focus" }}${if lost { "\nlost" } else { "" }}${if due > 0.0 { "\ndue in $due s" } else { "" }}") }
                 .Data(bytes) => {
                     l.reply = "${bytes.len()} bytes"
                     l.data = bytes
@@ -452,7 +452,7 @@ fn Lab.hear(mut l: Lab) {
                 if c.tapped { l.said.push("taps for ${c.keys}") }
             }
             .Aims(a) | .Place { area: a, .. } => l.said.push("aims ${a.x.to_i32()} ${a.y.to_i32()} ${a.width.to_i32()} ${a.height.to_i32()}")
-            .Menu(menu) => l.said.push("menu ${menu.link} ${menu.selected}${if menu.wrong == "" { "" } else { ", wrong" }}${if menu.film == "" { "" } else { ", film" }}")
+            .Menu(menu) => l.said.push("menu ${menu.link} ${menu.selected}${if menu.wrong == "" { "" } else { ", wrong" }}${if menu.film == "" { "" } else { ", film" }}${if menu.image == "" { "" } else { ", image" }}")
             .Spell { language, words } => l.said.push("spell $language ${std.text.join(words, " ")}")
             .Pick { accept, .. } => l.said.push("pick $accept")
             .Capture(c) => l.captures.push(c)
@@ -501,7 +501,10 @@ fn Lab.hear(mut l: Lab) {
             .SignedIn { name, password, is_new } => l.said.push("signed in $name $password${if is_new { ", new" } else { "" }}")
             .HasLogin(on) => l.said.push("asks for a password: $on")
             .FullScreen(on) => l.p.hear(.FullScreen(on), l.now)
-            .TakeMouse(on) => l.p.hear(.MouseTaken(on), l.now)
+            .TakeMouse { on, raw } => {
+                l.said.push("takes the mouse: $on${if raw { ", raw" } else { "" }}")
+                l.p.hear(.MouseTaken(on), l.now)
+            }
             .Focus(to) => l.said.push("focus ${FocusMove.name(FocusMove.index(to))}")
             .KeyIdle { .. } => l.said.push("idle")
             .HeldOver { id, x, y } => l.said.push("held over $id ${x.to_i32()} ${y.to_i32()}")
@@ -1725,6 +1728,36 @@ test "pictures of other websites can be drawn, but not read" {
     assert l.eval("Promise.all(both).then(x => x[1])") == "\"255,true\""
 }
 
+test "the same SVG file fits a light background and a dark one at once" {
+    let l = lab_with([
+        ("https://a.example/", """
+            <body style="margin:0"><style>div { height:10px; background:url(grid.svg) } img { display:block }</style>
+            <div></div><div style="color-scheme:dark"></div><img src=grid.svg style="color-scheme:dark">
+            <img src=ink.svg><img src=ink.svg style="color-scheme:dark">
+            """),
+        ("https://a.example/grid.svg", """
+            <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" style="color-scheme:light dark">
+              <rect width="10" height="10" style="fill:light-dark(red,blue)"/>
+            </svg>
+            """),
+        ("https://a.example/ink.svg", """
+            <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+              <style>
+                @keyframes ink { to { fill: blue } }
+                @media (prefers-color-scheme: dark) { rect { animation: ink 100ms forwards } }
+              </style>
+              <rect width="10" height="10" fill="red"/>
+            </svg>
+            """),
+    ])
+    l.run(1000.0)
+    let (red, blue) = (0xFFFF_0000u32, 0xFF00_00FFu32)
+    assert [l.picture.pixels[y * 800 + 5] for y in [5u64, 15, 25, 35, 45]] == [red, blue, blue, red, blue]
+    let _ = l.eval("document.querySelector('div').style.colorScheme = 'dark'")
+    l.run(100.0)
+    assert l.picture.pixels[5 * 800 + 5] == blue
+}
+
 test "pictures of other websites mask only where they can be read" {
     let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='9' height='9'/></svg>"
     let l = lab_with([
@@ -2088,9 +2121,14 @@ test "what timers and sockets still bring is waited for, and nothing is called a
         const ws = new WebSocket('wss://a.example/live'); ws.onmessage = e => { hits.textContent = e.data }</script>"##)
     // A search that begins when nobody typed for a while belongs to the typing.
     assert l.ask(.Fill { target: "#words", text: "tea" }).contains("found tea")
+    // What comes much later or again and again is no part of it.
+    let _ = l.eval("hits.onclick = () => { hits.onclick = null; window.far = [setTimeout(() => {}, 5000), setInterval(() => {}, 2000), setTimeout(() => { far[3] = setTimeout(() => {}, 1500) }, 200)] }")
+    assert !l.click("#hits").contains("due in") && l.eval("far.map(clearTimeout).length") == "4"
     // What takes longer doesn't, but whoever waits gets it, and nobody hears that waiting is of no use.
     let said = l.click("text=Load", 500.0)
-    assert said != "no answer" && !said.contains("later")
+    assert !said.contains("later") && said.ends_with("due in 2.5 s")
+    // That is from this click, and not from the next one.
+    assert !l.click("#hits", 100.0).contains("due in")
     assert l.ask(.Wait { condition: .Text("never"), timeout: 1000 }, 1200.0).contains("1000 ms. A timer is due in ")
     assert l.ask(.Wait { condition: .Answered, timeout: 10_000 }) == "Its WebSocket is open, so something may still come." && l.eval("hits.textContent") == "\"much later\""
     // The answer over a WebSocket, too, if it comes soon.
@@ -5293,10 +5331,23 @@ test "menus, files and the interface's channel" {
     assert l.said.contains("pick .png")
     l.p.hear(.Picked([]), l.now)
     l.run(100.0)
+    let _ = l.eval("f.accept = ' * '")
     let _ = l.click("#f")
+    assert l.said.contains("pick ")
     l.p.hear(.Picked([Upload { name: "a.png", media_type: "image/png", data: [1] }]), l.now)
     l.run(100.0)
     assert l.log() == "none\na.png"
+}
+
+test "the menu of a picture below a label" {
+    let blue = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
+    let l = played("<style>img,a {position:absolute;inset:0;width:80px;height:80px} a {background:#0006}</style><img src='$blue'><a href=/x></a>")
+    for action in ["document.body.onclick = () => {}", "document.body.addEventListener('contextmenu', () => {})"] {
+        let _ = l.eval(action)
+        for kind in [MouseKind.Down, .Up] { l.p.hear(.Mouse(Mouse { kind, x: 30.0, y: 30.0, button: 2, buttons: if kind == .Down { 2 } else { 0 }, clicks: 1, mods: 0 }), l.now) }
+        l.run(100.0)
+    }
+    assert [x.clone() for x in l.said if x.starts_with("menu ")] == ["menu https://a.example/x , image", "menu https://a.example/x "]
 }
 
 test "the window asks for a date, and the page hears of what comes" {
@@ -5319,7 +5370,7 @@ test "the window asks for a date, and the page hears of what comes" {
 test "a page gets the mouse for itself" {
     let l = played(r##"<div id=g style="position: fixed; left: 0; top: 0; width: 100px; height: 100px"></div><script>
         for (const t of ['change', 'error']) document.addEventListener('pointerlock' + t, e => console.log(t, document.pointerLockElement?.id, e.bubbles))
-        const ask = () => g.requestPointerLock().then(() => console.log('ok'), e => console.log(e.name))
+        const ask = how => g.requestPointerLock(how).then(() => console.log('ok'), e => console.log(e.name))
         g.onclick = e => document.pointerLockElement ? console.log('click', e.movementX, e.clientX) : ask()
         g.onmousemove = e => { if (document.pointerLockElement) console.log(e.movementX, e.movementY, e.clientX, e.clientY, e.buttons) }
         ask()</script>"##)
@@ -5339,8 +5390,9 @@ test "a page gets the mouse for itself" {
     assert l.log() == "change undefined false" && l.eval("document.pointerLockElement") == "null"
     // Much later it may take it again, since it gave it back by itself. After the user did that it takes another click.
     l.now += 9000.0
-    let _ = l.eval("ask()")
-    assert l.log() == "ok\nchange g false"
+    let _ = l.eval("ask({ unadjustedMovement: true })")
+    let is_raw = l.said.any({ x => x == "takes the mouse: true, raw" })
+    assert is_raw && l.log() == "ok\nchange g false"
     l.p.hear(.MouseTaken(false), l.now)
     l.run(100.0)
     assert l.log() == "change undefined false"
@@ -5380,6 +5432,33 @@ test "finding text goes from place to place" {
     for step in [FindStep.View, .Look] { l.p.hear(.Find { text: "fish", step }, l.now) }
     l.run(100.0)
     assert l.eval("getSelection().toString()") == "\"\""
+}
+
+test "closing Find gives the matched link the focus for Enter" {
+    let l = played("<a href='#answer' onclick=\"document.title='Activated'\">Wel<b>come</b></a><p><input autofocus>")
+    l.p.hear(.Focused(false), l.now)
+    l.p.hear(.Find { text: "Welcome", step: .View }, l.now)
+    l.run(100.0)
+    assert l.eval("document.activeElement.tagName + ':' + getSelection()") == "\"INPUT:Welcome\""
+    l.p.hear(.Focused(true), l.now)
+    l.p.hear(.Find { text: "", step: .View }, l.now)
+    l.run(100.0)
+    assert l.eval("document.activeElement.tagName + document.title + location.hash") == "\"A\""
+    l.p.hear(.Key(KeyPress { down: true, key: "Enter", code: "Enter", text: "", mods: 0, repeat: false }), l.now)
+    l.run(100.0)
+    assert l.eval("document.title + location.hash") == "\"Activated#answer\""
+}
+
+test "closing Find ignores a cleared query or a selection the page replaced" {
+    for clear in [true, false] {
+        let l = played("<a href=#one>One</a> <a id=two href=#two>Two</a><input autofocus>")
+        l.p.hear(.Find { text: "One", step: .View }, l.now)
+        l.run(100.0)
+        if clear { l.p.hear(.Find { text: "", step: .Look }, l.now) } else { let _ = l.eval("getSelection().selectAllChildren(two)") }
+        l.p.hear(.Find { text: "", step: .View }, l.now)
+        l.run(100.0)
+        assert l.eval("document.activeElement.tagName") == "\"INPUT\""
+    }
 }
 
 test "what is shut is searched, too, and opens for whoever goes there" {
@@ -5890,6 +5969,18 @@ test "what a page made itself goes along to frames and tabs, with its type" {
     assert l.eval("document.images[0].src") == "\"data:image/gif;base64,R0lGODlh\""
 }
 
+test "a frame can embed a file made by the page around it" {
+    let l = played(r##"<iframe id=f loading=lazy></iframe><script>
+        const u = URL.createObjectURL(new Blob(['sheet'], { type: 'application/pdf' }))
+        f.contentDocument.body.innerHTML = `<object type="application/pdf" data="${u}#page=1"></object>`
+    </script>"##)
+    assert l.said.any({ x => x.starts_with("child ") && x.contains("#page=1 with application/pdf sheet ") })
+    l.said.clear()
+    let _ = l.eval(r##"URL.revokeObjectURL(u); f.contentDocument.body.innerHTML = `<embed type="application/pdf" src="${u}">`"##)
+    l.run(100.0)
+    assert !l.said.any({ x => x.contains("with application/pdf sheet ") })
+}
+
 test "links that the user followed from here look visited, in a window of their own" {
     let source = "<base href=/dir/><style>#b:link { color: red } #b:visited { color: lime }</style><a id=a href=one>1</a><a id=b href=https://b.example/two>2</a><a id=c href=three target=_blank>3</a><a id=d>4</a>"
     let looks = "[a, b, c, d].map(x => [getComputedStyle(x).color.replace(/[^,\\d]/g, ''), x.matches(':link') ? 'l' : '', x.matches(':visited') ? 'v' : ''].join('')).join(' ')"
@@ -6326,6 +6417,23 @@ test "a frame says where the focus goes" {
         was.push(l.eval("document.activeElement.id"))
     }
     assert std.text.join(was, " ") == "\"f\" \"b\" \"a\""
+    // Without a click it takes nothing from a field, but from a button.
+    let l = played("<input id=a><button id=b></button><iframe id=f src='https://b.example/x'></iframe>")
+    let id = l.p.children.all[0].id
+    let was: Vec<str> = []
+    for script in ["a.focus()", "b.focus()"] {
+        let _ = l.eval(script)
+        l.p.hear(.ChildFocus { id, to: .Wish }, l.now)
+        l.run(100.0)
+        was.push(l.eval("document.activeElement.id"))
+    }
+    assert std.text.join(was, " ") == "\"a\" \"f\""
+    // And one that didn't get it can ask again.
+    let l = lab_of([("https://b.example/", "<canvas id=c tabindex=0>")], Opening { kind: .Frame, ..Opening.blank() })
+    l.run(200.0)
+    l.said.clear()
+    for _ in 0..2u32 { let _ = l.eval("c.focus()") }
+    assert [x.clone() for x in l.said if x.starts_with("focus")] == ["focus here", "focus here"]
 }
 
 test "what a frame brings into view shows in the page around it, too" {

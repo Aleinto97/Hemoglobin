@@ -132,6 +132,7 @@ priv fn forget_nodes(mut p: page.Page) {
     if is_gone(d, p.web.cards.typed) { p.web.cards.typed = dom.NONE }
     p.web.cards.fields.retain { x => !is_gone(d, x.0) }
     p.web.glides.all.retain({ g => !is_gone(d, g.node) })
+    if is_gone(d, p.web.glides.rolled.0) { p.web.glides.rolled.0 = dom.NONE }
     p.web.input.backs = p.web.input.backs.filter { k, n => !is_gone(d, dom.NodeId { i: k }) && !is_gone(d, n) }
     p.web.input.undo.retain { k, _ => !is_gone(d, dom.NodeId { i: k }) }
     p.web.driven.forget(d)
@@ -187,7 +188,7 @@ pub enum InputHelper {
     PutFiles
     /// `(pointerId)`: fails unless it is the mouse.
     CheckPointer
-    /// `(on)`: `Out.TakeMouse`
+    /// `(on, isRaw)`: `Out.TakeMouse`
     TakeMouse
     /// `(element, root)`: as what a document or a shadow tree knows it: itself, or a host around it. Null if it isn't in there.
     SeenIn
@@ -409,7 +410,8 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             p.held.retain { x => x != old }
             p.held.push(n)
             follow_pick(mut p, n)
-            p.out.push(.Pick { many: p.dom.has_attr(n, "multiple"), accept: p.dom.attr_or_empty(n, "accept"), folder: p.dom.has_attr(n, "webkitdirectory") })
+            let accept = p.dom.attr_or_empty(n, "accept")
+            p.out.push(.Pick { many: p.dom.has_attr(n, "multiple"), accept: if accept.trim() == "*" { "" } else { accept }, folder: p.dom.has_attr(n, "webkitdirectory") })
             // For agents, who see no window to choose files in.
             add_note(mut p, "${describe(p, n)} asks for files: \"upload\" gives it some.")
             js.UNDEFINED
@@ -454,7 +456,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             js.UNDEFINED
         }
         .TakeMouse => {
-            p.out.push(.TakeMouse(p.vm.to_bool(p.vm.arg(a, 0))))
+            p.out.push(.TakeMouse { on: p.vm.to_bool(p.vm.arg(a, 0)), raw: p.vm.to_bool(p.vm.arg(a, 1)) })
             js.UNDEFINED
         }
         .SeenIn => {
@@ -853,9 +855,10 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             if p.opening.kind == .Frame { forget_under(mut p) } else { tell_under(mut p, dom.NONE, "") }
             run_hook(mut p, .Mouse, [js.Value.int(3), js.ZERO, js.ZERO, js.ZERO, js.ZERO, js.ZERO, js.ZERO])
         }
-        .Files { x, y, files, dropped } => {
+        .Files { x, y, files, dropped, ask } => {
             p.web.input.uploads = files.clone()
-            run_hook(mut p, .Files, [js.Value.num(x.to_f64()), js.Value.num(y.to_f64()), js.Value.bool(dropped)])
+            let design = p.design_mode.contains(dom.DOCUMENT.i)
+            run_hook(mut p, .Files, [js.Value.num(x.to_f64()), js.Value.num(y.to_f64()), js.Value.bool(dropped), js.Value.int(ask.to_u64()), js.Value.bool(design)])
         }
         .Wheel { x, y, dx, dy, mods, at } => {
             p.web.input.wheeled = at
@@ -877,7 +880,9 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
         .Paste(clip) => {
             let (text, html) = (text_value(mut p, clip.text.clone()), text_value(mut p, clip.html.clone()))
             let image = if clip.image.is_empty() { js.UNDEFINED } else { new_bytes(mut p, clip.image.clone()) }
-            run_hook(mut p, .Paste, [text, html, js.Value.bool(clip.is_plain), image])
+            p.web.input.uploads = clip.files.clone()
+            let rtf = text_value(mut p, clip.rtf.clone())
+            run_hook(mut p, .Paste, [text, html, js.Value.bool(clip.is_plain), image, js.Value.bool(!clip.files.is_empty()), rtf])
         }
         .Respell(word) => {
             let v = text_value(mut p, word.clone())
@@ -1278,7 +1283,13 @@ priv fn hint_at(d: dom.Dom, n: dom.NodeId) -> str {
 /// Tells the browser what is under the right button of the mouse.
 priv fn show_menu(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
     let link = link_at(p.dom, n)
-    let image = if p.dom.is_tag(n, .Img) { p.picture_of(n) ?? "" } else { "" }
+    // A label over a picture needn't hide its menu, unless the page listens for it.
+    let picture = n
+    if !p.dom.is_picture(n) && !chain(p.dom, n).any({ v => hears_clicks(p, v, true) }) {
+        let stack = stack_at(mut p, x, y)
+        if !stack.is_empty() && stack[0] == n { picture = stack.find({ v => p.dom.is_picture(v) }) ?? n }
+    }
+    let image = if p.dom.is_tag(picture, .Img) { p.picture_of(picture) ?? "" } else { "" }
     // Its buttons lie over it.
     let film = p.films.address(chain(p.dom, n).find({ x => p.dom.is_tag(x, .Video) || p.dom.is_tag(x, .Audio) }) ?? dom.NONE)
     let editable = p.dom.is_text_field(n) || is_editable(p, n)
@@ -1397,6 +1408,7 @@ priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool) {
             let at = dom.Point { node: p.dom.nodes[n.i].parent, at: p.dom.index_of(n) }
             p.web.chosen.told = .Some((at, at))
             select_span(mut p, at, at)
+            p.dom.selected_field = n
             send_soon(mut p, n, "selectionchange")
         } else if (is_editable(p, n) || p.view.caret_browsing && is_live_link(p, n)) && !has_selection_in(p, n) {
             let at = first_place(p, n)

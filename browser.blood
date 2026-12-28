@@ -28,6 +28,8 @@ pub struct Options {
     pub planes: bool = false
     /// Where cookies, storage and history are kept. Without a name nothing is.
     pub profile: str = ""
+    /// What `hold_profile` gave, if somebody asked it already.
+    held: Option<i64> = .None
     /// A private window shows the bookmarks and settings of this profile, but keeps nothing there.
     pub private_of: str = ""
     /// It is a guest of the browser whose app it is on a Mac: `Display.start_guest`.
@@ -230,7 +232,7 @@ pub enum News {
     Signs { page: u32, what: desk.Signing }
     Unsigns(u32)
     /// The page wants the mouse for itself, or gives it back; `send` it `MouseTaken`.
-    TakeMouse { page: u32, on: bool }
+    TakeMouse { page: u32, on: bool, raw: bool }
     /// How often the page has the text of `find`, and which of these places shows, from 1.
     Found { page: u32, count: u64, at: u64 }
     /// For the clipboard. The user did something in the page right before.
@@ -604,6 +606,8 @@ pub const USER_AGENT: str = "Mozilla/5.0 (${if std.os.windows() { "Windows NT 10
 pub fn with_browser(move options: Options, body: (mut Browser) -> ())
     needs { Machine, std.tasks.Tasks }
     fails { std.sys.IoError } {
+    let held = options.held ?? if options.profile == "" { -1 } else { hold_profile(options.profile) ?? fail std.sys.io(.Exists, options.profile) }
+    defer let_go(held)
     let poll = std.sys.Poll.open()?
     let languages = system_languages(options.languages)
     let made = try poll.waker(NETWORK)
@@ -661,6 +665,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 b.use_ways(b.options.ways.clone(), b.options.trusts.clone())
                 b.start_plugins(b.options.plugins.clone())
                 body(mut b)
+                b.close_door()
                 b.say_goodbye()
                 b.save()
                 b.let_keep()
@@ -708,12 +713,17 @@ priv fn Browser.close(move b: Browser) needs { Machine } {
     // So nobody of the network waits for an answer of it any more.
     if move std.mem.replace(mut b.guide, .None) is .Some(g) { g.stop() }
     std.sys.close_raw(b.routes.fd)
-    if b.host.listener >= 0 {
-        // The file goes first: once nobody listens the next one puts theirs there.
-        if b.options.door != "" { std.sys.Fs.remove(b.options.door) ?? () }
-        std.sys.close_raw(b.host.listener)
-    }
     std.sys.Poll.close(mut b.poll) ?? ()
+}
+
+/// Nobody comes in any more: whoever wants to is the next browser, once this one has written what it keeps.
+priv fn Browser.close_door(mut b: Browser) needs { Machine } {
+    if b.host.listener < 0 { return }
+    // The file goes first: once nobody listens the next one puts theirs there.
+    if b.options.door != "" { std.sys.Fs.remove(b.options.door) ?? () }
+    b.unwatch(b.host.listener)
+    std.sys.close_raw(b.host.listener)
+    b.host.listener = -1
 }
 
 pub fn Browser.is_private(b: Browser) -> bool { b.options.private_of != "" }
@@ -1124,6 +1134,13 @@ priv fn Browser.go_on(mut b: Browser, i: u64, k: u64) {
 /// Stops a page and forgets it.
 fn Browser.drop_page(mut b: Browser, number: u32) needs { Machine } {
     let i = b.page(number) ?? return
+    if b.pages[i].waits_until != 0 {
+        match b.pages[i].role {
+            .Tab(id) | .Resting(id) => if b.tab(id) is .Some(t) { b.call_back(b.tabs[t].live) }
+            .Child(parent) => if b.child(parent, b.pages[i].child) is .Some(k) { b.call_back(b.pages[k].number) }
+            _ => {}
+        }
+    }
     b.end_process(i)
     if b.page(number) is .Some(i) {
         b.pages[i].sheet.close()
@@ -1822,11 +1839,14 @@ fn Browser.load_now(mut b: Browser, id: u32, from: Option<u32>, move n: page.Nav
     b.news.push(.Tabs)
 }
 
+/// Once a document has arrived, the previous page has its last words but can't keep it out.
+fn Browser.is_leaving(b: Browser, id: u32) -> bool { b.pages.any({ p => p.waits_until != 0 && (p.role == .Tab(id) || p.role == .Resting(id)) }) }
+
 /// Stops loading: the page on its way, or what is still missing in the one that is there.
 pub fn Browser.stop(mut b: Browser, id: u32) needs { Machine } {
     let t = b.tab(id) ?? return
     let loads = b.tabs[t].loading
-    if b.give_up(id) { b.stay(id, "Stopped loading", false) }
+    if !b.is_leaving(id) && b.give_up(id) { b.stay(id, "Stopped loading", false) }
     if loads { for n in b.all_in(b.tabs[t].live) { if b.page(n) is .Some(i) && !b.pages[i].is_loaded { b.halt(n) } } }
 }
 
@@ -1841,6 +1861,15 @@ fn Browser.give_up(mut b: Browser, id: u32) -> bool needs { Machine } {
         let number = g.page
         b.tabs[t].going = .None
         b.drop_page(number)
+    } else if b.pages.find_index({ p => p.role == .Resting(id) && p.waits_until != 0 }) is .Some(i) {
+        // It still sleeps. Only the return to it was given up, not what arrived for it meanwhile.
+        let number = b.pages[i].number
+        b.pages[i].waits_until = 0
+        b.pages[i].leavers = []
+        b.pages[i].turns_from = 0
+        b.pages[i].cast = .None
+        b.call_back(live)
+        for m in move std.mem.take(mut b.pages[i].heard) { if !(m is .Leave(_)) { b.hear_for(number, move m) } }
     }
     b.tabs[t].loading = false
     b.news.push(.Tabs)
