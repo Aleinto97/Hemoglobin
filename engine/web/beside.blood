@@ -106,8 +106,8 @@ priv fn is_fence(p: page.Page, n: dom.NodeId) -> bool {
     n.is_some() && p.dom.is_element(n) && p.dom.has_attr(n, "contenteditable") && n != p.dom.body() && p.dom.parent_element(n).is_some() && is_editable(p, n) != is_editable(p, p.dom.parent_element(n))
 }
 
-/// Where the caret goes that is meant for the place beside a block that is a fence. As in Chrome that is in there, if nobody can edit what comes first or
-/// last in it, and else where the text before it ends or the next one begins.
+/// Where the caret goes that is meant for the place beside a block that is a fence. As in Chrome that is in there, if what comes first or last in it is in no
+/// other block and nobody can edit it, and else where the text before it ends or the next one begins.
 priv fn settled(p: page.Page, at: dom.Point) -> dom.Point {
     if !p.dom.is_element(at.node) || p.dom.is_text_field(at.node) { return at }
     let before = if at.at == 0 { dom.NONE } else { p.dom.child_at(at.node, at.at - 1) }
@@ -121,7 +121,7 @@ priv fn settled(p: page.Page, at: dom.Point) -> dom.Point {
     let shown = [x for x in own.pieces if x.kind == .Text || x.kind == .Object && is_whole(p.dom, x.node)]
     if shown.is_empty() { return raw }
     let x = shown[if behind { shown.len() - 1 } else { 0 }]
-    if !is_editable(p, n) && !is_editable(p, p.dom.parent_element(x.node)) { return point_in(own, p.dom, if behind { x.from + x.len } else { x.from }) }
+    if !is_editable(p, n) && !is_editable(p, p.dom.parent_element(x.node)) && block_of(p, x.node, n) == n { return point_in(own, p.dom, if behind { x.from + x.len } else { x.from }) }
     let host = editing_host(p, around)
     let all = flatten(p, if host.is_some() { host } else { p.dom.body() })
     let others = [x for x in all.pieces if x.kind != .Edge]
@@ -131,12 +131,12 @@ priv fn settled(p: page.Page, at: dom.Point) -> dom.Point {
     if i == others.len() { raw } else { point_in(all, p.dom, others[i].from) }
 }
 
-/// As in Chrome a key takes the caret past blocks that can't be edited, unless nothing comes after them, or there is an editor in one.
+/// As in Chrome a key takes the caret past blocks that can't be edited, unless nothing comes after them, nothing is in one, or an editor.
 priv fn past_fences(p: page.Page, f: Flat, move at: u64, back: bool) -> u64 {
     for k in 0..f.pieces.len() {
         let x = f.pieces[if back { f.pieces.len() - 1 - k } else { k }]
         if x.kind != .Object || at != (if back { x.from + x.len } else { x.from }) || !is_fence(p, x.node) || !is_block(p, x.node) { continue }
-        if (if back { x.from == 0 } else { x.from + x.len == f.text.len() }) || holds_editor(p, x.node) { break }
+        if (if back { x.from == 0 } else { x.from + x.len == f.text.len() }) || holds_editor(p, x.node) || flatten(p, x.node).text == "" { break }
         at = if back { x.from - 1 } else { x.from + x.len + 1 }
     }
     at
@@ -196,3 +196,15 @@ priv fn into_fence(p: page.Page, f: Flat, at: u64, back: bool) -> Option<dom.Poi
 priv fn holds_editor(p: page.Page, n: dom.NodeId) -> bool {
     is_fence(p, n) && flatten(p, n).pieces.any({ x => x.kind == .Text && is_editable(p, p.dom.parent_element(x.node)) })
 }
+
+/// The picture, the rule or the block that can't be edited that the caret of an editor is in front of, or behind it.
+priv fn block_beside(p: page.Page, at: dom.Point) -> Option<(dom.NodeId, bool)> {
+    if !p.dom.is_element(at.node) || !is_editable(p, at.node) { return .None }
+    let next = p.dom.child_at(at.node, at.at)
+    if takes_line(p, next) { return .Some((next, false)) }
+    let before = if at.at == 0 { dom.NONE } else { p.dom.child_at(at.node, at.at - 1) }
+    if takes_line(p, before) { .Some((before, true)) } else { .None }
+}
+
+/// Whether the caret stands beside a block as it does beside a picture in a line.
+priv fn takes_line(p: page.Page, n: dom.NodeId) -> bool { n.is_some() && p.dom.is_element(n) && has_style(p, n) && is_block(p, n) && (is_whole(p.dom, n) || is_fence(p, n)) }
