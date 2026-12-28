@@ -59,14 +59,14 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 34 MB | 481 MB |
-| Start, read a page, end | 67 ms | 322 ms |
-| Memory with one page open | 39 MB | 333 MB |
-| Read a website of 597 pages in 4 tabs | 10.5 s | 26.3 s |
-| Most memory for that | 749 MB | 1,653 MB |
-| Speedometer 3.1, more is better | 17.1 | 26.3 |
+| The program on the disk | 36 MB | 481 MB |
+| Start, read a page, end | 74 ms | 405 ms |
+| Memory with one page open | 39 MB | 336 MB |
+| Read a website of 597 pages in 4 tabs | 15.8 s | 38.0 s |
+| Most memory for that | 745 MB | 1,655 MB |
+| Speedometer 3.1, more is better | 11.8 | 17.6 |
 
-Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.2, the middle of three runs for each number. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.3, the middle of three runs for each number. Those machines differ, two of these three were slower ones, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 We also visited 100 websites in turns, each with a new profile and all of its ads. The one in the middle shows its first content after 275 ms and is loaded after 1.03 seconds, and in Chrome 159 after 326 ms and 1.04 seconds.
 
