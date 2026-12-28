@@ -408,7 +408,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         }
         .HeldFiles => {
             let out: Vec<js.Value> = []
-            for f in p.web.input.uploads.clone() { out.push(if f.name == "" { text_value(mut p, std.text.from_utf8_lossy(f.data)) } else { new_file(mut p, f.data, f.media_type, f.name)? }) }
+            for f in p.web.input.uploads.clone() { out.push(if f.name == "" { text_value(mut p, std.text.from_utf8_lossy(f.data)) } else { new_file(mut p, file_of(f))? }) }
             p.vm.new_array(move out).value()
         }
         .PutFiles => {
@@ -449,7 +449,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             let id = p.frame_in(n) ?? return js.UNDEFINED
             let how = js.to_uint32(mut p, p.vm.arg(a, 1))?
             let .Some(realm) = p.near_child(id) else {
-                p.out.push(.ChildInput { id, input: page.In.packed(match how { 0 => .Focused(false), 1 => .Focused(true), _ => .FocusGone }) })
+                p.out.push(.ChildInput { id, input: page.In.packed(match how { 0 => .Focused(false), 1 => .Focused(true), 5 | 6 => .CaretEdge(how == 6), _ => .FocusGone }) })
                 return js.UNDEFINED
             }
             let home = p.vm.realm
@@ -954,6 +954,7 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
         }
         .Focused(on) => run_hook(mut p, .WindowFocus, [js.Value.int(if on { 1 } else { 0 })])
         .FocusGone => run_hook(mut p, .WindowFocus, [js.Value.int(2)])
+        .CaretEdge(back) => run_hook(mut p, .WindowFocus, [js.Value.int(if back { 6 } else { 5 })])
         _ => { return hear_database(mut p, m) }
     })
 }
@@ -1250,8 +1251,10 @@ priv fn files_for(p: page.Page, n: dom.NodeId, move files: Vec<page.Upload>) -> 
 }
 
 priv fn set_uploads(mut p: page.Page, n: dom.NodeId, files: Vec<page.Upload>) {
-    p.dom.set_files(n, [dom.File { name: x.name.clone(), media_type: x.media_type.clone(), data: x.data.clone() } for x in files])
+    p.dom.set_files(n, [file_of(x) for x in files])
 }
+
+priv fn file_of(x: page.Upload) -> dom.File { dom.File { name: x.name.clone(), media_type: x.media_type.clone(), data: x.data.clone(), changed: x.changed, lent: x.lent.clone(), size: x.size } }
 
 priv fn show_cursor(mut p: page.Page, look: css.Cursor) {
     let i = css.Cursor.index(look).to_u8()
@@ -1320,7 +1323,7 @@ priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool) {
             p.web.chosen.told = .Some((at, at))
             select_span(mut p, at, at)
             send_soon(mut p, n, "selectionchange")
-        } else if is_editable(p, n) && !has_selection_in(p, n) {
+        } else if (is_editable(p, n) || p.view.caret_browsing && is_live_link(p, n)) && !has_selection_in(p, n) {
             let first = p.dom.following(n, n)
             while first.is_some() && p.dom.kind(first) != .Text && !p.dom.is_tag(first, .Br) { first = p.dom.following(first, n) }
             let at = if p.dom.is_tag(first, .Br) { dom.Point { node: p.dom.nodes[first.i].parent, at: p.dom.index_of(first) } } else { dom.Point { node: if first.is_some() { first } else { n }, at: 0 } }
@@ -1383,7 +1386,7 @@ priv fn takes_focus(p: page.Page, n: dom.NodeId) -> bool {
         .Input => p.dom.input_type(n) != .Hidden
         .Summary => is_summary(p.dom, n)
         .Audio | .Video => p.dom.has_attr(n, "controls")
-        .Dialog => p.dom.has_attr(n, "open")
+        .Dialog => p.dom.has_attr(n, "open") || p.dom.is_popover_open(n)
         _ => is_live_link(p, n) || is_editing_host(p, n)
     }
 }
@@ -1586,9 +1589,16 @@ priv fn roll(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32, mods: u8) -> boo
     let leads = mods & page.SWIPE != 0
     let node = scroll_from(mut p, n, dx, if leads { 0.0 } else { dy }, if mods & page.NOTCH != 0 { .Wheel } else { .Fingers }, held)
     if leads && node.is_none() && held.is_none() && !(p.opening.kind is .Frame) { p.out.push(.Swipes(dx)) }
+    if !leads && dy != 0.0 && mods & page.NOTCH == 0 && node.is_none() && gives_way(p, held) { p.out.push(.Pulls(dy)) }
     if node.is_none() { node = held }
     p.web.input.rolling = (node, p.vm.now + ROLLING)
     node.is_some()
+}
+
+/// Whether the page goes on a little beyond its ends, unless the wheel is with something else on it.
+priv fn gives_way(p: page.Page, held: dom.NodeId) -> bool {
+    let page = page_scroller(p.dom)
+    p.view.mac && !(p.opening.kind is .Frame) && (held.is_none() || held == page) && user_scrolls(p, page, false) && p.css.scrollings[p.css.style(p.dom.html()).scrolling].past_y != .None
 }
 
 /// Scrolls what is around `n` towards a point that is beyond it or in its last `edge` pixels. Answers whether something moved.
