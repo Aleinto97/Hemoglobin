@@ -143,8 +143,10 @@ const LOOKING_TIME: u64 = 2 * SECOND
 const MAX_HAPPENED: u64 = 12
 /// Of the address of what failed. `network` has all of it.
 const MAX_ADDRESS: u64 = 160
-/// How many bytes of files a page gets at once.
+/// How many bytes of files a page gets at once in memory. What a user gives it stays on the disk if it is as large as `LARGE`, or if so many bytes of others are there already.
 const MOST_UPLOAD: u64 = 200 * 1024 * 1024
+priv const LARGE: u64 = 32 * 1024 * 1024
+priv const MOST_SMALL: u64 = 64 * 1024 * 1024
 /// So many files and folders are in a folder that somebody means to upload.
 priv const MOST_IN_FOLDER: u64 = 20_000
 const NOTHING_CHANGED: str = "Nothing changed that can be read."
@@ -260,7 +262,7 @@ priv fn page_command(name: str, p: Params) -> Option<page.Command> needs { std.s
         "choose" => .Select { target: p.target("target")?, values: p.list("values") }
         "check" => .Check { target: p.target("target")?, on: true }
         "uncheck" => .Check { target: p.target("target")?, on: false }
-        "upload" => .Upload { target: p.target("target")?, files: read_uploads(p.list("files"))? }
+        "upload" => .Upload { target: p.target("target")?, files: read_uploads(p.list("files"))?.0 }
         "scroll" => .Scroll { target, dx: (p.number("x")? ?? 0.0).to_f32(), dy: (p.number("y")? ?? 0.0).to_f32() }
         "profile" => .Profile
         "audit" => .Audit
@@ -285,9 +287,10 @@ priv fn page_command(name: str, p: Params) -> Option<page.Command> needs { std.s
 
 priv fn clicks_of(many: f64) -> u8 fails { Wrong } { if many >= 1.0 && many <= 100.0 { many.to_u8() } else { fail Wrong { why: "It clicks 1 to 100 times" } } }
 
-/// Files for a page, and all that is in folders. It gets them in memory, so there is an end to it, and none of what has no end: /dev/zero.
-fn read_uploads(paths: [str]) -> Vec<page.Upload> needs { std.sys.Fs } fails { Wrong } {
-    let files: Vec<page.Upload> = []
+/// Files for a page, and all that is in folders. It gets them in memory, so there is an end to it, and none of what has no end: /dev/zero. If it `lends` them, there is
+/// nothing in the large ones, and they are in the second list, each with its place in the first.
+fn read_uploads(paths: [str], lends: bool = false) -> (Vec<page.Upload>, Vec<net.FilePart>) needs { std.sys.Fs } fails { Wrong } {
+    let (files, large): (Vec<page.Upload>, Vec<net.FilePart>) = ([], [])
     let room = MOST_UPLOAD
     // What is still to read, the next one last, and the way to it from the folder that the user chose.
     let work: Vec<(str, str)> = [(p.clone(), "") for p in paths]
@@ -296,7 +299,8 @@ fn read_uploads(paths: [str]) -> Vec<page.Upload> needs { std.sys.Fs } fails { W
         if files.len() > MOST_IN_FOLDER { fail Wrong { why: "More than $MOST_IN_FOLDER files are too many at a time" } }
         let file = upload(net.slashed(path), [])
         file.name = "$way${file.name}"
-        if (try std.sys.Fs.stat(path)) is .Ok(x) && x.kind is .Dir {
+        let about = try std.sys.Fs.stat(path)
+        if about is .Ok(x) && x.kind is .Dir {
             let inside = std.sys.Fs.list(path) catch { std.sys.IoError { kind, .. } => fail Wrong { why: "$path could not be read: ${kind.message()}" } }
             // As in other browsers without links, which can lead anywhere, and with hidden files.
             let names = [e.name.clone() for e in inside if e.kind is .File | .Dir]
@@ -306,12 +310,18 @@ fn read_uploads(paths: [str]) -> Vec<page.Upload> needs { std.sys.Fs } fails { W
             files.push(page.Upload { name: "${file.name}/", media_type: "", data: [] })
             continue
         }
+        if about is .Ok(x) { file.changed = (x.modified.ns / 1_000_000).to_f64() }
+        if lends && about is .Ok(x) && x.kind is .File && (x.len >= LARGE || MOST_UPLOAD - room + x.len > MOST_SMALL) {
+            large.push(net.FilePart { at: files.len(), path: path.clone(), from: 0, to: x.len, size: x.len, changed: x.modified.ns })
+            files.push(move file)
+            continue
+        }
         let data = std.sys.Fs.read_regular_bounded(path, room) catch { std.sys.IoError { kind, .. } => fail Wrong { why: "$path could not be read: ${kind.message()}" } }
         room -= data.len()
         file.data = std.bytes.Bytes.into_vec(move data)
         files.push(move file)
     }
-    files
+    (move files, move large)
 }
 
 fn upload(path: str, move data: Vec<u8>) -> page.Upload {
