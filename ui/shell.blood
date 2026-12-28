@@ -59,9 +59,10 @@ priv struct Shell {
     /// It is the small window. That has no interface of ours, only its page. And where that began, as in `Display.place_of`.
     little: Option<page.Little> = .None
     began_at: [i32; 2] = [0; 2]
-    /// Of the window, in device pixels.
+    /// Of the window, in device pixels. And how wide it was before that, in CSS pixels.
     width: u32
     height: u32
+    was_wide: f32 = 0.0
     look: Look
     /// The user wants it to fill the screen, or something in the page does.
     full_screen: bool = false
@@ -413,7 +414,8 @@ priv fn go_on(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, has_a
         if std.mem.take(mut d.let_go) is .Some((x, y)) { drop_tab(mut shells, mut d, mut b, x, y) }
         for id in std.mem.take(mut d.wanted) {
             if b.little(id) is .Some(kind) {
-                shells.push(open_little(mut d, mut b, id, kind))
+                let by = if shells.find_index({ s => s.id == b.front() }) is .Some(i) { shells[i].w } else { hemo.window.Window { id: 0 } }
+                shells.push(open_little(mut d, mut b, id, kind, by))
                 b.answer_shown()
                 continue
             }
@@ -495,19 +497,29 @@ priv fn open_shell(mut d: Desktop, has_agents: bool, size: Option<(f32, f32)>, i
 const LEAST_LITTLE: (f32, f32) = (200.0, 112.0)
 const GRIP: f32 = 6.0
 
-/// Opens the small window: where it was the last time, or in the corner.
-priv fn open_little(mut d: Desktop, mut b: hemo.Browser, id: u32, kind: page.Little) -> Shell needs { Desk } {
+/// Opens the small window: where it was the last time, or in the corner of the screen with the window `by`.
+priv fn open_little(mut d: Desktop, mut b: hemo.Browser, id: u32, kind: page.Little, by: hemo.window.Window) -> Shell needs { Desk } {
     if d.beside.is_none() { d.beside = d.display.beside() }
+    let (x, y) = d.display.middle_of(by, if d.beside is .Some(o) { o.screen_size(hemo.window.Window { id: 0 }).0 } else { 0 })
     d.turn(true)
     let ((wide, high), scale, is_bare) = (b.size_of(id) ?? LEAST_LITTLE, d.display.scale, kind == .Film)
     let ratio = wide / high
+    let past: Option<(i32, i32)> = .None
     // A film is as wide as the last one was, whatever shape that had.
-    if is_bare && d.little is .Some(last) { wide = last.width }
-    let (most_width, most_height) = d.display.screen_size(hemo.window.Window { id: 0 })
-    let width = (wide.max(LEAST_LITTLE.0) * scale).min(most_width.to_f32() * 0.8)
-    let height = if is_bare { width / ratio } else { (high.max(LEAST_LITTLE.1) * scale).min(most_height.to_f32() * 0.8) }
+    if is_bare && d.little is .Some(last) {
+        wide = last.width
+        past = last.at
+        if past is .Some((left, top)) {
+            x = left.to_f32() + wide * scale / 2.0
+            y = top.to_f32() + wide / ratio * scale / 2.0
+        }
+    }
+    let room = d.display.room_at(x, y)
+    let (most_width, most_height) = ((room.x1 - room.x0).to_f32() * 0.8, (room.y1 - room.y0).to_f32() * 0.8)
+    let width = (wide.max(LEAST_LITTLE.0) * scale).min(if is_bare { most_width.min(most_height * ratio) } else { most_width })
+    let height = if is_bare { width / ratio } else { (high.max(LEAST_LITTLE.1) * scale).min(most_height) }
     let (width, height) = (width.round().to_u32(), height.round().to_u32())
-    let at = d.display.corner(if is_bare && d.little is .Some(last) { last.at } else { .None }, width, height)
+    let at = d.display.corner(room, past, width, height)
     // People have rules for windows with this name.
     let w = d.display.new_window("Picture-in-Picture", width, height, false, .Some(hemo.window.Above { at, is_bare }))
     d.display.set_min_size(w, (LEAST_LITTLE.0 * scale).to_u32(), (LEAST_LITTLE.1 * scale).to_u32())
@@ -527,9 +539,12 @@ priv fn Shell.size_again(mut s: Shell, mut d: Desktop, b: hemo.Browser) {
     // Only X counts windows in pixels of the screen.
     if d.display.keeps_last() { return }
     let ((wide, high), scale) = (b.room_in(s.id), s.scale(d))
+    // Compositors that have X count in the pixels of the screen did that themselves.
+    if (s.width.to_f32() - s.was_wide * scale).abs() < 2.0 { return }
     let (width, height) = ((wide * scale).round().to_u32(), (high * scale).round().to_u32())
     if d.display.place_of(s.w) != (s.began_at[0], s.began_at[1]) { return d.display.set_size(s.w, width, height) }
-    let (x, y) = d.display.corner(if s.little == .Some(.Film) && d.little is .Some(last) { last.at } else { .None }, width, height) ?? return
+    let (x, y) = d.display.middle_of(s.w, 0)
+    let (x, y) = d.display.corner(d.display.room_at(x, y), if s.little == .Some(.Film) && d.little is .Some(last) { last.at } else { .None }, width, height) ?? return
     s.began_at = [x, y]
     d.display.move_window(s.w, x, y, width, height)
 }
@@ -586,8 +601,11 @@ priv fn Shell.begin(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, id: u32) 
 priv fn Shell.close(move s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
     s.unlock(mut d, mut b)
     if s.little == .Some(.Film) {
-        let scale = s.scale(d)
-        let last = hemo.Shape { width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, is_large: false, at: if std.os.linux() { .Some(d.display.place_of(s.w)) } else { d.display.corner_of(s.w) } }
+        let (scale, place) = (s.scale(d), d.display.place_of(s.w))
+        let before: Option<(i32, i32)> = if d.little is .Some(last) { last.at } else { .None }
+        // As long as nobody moves it, it goes to the corner of the screen that the browser is on.
+        let at: Option<(i32, i32)> = if d.display.keeps_last() { d.display.corner_of(s.w) } else if place == (s.began_at[0], s.began_at[1]) { before } else { .Some(place) }
+        let last = hemo.Shape { width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, is_large: false, at }
         d.little = .Some(last)
         b.save_little(last)
     }
@@ -1924,6 +1942,7 @@ priv fn act_alone(mut d: Desktop, mut b: hemo.Browser, e: hemo.window.EventKind)
 priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.window.EventKind) needs { Desk } {
     match e {
         .Resized { width, height } => if width != s.width || height != s.height {
+            s.was_wide = s.width.to_f32() / s.scale(d)
             s.width = width
             s.height = height
             // Nothing of the last picture is in one of another size.
