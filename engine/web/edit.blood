@@ -12,6 +12,10 @@ pub struct Picking {
     priv by: Unit = .Character
     /// Where the press was, and which state of the page it found, until the mouse moves.
     priv press: Option<(f32, f32, (u64, u64))> = .None
+    /// What was selected on the page after the last movement, from where it began.
+    priv made: Option<(dom.Point, dom.Point)> = .None
+    /// A script put a caret somewhere else meanwhile, and that follows the mouse.
+    priv is_caret: bool = false
 }
 
 @derive(Copy, Eq)
@@ -759,7 +763,13 @@ priv fn before_backspace(text: str, at: u64) -> u64 {
 /// What kind of character is at a byte: 0 for white space, 1 for letters and digits, 2 for signs, and others for scripts that
 /// have no spaces between words. Signs inside of words such as `can't` and `3.14` are letters.
 priv fn char_class(text: str, at: u64) -> u8 {
-    let c = std.text.scalar_at(text, at)
+    let (at, c) = (at, std.text.scalar_at(text, at))
+    // Nobody sees these, such as a soft hyphen: they belong to the word in front of them.
+    for _ in 0..8 {
+        if at == 0 || !(c is 0xAD | 0x200C | 0x200D | 0x2060) { break }
+        at = text.prev_grapheme(at)
+        c = std.text.scalar_at(text, at)
+    }
     if js.is_space(c) { return 0 }
     if c >= 0x30A0 && c < 0x3100 { return 3 }
     if c >= 0x3040 && c < 0x30A0 || c >= 0x3400 && c < 0xA000 { return 4 }
@@ -1047,8 +1057,11 @@ priv fn place_at(mut p: page.Page, within: dom.NodeId, x: f32, y: f32) -> Option
     // A click in an empty block puts the caret there, not in the nearest words.
     for n in chain(p.dom, hit) {
         let at = place_inside(mut p, n, x + left, y + top)
-        if at.is_some() || n == within { return at }
-        if n == hit && p.css.style(n).display != .Inline && !layout.is_replaced(p.dom, n) && can_select(p, n) { return .Some(dom.Point { node: n, at: 0 }) }
+        if at.is_some() || n == within { return at.map({ move q => settled(p, q) }) }
+        if n == hit && p.css.style(n).display != .Inline && !layout.is_replaced(p.dom, n) && !p.dom.is_tag(n, .Hr) && can_select(p, n) { return .Some(dom.Point { node: n, at: 0 }) }
+        // On a drawing it stands in front of that.
+        let around = p.dom.parent_element(n)
+        if p.dom.is_tag(n, .Svg) && around.is_some() && p.dom.nodes[around.i].space != .Svg && can_select(p, n) { return .Some(dom.Point { node: around, at: p.dom.index_of(n) }) }
     }
     .None
 }
@@ -1057,7 +1070,7 @@ priv fn place_at(mut p: page.Page, within: dom.NodeId, x: f32, y: f32) -> Option
 /// to the start of a line that is below the point, and to the end of one above it.
 priv fn place_inside(mut p: page.Page, root: dom.NodeId, x: f32, y: f32) -> Option<dom.Point> {
     if p.dom.nodes[root.i].space == .Svg && !is_editable(p, root) && drawn_place(mut p, root, x, y) is .Some(at) { return .Some(at) }
-    let (all, within) = (spots(p, root), root)
+    let (all, within) = ([s for s in spots(p, root) if !s.within], root)
     while closest_part(p, all, within, x, y) is .Some(n) {
         all.retain({ s => holds_shown(p.dom, n, s.node) })
         within = n
@@ -1073,10 +1086,10 @@ priv fn place_inside(mut p: page.Page, root: dom.NodeId, x: f32, y: f32) -> Opti
     }
     if spot_for(drawings, x, y, best) is .Some((_, _, _, s)) && s.line == std.u32.MAX && drawn_place(mut p, s.node, x, y) is .Some(at) { return .Some(at) }
     let (is_above, dy, _, s) = best?
-    if is_above || dy > 0.0 { return end_of_line(mut p, all, s, !is_above) }
+    if (is_above || dy > 0.0) && s.kind is .Text | .Thing { return end_of_line(mut p, all, s, !is_above) }
     let way = reading(s.mode)
     let r = way.bounds(s.r)
-    nearest_place(mut p, within, way, way.apply(x, y).0, r.y + r.h / 2.0)
+    nearest_place(mut p, all, way, way.apply(x, y).0, r.y + r.h / 2.0)
 }
 
 /// Which of these a point means, unless it is `best`: whether that is above the point, how far away it is up or down and to the side, and
@@ -1178,6 +1191,7 @@ priv fn pick(mut p: page.Page, x: f32, y: f32, by: Unit, extend: bool) {
     p.web.input.goal = .None
     let empty = field.is_some() && p.dom.typed_value(field) == ""
     let at = if empty { dom.Point { node: field, at: 0 } } else { place_at(mut p, field, x, y) ?? return }
+    if field.is_none() && !extend && by == .Character && clicked_beside(mut p, at, x, y) is .Some(place) { at = place }
     let (from, to) = unit_around(p, at, by)
     if extend {
         // From where the selection began, which stays.
@@ -1192,12 +1206,13 @@ priv fn pick(mut p: page.Page, x: f32, y: f32, by: Unit, extend: bool) {
             from = s.0
         }
         to = from
-        p.web.input.picking = Picking { from, to, by }
+        p.web.input.picking = Picking { from, to, by, made: ends(p) }
         pick_to(mut p, x, y)
         return
     }
     p.web.input.picking = Picking { from, to, by, press: .Some((x, y, (p.dom.tree_version, p.dom.content_version))) }
     select_places(mut p, from, to)
+    p.web.input.picking.made = ends(p)
 }
 
 priv fn pick_to(mut p: page.Page, x: f32, y: f32) {
@@ -1207,6 +1222,11 @@ priv fn pick_to(mut p: page.Page, x: f32, y: f32) {
         pick(mut p, from_x, from_y, by, false)
         p.web.input.picking.press = .None
     }
+    // Where a script changed what is selected, that goes on, as in Chrome: nothing, only a caret, or from another place.
+    if p.web.input.picking.from.node.is_some() && !p.dom.is_text_field(p.web.input.picking.from.node) && p.web.input.picking.made != ends(p) {
+        let (a, b) = ends(p) ?? return
+        p.web.input.picking = Picking { from: a, to: a, by: .Character, is_caret: a == b }
+    }
     let first = p.web.input.picking
     if first.from.node.is_none() || !p.dom.is_connected(first.from.node) { return }
     // What begins in an editing host stays there.
@@ -1215,10 +1235,16 @@ priv fn pick_to(mut p: page.Page, x: f32, y: f32) {
     // What begins elsewhere doesn't go into one.
     let host = editing_host(p, at.node)
     if own.is_none() && host.is_some() { at = dom.Point { node: host, at: if p.dom.cmp_points(first.from, at) == .Less { 0 } else { p.dom.length(host) } } }
+    if first.is_caret {
+        select_places(mut p, at, at)
+        p.web.input.picking.made = ends(p)
+        return
+    }
     let (from, to) = unit_around(p, at, first.by)
     let ways = if p.dom.cmp_points(from, first.from) == .Less { (first.to, from) } else { (first.from, to) }
     let (anchor, focus) = if first.by == .Character { along_run(p, ways.0, ways.1) } else { ways }
     select_places(mut p, anchor, focus)
+    p.web.input.picking.made = ends(p)
 }
 
 /// What is pulled in letters that run against their line goes by these letters. A caret at their edge stands where the line goes on, which is behind
@@ -1305,13 +1331,47 @@ priv fn paragraph_around(p: page.Page, at: dom.Point) -> (dom.Point, dom.Point) 
     (from, to)
 }
 
+/// The word around a place in a text of the page, which can go on in the elements beside that: `<b>e</b>xample`.
+priv fn word_on_page(p: page.Page, at: dom.Point) -> (dom.Point, dom.Point) {
+    let text = p.dom.nodes[at.node.i].text.clone()
+    let (from, to) = word_around(text, dom.byte_of(text, at.at))
+    let ends = [dom.Point { node: at.node, at: dom.unit_of(text, from) }, dom.Point { node: at.node, at: dom.unit_of(text, to) }]
+    let class = if from == to { 0 } else { char_class(text, from) }
+    // Signs stand alone.
+    if class is 0 | 2 { return (ends[0], ends[1]) }
+    for k in 0..2u64 {
+        let (back, goes_on) = (k == 0, if k == 0 { from == 0 } else { to == text.len() })
+        while goes_on {
+            let .Letter(n, letter, _) = next_in_line(p, ends[k], back) else { break }
+            let next: str = p.dom.nodes[n.i].text.clone()
+            // Other text in between is a space that nobody sees where the line is broken. What stands in the line like a letter has its own words.
+            let (first, last) = if back { (n, ends[k].node) } else { (ends[k].node, n) }
+            let m = p.dom.following(first, dom.DOCUMENT)
+            while m != last && m.is_some() && (p.dom.kind(m) != .Text || p.dom.nodes[m.i].text == "") { m = p.dom.following(m, dom.DOCUMENT) }
+            if m != last || char_class(next, letter.to_u64()) != class || line_holder(p, n) != line_holder(p, at.node) || !is_selectable(p, p.dom.parent_element(n)) { break }
+            let (a, b) = word_around(next, letter.to_u64())
+            if (if back { b != next.len() } else { a != 0 }) { break }
+            ends[k] = dom.Point { node: n, at: dom.unit_of(next, if back { a } else { b }) }
+            goes_on = if back { a == 0 } else { b == next.len() }
+        }
+    }
+    (ends[0], ends[1])
+}
+
+/// The element whose lines a text is in.
+priv fn line_holder(p: page.Page, text: dom.NodeId) -> dom.NodeId {
+    let at = p.dom.parent_element(text)
+    while at.is_some() && p.css.style(at).display is .Inline | .Contents { at = p.dom.parent_element(at) }
+    at
+}
+
 /// The letter, word or paragraph around a place in text.
 priv fn unit_around(p: page.Page, at: dom.Point, by: Unit) -> (dom.Point, dom.Point) {
     let is_field = p.dom.is_text_field(at.node)
     // On an empty line there is nothing else.
     if by == .Character || !is_field && p.dom.is_element(at.node) { return (at, at) }
-    if by == .Paragraph && !is_field { return paragraph_around(p, at) }
-    let text = if is_field { p.dom.typed_value(at.node) } else { p.dom.nodes[at.node.i].text.clone() }
+    if !is_field { return if by == .Word { word_on_page(p, at) } else { paragraph_around(p, at) } }
+    let text = p.dom.typed_value(at.node)
     let b = dom.byte_of(text, at.at)
     let (from, to) = if by == .Word { word_around(text, b) } else { (line_edge(text, b, true), line_edge(text, b, false)) }
     (dom.Point { node: at.node, at: dom.unit_of(text, from) }, dom.Point { node: at.node, at: dom.unit_of(text, to) })
@@ -1491,20 +1551,34 @@ priv fn as_lines_run(m: css.WritingMode, by: str, back: bool, is_rtl: bool) -> (
     (turned, back != flips)
 }
 
-/// Where the caret can stand on the page: a piece of text on a line, or an empty line.
+/// Where the caret can stand on the page: a piece of text on a line, an empty line, or in front of something and behind it.
 @derive(Copy)
 priv struct Spot {
     r: paint.Rect
     mode: css.WritingMode
-    /// The text node, the field, or the `<br>` that makes the empty line.
+    /// The text node, the field, the thing, or the `<br>` that makes the empty line.
     node: dom.NodeId
-    /// The bytes of its text.
+    /// The bytes of its text. A thing has one.
     from: u32
     to: u32
-    /// The line in `Tree.lines`. One that isn't laid out has a number of its own.
+    /// The line in `Tree.lines`. One that isn't laid out has a number of its own, and so have blocks.
     line: u32
     /// It is read from right to left.
     back: bool = false
+    kind: SpotKind = .Text
+    /// It is in a `Fence`, but can be edited there, or can't be edited around it either.
+    within: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum SpotKind {
+    Text
+    /// Something in a line that the caret passes as a whole: a picture, a field, or a name in an editor that can't be changed.
+    Thing
+    /// The same as a block, such as a rule.
+    Block
+    /// A block in an editor that can't be edited, or an editor on a page. Keys pass it, and the mouse points to one side of it.
+    Fence
 }
 
 /// Whether `n` is neither around what `path` leads to nor in it. What is in different trees can still meet in a slot.
@@ -1527,7 +1601,8 @@ priv fn spots(p: page.Page, root: dom.NodeId) -> Vec<Spot> {
     let lowest: Option<(paint.Rect, css.WritingMode)> = .None
     // Lines without text, as they read, and the boxes that they are in.
     let bare: Vec<(layout.BoxId, paint.Rect, u32)> = []
-    let known = (dom.NONE, false)
+    let (things, fences): (Vec<layout.BoxId>, Set<u32>) = if is_field { ([], Set.new()) } else { things_in(p, root) }
+    let known = (dom.NONE, false, false)
     // The last block, and how far it was read, in which no line feed comes.
     let without: Option<(layout.BoxId, Option<(dom.NodeId, u64)>)> = .None
     for i in 1..p.tree.boxes.len() {
@@ -1535,12 +1610,13 @@ priv fn spots(p: page.Page, root: dom.NodeId) -> Vec<Spot> {
         let own = layout.BoxId { i: i.to_u32() }
         if b.lines.len == 0 {
             if bare.is_empty() || b.node.is_none() || !p.dom.is_tag(b.node, .Br) || !holds_shown(p.dom, root, b.node) { continue }
+            let .Some(within) = fenced(p, root, b.node, fences) else { continue }
             let holder = b.parent
             while p.tree.boxes[holder.i].kind == .Inline { holder = p.tree.boxes[holder.i].parent }
             let mode = lines_in(p, b.node)
             let r = reading(mode).bounds(p.tree.rect_of(p.dom, p.css, own))
             let middle = r.y + r.h / 2.0
-            if bare.find_index({ x => x.0 == holder && x.1.y <= middle && middle < x.1.y + x.1.h }) is .Some(k) { out.push(Spot { r: back_from(reading(mode)).bounds(paint.Rect { x: r.x, ..bare[k].1 }), mode, node: b.node, from: 0, to: 0, line: bare[k].2 }) }
+            if bare.find_index({ x => x.0 == holder && x.1.y <= middle && middle < x.1.y + x.1.h }) is .Some(k) { out.push(Spot { r: back_from(reading(mode)).bounds(paint.Rect { x: r.x, ..bare[k].1 }), mode, node: b.node, from: 0, to: 0, line: bare[k].2, within }) }
             continue
         }
         let block = own
@@ -1561,19 +1637,22 @@ priv fn spots(p: page.Page, root: dom.NodeId) -> Vec<Spot> {
             for q in line.runs.from..line.runs.from + line.runs.len {
                 let run: view layout.Run = p.tree.runs[q]
                 if run.node.is_none() || p.dom.is_element(run.node) && !(run.node == root && is_field) { continue }
-                if known.0 != run.node { known = (run.node, holds_shown(p.dom, root, run.node) && (!browsing || is_selectable(p, p.dom.parent_element(run.node)))) }
+                if known.0 != run.node {
+                    let within: Option<bool> = if holds_shown(p.dom, root, run.node) && (!browsing || is_selectable(p, p.dom.parent_element(run.node))) { fenced(p, root, run.node, fences) } else { .None }
+                    known = (run.node, within.is_some(), within == .Some(true))
+                }
                 if !known.1 { continue }
                 is_bare = false
                 end = .Some((run.node, run.to.to_u64()))
                 let r = line.part(layout.Area { left: run.x, top: 0.0, right: run.x + run.width, bottom: high }).moved(r.x - left, r.y - top).rect()
-                out.push(Spot { r, mode, node: run.node, from: run.from, to: run.to, line: k, back: run.back })
+                out.push(Spot { r, mode, node: run.node, from: run.from, to: run.to, line: k, back: run.back, within: known.2 })
             }
             if !is_bare { continue }
             // In a block of thousands of pictures every line asks the same.
             let feed = if without == .Some((block, end)) { Option<(dom.NodeId, u64)>.None } else { after_feed(p, p.tree.boxes[block.i].node, typed, end) }
             if feed is .Some((n, at)) {
                 end = feed
-                if holds_shown(p.dom, root, n) { out.push(Spot { r: row, mode, node: n, from: at.to_u32(), to: at.to_u32(), line: k }) }
+                if holds_shown(p.dom, root, n) && fenced(p, root, n, fences) is .Some(within) { out.push(Spot { r: row, mode, node: n, from: at.to_u32(), to: at.to_u32(), line: k, within }) }
             } else {
                 without = .Some((block, end))
                 bare.push((own, reading(mode).bounds(row), k))
@@ -1586,7 +1665,68 @@ priv fn spots(p: page.Page, root: dom.NodeId) -> Vec<Spot> {
         let r = reading(mode).bounds(row)
         out.push(Spot { r: back_from(reading(mode)).bounds(paint.Rect { y: r.y + r.h, ..r }), mode, node: root, from: end, to: end, line: p.tree.lines.len().to_u32() })
     }
+    // Pictures come one after another in the lines of the same block.
+    let last: (layout.BoxId, u32) = (layout.NO_BOX, 0)
+    for own in things {
+        let n = p.tree.boxes[own.i].node
+        let .Some(within) = fenced(p, root, n, fences) else { continue }
+        let (style, mode, is_alone): (view css.Style, css.WritingMode, bool) = (p.css.style(n), lines_in(p, p.dom.parent_element(n)), is_block(p, n))
+        if style.position is .Absolute | .Fixed || style.float != .None || is_alone && p.tree.of_node[n.i] != own { continue }
+        let way = reading(mode)
+        let r = way.bounds(p.tree.rect_of(p.dom, p.css, own))
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        let spot = Spot { r: back_from(way).bounds(r), mode, node: n, from: 0, to: 1, line: p.tree.lines.len().to_u32() + own.i, kind: if fences.contains(n.i) && !is_whole(p.dom, n) { .Fence } else { .Block }, within }
+        if !is_alone {
+            let holder = p.tree.boxes[own.i].parent
+            while p.tree.boxes[holder.i].kind == .Inline { holder = p.tree.boxes[holder.i].parent }
+            let .Some((k, row)) = line_at(p, holder, way, r.y + r.h / 2.0, if last.0 == holder { last.1 } else { 0 }) else { continue }
+            last = (holder, k - p.tree.boxes[holder.i].lines.from)
+            spot = Spot { r: back_from(way).bounds(paint.Rect { y: row.y, h: row.h, ..r }), line: k, kind: .Thing, ..spot }
+        }
+        out.push(spot)
+    }
     out
+}
+
+/// The boxes in `root` that the caret passes as a whole, and the elements where something begins to be editable, or ends.
+priv fn things_in(p: page.Page, root: dom.NodeId) -> (Vec<layout.BoxId>, Set<u32>) {
+    let (out, fences): (Vec<layout.BoxId>, Set<u32>) = ([], Set.new())
+    for i in 1..p.tree.boxes.len() {
+        let b: view layout.Box = p.tree.boxes[i]
+        let n = b.node
+        if n.is_none() || n == root || b.pseudo != .None || b.kind == .Marker { continue }
+        let has_other = is_fence(p, n)
+        if has_other { let _ = fences.insert(n.i) }
+        if (has_other || is_whole(p.dom, n)) && holds_shown(p.dom, root, n) { out.push(layout.BoxId { i: i.to_u32() }) }
+    }
+    (out, fences)
+}
+
+/// Whether the caret stands in front of an element or behind it, but never in it. As in Chrome films and drawings aren't for that.
+priv fn is_whole(d: dom.Dom, n: dom.NodeId) -> bool {
+    d.nodes[n.i].tag is .Img | .Canvas | .Iframe | .Frame | .Input | .Select | .Textarea | .Embed | .Hr | .Meter | .Progress || d.is_tag(n, .Object) && d.embedded(n) != .Nothing
+}
+
+/// Whether one of the fences in `root` is around `n`. `None`: it is, and nobody can edit there what can be edited around it.
+priv fn fenced(p: page.Page, root: dom.NodeId, n: dom.NodeId, fences: Set<u32>) -> Option<bool> {
+    let at = if fences.is_empty() { dom.NONE } else { p.dom.nodes[n.i].parent }
+    while at.is_some() && at != root {
+        if fences.contains(at.i) { return if is_editable(p, root) && !is_editable(p, p.dom.parent_element(n)) { .None } else { .Some(true) } }
+        at = p.dom.nodes[at.i].parent
+    }
+    .Some(false)
+}
+
+/// The line of a box that is at such a height, as it is read. `from`: the one in there to look at first.
+priv fn line_at(p: page.Page, b: layout.BoxId, way: paint.Matrix, y: f32, from: u32 = 0) -> Option<(u32, paint.Rect)> {
+    let (x, corner) = (p.tree.boxes[b.i], p.tree.rect_of(p.dom, p.css, b))
+    for k in 0..x.lines.len {
+        let i = x.lines.from + (from + k) % x.lines.len
+        let line = p.tree.lines[i]
+        let q = way.bounds(line.part(layout.Area { left: 0.0, top: 0.0, right: line.size().0, bottom: line.size().1 }).moved(corner.x, corner.y).rect())
+        if q.y <= y && y < q.y + q.h { return .Some((i, q)) }
+    }
+    .None
 }
 
 /// Where a line without text is, if a line feed in the text makes it: behind the one that ends the line before, which goes to `end`,
@@ -1608,10 +1748,9 @@ priv fn after_feed(p: page.Page, block: dom.NodeId, typed: str, end: Option<(dom
     .None
 }
 
-/// The place in text drawn nearest to a point of the page once `way` has turned it, among what is inside `root`. `beyond`: only
-/// lines above that height count or, without `true`, only those below.
-priv fn nearest_place(mut p: page.Page, root: dom.NodeId, way: paint.Matrix, x: f32, y: f32, beyond: Option<(f32, bool)> = .None) -> Option<dom.Point> {
-    let all = spots(p, root)
+/// The place among these that is nearest to a point of the page once `way` has turned it. `beyond`: only lines above that height count or, without `true`,
+/// only those below.
+priv fn nearest_place(mut p: page.Page, all: Vec<Spot>, way: paint.Matrix, x: f32, y: f32, beyond: Option<(f32, bool)> = .None) -> Option<dom.Point> {
     let best: Option<(f32, f32, Spot)> = .None
     for s in all {
         let r = way.bounds(s.r)
@@ -1630,7 +1769,7 @@ priv fn nearest_place(mut p: page.Page, root: dom.NodeId, way: paint.Matrix, x: 
     // Between two pieces the caret stands as the line is read, whichever way these run.
     let is_left = x < r.x + r.w / 2.0
     let at = if is_left != is_back { s.from } else { s.to }
-    if x > r.x && x < r.x + r.w {
+    if s.kind == .Text && x > r.x && x < r.x + r.w {
         // Ask the layout about the point inside of that piece of text, which knows its letters.
         let (to_x, to_y) = back_from(way).apply(x, r.y + r.h / 2.0)
         let found = p.tree.hit(p.dom, p.css, to_x, to_y)
@@ -1659,6 +1798,13 @@ priv fn end_of_line(mut p: page.Page, all: Vec<Spot>, s: Spot, back: bool) -> Op
 /// The place at a byte of a piece of text.
 priv fn spot_point(mut p: page.Page, s: Spot, at: u32) -> dom.Point {
     if p.dom.is_tag(s.node, .Br) { return dom.Point { node: p.dom.nodes[s.node.i].parent, at: p.dom.index_of(s.node) } }
+    if s.kind != .Text {
+        // Nothing stands behind a rule, and in front of what can't be edited is at its start.
+        let behind = at == s.to && !p.dom.is_tag(s.node, .Hr)
+        let place = if s.kind == .Fence && !behind && !is_editable(p, s.node) { dom.Point { node: s.node, at: 0 } } else { dom.Point { node: p.dom.nodes[s.node.i].parent, at: p.dom.index_of(s.node) + if behind { 1 } else { 0 } } }
+        p.web.input.wrapped = if behind { place } else { dom.Point { node: dom.NONE, at: 0 } }
+        return place
+    }
     let text = if p.dom.kind(s.node) == .Text { p.dom.nodes[s.node.i].text.clone() } else { layout.shown_value(p.dom, p.css, s.node) }
     let place = dom.Point { node: s.node, at: dom.unit_of(text, at.to_u64()) }
     p.web.input.wrapped = if at == s.to && at != s.from { place } else { dom.Point { node: dom.NONE, at: 0 } }
@@ -1782,6 +1928,12 @@ priv fn letter_beside(p: page.Page, n: dom.NodeId, from: u64, back: bool) -> Opt
 priv fn caret_rect(p: page.Page, at: dom.Point) -> Option<paint.Rect> {
     if p.dom.is_text_field(at.node) { return caret_in_field(p, at) }
     if !p.dom.is_connected(at.node) { return .None }
+    if table_beside(p, at) is .Some((t, behind)) {
+        // At the upper corner, as high as a letter.
+        let way = reading(lines_in(p, at.node))
+        let r = way.bounds(edge_of(way, box_bounds(p, t), behind == (p.css.style(at.node).direction == .Rtl)))
+        return .Some(stay_inside(p, at, back_from(way).bounds(paint.Rect { h: r.h.min(p.css.style(at.node).font_size * 1.2), ..r })))
+    }
     let at = at
     // Where nothing is, the next place that has something counts. Pages can nest blocks as deep as they like.
     for _ in 0..64 {
@@ -1925,14 +2077,8 @@ priv fn as_high_as_line(p: page.Page, n: dom.NodeId, r: paint.Rect) -> paint.Rec
     // Its lines can be in a box that only the layout needed.
     while b.is_some() && p.tree.boxes[b.i].lines.len == 0 { b = p.tree.boxes[b.i].first }
     if b.is_none() { return r }
-    let (x, corner) = (p.tree.boxes[b.i], p.tree.rect_of(p.dom, p.css, b))
-    for i in x.lines.from..x.lines.from + x.lines.len {
-        let line = p.tree.lines[i]
-        let q = reading(mode).bounds(line.part(layout.Area { left: 0.0, top: 0.0, right: line.size().0, bottom: line.size().1 }).moved(corner.x, corner.y).rect())
-        let middle = own.y + own.h / 2.0
-        if q.y <= middle && middle < q.y + q.h { return back_from(reading(mode)).bounds(paint.Rect { y: q.y, h: q.h, ..own }) }
-    }
-    r
+    let Some((_, q)) = line_at(p, b, reading(mode), own.y + own.h / 2.0) else { return r }
+    back_from(reading(mode)).bounds(paint.Rect { y: q.y, h: q.h, ..own })
 }
 
 /// The place between two things of a line, or at an end of it.
@@ -2020,7 +2166,7 @@ priv fn line_end(mut p: page.Page, root: dom.NodeId, at: dom.Point, back: bool) 
     let way = reading(lines_in(p, at.node))
     let r = way.bounds(caret_rect(p, at)?)
     let y = r.y + r.h / 2.0
-    let all = spots(p, root)
+    let all = [s for s in spots(p, root) if s.kind != .Fence]
     // Lines can be beside each other, as in tables. The one that the caret is in is where it is, and has its text.
     let best: Option<(f32, f32, bool, Spot)> = .None
     for s in all {
@@ -2033,8 +2179,14 @@ priv fn line_end(mut p: page.Page, root: dom.NodeId, at: dom.Point, back: bool) 
     end_of_line(mut p, all, best?.3, back)
 }
 
-/// The place above or below another one, a line or a screen away.
+/// The place above or below another one, a line or a screen away. Past the first or the last line, that is the end of the text.
 priv fn line_beside(mut p: page.Page, root: dom.NodeId, at: dom.Point, far: bool, back: bool) -> Option<dom.Point> {
+    let found = next_line(mut p, root, at, far, back)
+    if found.is_some() { found } else { line_end(mut p, root, at, back) }
+}
+
+/// The same, if there is another line.
+priv fn next_line(mut p: page.Page, root: dom.NodeId, at: dom.Point, far: bool, back: bool) -> Option<dom.Point> {
     p.update_layout()
     let way = reading(lines_in(p, at.node))
     let r = way.bounds(caret_rect(p, at)?)
@@ -2044,7 +2196,5 @@ priv fn line_beside(mut p: page.Page, root: dom.NodeId, at: dom.Point, far: bool
     let view = way.bounds(paint.Rect { x: 0.0, y: 0.0, w: p.view.width, h: p.view.height })
     // From the far edge of the caret, as in Chrome.
     let by = if far { (way.bounds(bounds(mut p, root)).h.min(view.h) * 0.875 - r.h).max(0.0) } else { 0.0 }
-    // Past the first or the last line, the caret goes to the end of the text.
-    let found = nearest_place(mut p, root, way, x, edge + (if back { -by } else { by }), .Some((edge, back)))
-    if found.is_some() { found } else { line_end(mut p, root, at, back) }
+    nearest_place(mut p, [s for s in spots(p, root) if s.kind != .Fence], way, x, edge + (if back { -by } else { by }), .Some((edge, back)))
 }

@@ -301,6 +301,7 @@ priv fn host_range(p: page.Page, n: dom.NodeId, f: Flat) -> (u64, u64) {
 /// When browsing, the frame to enter or `document` for the way out.
 priv fn move_in_host(mut p: page.Page, host: dom.NodeId, by: str, back: bool, extend: bool) -> dom.NodeId {
     let n = if by == "frame" { p.dom.body() } else { host }
+    p.update_styles()
     let f = flatten(p, n)
     if by == "frame" {
         for x in f.pieces {
@@ -327,7 +328,8 @@ priv fn move_in_host(mut p: page.Page, host: dom.NodeId, by: str, back: bool, ex
             if x.kind == .Object && (if back { x.from + x.len == from } else { x.from == to }) && p.frame_in(x.node).is_some() && can_focus(p, x.node) { return x.node }
         }
     }
-    let place = step_from(mut p, n, f, offset_in(f, p.dom, focus), by, back)
+    let to = step_from(mut p, n, f, offset_in(f, p.dom, focus), by, back)
+    let place = step_beside(mut p, n, f, focus, to, by, back)
     if by != "character" || place != focus { stop_typing(mut p, n) }
     let goal: Option<f32> = if by is "line" | "page" | "paragraph" { p.web.input.goal } else { .None }
     select_span(mut p, if extend { anchor } else { place }, place)
@@ -340,7 +342,7 @@ priv fn move_in_host(mut p: page.Page, host: dom.NodeId, by: str, back: bool, ex
 priv fn step_from(mut p: page.Page, root: dom.NodeId, f: Flat, at: u64, by: str, back: bool) -> dom.Point {
     let .Some(next) = step_in_text(f.text, at, by, back, p.view.windows) else { return host_line(mut p, root, f, at, by, back) }
     p.web.input.wrapped = dom.Point { node: dom.NONE, at: 0 }
-    point_in(f, p.dom, next)
+    point_in(f, p.dom, if by is "character" | "word" { past_fences(p, f, next, back) } else { next })
 }
 
 /// Where the caret goes in an editing host when that depends on how lines are laid out.
@@ -478,6 +480,15 @@ priv fn edit_host(mut p: page.Page, n: dom.NodeId, type: str, data: str) -> bool
     if type == "insertHTML" && is_plain_only(p.dom, n) { return edit_host(mut p, n, "insertFromPaste", text_of_html(mut p, n, data)) }
     p.update_styles()
     if type == "historyUndo" || type == "historyRedo" { return go_back(mut p, n, type == "historyRedo") }
+    if ends(p) is .Some(s) && s.0 == s.1 && table_beside(p, s.1) is .Some((_, behind)) {
+        if type.starts_with("delete") {
+            // The table is selected first, and goes with the next key.
+            if behind == type.ends_with("Backward") { select_span(mut p, dom.Point { at: if behind { s.1.at - 1 } else { s.1.at + 1 }, ..s.1 }, s.1) }
+            if behind || !type.ends_with("Backward") { return false }
+        } else if (type.starts_with("insert") || type is "pasteHTML" | "dropHTML") && !(type is "insertLink" | "insertOrderedList" | "insertUnorderedList") && (data != "" || type is "insertParagraph" | "insertLineBreak" | "insertHorizontalRule") {
+            return insert_beside(mut p, n, s.1, type, data)
+        }
+    }
     let f = flatten(p, n)
     if f.pieces.any({ x => x.kind == .Empty && x.node != n && !p.dom.is_tag(x.node, .Br) }) {
         // Whether empty blocks have a height is for the layout to say.
@@ -943,8 +954,11 @@ priv fn insert_text(mut p: page.Page, root: dom.NodeId, at: dom.Point, text: str
     p.dom.replace_text(place.node, place.at, 0, text)
     let end = dom.Point { node: place.node, at: place.at + dom.units(text) }
     if collapses(p, p.dom.parent_element(place.node)) {
-        hold_spaces(mut p, place)
-        hold_spaces(mut p, end)
+        // A text that comes right behind this one goes on with the line.
+        let more = p.dom.nodes[place.node.i].next
+        let goes_on = more.is_some() && p.dom.kind(more) == .Text && p.dom.nodes[more.i].text != "" && !is_white(p.dom.nodes[more.i].text.byte(0))
+        hold_spaces(mut p, place, goes_on)
+        hold_spaces(mut p, end, goes_on)
     }
     end
 }

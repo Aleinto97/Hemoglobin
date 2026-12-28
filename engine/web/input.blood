@@ -28,6 +28,8 @@ pub struct Input {
     priv goal: Option<f32>
     /// A place where a line is broken, when the caret is at the end of that and not at the start of the next one.
     priv wrapped: dom.Point = dom.Point { node: dom.NONE, at: 0 }
+    /// A place behind a table where the user put the caret: `beside.blood`.
+    priv beside: dom.Point = dom.Point { node: dom.NONE, at: 0 }
     /// The field in which a script selected text last, until `MarkedIn` asks.
     priv marked: dom.NodeId = dom.NONE
     /// The list in which something was chosen last, with the options where that began and where it ended.
@@ -334,6 +336,9 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .SetHover => {
             let old = std.mem.replace(mut p.dom.hover, n)
             state_changed(mut p, old, n)
+            let control = labeled_around(p.dom, n)
+            let before = std.mem.replace(mut p.dom.hover_too, control)
+            if before != control { for x in [before, control] { if x.is_some() { p.dom.touch(x, .Own) } } }
             if n.is_none() { lead_under(mut p, n, 0) }
             js.UNDEFINED
         }
@@ -345,9 +350,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             state_changed(mut p, old, new)
             hold_lead(mut p, new.is_some())
             // Pressing a label presses what it is for.
-            let label = new
-            while label.is_some() && !p.dom.is_tag(label, .Label) { label = p.dom.parent_element(label) }
-            let control = if by_key { n } else if label.is_some() { p.dom.labeled(label) } else { dom.NONE }
+            let control = if by_key { n } else { labeled_around(p.dom, new) }
             let before = std.mem.replace(mut p.dom.pressed, control)
             if before != control { for x in [before, control] { if x.is_some() { p.dom.touch(x, .Own) } } }
             js.UNDEFINED
@@ -465,7 +468,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             let id = p.frame_in(n) ?? return js.UNDEFINED
             let how = js.to_uint32(mut p, p.vm.arg(a, 1))?
             let .Some(realm) = p.near_child(id) else {
-                p.out.push(.ChildInput { id, input: page.In.packed(match how { 0 => .Focused(false), 1 => .Focused(true), 5 | 6 => .CaretEdge(how == 6), _ => .FocusGone }) })
+                p.out.push(.ChildInput { id, input: page.In.packed(match how { 0 => .Focused(false), 1 => .Focused(true), 5 | 6 => .CaretEdge(how == 6), 7 | 8 => .TabEdge(how == 8), _ => .FocusGone }) })
                 return js.UNDEFINED
             }
             let home = p.vm.realm
@@ -982,6 +985,7 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
         .Focused(on) => run_hook(mut p, .WindowFocus, [js.Value.int(if on { 1 } else { 0 })])
         .FocusGone => run_hook(mut p, .WindowFocus, [js.Value.int(2)])
         .CaretEdge(back) => run_hook(mut p, .WindowFocus, [js.Value.int(if back { 6 } else { 5 })])
+        .TabEdge(back) => run_hook(mut p, .WindowFocus, [js.Value.int(if back { 8 } else { 7 })])
         _ => { return hear_database(mut p, m) }
     })
 }
@@ -1291,6 +1295,13 @@ priv fn show_cursor(mut p: page.Page, look: css.Cursor) {
     p.out.push(.Cursor(i))
 }
 
+/// The control of the label that `n` is in, or `NONE`.
+priv fn labeled_around(d: dom.Dom, n: dom.NodeId) -> dom.NodeId {
+    let label = n
+    while label.is_some() && !d.is_tag(label, .Label) { label = d.parent_element(label) }
+    if label.is_some() { d.labeled(label) } else { dom.NONE }
+}
+
 // --- The focus ----------------------------------------------------------------------------------
 
 /// Whether what has the focus shows that: `:focus-visible`.
@@ -1526,9 +1537,9 @@ priv fn collect_stops(p: page.Page, starts: Vec<dom.NodeId>, popover: dom.NodeId
     while work.try_pop() is .Some(n) {
         let has_button = p.dom.top.any { t => t.node == n && t.source.is_some() && t.kind is .Auto | .Hint | .Manual }
         if !p.dom.is_element(n) || has_button && n != popover { continue }
-        let order = parse_int(p.dom.attr_or_empty(n, "tabindex")) ?? 0
-        if order >= 0 {
-            found.push((if order == 0 { std.i64.MAX } else { order }, nodes.len()))
+        let order = tab_order(p.dom, n)
+        if order >= 0 || passes_host(p.dom, n) {
+            found.push((if order <= 0 { std.i64.MAX } else { order }, nodes.len()))
             nodes.push(n)
         }
         // What a host contains shows in its slots.
@@ -1544,11 +1555,19 @@ priv fn collect_stops(p: page.Page, starts: Vec<dom.NodeId>, popover: dom.NodeId
         let hands_on = shadow.is_some() && p.dom.nodes[shadow.i].flags & dom.DELEGATES_FOCUS != 0
         // An open dialog can have the focus, but by itself Tab doesn't stop there.
         let is_quiet = p.dom.is_tag(n, .Dialog) && !p.dom.has_attr(n, "tabindex") && !is_editing_host(p, n)
-        if !hands_on && !is_quiet && can_focus(p, n) && is_group_stop(p.dom, n) && is_list_stop(p, n) { out.push(n) }
+        if !hands_on && !is_quiet && tab_order(p.dom, n) >= 0 && can_focus(p, n) && is_group_stop(p.dom, n) && is_list_stop(p, n) { out.push(n) }
         if shadow.is_some() { collect_stops(p, p.dom.children(shadow), dom.NONE, back, depth + 1, mut out) }
         if p.dom.is_tag(n, .Slot) { collect_stops(p, p.dom.assigned(n), dom.NONE, back, depth + 1, mut out) }
         for t in p.dom.top { if t.source == n && t.kind is .Auto | .Hint | .Manual { collect_stops(p, [t.node], t.node, back, depth + 1, mut out) } }
     }
+}
+
+priv fn tab_order(d: dom.Dom, n: dom.NodeId) -> i64 { parse_int(d.attr_or_empty(n, "tabindex")) ?? 0 }
+
+/// Whether Tab passes a host with all that is in it, but goes on in there now, since it begins there.
+priv fn passes_host(d: dom.Dom, n: dom.NodeId) -> bool {
+    let at = if d.focus.is_some() { d.focus } else { d.start }
+    d.nodes[n.i].shadow.is_some() && at.is_some() && at != n && d.is_around(n, at)
 }
 
 /// Tab stops once in a list of options that is always open: at the one with the focus, the first that is chosen, or the first.
@@ -1859,15 +1878,19 @@ priv fn step_by_key(mut p: page.Page, n: dom.NodeId, key: str) -> bool {
     if p.dom.is_read_only(n) { return false }
     let is_range = p.dom.input_type(n) == .Range
     let l = p.dom.limits(n)
-    let (min, max) = (l.min ?? std.f64.NEG_INFINITY, l.max ?? std.f64.INFINITY)
+    let (min, max) = if is_range { (l.min ?? 0.0, l.max ?? 100.0) } else { (std.f64.NEG_INFINITY, std.f64.INFINITY) }
     let size = l.step ?? (if is_range { (max - min) / 100.0 } else { 1.0 })
     // A page is a tenth of the way, but at least one step.
     let page = ((max - min) / size / 10.0).round().max(1.0)
+    // The arrows that lie along a slider move its handle that way.
+    let ways = p.css.style(n).ways()
+    let is_tall = ways.mode.is_vertical()
+    let (across, up) = (if is_range && !is_tall && ways.backs().0 { -1.0f64 } else { 1.0f64 }, if is_range && is_tall && !ways.backs().1 { -1.0f64 } else { 1.0f64 })
     let steps = match key {
-        "ArrowUp" => 1.0
-        "ArrowDown" => -1.0
-        "ArrowRight" if is_range => 1.0
-        "ArrowLeft" if is_range => -1.0
+        "ArrowUp" => up
+        "ArrowDown" => -up
+        "ArrowRight" if is_range => across
+        "ArrowLeft" if is_range => -across
         "PageUp" if is_range => page
         "PageDown" if is_range => -page
         "Home" if is_range => std.f64.NEG_INFINITY
@@ -1877,9 +1900,10 @@ priv fn step_by_key(mut p: page.Page, n: dom.NodeId, key: str) -> bool {
     let before = p.dom.value(n)
     if steps.is_infinite() {
         set_number(mut p, n, if steps > 0.0 { max } else { min })
+    } else if is_range && l.step.is_none() {
+        set_number(mut p, n, (dom.to_number(.Range, before) ?? min) + steps * size)
     } else {
-        // `step` refuses what has no steps, and there is nothing to do about that here.
-        let _ = try step(mut p, n, steps)
+        if stepped(p.dom, n, steps) is .Some(text) { p.dom.set_value(n, text, false) }
         let c = p.dom.control(n)
         p.dom.controls[c].typed = true
         if p.dom.controls[c].edited is .None { p.dom.controls[c].edited = .Some(before.clone()) }
