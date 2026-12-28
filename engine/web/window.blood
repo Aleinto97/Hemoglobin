@@ -18,7 +18,7 @@ pub enum WindowGet {
 }
 
 @derive(Copy, js.Builtins)
-pub enum WindowDo { Focus, Blur, Close, Stop, Print, Open, Scroll, ScrollTo, ScrollBy, MoveTo, MoveBy, ResizeTo, ResizeBy, RequestResize, CaptureEvents, ReleaseEvents }
+pub enum WindowDo { Focus, Blur, Close, Stop, Print, Open, Scroll, ScrollTo, ScrollBy, MoveTo, MoveBy, ResizeTo, ResizeBy, RequestResize, CaptureEvents, ReleaseEvents, Find }
 
 /// What the built-in scripts ask of the window.
 @derive(Copy, js.Builtins)
@@ -60,18 +60,25 @@ pub enum WindowHelper {
     /// `(text, html, picture)`: puts it on the clipboard: what the text looks like, if that is more, and the bytes of a picture. False if those
     /// are none.
     CopyText
+    /// `(html)`: what a page can read of pasted HTML.
+    ClipboardHtml
     /// `(number, text)`: `Out.Ask`
     AskBrowser
     /// Whether nobody could have changed the page on its way.
     IsSecure
+    /// Whether nobody sees the page. Scripts can change what `document.hidden` says.
+    IsHidden
     /// What `document.cookie` has, one by one.
     Cookies
     /// `(text)`: `document.cookie = text`
     SetCookie
     /// Whether the user did something in this page: 0 no, 1 some time ago, 2 just now.
     UserActed
-    /// Latitude, longitude and accuracy, or `null` when that is none of the page's business.
+    /// Where whoever tests the page wants it to be: latitude, longitude, accuracy and so on, `true` where nobody can find that out, `null` when that is none of the
+    /// page's business, and `undefined` if only the browser knows.
     Place
+    /// `(on, stays)`: `Out.Locate`
+    Locate
     /// `(name)`: the number of a hook for `$.setHook`.
     Hook
     /// `(query)`: a media query as the standard prints it.
@@ -148,6 +155,7 @@ pub fn opened(mut p: page.Page) {
     if p.opening.isolated { p.vm.define(p.vm.global, p.vm.key("SharedArrayBuffer"), p.vm.ctor(.SharedArrayBuffer).value(), js.HIDDEN) }
     if p.opening.kind == .Worker { become_worker(mut p) } else { for name in ["WorkerNavigator", "WorkerLocation", "FileReaderSync", "FileSystemSyncAccessHandle", "RTCRtpScriptTransformer", "RTCTransformEvent", "KeyFrameRequestEvent"] { hide_global(mut p, name) } }
     init_touch(mut p)
+    if p.opening.kind == .Frame { forget_under(mut p) }
     if p.opening.trusted { for i in 0..PARTS.len() { if PARTS[i].trusted { add_globals(mut p, i) } } }
     // Scripts may have looked at the window before this document came into it.
     tell_entries(mut p, "read", [js.TRUE])
@@ -295,12 +303,38 @@ priv fn window_do(mut p: page.Page, f: WindowDo, a: js.Args) -> js.Value fails {
             p.out.push(.Close)
         }
         .Open => { return open_window(mut p, a)? }
+        .Find => {
+            let text = text_arg(mut p, a, 0)?
+            let (exact, back, wraps) = (p.vm.to_bool(p.vm.arg(a, 1)), p.vm.to_bool(p.vm.arg(a, 2)), p.vm.to_bool(p.vm.arg(a, 3)))
+            return js.Value.bool(find_next(mut p, text, exact, back, wraps))
+        }
         .Scroll | .ScrollTo | .ScrollBy => {
             let n = page_scroller(p.dom)
             if n.is_some() { return box_do(mut p, if f is .ScrollBy { .ScrollBy } else { .ScrollTo }, n, a)? }
         }
     }
     js.UNDEFINED
+}
+
+/// `find()`: selects the next place that says this behind what is selected, or the last one before that, and scrolls there.
+priv fn find_next(mut p: page.Page, text: str, exact: bool, back: bool, wraps: bool) -> bool {
+    p.update_layout()
+    let here = selected(p)
+    let (first, last, next): (Option<dom.Span>, Option<dom.Span>, Option<dom.Span>) = (.None, .None, .None)
+    for (from, to) in layout.find(p.tree, p.dom, p.css, mut p.fonts, text).places {
+        if p.dom.kind(from.node) != .Text || p.dom.kind(to.node) != .Text || p.dom.root(from.node) != dom.DOCUMENT || exact && from.node == to.node && p.dom.nodes[from.node.i].text[from.at.to_u64()..to.at.to_u64()] != text { continue }
+        let s = dom.Span { from: dom.Point { node: from.node, at: dom.unit_of(p.dom.nodes[from.node.i].text, from.at.to_u64()) }, to: dom.Point { node: to.node, at: dom.unit_of(p.dom.nodes[to.node.i].text, to.at.to_u64()) } }
+        if first.is_none() { first = .Some(s) }
+        last = .Some(s)
+        let is_ahead = if here is .Some(h) { if back { p.dom.cmp_points(s.to, h.from) != .Greater } else { p.dom.cmp_points(s.from, h.to) != .Less } } else { true }
+        if is_ahead && (back || next.is_none()) { next = .Some(s) }
+    }
+    if next.is_none() && wraps { next = if back { last } else { first } }
+    let .Some(s) = next else { return false }
+    select_span(mut p, s.from, s.to)
+    let rects = span_rects(mut p, s)
+    if !rects.is_empty() { show_part(mut p, s.from.node, rects[0]) }
+    true
 }
 
 priv fn window_help(mut p: page.Page, f: WindowHelper, a: js.Args) -> js.Value fails { js.Throw } {
@@ -362,14 +396,13 @@ priv fn window_help(mut p: page.Page, f: WindowHelper, a: js.Args) -> js.Value f
             js.UNDEFINED
         }
         .Place => {
-            let said = permission(p, "geolocation")
-            if said is .Some(state) && state != "granted" { return js.NULL }
-            // `true`: it is allowed, but nobody knows.
-            let at = p.opening.place ?? return if said.is_some() { js.TRUE } else { js.NULL }
-            if at.is_lost { return js.TRUE }
-            let parts: Vec<js.Value> = [js.Value.num(at.latitude), js.Value.num(at.longitude), js.Value.num(at.accuracy)]
-            for x in [at.altitude, at.altitude_accuracy, at.heading, at.speed] { parts.push(if x is .Some(n) { js.Value.num(n) } else { js.NULL }) }
-            p.vm.new_array(parts).value()
+            let at = p.opening.place ?? return js.UNDEFINED
+            if permission(p, "geolocation") is .Some(state) && state != "granted" { return js.NULL }
+            if at.is_lost { js.TRUE } else { place_parts(mut p, at) }
+        }
+        .Locate => {
+            p.out.push(.Locate { on: p.vm.to_bool(x), stays: p.vm.to_bool(p.vm.arg(a, 1)) })
+            js.UNDEFINED
         }
         .HistoryLength => js.Value.int(p.web.api.history_length.to_u64())
         .HistoryState => history_state(mut p)
@@ -438,6 +471,7 @@ priv fn window_help(mut p: page.Page, f: WindowHelper, a: js.Args) -> js.Value f
             p.vm.new_array([name, js.Value.int(angle.to_u64())]).value()
         }
         .IsOffline => js.Value.bool(p.opening.costume.is_offline)
+        .ClipboardHtml => text_value(mut p, harmless(mut p, text_arg(mut p, a, 0)?))
         .CopyText => {
             let (text, html) = (text_arg(mut p, a, 0)?, if a.len > 1 { text_arg(mut p, a, 1)? } else { "" })
             let image: Vec<u8> = []
@@ -455,6 +489,7 @@ priv fn window_help(mut p: page.Page, f: WindowHelper, a: js.Args) -> js.Value f
             js.UNDEFINED
         }
         .IsSecure => js.Value.bool(is_secure(p))
+        .IsHidden => js.Value.bool(p.hidden)
         .Cookies => {
             let out: Vec<js.Value> = []
             for c in p.opening.cookies.text.split("; ") { if c != "" { out.push(text_value(mut p, c.clone())) } }
@@ -521,8 +556,8 @@ priv fn window_help(mut p: page.Page, f: WindowHelper, a: js.Args) -> js.Value f
             let transfer = p.vm.objs[p.vm.arg(a, 1).obj_or_none().id].items.clone()
             let packed = pack(mut p, x, transfer, !p.vm.to_bool(p.vm.arg(a, 2)))?
             let bytes = new_bytes(mut p, packed.bytes.clone())
-            let objects = p.vm.new_array(packed.objects.clone())
-            p.vm.new_array([bytes, objects.value()]).value()
+            let (objects, lent) = (p.vm.new_array(packed.objects.clone()), p.vm.new_array(packed.lent.clone()))
+            p.vm.new_array([bytes, objects.value(), lent.value()]).value()
         }
         .Unpack => {
             let objects = p.vm.objs[p.vm.arg(a, 1).obj_or_none().id].items.clone()
@@ -789,6 +824,20 @@ pub fn copy_image(mut p: page.Page, address: str) {
     let b = if p.images.at(address).pixels is .Some(b) { b.to_owned() } else if p.images.at(address).drawing is .Some(d) { d.pixels(mut p.fonts, 1.0) } else { return }
     let html = "<img src=\"${address.replace("&", "&amp;").replace("\"", "&quot;")}\">"
     p.out.push(.Copy(page.Clip { text: "", html, image: encode_picture(b, .None, "image/png", 1.0).0 }))
+}
+
+/// The numbers of `GeolocationCoordinates`.
+priv fn place_parts(mut p: page.Page, at: page.Place) -> js.Value {
+    let parts: Vec<js.Value> = [js.Value.num(at.latitude), js.Value.num(at.longitude), js.Value.num(at.accuracy)]
+    for x in [at.altitude, at.altitude_accuracy, at.heading, at.speed] { parts.push(if x is .Some(n) { js.Value.num(n) } else { js.NULL }) }
+    p.vm.new_array(move parts).value()
+}
+
+/// There is news of where this computer is: `said` by whoever tests the page, `came` from the browser, or the page was `shown` or hidden.
+pub fn placed(mut p: page.Page, what: str, at: Option<page.Place> = .None, refused: bool = false) {
+    if p.web.hooks[Hook.index(.Placed)].is_undefined() { return }
+    let args: Vec<js.Value> = [text_value(mut p, what.clone()), if at is .Some(x) { place_parts(mut p, x) } else { js.UNDEFINED }, js.Value.bool(refused)]
+    tell_hook(mut p, .Placed, move args)
 }
 
 /// `In.Allows`

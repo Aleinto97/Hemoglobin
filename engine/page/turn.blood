@@ -83,6 +83,7 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
                 let _ = web.got_failed(mut p, id, message)
             }
         }
+        .Sent { id, sent } => web.got_sent(mut p, id, sent)
         .Font { id, data, like } => {
             let _ = p.loader.fonts.remove(id)
             if like is .Some(other) { data = p.fonts.file(other) }
@@ -97,6 +98,7 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
             p.hidden_at = p.now
             p.screen.ahead = .None
             p.films.rouse()
+            web.placed(mut p, "shown")
             if p.hidden { p.css.begin_moves(); p.tidying_soon(p.now) }
             let document = web.wrap(mut p, dom.DOCUMENT)
             web.fire_later(mut p, document, "visibilitychange", js.UNDEFINED)
@@ -148,9 +150,9 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         .Stored { session, key, old, new, url, heard } => web.stored(mut p, session, key, old, new, url, heard)
         .Place(place) => {
             p.opening.place = place
-            let f = p.web.hooks[web.Hook.index(.Placed)]
-            if !f.is_undefined() { p.later(.Call { f, this: js.UNDEFINED, args: [] }) }
+            web.placed(mut p, "said")
         }
+        .Located { place, refused } => web.placed(mut p, "came", place, refused)
         .Dress(c) => p.dress(move c)
         .Answer(text) => web.got_answer(mut p, move text)
         .Allows { what, said, clip } => web.allowed(mut p, what, said, clip)
@@ -196,14 +198,21 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
             if beat > 0.0 { p.screen.beat = beat }
         }
         .Paint => {
-            // Whoever asks needs all of it, also what a film shows.
+            // Whoever asks needs all of it, also what a film shows, and large pictures that another thread has yet to read.
             p.films.below.held = p.now + HELD
+            p.images.late.clear()
             p.make_ready()
             p.screen.whole = true
             p.show()
         }
         // What the user does waits for its turn, in order.
-        other => p.inbox.push_back(move other)
+        other => {
+            if other is .Posted { from, .. } {
+                let (n, closed) = p.web.api.posted.get_cloned(from) ?? (0, false)
+                p.web.api.posted.insert(from, (n + 1, closed))
+            }
+            p.inbox.push_back(move other)
+        }
     }
 }
 
@@ -455,6 +464,7 @@ priv fn Page.wakes_at(p: Page) -> Option<f64> {
     if !p.hidden && !p.is_unseen() && !p.screen.waits && !p.awaits_fonts() {
         at = at.min(p.moves_at().min(p.flips_at()).max(p.screen.next))
         if p.caret_blinks() { at = at.min((p.screen.blinks + BLINK).max(p.screen.next)) }
+        at = at.min(p.bars_due().max(p.screen.next))
         if p.screen.owes && p.may_show() { at = at.min((p.screen.looked + STOCK).max(p.screen.next)) }
     }
     // A sharp picture comes once they rest.
@@ -511,6 +521,7 @@ priv fn slot_of(m: Mouse) -> u64 { std.num.min(m.finger.to_u64(), MOST_FINGERS) 
 /// Passes on what the user did.
 priv fn Page.user_did(mut p: Page, move m: In) {
     m = p.through_glass(m)
+    if m is .Keep { return p.keep_whole() }
     p.note_typing(m)
     if m is .Mouse(e) && p.grips(e) { return }
     // What fills the screen does so as a whole.
@@ -518,6 +529,9 @@ priv fn Page.user_did(mut p: Page, move m: In) {
     p.dom.by_person = true
     let done = web.user_did(mut p, m)
     p.dom.by_person = false
+    if m is .Posted { from, .. } && p.web.api.posted.remove(from) is .Some((n, closed)) {
+        if n > 1 { p.web.api.posted.insert(from, (n - 1, closed)) } else if closed { let _ = p.web.api.windows_known.remove(from) }
+    }
     if done is .Some(r) {
         p.ended(r)
         return

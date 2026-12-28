@@ -24,7 +24,10 @@ pub struct Loader {
     streams: Vec<Stream> = []
     /// Looks for what the document will want while a script holds it up. What came of that and nobody wanted yet.
     scout: htm.Scout
+    sought_sheets: bool = false
     ahead: Vec<Load>
+    /// During the wait for the head: ordinary pictures by request and server, with the request until it goes out.
+    paced: Vec<(u32, str, Option<Request>)> = []
     /// Events of pictures for when the scripts of an XML file ran.
     told: Vec<(dom.NodeId, str)> = []
     /// What `Out.Font` asked for, and for `local()` where to look next.
@@ -172,6 +175,10 @@ struct Load {
     links: Vec<dom.NodeId> = []
     /// When all of it was here. A long script may keep it waiting after that.
     came: f64 = 0.0
+    /// `What.Ahead` is for a module.
+    is_module: bool = false
+    /// The script in `data` once another thread has read it, and the encoding that it took if the file and the server don't name one.
+    script: Option<(js.Script, str)> = .None
 }
 
 @derive(Eq)
@@ -391,8 +398,10 @@ struct Manner {
     by: dom.NodeId = dom.NONE
     /// Which of `REFERRER_POLICIES` the element has.
     policy: u8 = 0
-    /// As in `Load.links`.
+    /// As in `Load.links` and `Load.is_module`.
     link: dom.NodeId = dom.NONE
+    is_module: bool = false
+    important: bool = false
 }
 
 /// What the `crossorigin` attribute of an element says.
@@ -468,8 +477,10 @@ fn Page.load(mut p: Page, wanted: str, purpose: Purpose, move what: What, how: M
     let is_let = what is .Script(_, _) | .Module(_, _, _) | .Ahead { .. } | .Map(_) || p.allows(ask)
     let same: What = .Ahead { purpose, mode: how.mode, credentials: how.credentials, integrity: integrity.clone() }
     let is_early = what is .Ahead { .. }
+    let important = purpose == .Image && (how.important || how.by.is_some() && p.dom.attr_or_empty(how.by, "fetchpriority").eq_ignore_ascii_case("high"))
     if is_let && p.loader.loads.find_index({ l => l.asked == asked && (is_early || l.what == same) }) is .Some(i) {
         if how.link.is_some() { p.loader.loads[i].links.push(how.link) }
+        if important { p.let_picture_go(p.loader.loads[i].id) }
         if is_early { return }
         p.loader.loads[i].what = move what
         p.loader.loads[i].holds = how.holds
@@ -487,14 +498,20 @@ fn Page.load(mut p: Page, wanted: str, purpose: Purpose, move what: What, how: M
         return
     }
     let id = p.take_id()
-    let load = Load { id, what: move what, asked: move asked, url: address.clone(), head: .None, data: [], problem: .None, holds: how.holds, links: if how.link.is_some() { [how.link] } else { [] } }
+    let load = Load { id, what: move what, asked: move asked, url: address.clone(), head: .None, data: [], problem: .None, holds: how.holds, links: if how.link.is_some() { [how.link] } else { [] }, is_module: how.is_module }
     if !is_let {
         load.problem = .Some("")
         p.loader.arrived.push_back(move load)
         return
     }
     let known = p.opening.kept_file(address)
-    if known.is_none() { known = web.blob_at(mut p, address) }
+    // What is in a large file of the user only the browser reads.
+    let own: Option<Made> = if known.is_none() { web.blob_at(mut p, address) } else { .None }
+    if own is .Some(m) && m.lent.is_empty() {
+        let .Some(m) = move std.mem.replace(mut own, .None) else { return }
+        let Made { type, data, .. } = move m
+        known = .Some((move type, move data))
+    }
     if address.starts_with("data:") || known.is_some() {
         let is_known = known.is_some()
         let found: Option<(str, Vec<u8>)> = if is_known { move known } else { try { .Some(url.data(url.parse(address, .None)?)?) } catch { url.BadUrl { .. } => .None } }
@@ -520,11 +537,45 @@ fn Page.load(mut p: Page, wanted: str, purpose: Purpose, move what: What, how: M
         if policy == 0 { policy = own }
     }
     p.loader.loads.push(move load)
-    p.out.push(.Fetch(Request {
+    if move own is .Some(m) { return p.out.push(.Fetch(m.request(id, address))) }
+    let request = Request {
         id, url: address.clone(), method: "GET", headers: [], body: [], purpose, mode: how.mode, credentials: how.credentials,
         from_set: how.from_set,
         redirect: .Follow, cache: .Default, referrer, referrer_policy: REFERRER_POLICIES[policy].clone(), integrity: integrity.clone(), rules: p.rules_for(ask),
-    }))
+    }
+    if purpose == .Image && !important && p.waits_for_head() {
+        if (try url.parse(address, .None)) is .Ok(u) && u.scheme is "http" | "https" {
+            let host = u.authority()
+            let active: u32 = 0
+            for x in p.loader.paced { if x.1 == host && x.2.is_none() { active += 1; if active == 5 { break } } }
+            if active == 5 {
+                p.loader.paced.push((id, move host, .Some(move request)))
+                return
+            }
+            p.loader.paced.push((id, move host, .None))
+        }
+    }
+    p.out.push(.Fetch(move request))
+}
+
+/// Leave the connection to what the first picture of the page needs.
+priv fn Page.waits_for_head(p: Page) -> bool {
+    let l: view Loader = p.loader
+    l.stage != .Loaded && (l.blocking.any({ n => p.dom.is_tag(p.dom.nodes[n.i].parent, .Head) }) || p.head_script(l.waiting) ||
+        l.late.any({ n => p.head_script(n) }) || l.any_order.any({ x => p.head_script(x.node) }) || l.in_order.any({ n => p.head_script(n) }))
+}
+
+priv fn Page.head_script(p: Page, n: dom.NodeId) -> bool {
+    n.is_some() && p.dom.is_tag(p.dom.nodes[n.i].parent, .Head) && !p.loader.sources.contains(n.i)
+}
+
+/// A preload turned out to be important, or a request ended and the next one may go.
+priv fn Page.let_picture_go(mut p: Page, id: u32) {
+    let i = p.loader.paced.find_index({ x => x.0 == id }) ?? return
+    let (_, host, held) = p.loader.paced.try_remove(i) ?? return
+    if move held is .Some(r) { p.out.push(.Fetch(move r)); return }
+    let j = p.loader.paced.find_index({ x => x.1 == host && x.2.is_some() }) ?? return
+    if move std.mem.replace(mut p.loader.paced[j].2, .None) is .Some(r) { p.out.push(.Fetch(move r)) }
 }
 
 /// Whether what a script asks for is on its way already, or there. Then it gets that.
@@ -547,9 +598,29 @@ pub fn Page.load_track(mut p: Page, n: dom.NodeId, address: str) -> u32 {
     id
 }
 
-/// While a script holds up the parser, ask for scripts, stylesheets and pictures marked as important.
+/// While a script holds up the parser, ask for scripts, sheets, fonts and pictures marked as important.
 fn Page.look_ahead(mut p: Page) {
-    for f in p.loader.scout.look(p.loader.parser) {
+    let found = p.loader.scout.look(p.loader.parser)
+    p.ask_ahead(found, true)
+}
+
+/// Once, before sending the first batch of scripts that don't stop the parser, give the sheets in the rest of the head their turn.
+priv fn Page.sheets_first(mut p: Page, before: u64) {
+    if p.loader.sought_sheets || p.loader.parsing != .Ready || p.dom.body().is_some() { return }
+    let scripts: Vec<Out> = []
+    while p.out.len() > before && p.out[p.out.len() - 1] is .Fetch(r) && r.purpose == .Script {
+        scripts.push(p.out.try_pop() ?? break)
+    }
+    if scripts.is_empty() { return }
+    p.loader.sought_sheets = true
+    let scout = htm.Scout.new()
+    let found = scout.look(p.loader.parser, true)
+    p.ask_ahead(found, false)
+    while scripts.try_pop() is .Some(m) { p.out.push(move m) }
+}
+
+priv fn Page.ask_ahead(mut p: Page, found: Vec<htm.Find>, blocked: bool) {
+    for f in found {
         let how = manner_in(f.attr("crossorigin"))
         let purpose: Purpose = match f.name { "img" => .Image, "script" => .Script, _ => .Style }
         let wanted = if purpose == .Image {
@@ -557,10 +628,23 @@ fn Page.look_ahead(mut p: Page) {
             !(f.attr("loading") ?? "").eq_ignore_ascii_case("lazy") && !p.loader.parser.holds().any({ n => p.dom.is_tag(n, .Picture) })
         } else if purpose == .Script {
             let kind = script_kind(f.attr("type"), f.attr("language"))
-            if kind == .Module { how = Manner { mode: .Cors, credentials: if how.mode == .Cors { how.credentials } else { .SameOrigin } } }
+            if !blocked {
+                // Sheets beyond the next blocking script must not get in its way.
+                if kind == .Classic && f.attr("src").is_some() && f.attr("async").is_none() && f.attr("defer").is_none() && f.attr("nomodule").is_none() { break }
+                continue
+            }
+            if kind == .Module { how = Manner { mode: .Cors, credentials: if how.mode == .Cors { how.credentials } else { .SameOrigin }, is_module: true } }
             kind == .Module || kind == .Classic && f.attr("nomodule").is_none()
         } else {
             let (rel, media) = ((f.attr("rel") ?? "").ascii_lower_str().split_whitespace(), f.attr("media") ?? "")
+            if blocked && rel.contains("preload") && !rel.contains("stylesheet") && !rel.contains("icon") && !rel.contains("modulepreload") {
+                let priority = f.attr("fetchpriority") ?? ""
+                let kind = (f.attr("as") ?? "").ascii_lower_str()
+                if kind == "image" && priority.eq_ignore_ascii_case("high") || kind is "style" | "font" && !priority.eq_ignore_ascii_case("low") {
+                    p.preload(f.attributes(), dom.NONE, true, true)
+                }
+                continue
+            }
             rel.contains("stylesheet") && !rel.contains("alternate") && f.attr("disabled").is_none() && (media == "" || p.css.media_matches(media, p.viewport()))
         }
         if !wanted { continue }
@@ -577,9 +661,9 @@ fn Page.look_ahead(mut p: Page) {
         }
         let integrity = if purpose == .Image { "" } else { f.attr("integrity") ?? if how.mode == .Cors { p.loader.map.hashes.get_cloned(u) ?? "" } else { "" } }
         if !p.would_allow(PolicyAsk { directive: directive_for(purpose), address: u.clone(), nonce: f.attr("nonce") ?? "", integrity: integrity.clone() }) { continue }
-        if u.starts_with("data:") || u.starts_with("blob:") || p.loader.loads.any({ l => l.asked == u }) || p.loader.ahead.any({ l => l.asked == u }) { continue }
+        if u.starts_with("data:") || u.starts_with("blob:") || purpose != .Image && p.loader.loads.any({ l => l.asked == u }) || p.loader.ahead.any({ l => l.asked == u }) { continue }
         let what: What = .Ahead { purpose, mode: how.mode, credentials: how.credentials, integrity: integrity.clone() }
-        p.load(u, purpose, move what, Manner { holds: false, policy: referrer_policy_in(f.attr("referrerpolicy") ?? ""), ..how }, integrity)
+        p.load(u, purpose, move what, Manner { holds: false, important: purpose == .Image, policy: referrer_policy_in(f.attr("referrerpolicy") ?? ""), ..how }, integrity)
     }
 }
 
@@ -611,17 +695,79 @@ fn Page.load_failed(mut p: Page, i: u64, move message: str) {
 }
 
 fn Page.load_ended(mut p: Page, i: u64) {
-    if move p.loader.loads.try_remove(i) is .Some(l) { p.loader.arrived.push_back(Load { came: p.now, ..l }) }
+    if !p.loader.paced.is_empty() { p.let_picture_go(p.loader.loads[i].id) }
+    if !p.read_elsewhere(i) { p.load_over(i) }
 }
 
-/// Whether the next thing that is there is a module.
-priv fn Loader.has_module(l: Loader) -> bool { l.arrived.front() is .Some(x) && x.what is .Module(_, _, _) }
+priv fn Page.load_over(mut p: Page, i: u64) { if move p.loader.loads.try_remove(i) is .Some(l) { p.loader.arrived.push_back(Load { came: p.now, ..l }) } }
+
+/// A file with a long script, which another thread reads while the page does something else.
+pub struct Unread {
+    realm: u8
+    load: u32
+    data: Vec<u8>
+    charset: Option<str>
+    otherwise: str
+    is_module: bool
+    script: Option<js.Script> = .None
+}
+
+pub fn Unread.read(mut u: Unread) {
+    let script = js.Script { text: if u.is_module { htm.decode_utf8(u.data) } else { htm.decode_file(u.data, u.charset, u.otherwise) } }
+    script.read(u.is_module)
+    u.script = .Some(move script)
+}
+
+/// Whether what is in there is a module, if it is a script.
+priv fn Load.has_module(l: Load) -> Option<bool> {
+    match l.what {
+        .Script(_, _) => .Some(false)
+        .Module(key, _, _) => {
+            let (_, kind, _) = key_parts(key)
+            if kind == "" { .Some(true) } else { .None }
+        }
+        .Ahead { purpose: .Script, .. } => .Some(l.is_module)
+        _ => .None
+    }
+}
+
+/// Has another thread read what came, if there is one and that is worth it. Until then it counts as being on its way. Answers whether it does.
+priv fn Page.read_elsewhere(mut p: Page, i: u64) -> bool {
+    let l: view Load = p.loader.loads[i]
+    // The browser keeps the files of a service worker as they are.
+    if !p.near.has_hands || l.problem.is_some() || l.data.len() < js.WORTH_A_THREAD || p.opening.worker != 0 { return false }
+    let is_module = l.has_module() ?? return false
+    let (load, charset, otherwise) = (l.id, charset_in(l.type()), if l.what is .Script(n, _) { p.encoding_for(n) } else { p.encoding() })
+    p.near.unread.push(Unread { realm: p.realm, load, data: std.mem.take(mut p.loader.loads[i].data), charset, otherwise, is_module })
+    true
+}
+
+/// Another thread has read a script.
+pub fn Page.has_read(mut p: Page, move u: Unread) {
+    if !p.near.seats[u.realm.to_u64()].held { return }
+    js.turn(mut p, u.realm)
+    if p.find_load(u.load) is .Some(i) {
+        let Unread { data, script, otherwise, .. } = move u
+        p.loader.loads[i].data = move data
+        p.loader.loads[i].script = if move script is .Some(s) { .Some((move s, move otherwise)) } else { .None }
+        p.load_over(i)
+    }
+    js.turn(mut p, 0)
+}
+
+/// Whether the next thing that is there is a module that nobody has read yet.
+priv fn Loader.has_module(l: Loader) -> bool { l.arrived.front() is .Some(x) && x.what is .Module(_, _, _) && x.script.is_none() }
 
 /// Deals with one thing that is there, or runs one script whose turn it is. `false` when there is nothing.
 fn Page.load_step(mut p: Page) -> bool {
+    if !p.loader.paced.is_empty() && !p.waits_for_head() {
+        for (_, _, held) in move std.mem.take(mut p.loader.paced) { if move held is .Some(r) { p.out.push(.Fetch(move r)) } }
+    }
     // As much of the document as there is comes first: scripts that don't wait for it may count on the rest.
     if p.loader.parsing == .Ready {
+        let before = p.out.len()
         p.parse()
+        if p.out.len() > before { p.sheets_first(before) }
         return true
     }
     if p.screen.seen.dom == std.u64.MAX && p.loader.has_module() {
@@ -643,7 +789,7 @@ fn Page.load_step(mut p: Page) -> bool {
 }
 
 priv fn Page.arrive(mut p: Page, move l: Load) {
-    let links = std.mem.take(mut l.links)
+    let (links, script) = (std.mem.take(mut l.links), std.mem.take(mut l.script))
     for n in links { p.tell(n, if l.problem.is_none() { "load" } else { "error" }) }
     if l.what is .Ahead { .. } {
         // A preload that failed is no reason not to try again.
@@ -662,8 +808,8 @@ priv fn Page.arrive(mut p: Page, move l: Load) {
             }
             p.end_document(l.head)
         }
-        .Script(n, terms) => p.script_came(n, terms, l)
-        .Module(key, _, terms) => p.module_came(key, terms, l)
+        .Script(n, terms) => p.script_came(n, terms, l, move script)
+        .Module(key, _, terms) => p.module_came(key, terms, l, move script)
         .Sheet(n) => p.sheet_came(n, l)
         .Import(id) => p.import_came(id, l)
         .Picture(address) => p.picture_came(address, l)
@@ -736,6 +882,8 @@ priv fn Page.encoding_around(p: Page) -> Option<str> {
 /// The head of the document came: its type decides how it is read.
 priv fn Page.begin_document(mut p: Page, h: Head) {
     p.loader.began = p.now
+    // The page around this frame may not have been laid out with it yet, and what loads first goes by its size.
+    if p.phone.room == (0.0, 0.0) { p.fit_view() }
     web.note_moment(mut p, .ResponseStart)
     let type = type_in(h.headers)
     let kind = essence(type)
@@ -859,7 +1007,7 @@ priv fn Page.start_worker(mut p: Page) {
     p.loader.stage = .Loaded
     p.ready = .Complete
     if p.opening.module {
-        match try p.new_module(text, address, 1, p.loader.keep(Terms { credentials: p.opening.credentials })) {
+        match try p.new_module(js.Script { text }, address, 1, p.loader.keep(Terms { credentials: p.opening.credentials })) {
             .Ok(id) => p.wait_for(.Worker, "", id)
             .Err(e) => p.refuse_worker(e.value)
         }
@@ -1192,6 +1340,7 @@ pub fn Page.reopen(mut p: Page) {
     p.dom.limited_quirks = false
     p.loader.parser = htm.Parser.new()
     p.loader.scout = htm.Scout.new()
+    p.loader.sought_sheets = false
     p.loader.shape = .Html
     p.loader.parsing = .Hungry
     p.loader.refresh = .None
@@ -1238,6 +1387,7 @@ pub fn Page.halt(mut p: Page) {
     let ids = [l.id for l in p.loader.loads]
     for id in p.requests.keys() { ids.push(id) }
     p.loader.drop_document()
+    p.loader.paced = []
     // Fonts have other addresses to try.
     for l in mut p.loader.loads {
         let font: Option<u32> = if l.what is .Font { id, .. } { .Some(id) } else { .None }

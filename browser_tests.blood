@@ -467,6 +467,19 @@ priv fn Browser.show_all(mut b: Browser, id: u32, sights: [(u32, page.Sight)]) n
     for (n, sight) in sights { b.say(n, .Reply { id, reply: .Shows(sight.clone()) }) }
 }
 
+test "the numbers of things seen in snapshots have a limit even without names" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (_, top) = b.pretend_tab("https://a.example/")
+            let site = Known {}
+            for i in 0..MAX_KNOWN { site.seen.insert(i.to_u32(), 1) }
+            b.tabs[0].last_told.sites.push(("https://a.example", move site))
+            let _ = b.learn(top, page.Sight { lines: "button \u{2}1.0\u{2}" })
+            assert b.tabs[0].last_told.sites[0].1.seen.len() < MAX_KNOWN
+        }
+    } }
+}
+
 test "what happens in a frame, around it, or in one that came is told at once" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
@@ -573,8 +586,8 @@ test "the second tab is 2 also when another one was closed, and a dialog that di
             let _ = b.tell_all(live, sight.clone(), false)
             b.run_as(2, "dialog", "{\"do\":\"accept\"}")
             b.run_as(3, "click", "{\"target\":\"Rename\"}")
-            b.say(live, .Reply { id: 3, reply: .Did { note: "", before: .None, meanwhile: "", sight, focus: "", lost: false } })
-            assert b.news.any({ n => n is .Answer(a) && a.id == 3 && a.text == "Nothing changed that can be read. The dialog that you answered in advance didn't come." })
+            b.say(live, .Reply { id: 3, reply: .Did { note: page.UNHEARD, before: .None, meanwhile: "", sight, focus: "", lost: false } })
+            assert b.news.any({ n => n is .Answer(a) && a.id == 3 && a.text == "Nothing changed that can be read. No script listened to the click. The dialog that you answered in advance didn't come." })
             b.finish(4, last, NOTHING_CHANGED, [], false)
             assert b.news.any({ n => n is .Answer(a) && a.id == 4 && a.text == NOTHING_CHANGED })
             b.run_as(6, "close", "{\"tab\":$closed}")
@@ -771,6 +784,40 @@ test "a page has more than 30 s to say that a promise takes too long" {
             let _ = b.pretend_tab("https://a.example/")
             b.run_as(1, "eval", "{\"script\":\"later()\"}")
             assert b.runs[0].due > std.sys.Clock.now() + 32 * SECOND
+        }
+    } }
+}
+
+test "the notes of an agent do not keep every request after it leaves the log" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (id, one) = b.pretend_tab("https://a.example/")
+            assert b.net.place(one, "https://a.example/", .Public, .None, b.who_at(one))
+            for i in 1..5u32 {
+                for _ in 0..300 { b.net.log_refused(one, "GET", "https://a.example/next", .Fetch, "offline") }
+                b.finish(i, id, "Fine", [], false)
+                assert b.news.any({ n => n is .Answer(a) && a.id == i && a.text.contains("Request failed") })
+            }
+            b.finish(5, id, "Fine", [], false)
+            assert b.news.any({ n => n is .Answer(a) && a.id == 5 && a.text == "Fine" })
+            assert b.tabs[0].requests_told.len() == b.net.log(one).len()
+        }
+    } }
+}
+
+test "the notes of an agent forget old errors like the console does" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (id, one) = b.pretend_tab("https://a.example/")
+            assert b.net.place(one, "https://a.example/", .Public, .None, b.who_at(one))
+            b.net.log_refused(one, "GET", "https://a.example/image", .Image, "offline")
+            for i in 1..3u32 {
+                for j in 1..601u64 { b.tabs[0].note("error: ${"a".repeat(j)} ${"x".repeat(200)} ${"b".repeat(i.to_u64())}") }
+                b.finish(i, id, "Fine", [], false)
+            }
+            assert b.tabs[0].told.len() <= MAX_LOG
+            b.finish(3, id, "Fine", [], false)
+            assert b.news.any({ n => n is .Answer(a) && a.id == 3 && a.text == "Fine" })
         }
     } }
 }
@@ -1107,6 +1154,21 @@ test "a page knows who led to it, but not what was in the tab before" {
     } }
 }
 
+test "pages hear when a window they know only by messages is gone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (_, top) = b.pretend_tab("https://a.example/")
+            for _ in 0..10 {
+                let (tab, other) = b.pretend_tab("https://b.example/")
+                let id = b.called(top, other)
+                b.close_tab(tab)
+                assert b.sent(top).any({ m => m is .WindowGone(gone) && gone == id })
+            }
+            assert b.known.is_empty()
+        }
+    } }
+}
+
 test "messages to the top, and back to whoever sent them" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
@@ -1124,6 +1186,34 @@ test "messages to the top, and back to whoever sent them" {
             let (_, elsewhere) = b.pretend_tab("https://b.example/")
             b.say(elsewhere, .Post { to: from, data: [4], target: "*", ports: [] })
             assert !b.sent(inner).any({ m => m is .Posted { .. } })
+        }
+    } }
+}
+
+test "what opens beside a field in a frame opens where the pages around it say that this is" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (_, top) = b.pretend_tab("https://a.example/")
+            let far = b.pretend(.Child(top), 5, "https://b.example/")
+            let inner = b.pretend(.Child(far), 6, "https://c.example/")
+            let area = page.ItemArea { x: 1.0, y: 2.0, width: 30.0, height: 4.0 }
+            b.news.clear()
+            b.show_list(inner, paint.Rect { x: 1.0, y: 2.0, w: 30.0, h: 4.0 }, [], ["ada"], "", [])
+            // One after the other says where that is, and hears nothing of what it is about.
+            for (around, id, x) in [(far, 6u32, 11.0f32), (top, 5, 21.0)] {
+                assert b.news.is_empty()
+                let ask: Option<u32> = .None
+                for m in b.sent(around) { if m is .ChildPlace { id: child, ask: n, area: a } && child == id && a == (if around == far { area } else { page.ItemArea { x: 11.0, ..area } }) { ask = .Some(n) } }
+                let ask = ask ?? 0
+                b.say(inner, .Place { ask, area })
+                b.say(around, .Place { ask: ask + 1, area })
+                assert ask != 0 && b.news.is_empty() && b.placings.len() == 1
+                b.say(around, .Place { ask, area: page.ItemArea { x, ..area } })
+            }
+            assert b.placings.is_empty() && b.news.len() == 1 && b.news[0] is .Logins { page: from, top: t, place, .. } && from == inner && t == top && place == paint.Rect { x: 21.0, y: 2.0, w: 30.0, h: 4.0 }
+            // Those that nobody answers make room for others.
+            for _ in 0..40 { b.say(inner, .Menu(page.Menu { x: 1.0, y: 1.0, link: "", image: "", film: "", selected: "", editable: false })) }
+            assert b.placings.len() == MOST_PLACINGS && b.news.len() == 1
         }
     } }
 }
@@ -1293,11 +1383,11 @@ test "what is behind a blob: address comes from the page that made it" {
             assert b.sent(other).is_empty() && b.sent(two).any({ m => m is .FindBlob { url: "blob:https://a.example/1", .. } }) && b.sent(three).len() == 1
             let ask = b.blob_asks[0].id
             // Nobody else is asked, and nobody answers twice.
-            b.say(other, .Blob { id: ask, found: .Some(("text/html", [1])) })
+            b.say(other, .Blob { id: ask, found: .Some(page.Made { type: "text/html", data: [1] }) })
             b.say(two, .Blob { id: ask, found: .None })
-            b.say(two, .Blob { id: ask, found: .Some(("text/html", [1])) })
+            b.say(two, .Blob { id: ask, found: .Some(page.Made { type: "text/html", data: [1] }) })
             assert b.sent(one).is_empty()
-            b.say(three, .Blob { id: ask, found: .Some(("text/x\n", [7])) })
+            b.say(three, .Blob { id: ask, found: .Some(page.Made { type: "text/x\n", data: [7] }) })
             let got = b.sent(one)
             assert got.len() == 2 && got[0] is .Head(h) && h.id == 5 && h.headers.any({ x => x.0 == "content-type" && x.1 == "text/x " }) && got[1] is .Body { id: 5, data, done: true } && data == [7]
             // One that nobody has, and one whose maker is gone.
@@ -1874,6 +1964,26 @@ test "pages of the website that is open hear where the user may be" {
     } }
 }
 
+test "files that are dropped on a frame go to its page alone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (_, top) = b.pretend_tab("https://a.example/")
+            let frame = b.pretend(.Child(top), 5, "https://b.example/")
+            // A page can only pass on what is there.
+            b.say(top, .HeldOver { id: 5, x: 1.0, y: 2.0 })
+            assert b.sent(frame).is_empty()
+            b.send(top, .Files { x: 9.0, y: 9.0, files: [upload("/home/me/a.txt", [])], dropped: false })
+            b.say(top, .HeldOver { id: 5, x: 3.0, y: 4.0 })
+            assert b.sent(frame).any({ m => m is .Files { x, files, dropped: false, .. } && x == 3.0 && files[0].name == "a.txt" }) && b.under_files(top, 9.0, 9.0) == (frame, 3.0, 4.0)
+            b.say(top, .HeldOver { id: 0, x: 0.0, y: 0.0 })
+            assert b.under_files(top, 9.0, 9.0) == (top, 9.0, 9.0)
+            b.say(top, .HeldOver { id: 5, x: 3.0, y: 4.0 })
+            b.send(top, .MouseLeft)
+            assert b.under_files(top, 9.0, 9.0) == (top, 9.0, 9.0)
+        }
+    } }
+}
+
 test "the wheel over a frame that doesn't need it scrolls the page around it" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
@@ -1892,6 +2002,23 @@ test "the wheel over a frame that doesn't need it scrolls the page around it" {
             // Nobody turned the wheel now.
             b.say(middle, .Wheeled(false))
             assert b.sent(top).is_empty()
+            // Nor does one that has no document yet, and a finger on that gets on, too.
+            let late = b.pretend(.Child(top), 7, "https://d.example/")
+            let slow = b.page(late) ?? 0
+            b.pages[slow].is_open = false
+            b.pages[slow].view.touch = true
+            b.pass_input(top, 7, .Wheel { x: 1.0, y: 2.0, dx: 0.0, dy: 50.0, mods: 0 })
+            for (kind, y) in [(page.MouseKind.Down, 100.0f32), (.Move, 80.0), (.Up, 80.0), (.Move, 10.0)] { b.pass_input(top, 7, .Mouse(page.Mouse { kind, x: 5.0, y, button: 0, buttons: 1, clicks: 1, mods: 0 })) }
+            assert [dy + 0.0 for m in b.sent(top) if m is .ChildWheel { id: 7, dy, .. }] == [50.0, 20.0]
+
+            // The same with a key, once for each time that somebody pressed it.
+            b.pages[b.page(top) ?? 0].deeds = 1
+            for (n, child) in [(top, 5u32), (middle, 6)] { b.pass_input(n, child, .Key(page.KeyPress { down: true, key: "End", code: "End", text: "", mods: 0, repeat: false })) }
+            let _ = b.sent(middle)
+            for _ in 0..2u32 { b.say(inner, .KeyIdle) }
+            assert b.sent(middle).count({ m => m is .ChildKey { id: 6, key: "End", .. } }) == 1 && b.sent(top).is_empty()
+            b.say(middle, .KeyIdle)
+            assert b.sent(top).any({ m => m is .ChildKey { id: 5, key: "End", .. } })
         }
     } }
 }
@@ -2202,6 +2329,8 @@ test "where Google and Cloudflare find out who comes we say our own name and nob
             assert own.starts_with("Mozilla/5.0 (") && own.ends_with(") AppleWebKit/537.36 (KHTML, like Gecko) Hemoglobin/$VERSION Safari/537.36") && !own.contains("Chrome")
             assert b.net.agent_at("https://www.google.co.uk", "/search") == own && b.net.agent_at("https://challenges.cloudflare.com", "/") == own
             for (origin, path) in [("https://accounts.google.com", "/gsi/button"), ("https://www.google.com", "/travel/flights"), ("https://calendar.google.com", "/"), ("https://a.example", "/search")] { assert b.net.agent_at(origin, path) == USER_AGENT }
+            let plain = b.net.agent_at("https://www.tradera.com", "/")
+            assert plain.ends_with("(KHTML, like Gecko) Hemoglobin/$VERSION") && b.net.agent_at("https://tradera.com", "/") == USER_AGENT
         }
     } }
 }
@@ -2250,7 +2379,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
     let view = page.View { width: sizes[r.below(6)], height: sizes[r.below(6)], scale: sizes[r.below(6)], dark: false, reduced_motion: false, touch: false }
     let trip = page.Navigation { new_tab: r.below(4) == 0, replace: r.below(2) == 0, reload: r.below(3) == 0, target: ["", "_top", "_parent", "x"][r.below(4)].clone(), window: ids[r.below(5)], download: if r.below(3) == 0 { .Some("../x") } else { .None }, ..typed(address) }
     let name = if r.below(2) == 0 { "" } else { "db" }
-    match r.below(110) {
+    match r.below(111) {
         0 => .Abort(id)
         1 | 32 => .Navigate(trip)
         33 => if r.below(2) == 0 { .Window { id, close: r.below(2) == 0 } } else { .Name("n".repeat(r.below(2_000_000))) }
@@ -2268,7 +2397,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
         13 => .Reached(.Loaded)
         14 => .Scrolled { key: "k", y: sizes[r.below(6)] }
         15 => .Found { count: id, at: id, y: 1.0e9 }
-        16 => .Pick { many: true, accept: address }
+        16 => .Pick { many: true, accept: address, folder: true }
         17 => .Save { name: "../../$address", data: [1], printed: r.below(2) == 0, url: "" }
         18 => .Ask { id, text: "{\"name\":\"open\",\"params\":{\"url\":\"about:blank\"}}" }
         19 => .Child(page.Child { id, kind: if r.below(2) == 0 { .Frame } else { .Worker }, url: address, source: if r.below(2) == 0 { .Some(page.Made.html("x")) } else { .None }, module: false, view, sandbox: if r.below(2) == 0 { .Some("allow-scripts") } else { .None }, name: "", near: if r.below(4) == 0 { 0x8000_0001 } else { 0 } })
@@ -2308,7 +2437,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
         58 => .WantsCard { x: sizes[r.below(6)], y: sizes[r.below(6)], width: sizes[r.below(6)], height: sizes[r.below(6)], kinds: [address, "email", "email"] }
         59 => .SentCard([("email", address.clone()), (address, "x".repeat(r.below(2_000_000)))])
         52 => .DroppedAbove(address)
-        53 => if r.below(2) == 0 { .Zooms(sizes[r.below(6)]) } else { .Swipes(sizes[r.below(6)]) }
+        53 => match r.below(3) { 0 => .Zooms(sizes[r.below(6)]), 1 => .Swipes(sizes[r.below(6)]), _ => .Pulls(sizes[r.below(6)]) }
         54 => .Access(if r.below(3) == 0 {
             .Page { items: [page.Item { id: r.next(), role: address.clone(), text: address.clone(), inside: [r.next()], traits: [(address.clone(), address.clone())] }], focus: r.next(), caret: .Some((r.next(), id)), from: .None, is_loaded: r.below(2) == 0 }
         } else if r.below(2) == 0 {
@@ -2376,7 +2505,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
             let area = page.ItemArea { x: sizes[r.below(6)], y: sizes[r.below(6)], width: sizes[r.below(6)], height: sizes[r.below(6)] }
             if r.below(2) == 0 { .Aims(area) } else { .Reveal(page.Reveal { area, down: r.below(256).to_u8(), across: 9, pace: r.below(4).to_u8() }) }
         }
-        85 => .Caret(.Some(page.Caret { x: sizes[r.below(6)], y: sizes[r.below(6)], height: sizes[r.below(6)] }))
+        85 => .Caret(.Some(page.Caret { x: sizes[r.below(6)], y: sizes[r.below(6)], height: sizes[r.below(6)], secret: r.below(2) == 0 }))
         86 => .Dragged { dx: sizes[r.below(6)], dy: sizes[r.below(6)] }
         87 => .KeepState { id: name, state: .Some([1]) }
         88 => if r.below(2) == 0 { .GoTo(name) } else { .Stays(name) }
@@ -2393,7 +2522,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
         99 => .Traced { from: address.clone(), to: address }
         100 => .Event { name: address.clone(), text: address }
         101 => .EventDone { id, ok: r.below(2) == 0 }
-        102 => .Blob { id, found: if r.below(2) == 0 { .Some((address, [1, 2])) } else { .None } }
+        102 => .Blob { id, found: if r.below(2) == 0 { .Some(page.Made { type: address, data: [1, 2], lent: if r.below(2) == 0 { [page.LentPart { at: 9, id: "x", from: 5, to: 2 }] } else { [] } }) } else { .None } }
         103 => .Go((r.below(9).to_i64() - 4).to_i32())
         104 => .Name(address)
         105 => .Fetch(page.Request { id, url: address, method: "GET", headers: [], body: [1], purpose: .Fetch, mode: .Cors, credentials: .SameOrigin, redirect: .Follow, cache: .Default, referrer: "", referrer_policy: "", integrity: "" })
@@ -2401,6 +2530,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
         107 => .Menu(page.Menu { x: sizes[r.below(6)], y: sizes[r.below(6)], link: address.clone(), image: address.clone(), film: address.clone(), little: r.below(2) == 0, selected: name, editable: r.below(2) == 0, wrong: address })
         108 => .Selected(address)
         109 => .Serve { id, part: if r.below(2) == 0 { page.Served.Pass } else { page.Served.Body { data: [1, 2], done: r.below(2) == 0 } } }
+        110 => if r.below(2) == 0 { .Preconnect(address) } else { .Place { ask: r.below(40).to_u32(), area: page.ItemArea { x: sizes[r.below(6)], y: sizes[r.below(6)], width: sizes[r.below(6)], height: sizes[r.below(6)] } } }
         _ => .Console(page.Message { level: .Error, text: address.clone(), url: address, line: 0xFFFF_FFFF, column: 0 })
     }
 }

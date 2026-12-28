@@ -252,6 +252,10 @@ priv fn Work.finish_line(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
         let item = p.items[i]
         let around = begun[begun.len() - 1]
         let baseline = at.baseline + w.levels[around.level].shift
+        if !cut && p.needs_place(i, line.hyphen) {
+            w.seat_empty(p, item, around, at, pen, baseline, false)
+            continue
+        }
         match item.kind {
             .Text | .Tab => {
                 let (from, to, last) = p.glyphs_on(line, i.to_u32())
@@ -261,7 +265,7 @@ priv fn Work.finish_line(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
                 if gap != 0.0 { open_gap = w.widen_spaces(p.text, item, from, to, stretched, gap, open_gap) }
                 if i == line.from.item.to_u64() || !p.is_same_piece(i.to_u32()) { piece_x = pen }
                 let (x, y, wide) = (pen - at.x + around.moved_x, baseline + around.moved_y, w.advance(from, to))
-                if p.ends_piece(i.to_u32(), line.to.end()) { wide = piece_x + up_to_64ths(pen + wide - piece_x) - pen }
+                if p.ends_piece(i.to_u32(), line.to.end()) { wide = piece_x + piece_width(pen + wide - piece_x) - pen }
                 pen += wide
                 // How much of it shows.
                 let (end, ends) = (if cut { from } else { to }, !cut && pen > limit + SLACK)
@@ -269,7 +273,7 @@ priv fn Work.finish_line(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
                     cut = true
                     end = w.cut(from, to, limit - (pen - wide), begins).0
                 }
-                let shown = if end == to { wide } else { up_to_64ths(w.advance(from, end)) }
+                let shown = if end == to { wide } else { piece_width(w.advance(from, end)) }
                 if end < to { rest.push((i, end, to, last, new_run(item, around.box, x + shown, y, wide - shown, false))) }
                 if cut && !ends { continue }
                 begins = false
@@ -402,7 +406,7 @@ fn Work.close_line(mut w: Work, p: Passage, to: Spot) {
     if end == 0 {
         let k = item.words.from + (if inside { to.word } else { item.words.len }) - 1
         let word = p.words[k]
-        if if word.gap > 0.0 { !w.ends_exactly(p.style) } else { !inside } { return }
+        if if word.gap > 0.0 { !item.exact } else { !inside } { return }
         end = word.space
         parts = word.gap == 0.0
         // One without any glyph can be all there is on the line, and what comes before it has gone into the last one.
@@ -435,6 +439,26 @@ pub fn Work.seat_atom(mut w: Work, b: BoxId, around: Begun, at: Line, pen: f32, 
     // It is painted before the text after it.
     w.t.boxes[b.i].runs = Range { from: w.t.runs.len().to_u32(), len: 0 }
     w.link(around.box, b)
+}
+
+/// A caret needs a run even when the text has no glyphs of its own.
+fn Passage.needs_place(p: Passage, i: u64, hyphen: bool) -> bool {
+    let x = p.items[i]
+    if x.kind == .Text {
+        if x.words.len == 0 || p.words[x.words.from + x.words.len - 1].end != x.glyphs { return false }
+        // Not the second letter of a ligature.
+        for c: u32 in p.text[x.from..x.to].chars() { if !font.is_hidden(c) { return false } }
+        return true
+    }
+    if !(x.kind is .Wrap | .Hyphen) || x.at == x.until || hyphen && x.kind == .Hyphen { return false }
+    // A range can already find this place in a run of the same node beside it.
+    if i > 0 && p.items[i - 1].kind == .Text && p.items[i - 1].node == x.node { return false }
+    i + 1 == p.items.len() || p.items[i + 1].kind != .Text || p.items[i + 1].node != x.node
+}
+
+fn Work.seat_empty(mut w: Work, p: Passage, item: Item, around: Begun, at: Line, pen: f32, baseline: f32, back: bool) {
+    let run = new_run(item, around.box, pen - at.x + around.moved_x, baseline + around.moved_y, 0.0, back)
+    let _ = w.add_run(p, item, item.glyphs, item.glyphs, item.glyphs, move run)
 }
 
 /// Notes where a `<br>` is: at `pen`, as high as its text would be.

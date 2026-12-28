@@ -36,6 +36,10 @@ pub struct Options {
     pub starts_private: Option<Vec<str>> = .None
     /// The languages of the user, best first, if somebody knows them already: `Display.languages`.
     pub languages: Vec<str> = []
+    /// How programs get to the network, as the system is set: `Display.ways`.
+    pub ways: Vec<str> = []
+    /// Certificates that count besides those of the system: `Display.trusts`.
+    pub trusts: Vec<Vec<u8>> = []
     /// Folders of plugins besides the user's own.
     pub plugins: Vec<str> = []
     /// A socket for commands from outside, or -1, and the file it has. This closes it.
@@ -72,6 +76,7 @@ pub struct Browser {
     trim_at: u64 = std.u64.MAX
     spelling: Spelling = Spelling {}
     guessed: Guesses = Guesses {}
+    placings: Vec<Placing> = []
     captures: Captures = Captures {}
     /// The desktop lets programs show a screen or a window: `getDisplayMedia`.
     pub shows_screens: bool = false
@@ -206,8 +211,8 @@ pub enum News {
     Caret { page: u32, left: bool }
     /// After a right click in a page, or in the frame `by` in it.
     Menu { page: u32, by: u32, menu: page.Menu }
-    /// The page wants files; `send` it `Picked`.
-    Pick { page: u32, many: bool, accept: str }
+    /// The page wants files, or all of a folder; `send` it `Picked`.
+    Pick { page: u32, many: bool, accept: str, folder: bool }
     /// It wants a date, a time or a colour; `send` it `Chosen`. `top`: the page of the tab that it is in.
     Choose { page: u32, top: u32, choose: page.Choose }
     /// The user is in a field of this page where they may sign in with one of these names: `pick_login`. Or they may take the password `made` there:
@@ -241,6 +246,8 @@ pub enum News {
     Refuses(Wish)
     /// The user clicked to show the page a screen or a window: `share_screen`.
     WantsScreen { page: u32, capture: page.Capture }
+    /// Elsewhere than on Linux: the system says from now on where this computer is, with `Browser.located`, or no more.
+    Locate(bool)
     /// The page that shows heard of a shortcut, and did something with it or not. Or it did nothing with the wheel, which turned so
     /// far with Ctrl.
     Took { page: u32, ask: u32, used: bool }
@@ -266,6 +273,8 @@ pub enum News {
     Aims { page: u32, area: page.ItemArea }
     /// `downloads` changed.
     Downloads
+    /// The user has another file, at this path.
+    Saved(str)
     /// Somebody opened an address from outside, or went to a tab in another window: the window of `front` should come to the front, by the
     /// right of this token of the desktop, if there is one.
     Raise(str)
@@ -365,6 +374,8 @@ struct Page {
     spots: Vec<(u32, u32, u32, u32)> = []
     /// How it goes on moving when the page is late: `coast.blood`.
     coast: Coasting = Coasting {}
+    /// How far it is beyond its ends right now: `pull.blood`.
+    pull: Pull = Pull {}
     /// That picture while nobody sees it, and when it is time for that: `packed.blood`.
     packed: Option<Packed> = .None
     pack_at: u64 = std.u64.MAX
@@ -387,6 +398,11 @@ struct Page {
     caret: Option<page.Caret> = .None
     /// How far the wheel turned over it, for a frame that hasn't said yet whether that did something there.
     wheels: Vec<(f32, f32, u8)> = []
+    /// The key that was pressed in a frame last, until that says that it scrolled nothing there.
+    key: Option<(str, u8)> = .None
+    /// The files that the user holds over it, and which child they are over, and where: `Out.HeldOver`.
+    held: Vec<page.Upload> = []
+    held_in: Option<(u32, f32, f32)> = .None
     /// Where the fingers on a frame are, and how far they went that the frame hasn't taken for the page around it yet.
     fingers: Vec<(u8, f32, f32)> = []
     reach: f32 = 0.0
@@ -394,6 +410,8 @@ struct Page {
     may_fill: bool = false
     out_of_view: bool = false
     seen: Option<page.Glimpse> = .None
+    /// It got something that the user did, from the page around it: `take_handed`.
+    is_handed: bool = false
     /// What its server lets it use, and what the page around a frame does: `allows.blood`.
     permits: str = ""
     allow: Allowance = Allowance {}
@@ -557,7 +575,7 @@ const MAX_ICON: u64 = 256 * 1024
 /// Pictures don't get larger than this, in device pixels.
 const MAX_SIDE: u32 = 16384
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.6.0"
 
 /// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this is the string of the
 /// browser that most know, as in all others, with our own name in the first brackets: at the end WhatsApp takes none that it doesn't know.
@@ -585,11 +603,13 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             network.load_cookies(profile.cookies) ?? ()
             network.load_cookies(profile.guests) ?? ()
             for s in profile.spaces { if s.is_apart && profile.folder != "" { for name in ["cookies", GUESTS] { network.load_cookies(std.sys.Fs.read("${profile.folder_of_user(s.user())}/$name") ?? [], s.user()) ?? () } } }
-            network.use_proxies(net.Proxies.here())
+            network.use_proxies(net.Proxies.here(options.ways))
+            network.trust(options.trusts)
             if std.sys.Env.var("SSL_CERT_FILE") is .Some(path) { network.trust_file(std.sys.Fs.read_text(path) ?? "") }
             if profile.folder != "" {
                 let answers = "${cache_folder()}/answers/${file_name(profile.folder)}"
                 make_private(answers)
+                clean_leftovers(answers)
                 network.keep_answers(answers)
             }
             let installed: std.sync.Channel<Vec<FontFile>> = std.sync.Channel.new(1)
@@ -1468,6 +1488,7 @@ pub fn Browser.move_tab(mut b: Browser, id: u32, to: u64) needs { Machine } {
 /// The view of a tab: the window's, with the tab's zoom.
 fn Browser.view_of(b: Browser, id: u32) -> page.View {
     let v = if b.tab(id) is .Some(t) { b.fronts[b.front_at(b.tabs[t].window)].view } else { b.view() }
+    v.caret_browsing = b.profile.caret == .Some(true)
     let zoom = if b.tab(id) is .Some(t) { b.tabs[t].zoom } else { 1.0 }
     if b.tab(id) is .Some(t) {
         if b.night_for(t) is .Some(on) { v = page.View { dark: on, night: on, ..v } }
@@ -1501,6 +1522,14 @@ pub fn Browser.resize(mut b: Browser, view: page.View, window: u32 = 0) {
 
 fn Browser.fit_all(mut b: Browser) { for i in 0..b.pages.len() { b.fit(i) } }
 
+pub fn Browser.caret_browsing(b: Browser) -> Option<bool> { b.profile.caret }
+
+pub fn Browser.set_caret_browsing(mut b: Browser, on: bool) needs { Machine } {
+    b.profile.caret = .Some(on)
+    if b.profile.folder != "" { b.keep("${b.profile.folder}/caret", std.bytes.of_str(if on { "on\n" } else { "off\n" })) }
+    b.fit_all()
+}
+
 pub fn Browser.zoom(mut b: Browser, id: u32, zoom: f32) needs { Machine } {
     let t = b.tab(id) ?? return
     b.tabs[t].zoom = zoom.clamp(0.25, 5.0)
@@ -1517,7 +1546,7 @@ fn Browser.fit(mut b: Browser, i: u64) {
 /// Copies a row of the picture of any page, from `(x, y)` on. Answers how many pixels of `to` are in it.
 pub fn Browser.row(b: Browser, number: u32, x: u32, y: u32, mut to: [u32]) -> u64 needs { Machine } {
     let i = b.page(number) ?? return 0
-    if b.pages[i].sheet.lies.across > 0 { return b.pages[i].coast.row(b.pages[i].sheet, x, y, mut to) }
+    if b.pages[i].sheet.lies.across > 0 { return b.pages[i].coast.row(b.pages[i].sheet, x, y, mut to, b.pages[i].pull.rows()) }
     let p: view paint.Bitmap = b.pages[i].picture
     if y >= p.height || x >= p.width { return 0 }
     let (at, n) = (y.to_u64() * p.width.to_u64() + x.to_u64(), std.num.min((p.width - x).to_u64(), to.len))
@@ -1577,7 +1606,12 @@ pub fn Browser.is_as_large(b: Browser, number: u32) -> bool {
 pub fn Browser.send(mut b: Browser, number: u32, message: page.In) needs { std.sys.Clock } {
     let i = b.page(number) ?? return
     if message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(_) | .Paste(_) | .Access(.Press(_)) | .Little { .. } { b.touch(i) }
-    if message is .MouseLeft { b.pages[i].has_mouse = false }
+    if message is .MouseLeft {
+        b.pages[i].has_mouse = false
+        b.pages[i].held = []
+        b.pages[i].held_in = .None
+    }
+    if message is .Files { files, dropped, .. } && !dropped { b.pages[i].held = files.clone() }
     if message is .Mouse(m) {
         // A finger is nowhere once it is gone.
         b.pages[i].has_mouse = m.finger == 0
@@ -1674,6 +1708,12 @@ fn Browser.moves_page(mut b: Browser, number: u32, n: page.Navigation) -> bool {
     true
 }
 
+/// `Options.ways` and `Options.trusts` are others now.
+pub fn Browser.use_ways(b: Browser, ways: [str], trusts: Vec<Vec<u8>>) needs { Machine } {
+    b.net.use_proxies(net.Proxies.here(ways))
+    b.net.trust(trusts)
+}
+
 /// Loads a document into a tab, unless its page has a reason to stay. `from`: the page that leads there.
 fn Browser.load(mut b: Browser, id: u32, from: Option<u32>, move n: page.Navigation, how: Arrival) needs { Machine } {
     let t = b.tab(id) ?? return
@@ -1692,7 +1732,7 @@ fn Browser.load_now(mut b: Browser, id: u32, from: Option<u32>, move n: page.Nav
     let .Some(number) = found else { return b.stay(id, "A new page could not start", true) }
     if b.tabs[t].visit() is .Some(v) { fill_again(mut n, v.url, v.form) }
     let form = form_of(n)
-    b.tabs[t].going = .Some(Going { page: number, url: n.url.clone(), how, form, source: n.source.clone(), mark: Mark.new(n.state), by_page: from.is_some() })
+    b.tabs[t].going = .Some(Going { page: number, url: n.url.clone(), how, form, is_lent: !n.lent.is_empty(), source: n.source.clone(), mark: Mark.new(n.state), by_page: from.is_some() })
     if b.tabs[t].opener.is_none() { b.tabs[t].goal = n.url.clone() }
     b.tabs[t].loading = true
     b.tabs[t].crashed = ""
@@ -1927,7 +1967,7 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
             b.pages[i].storage = ""
             // Tests and agents alone have nobody to ask.
             let print: Option<str> = if message.contains("its certificate") && !is_form && b.is_seen(b.pages[i].number) && !b.is_driven { b.net.doubted_at(url) } else { .None }
-            b.pages[i].send_error(url, message, !is_form, print)
+            b.pages[i].send_error(url, b.why_none(url, message), !is_form, print)
         }
         _ => {}
     }
@@ -1942,6 +1982,13 @@ fn Browser.begin_page(mut b: Browser, number: u32, move h: page.Head) {
     b.pages[i].storage = ""
     b.pages[i].send_error(h.url, "The server answered ${h.status} and said nothing else", true)
 }
+
+/// Why there is no page, and that a script would know the way, if that is so.
+fn Browser.why_none(b: Browser, url: str, message: str) -> str {
+    let script = b.net.script_for(url)
+    if script == "" || message.contains("its certificate") { message.clone() } else { "$message. This computer finds its proxy $BY_SCRIPT ($script), which Hemoglobin can't run yet" }
+}
+priv const BY_SCRIPT: str = "by a script"
 
 /// Whether pages can show files of this type.
 fn can_show(kind: str) -> bool {
@@ -2030,6 +2077,7 @@ priv fn certificate_advice(host: str, reason: str) -> (str, str) {
 
 /// What a person can do about it.
 priv fn advice(why: str) -> str {
+    if why.contains(BY_SCRIPT) { return "Ask whoever looks after your network for the address of the proxy, and enter it in the settings of this computer." }
     for (words, hint) in [
         ("refused", "Is the server running, and is the port right?"),
         ("no name server", "Is this computer online?"), ("unreachable", "Is this computer online?"),
@@ -2043,6 +2091,7 @@ test "why there is no page, and what to do about it" {
     let refused = error_page("http://localhost:3000/?a=\"<b>", "Could not connect to localhost:3000: connection refused", true)
     assert refused.contains("connection refused.<p class=soft>Is the server running") && refused.contains("href=\"http://localhost:3000/?a=&quot;&lt;b>\"")
     assert !error_page("http://a.example/", "The server doesn't answer", false).contains("<a href") && !error_page("javascript:1", "x", true).contains("<a href")
+    assert advice("There is no server called a.example. This computer finds its proxy $BY_SCRIPT (http://b.example/a.pac), which Hemoglobin can't run yet").contains("address of the proxy")
 }
 
 test "the certificate warning names the site that failed and says what to do" {
@@ -2074,7 +2123,8 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
     if g.by_page { b.tabs[t].pass_on() }
     b.tabs[t].arrive(g.how, address, .None, number, Mark { origin: origin.clone(), ..g.mark })
     // After a redirect it is no answer to a form any more.
-    if !redirected { b.tabs[t].keep_form(g.form) }
+    // Large files are gone with the page that had them.
+    if !redirected { b.tabs[t].keep_form(if g.is_lent { .None } else { g.form.clone() }) }
     b.tabs[t].keep_made(g.source)
     let referrer = b.pages[i].referrer.clone() ?? referrer_of(b.pages[i].made_at, address)
     if b.tabs[t].at < b.tabs[t].visits.len() { b.tabs[t].visits[b.tabs[t].at].referrer = referrer.clone() }
@@ -2174,7 +2224,7 @@ fn Browser.costume(b: Browser, t: u64, i: u64) -> page.Costume {
     page.Costume {
         user_agent: g.agent ?? b.net.agent_at(origin, path), languages: if g.language is .Some(x) { [x.clone()] } else { b.languages.clone() }, zone_name: g.zone ?? b.zone_name,
         touches: g.touches, turn: g.turn.clone(), features: g.features ?? [], is_offline: g.offline ?? false, is_mute: g.mute ?? false,
-        grants: if b.options.window && !b.is_driven { [(x.clone(), if is_capture(x) && !b.lets_use(b.pages[i].number, x) { "denied" } else { b.grant(t, origin, x) }) for x in WISHES] } else { [(x.2.clone(), x.3.clone()) for x in b.grants if x.0 == b.tabs[t].user && x.1 == origin] },
+        grants: if b.options.window && !b.is_driven { [(x.clone(), if x == PLACE && b.place_for(i).is_some() { "granted" } else if (is_capture(x) || x == PLACE) && !b.lets_use(b.pages[i].number, x) { "denied" } else { b.grant(t, origin, x) }) for x in WISHES] } else { [(x.2.clone(), x.3.clone()) for x in b.grants if x.0 == b.tabs[t].user && x.1 == origin] },
     }
 }
 
@@ -2248,6 +2298,7 @@ fn safety_of(address: str) -> Safety {
 
 /// What to go to for a text in the address bar, best first: open tabs, then the history.
 pub fn Browser.suggest(b: Browser, text: str, most: u64) -> Vec<Suggestion> needs { std.sys.Clock, std.sys.Fs } {
+    if text.trim() == "" && !b.profile.lists_places { return [] }
     let out = b.profile.suggest(text, most)
     for s in mut out {
         // Best one in the space where somebody types.

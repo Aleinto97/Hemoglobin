@@ -34,10 +34,10 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it.
 CLANG = 20
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-4/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-5/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': '5e138f1a2fd535eec5660e611026a02d6b0a0f3d31529849f093bea708ef0b4a',
-    'hemo-linux-aarch64.profdata.xz': 'b3f4411062e84e4be49936074bb92266b64ebfee4851659d88dad3ab9623260e',
+    'hemo-linux-x86_64.profdata.xz': 'dc773a3c7980948ff28933e14580939b9f2cf1ae4ba70ed70253515463aa5369',
+    'hemo-linux-aarch64.profdata.xz': 'e013930989c9d6e848607a0a72cce689fbc404ecb9d7436a5ac9dfc61a30bce4',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -153,7 +153,7 @@ def mac_app(folder, hemo):
         if size > 128:
             (icons / f'icon_{size // 2}x{size // 2}@2x.png').write_bytes(picture)
     subprocess.run(['iconutil', '-c', 'icns', icons, '-o', app / 'Contents/Resources/Hemoglobin.icns'], check=True)
-    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text())[1]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
     kinds = [
         ('Web page', 'Default', ['public.html', 'public.xhtml']), ('PDF document', 'Alternate', ['com.adobe.pdf']),
         ('Picture', 'Alternate', ['public.svg-image', 'public.png', 'public.jpeg', 'com.compuserve.gif', 'org.webmproject.webp', 'public.avif', 'com.microsoft.bmp', 'com.microsoft.ico']),
@@ -166,12 +166,13 @@ def mac_app(folder, hemo):
         # macOS shows these when it asks. Without them it ends whoever wants to see or hear something.
         'NSCameraUsageDescription': 'It goes to websites that you let use your camera, and to no others.',
         'NSMicrophoneUsageDescription': 'It goes to websites that you let use your microphone, and to no others.',
+        'NSLocationUsageDescription': 'It goes to websites that you let know it, and to no others.',
         'CFBundleURLTypes': [{'CFBundleURLName': 'Website', 'CFBundleTypeRole': 'Viewer', 'CFBundleURLSchemes': ['http', 'https']}],
         'CFBundleDocumentTypes': [{'CFBundleTypeName': name, 'CFBundleTypeRole': 'Viewer', 'LSHandlerRank': rank, 'LSItemContentTypes': types} for name, rank, types in kinds],
     }))
     # Without these macOS doesn't even ask the user.
     rights = folder / 'rights.plist'
-    rights.write_bytes(plistlib.dumps({'com.apple.security.device.camera': True, 'com.apple.security.device.audio-input': True}))
+    rights.write_bytes(plistlib.dumps({'com.apple.security.device.camera': True, 'com.apple.security.device.audio-input': True, 'com.apple.security.personal-information.location': True}))
     subprocess.run(['codesign', '--force', '--sign', '-', '--options', 'runtime', '--entitlements', rights, app], check=True)
     return app
 
@@ -193,7 +194,7 @@ def dress(hemo):
     kernel.BeginUpdateResourceW.argtypes = [ctypes.c_wchar_p, c_uint32]
     kernel.UpdateResourceW.argtypes = [c_void_p, c_void_p, c_void_p, c_uint16, ctypes.c_char_p, c_uint32]
     kernel.EndUpdateResourceW.argtypes = [c_void_p, c_uint32]
-    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text())[1]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
     sizes = [16, 20, 24, 32, 40, 48, 64, 256]
     pictures = [drawn(hemo, size) for size in sizes]
     icons, group, about, any_language, english = 3, 14, 16, 0, 0x409

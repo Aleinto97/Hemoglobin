@@ -55,6 +55,8 @@ struct State {
     jobs: Vec<Job>
     /// Messages that don't come from a thread.
     news: Vec<(u64, page.In)> = []
+    /// What connections made on this network have in common, without keeping any addresses in their names.
+    network: str = ""
     /// Connections that wait for another request.
     idle: Vec<Conn>
     /// Those that take many at once.
@@ -70,12 +72,12 @@ struct State {
     /// The certificates we trust. The first secure connection loads them. And those that count besides what the system has.
     roots: Option<std.sync.Shared<tls.TrustStore>> = .None
     own_roots: Vec<Vec<u8>> = []
+    others: Vec<Vec<u8>> = []
     /// Certificates that other ones named, by address, and those that a host forgets: `issuers.blood`.
     issuers: Vec<(str, Vec<u8>)> = []
     completed: Vec<(str, Completed)> = []
-    /// Servers without TLS 1.3, and those that take no usual curve for it, as far as we know: `curved.blood`.
-    older: Set<str>
-    curved: Set<str>
+    /// Hosts that don't take the short hello: `Net.secure`.
+    whole: Set<str>
     /// Destinations that want one request after the other on a connection.
     single: Set<str>
     /// Certificates of servers on this computer don't matter.
@@ -92,6 +94,8 @@ struct State {
     noted: u64 = 0
     /// Whose storage a server wants gone: the user and the origin.
     clearings: Vec<(u32, str)> = []
+    /// Large files that the user gave to a page, by a number that nobody can guess: `load.blood`. Whoever knows it may have parts of them, such as a Worker of that page.
+    lent: Map<str, (u32, FilePart)>
 }
 
 /// What somebody who tests a page wants of requests to addresses with `part` in them: answers that come so many milliseconds later, or none.
@@ -119,12 +123,14 @@ struct Tab {
     cookies: page.SeenCookies = page.SeenCookies {}
     /// Where the answers lead that this page only knows as `Visibility.OpaqueRedirect`: request, status, address and `Referrer-Policy`.
     leads: Vec<(u32, u16, str, str)> = []
+    /// The destinations for which this page already asked for a connection in advance.
+    hinted: Vec<str> = []
 }
 
 /// A request or a socket, waiting or at work.
 struct Job {
     key: u64
-    /// The key of the page.
+    /// The key of the page. 0: it carries a trunk, for all of them.
     tab: u64
     id: u32
     /// The thread that starts takes it.
@@ -135,8 +141,11 @@ struct Job {
     /// It goes on when the page is gone.
     outlives: bool = false
     is_socket: bool = false
+    warming: bool = false
     started: bool = false
     stopped: bool = false
+    /// Until a request has a connection. A new trunk to that place can take it instead.
+    dialing: Option<(str, Space)> = .None
     waker: Option<std.sys.Waker> = .None
     /// What the page sends over a socket.
     mail: Vec<Mail> = []
@@ -157,6 +166,7 @@ enum Work {
     Find { ask: u32, host: str, port: u16, from: Space }
     /// `Net.open_line`
     Line { call: u32, to: url.Url, from: Space }
+    Warm { to: url.Url, from: Space }
 }
 
 /// A host that wants `https:` only (`Strict-Transport-Security`).
@@ -215,7 +225,8 @@ const MAX_MESSAGES: u64 = 20
 const MAX_LOG: u64 = 300
 /// The same while somebody watches.
 const MAX_WATCHED: u64 = 5000
-/// Threads at work at once. The system gives a process about 250.
+/// Threads at work at once, besides those of trunks. The system gives a process about 250, but only 61 in some containers: then jobs wait for a thread
+/// after they started.
 const MAX_WORKING: u64 = 80
 const MAX_LASTING: u64 = 120
 /// Of one page, so that others get their turn.
@@ -244,19 +255,47 @@ pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> 
         if i > 0 { accept.push(";q=0.${std.num.max(10 - i.to_i64(), 1)}") }
     }
     Net {
-        state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear(), trunks: Vec.new_linear(), older: Set.new(), curved: Set.new(), single: Set.new(), doubted: Map.new(), let_in: Map.new(), by_own_name: Map.new() }),
+        state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear(), trunks: Vec.new_linear(), whole: Set.new(), single: Set.new(), doubted: Map.new(), let_in: Map.new(), by_own_name: Map.new(), lent: Map.new() }),
         orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), waker: move waker,
         agent: user_agent.clone(), languages: move accept,
     }
+}
+
+struct Network {
+    gap: u64 = 0
+    addresses: Option<Vec<u32>> = .None
+}
+
+/// A laptop can be on another network before the old connections time out. Only the wall clock goes on in sleep.
+fn Network.note(mut last: Network, n: Net, gap: u64, all: Option<Vec<std.sys.Ipv4Addr>>) {
+    let changed = last.gap != 0 && gap.saturating_sub(last.gap) > DOUBT
+    last.gap = gap
+    if all is .Some(found) {
+        let addresses = [a.addr for a in found]
+        addresses.sort()
+        addresses.dedup()
+        if last.addresses is .Some(old) && old != addresses { changed = true }
+        last.addresses = .Some(move addresses)
+    }
+    if changed { std.sync.Shared.with_mutex(n.state, { mut s => s.network = " on ${std.sync.next_unique_id()}" }) }
 }
 
 /// Gives every request a thread of its own, until `stop`.
 pub fn Net.run(n: Net) needs { Outside, std.tasks.Tasks } {
     scope {
         let hands: Vec<Working> = Vec.new_linear()
+        let due = 0u64
+        let (network, checked) = (Network {}, 0u64)
         loop {
             match n.orders.recv() ?? .Stop {
                 .Start(key) => {
+                    if std.os.target() is .Windows { n.ask_windows(mut due) }
+                    let wall = wall_now()
+                    if wall < checked || wall - checked >= SECOND {
+                        checked = wall
+                        // shortcut: IPv6-only and route-only changes need system notifications when those are available.
+                        network.note(n, wall.saturating_sub(std.sys.Clock.now()), (try std.sys.Net.local_addrs()).ok())
+                    }
                     let task: std.tasks.Task<(), std.tasks.NoError> = fork { n.work(key) }
                     hands.push_linear(Working { key, task: move task })
                 }
@@ -314,7 +353,8 @@ pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation
     let key = n.add_page(tab, who)
     let (method, address, size) = (t.method.clone(), t.url.clone(), t.body.len() + t.url.len())
     let lost = from.is_some() && source.is_none()
-    let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try { n.take_login(Quest { is_inside, ..Quest.document(move t, move source, .None, https_first)? }, who.user) } }
+    let files = n.lent_parts(t.lent, t.body.len())
+    let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else if files is .Some(all) { try { n.take_login(Quest { is_inside, ..Quest.document(move t, move source, .None, https_first, all)? }, who.user) } } else { Result<Quest, Error>.Err(.Failed(NOT_LENT)) }
     n.begin(key, 0, method, address, size, move made)
 }
 
@@ -382,9 +422,38 @@ pub fn Net.fetch(n: Net, tab: u32, move r: page.Request, passes_on: bool = false
     let key = n.key(tab) ?? return
     let (id, method, address) = (r.id, r.method.clone(), r.url.clone())
     let size = size_of(r)
-    let from = n.document(key)
-    let made = if from is .Some(d) { try { Quest { passes_on, hops, ..Quest.of(move r, d)? } } } else { Result<Quest, Error>.Err(.Failed("This page has no document yet")) }
+    let (from, files) = (n.document(key), n.lent_parts(r.lent, r.body.len()))
+    let made = if files.is_none() { Result<Quest, Error>.Err(.Failed(NOT_LENT)) }
+    else if from is .Some(d) { try { Quest { passes_on, hops, ..Quest.of(move r, d, files ?? [])? } } }
+    else { Result<Quest, Error>.Err(.Failed("This page has no document yet")) }
     n.begin(key, id, method, address, size, move made)
+}
+
+/// A hint may open a connection but never sends a request. The same rules apply as for a request of this page.
+pub fn Net.preconnect(n: Net, tab: u32, move address: str) needs { std.sys.Clock } {
+    let key = n.key(tab) ?? return
+    let from = n.document(key) ?? return
+    let size = address.len()
+    let q = Quest.of(page.Request {
+        id: 0, url: move address, method: "GET", headers: [], body: [], purpose: .Other, mode: .NoCors, credentials: .Omit,
+        redirect: .Follow, cache: .Default, referrer: "", referrer_policy: "", integrity: "",
+    }, from) ?? return
+    q.who = n.who_of(tab)
+    if q.who.is_offline || !is_network(q.to) || !q.to.username.is_empty() || !q.to.password.is_empty() { return }
+    n.route(mut q) ?? return
+    let to = n.destination(q.to)
+    let fits = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.tab(key) ?? return false
+        if s.pages[i].hinted.len() >= 6 || s.pages[i].hinted.contains(to) { return false }
+        let waiting: u64 = 0
+        for j in s.jobs.view_linear() { if j.warming { waiting += 1 } }
+        for t in s.trunks.view_linear() { if t.unused { waiting += 1 } }
+        if waiting >= 3 { return false }
+        if s.trunk_to(to, from.space).is_some() || s.idle.view_linear().any({ c => c.to == to && c.space >= from.space }) { return false }
+        s.pages[i].hinted.push(to.clone())
+        s.add(Job { key: std.sync.next_unique_id(), tab: key, id: 0, host: q.to.authority(), lasting: false, size, warming: true, work: .Some(.Warm { to: q.to, from: from.space }) })
+    })
+    if fits { n.schedule() }
 }
 
 /// About how much of our memory a request takes.
@@ -478,6 +547,7 @@ pub fn Net.forget(n: Net, tab: u32) {
     let key = n.key(tab) ?? return
     call(std.sync.Shared.with_mutex(n.state, { mut s =>
         s.pages.retain({ p => p.key != key })
+        for id in s.lent.keys() { if s.lent.get_view(id) is .Some(x) && x.0 == tab { let _ = s.lent.remove(id) } }
         s.stop(key, .None)
     }))
 }
@@ -672,7 +742,11 @@ priv fn Net.work(n: Net, key: u64) needs { Outside } {
 }
 
 priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { Outside } {
-    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return n.refuse(tab, id, "The system has no room for more connections") }
+    let quiet = work is .Warm { .. }
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => {
+        if !quiet { n.refuse(tab, id, "The system has no room for more connections") }
+        return
+    } }
     let h = Hand { key, tab, id, poll: move poll }
     match try h.poll.waker(CALL) {
         .Ok(w) => {
@@ -684,9 +758,10 @@ priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { 
                 .Carry => n.carry(mut h)
                 .Find { ask, host, port, from } => n.look_up(mut h, ask, host, port, from)
                 .Line { call, to, from } => n.hold_line(mut h, call, to, from)
+                .Warm { to, from } => n.warm(mut h, to, from)
             }
         }
-        .Err(_) => n.refuse(tab, id, "The system has no room for more connections")
+        .Err(_) => if !quiet { n.refuse(tab, id, "The system has no room for more connections") }
     }
     std.sys.Poll.close(mut h.poll) ?? ()
 }
@@ -717,9 +792,12 @@ fn Net.tell(n: Net, mut h: Hand, move m: page.In) needs { Outside } fails { Erro
     n.waker.wake()
 }
 
-/// Whether the loop called this job off.
+/// A dial can stop, too, when the request can go on a trunk instead.
 fn Net.is_stopped(n: Net, key: u64) -> bool {
-    std.sync.Shared.with_mutex(n.state, { mut s => if s.job(key) is .Some(i) { s.jobs[i].stopped } else { true } })
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.job(key) ?? return true
+        s.jobs[i].stopped || s.jobs[i].dialing is .Some((to, from)) && s.carrier(to, from).is_some()
+    })
 }
 
 /// This request goes on for as long as the page likes. It makes room for others, as long as there
@@ -915,8 +993,8 @@ fn Net.try_https(n: Net, mut q: Quest) -> Option<Relation> needs { std.sys.Clock
     let name = if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }
     if !name.contains(".") || !can_be_strict(name) || name.ends_with(".local") || name.ends_with(".internal") || name.ends_with(".home.arpa") || n.is_strict(host) { return .None }
     if std.sync.Shared.with_mutex(n.state, { mut s => s.plain.any({ x => x.0 == host }) }) { return .None }
-    // HTTPS itself sent us back here.
-    if q.led_by.any({ x => x.0 == "https://$host" }) { n.allow_http(host); return .None }
+    // HTTPS sent us back to this address. A different path or query gets its own try.
+    if q.led_by.any({ x => x.0 == "https://$host" && x.2 == target_of(q.to) }) { n.allow_http(host); return .None }
     q.to.scheme = "https"
     .Some(q.relation)
 }
@@ -985,13 +1063,37 @@ fn Net.store_consent(n: Net, move c: Consent, now: i64) {
     })
 }
 
+const HINT_TIME: u64 = 10 * SECOND
+
+priv fn Net.warm(n: Net, mut h: Hand, to: url.Url, from: Space) needs { Outside } {
+    let c = n.connect(mut h, to, from, true, HINT_TIME) ?? return
+    // A trunk has a thread and an idle timeout of its own.
+    if c.line is .Stream(_, _) { return c.close() }
+    c.warmer = h.key
+    n.keep_conn(move c)
+    let until = std.sys.Clock.now() + HINT_TIME
+    while (h.pause(n, until) ?? .Late) is .Called {
+        if !std.sync.Shared.with_mutex(n.state, { mut s => s.idle.view_linear().any({ x => x.warmer == h.key }) }) { return }
+    }
+    let left: Option<Conn> = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.idle.view_linear().find_index({ x => x.warmer == h.key }) ?? return .None
+        s.pop_idle(i)
+    })
+    if move left is .Some(old) { old.close() }
+}
+
 /// A connection that is open already, at most `age` old in its idleness.
 fn Net.idle_conn(n: Net, u: url.Url, from: Space, age: u64) -> Option<Conn> from {} needs { Outside } {
-    let to = destination(u)
+    let to = n.destination(u)
     let now = wall_now()
     loop {
         let found = std.sync.Shared.with_mutex(n.state, { mut s => s.take_idle(to, from, now - std.num.min(now, age)) })
         let .Some(c) = move found else { return .None }
+        if c.warmer != 0 {
+            n.wake(c.warmer)
+            c.warmer = 0
+            if now.saturating_sub(c.since) > HINT_TIME { c.close(); continue }
+        }
         if c.is_quiet(n) { return .Some(move c) }
         c.close()
     }
@@ -1002,12 +1104,16 @@ fn Net.keep_conn(n: Net, move c: Conn) needs { Outside } {
     c.used = true
     c.since = wall_now()
     let old = std.sync.Shared.with_mutex(n.state, { mut s => s.put_idle(move c) })
-    for o in move old { o.close() }
+    for o in move old {
+        if o.warmer != 0 { n.wake(o.warmer) }
+        o.close()
+    }
 }
 
 fn Net.trusted_here(n: Net) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
     let store = tls.TrustStore.system() catch { _ => fail .Failed("this system has no list of trusted certificates (package ca-certificates)") }
-    for der in std.sync.Shared.with_mutex(n.state, { mut s => s.own_roots.clone() }) { store.insert_der(der) ?? () }
+    let (own, others) = std.sync.Shared.with_mutex(n.state, { mut s => (s.own_roots.clone(), s.others.clone()) })
+    for all in [own, others] { for der in all { store.insert_der(der) ?? () } }
     store
 }
 
@@ -1015,6 +1121,13 @@ fn Net.trusted_here(n: Net) -> tls.TrustStore needs { std.sys.TlsRoots } fails {
 pub fn Net.trust_file(n: Net, text: str) {
     let all = [url.base64(piece[..piece.find("-----END") ?? 0]) ?? [] for piece in text.split("-----BEGIN CERTIFICATE-----")]
     std.sync.Shared.with_mutex(n.state, { mut s => s.own_roots = all.clone() })
+}
+
+/// Trusts these, too, and no longer those that somebody said this of before: what the user of a Mac or their company has in the Keychain.
+pub fn Net.trust(n: Net, all: Vec<Vec<u8>>) {
+    if std.sync.Shared.with_mutex(n.state, { mut s => std.mem.replace(mut s.others, all.clone()) == all }) { return }
+    let old = std.sync.Shared.with_mutex(n.state, { mut s => std.mem.replace(mut s.roots, .None) })
+    if move old is .Some(r) { r.release() }
 }
 
 /// The certificates we trust.
@@ -1064,13 +1177,13 @@ fn State.has_room(s: State, tab: u64, more: u64) -> bool {
     may_keep(own, all)
 }
 
-/// How many jobs have started: of all pages, of this one, and of this one to one host.
+/// How many jobs have started: of all pages, of this one, and of this one to one host. Those that carry trunks don't count.
 priv fn State.at_work(s: State, tab: u64, host: str, lasting: bool) -> (u64, u64, u64) {
     let all: u64 = 0
     let of_page: u64 = 0
     let of_host: u64 = 0
     for x in s.jobs.view_linear() {
-        if !x.started || x.lasting != lasting { continue }
+        if !x.started || x.lasting != lasting || x.tab == 0 { continue }
         all += 1
         if x.tab == tab { of_page += 1 }
         if x.tab == tab && x.host == host { of_host += 1 }
@@ -1100,13 +1213,19 @@ priv fn State.choose(mut s: State) -> Vec<u64> {
     let full: Vec<(u64, str, bool)> = []
     for i in 0..s.jobs.len_linear() {
         if s.jobs[i].started { continue }
+        // Others wait for it, so nothing holds it up.
+        if s.jobs[i].tab == 0 {
+            s.jobs[i].started = true
+            ready.insert(0, s.jobs[i].key) ?? ()
+            continue
+        }
         let (tab, host, lasting) = (s.jobs[i].tab, s.jobs[i].host.clone(), s.jobs[i].lasting)
         if full.any({ f => f.0 == tab && f.2 == lasting && (f.1 == host || f.1.is_empty()) }) { continue }
         let (all, of_page, of_host) = s.at_work(tab, host, lasting)
         if all >= (if lasting { MAX_LASTING } else { MAX_WORKING }) { continue }
         if of_page >= (if lasting { MAX_PAGE_LASTING } else { MAX_PAGE_WORKING }) {
             full.push((tab, "", lasting))
-        } else if !lasting && !host.is_empty() && of_host >= MAX_HOST_WORKING && !s.trunks.view_linear().any({ t => t.host == host }) {
+        } else if !lasting && !host.is_empty() && of_host >= MAX_HOST_WORKING && !s.trunks.view_linear().any({ t => t.host == host && t.is_carried() }) {
             full.push((tab, move host, lasting))
         } else {
             s.jobs[i].started = true
@@ -1231,7 +1350,10 @@ priv fn State.take_idle(mut s: State, to: str, from: Space, oldest: u64) -> Opti
     let found: Option<u64> = .None
     let idle = s.idle.view_linear()
     for i in 0..idle.len() { if idle[i].to == to && idle[i].space >= from && idle[i].since >= oldest { found = .Some(i) } }
-    let i = found ?? return .None
+    s.pop_idle(found ?? return .None)
+}
+
+priv fn State.pop_idle(mut s: State, i: u64) -> Option<Conn> {
     s.idle.items.swap(i, s.idle.len_linear() - 1)
     (try s.idle.pop_linear()).ok()
 }
@@ -1254,8 +1376,7 @@ priv fn State.put_idle(mut s: State, move c: Conn) -> Vec<Conn> {
         let o = oldest ?? return out
         let late = idle[o].since + 60 * SECOND < now
         if !late && idle.len() <= 48 && same <= 2 * MAX_HOST_WORKING { return out }
-        s.idle.items.swap(o, idle.len() - 1)
-        if move (try s.idle.pop_linear()).ok() is .Some(old) { out.push_linear(move old) }
+        if move s.pop_idle(o) is .Some(old) { out.push_linear(move old) }
     }
 }
 

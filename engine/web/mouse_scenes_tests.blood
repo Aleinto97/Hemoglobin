@@ -218,6 +218,17 @@ click a 1 Shift
 "##) == ""
 }
 
+test "a page finds words in itself, one after the other" {
+    assert play(r##"
+<p id=a>One two <b>o</b>ne</p><p id=b>none</p><div style="height: 3000px"></div><p id=c>one</p>
+> const go = (...a) => { const did = find(...a), s = getSelection(); return [did, s.anchorNode?.parentNode.id || s.anchorNode?.parentNode.localName, s.anchorOffset, scrollY > 0].join() }
+  [go('one'), go('one'), go('one'), go('one'), go('one')].join(' ')
+= true,a,0,false true,b,0,false true,b,1,false true,c,0,true false,c,0,true
+> [go('one', false, true), go('ONE', true), go('one', true, false, true), go('nothing', false, false, true)].join(' ')
+= true,b,1,false false,b,1,false true,c,0,true false,c,0,true
+"##) == ""
+}
+
 test "what is pulled in letters that run against their line goes by these letters" {
     // As in Chrome.
     assert play(r##"
@@ -800,6 +811,18 @@ out
 "##) == ""
 }
 
+test "the look of the mouse is told anew once it was in a frame, whose page says another one" {
+    assert play(r##"
+<style>* { cursor: default } a { cursor: pointer } iframe { display: block }</style><a id=a href="/there">link</a><iframe id=f src="https://b.example/"></iframe><a id=b href="/there">link</a>
+mouse move a
+mouse move f
+out
+mouse move b
+out
+= something else, cursor pointer, link https://shop.example/there, hint 
+"##) == ""
+}
+
 test "what a title says about what is under the mouse" {
     assert play(r##"
 <style>* { cursor: default } div, svg, i { display: block; width: 50px; height: 20px }</style><div id=a title=" Some help "><i id=b></i><i id=c title=""></i></div><div id=d></div><svg id=s viewBox="0 0 50 20"><g><title>A star</title><rect id=r width=50 height=20 /></g></svg>
@@ -889,6 +912,20 @@ click fixed
 = #fixed
 > [by('a'), by('fixed'), by('out')].map(x => getComputedStyle(x).cursor).join(' ')
 = text pointer pointer
+"##) == ""
+}
+
+test "the whole caret comes into view between pixels" {
+    assert play(r##"
+<div id=box style="height: 100px; overflow: auto"><div id=e contenteditable style="font: 16px/20px Arial; padding: 76.25px 0 100px"><div id=a>one</div><div>two</div></div></div>
+click a
+key Home ArrowDown
+> const caret = () => getSelection().getRangeAt(0).getBoundingClientRect(), box = by('box'); getSelection().focusNode.data + ' ' + (box.getBoundingClientRect().bottom - caret().bottom)
+= two 0.75
+> by('e').style.paddingTop = '76.75px'; box.scrollTop = 90
+key ArrowUp
+> getSelection().focusNode.data + ' ' + (caret().top - box.getBoundingClientRect().top)
+= one 0.75
 "##) == ""
 }
 
@@ -1198,6 +1235,9 @@ out
 > for (const keys of [{ ctrlKey: true }, { ctrlKey: true, shiftKey: true }, { shiftKey: true }]) by('l').dispatchEvent(new MouseEvent('click', keys))
 out
 = GET https://shop.example/x in a new tab behind this one, GET https://shop.example/x in a new tab, GET https://shop.example/x in a new tab
+click l 1 Alt
+out
+= GET https://shop.example/x as a file 
 "##) == ""
 }
 
@@ -1232,6 +1272,37 @@ drop f one.txt two.txt
 = input f, change f
 > [...by('f').files].map(f => f.name).join()
 = one.txt
+"##) == ""
+}
+
+test "what is in a folder that somebody drops, or chooses in a field for that" {
+    // As in Chrome.
+    assert play(r##"
+<style>body { margin: 0 } div, input { display: block; width: 200px; height: 50px }</style><div id=a>Here</div><form id=f><input type=file id=d name=d webkitdirectory><input type=file id=p name=p multiple></form>
+> watch('input change'); const log = [], say = (...x) => log.push(x.join(' ')), told = () => log.splice(0).join(', '), a = by('a')
+  const all = (e, done) => e.isFile ? e.file(f => { say(e.fullPath, f.name, f.size, f.webkitRelativePath === ''); done() }) : (say(e.fullPath, 'folder'), (r => { const next = () => r.readEntries(l => { let left = l.length; if (!left) return done(); for (const x of l) all(x, () => --left || next()) }); next() })(e.createReader()))
+  a.ondragover = e => { e.preventDefault(); say([...e.dataTransfer.items].map(i => i.webkitGetAsEntry() === null)) }
+  a.ondrop = e => { e.preventDefault(); const t = e.dataTransfer, [x, y] = [...t.items].map(i => i.webkitGetAsEntry()); say([...t.files].map(f => f.name + ':' + f.type), x.isDirectory, y.isDirectory, y.name); all(x, () => {
+    x.getFile('sub/../a.txt', {}, e => say('got', e.fullPath)); x.getDirectory('/Photos/sub', {}, e => e.getParent(e => say('in', e.fullPath)))
+    for (const [k, ...w] of [['getDirectory', 'a.txt', {}], ['getFile', 'b', { create: true }], ['getFile', 'no', {}]]) x[k](...w, null, x => say(x.name))
+    y.getParent(e => say('above', e.fullPath, e.name === '', e === y.filesystem.root, e.isDirectory)) }) }
+files a Photos one.txt
+> told()
+= true,true
+drop a Photos/ Photos/a.txt Photos/sub/ Photos/sub/c.txt Photos/empty/ one.txt
+> told()
+= true,true, Photos:,one.txt:text/plain true false one.txt, /Photos folder, /Photos/sub folder, /Photos/empty folder, /Photos/a.txt a.txt 2 true, /Photos/sub/c.txt c.txt 2 true, got /Photos/a.txt, TypeMismatchError, SecurityError, NotFoundError, above / true false true, in /Photos
+drop d Photos/ Photos/a.txt Photos/sub/ Photos/sub/c.txt
+= input d, change d
+> [...by('d').files].map(f => f.name + ' ' + f.webkitRelativePath) + ' ' + by('d').value
+= a.txt Photos/a.txt,c.txt Photos/sub/c.txt C:\fakepath\a.txt
+drop p Photos/ Photos/a.txt
+=
+drop p Photos/ Photos/a.txt one.txt
+= input p, change p
+> new Response(new FormData(by('f'))).text().then(t => say(t.match(/filename="[^"]*"/g)))
+> told()
+= filename="Photos/a.txt",filename="Photos/sub/c.txt",filename="one.txt"
 "##) == ""
 }
 

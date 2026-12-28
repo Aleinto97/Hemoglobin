@@ -25,6 +25,8 @@ pub enum In {
     Head(Head)
     Body { id: u32, data: Vec<u8>, done: bool }
     Failed { id: u32, message: str }
+    /// So many bytes of the body of a request are on their way to the server, if it `asks`.
+    Sent { id: u32, sent: u64 }
     /// The answer to `Out.Font`; empty when there is no such font. `like`: it is the file that came for this one.
     Font { id: u32, data: Vec<u8>, like: Option<u32> }
     Resize(View)
@@ -38,6 +40,8 @@ pub enum In {
     Sees(Picture)
     /// Something on the page around this frame has the focus now, and nothing here has it any more.
     FocusGone
+    /// The page around the frame passed it the caret, at the end if going back.
+    CaretEdge(bool)
     Mouse(Mouse)
     /// In CSS pixels; positive scrolls down and right. `at`: when, by the clock that all processes share, or 0.
     Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: u8, at: f64 = 0.0 }
@@ -105,6 +109,8 @@ pub enum In {
     Stored { session: bool, key: Option<str>, old: Option<str>, new: Option<str>, url: str, heard: u64 }
     /// `Opening.place` is another now.
     Place(Option<Place>)
+    /// The answer to `Out.Locate`, and again whenever this computer is elsewhere. Without a place nobody knows where that is, or the user `refused` to say.
+    Located { place: Option<Place>, refused: bool }
     /// What the page takes this computer for from now on.
     Dress(Costume)
     /// The answer to `Out.Dialog`. `None` when the user cancelled.
@@ -125,6 +131,8 @@ pub enum In {
     Devices { id: u32, ears: Vec<Device>, eyes: Vec<Device> }
     /// Comes after something that the user did, and the page answers `Out.Pong` once it is through with that.
     Ping
+    /// The user wants to keep the PDF file that this page shows, with what they wrote into it: `Out.Save`.
+    Keep
     /// The user wants the picture from this address on the clipboard, which the page shows: `Out.Copy`.
     CopyImage(str)
     /// What became of a notification that the page calls this: `show`, `click`, `close` or `error`.
@@ -182,8 +190,12 @@ pub enum In {
     ChildCaret { id: u32, at: Option<Caret> }
     /// `Out.Aims` of this frame.
     ChildAims { id: u32, area: ItemArea }
+    /// Where this part of the view of a frame is in this one: `Out.Place` answers `ask`.
+    ChildPlace { id: u32, ask: u32, area: ItemArea }
     /// The wheel turned over this frame, where nothing could scroll that far: `Out.Wheeled`. Or a finger did: `Out.Dragged`.
     ChildWheel { id: u32, dx: f32, dy: f32, mods: u8 }
+    /// The same of a key: `Out.KeyIdle`.
+    ChildKey { id: u32, key: str, mods: u8 }
     /// `Out.Reveal` of this frame.
     ChildReveal { id: u32, part: Reveal }
     /// The answer to `Out.FullScreen`. The page may fill the screen now; or it may not, or not any longer.
@@ -427,8 +439,8 @@ pub enum Out {
     /// How many places `In.Find` found, and which one is selected, from 1.
     /// `at` is 0 without one, and `y` where that is in the view.
     Found { count: u32, at: u32, y: f32 }
-    /// The user wants to choose files. `accept` is as in `<input accept>`.
-    Pick { many: bool, accept: str }
+    /// The user wants to choose files, or all that is in a `folder`. `accept` is as in `<input accept>`.
+    Pick { many: bool, accept: str, folder: bool }
     /// The user is in a field where somebody signs in, there in the view, and may want what the browser keeps for that: `In.Login`. Or it is for a new
     /// password, which they could take from the browser: then `room` says how many letters it may have, and `name` what they typed as their name.
     Login { x: f32, y: f32, width: f32, height: f32, room: u32, name: str }
@@ -449,7 +461,7 @@ pub enum Out {
     /// Starts an `<iframe>` or a Worker, in a process of its own.
     Child(Child)
     ChildView { id: u32, view: View }
-    /// What the user does in a frame: `Mouse`, `MouseLeft`, `Wheel`, `Key`, `Paste`, `Focused`, `FocusGone` or `Shown`. Or `InView`. As
+    /// What the user does in a frame: `Mouse`, `MouseRests`, `MouseLeft`, `Wheel`, `Key`, `Paste`, `Compose`, `Focused`, `FocusGone`, `CaretEdge` or `Shown`. Or `InView`. As
     /// `In.packed`: with all of `In` in it this type would be too large for the compiler.
     ChildInput { id: u32, input: Vec<u8> }
     /// Nobody needs a child any more.
@@ -460,6 +472,11 @@ pub enum Out {
     Focus(FocusMove)
     /// From a frame: whether a turn of the wheel over it did something there. If not, it is for the page around it.
     Wheeled(bool)
+    /// The key that was pressed in there last scrolled nothing, so it is for the page around it, too.
+    KeyIdle
+    /// `In.Files` are over this child, at a place in its view, or with 0 over none any more. The browser passes on what they are, and gives them to the page
+    /// that they are dropped on.
+    HeldOver { id: u32, x: f32, y: f32 }
     /// From a frame that shows more than one sees of it: something in there is to show, such as the field with the focus. As with `Focus`, the browser
     /// passes it on only after the user did something in the frame.
     Reveal(Reveal)
@@ -475,12 +492,16 @@ pub enum Out {
     Zooms(f32)
     /// With `SWIPE` the wheel turned so far to the right, and nothing here scrolls that way.
     Swipes(f32)
+    /// On a Mac fingers turned the wheel so far down, and nothing scrolls that way any more.
+    Pulls(f32)
     /// From a frame: a finger over it scrolls the page around it by this, for nothing in the frame goes on that way.
     Dragged { dx: f32, dy: f32 }
-    /// Where the user can type now, or nowhere. Input methods want to know. Passwords are none of their business.
+    /// Where the user can type now, or nowhere. Input methods want to know.
     Caret(Option<Caret>)
     /// An agent clicks or types there in the view, which the user of a window may want to see.
     Aims(ItemArea)
+    /// The answer to `In.ChildPlace`.
+    Place { ask: u32, area: ItemArea }
     /// An element wants to fill the screen, which the browser allows only after the user did something here; or it gives
     /// the screen back.
     FullScreen(bool)
@@ -497,7 +518,7 @@ pub enum Out {
     PortOpen(u32)
     PortClose(u32)
     /// The media type and the bytes that `In.FindBlob` asks for, if this page has them.
-    Blob { id: u32, found: Option<(str, Vec<u8>)> }
+    Blob { id: u32, found: Option<Made> }
     /// `BroadcastChannel.postMessage`: for all other pages with the same storage.
     Broadcast { name: str, data: Vec<u8> }
     /// `Content-Security-Policy`: all that the document has. Those that it makes have them, too.
@@ -538,6 +559,8 @@ pub enum Out {
     Silence(u32)
     /// Whether the screen should stay on for as long as somebody sees the page: a film plays, or a script wants it.
     Awake(bool)
+    /// Scripts want to know where this computer is, once or for as long as that `stays` so, or no more.
+    Locate { on: bool, stays: bool }
     /// The film or song that was heard here last, as long as somebody could go on with it.
     Media(Option<Media>)
     /// The picture that belongs to it, with so many pixels in a row, premultiplied as `0xAARRGGBB`, or none any more.
@@ -557,6 +580,8 @@ pub enum Out {
     Tools { id: u32, text: str }
     /// The page can't go on: out of memory, or a script that won't stop.
     Gone(str)
+    /// Open a connection if there is room. Nothing is asked or answered yet.
+    Preconnect(str)
 }
 
 /// What plays, or stands still.
@@ -671,15 +696,24 @@ pub struct Device {
     pub pace: f64 = 0.0
 }
 
-/// A document that a page made itself.
+/// A document that a page made itself, or what else is behind an address of its own.
 @derive(bind.Pack)
 pub struct Made {
     /// Its media type.
     pub type: str
     pub data: Vec<u8>
+    pub lent: Vec<LentPart> = []
 }
 
 pub fn Made.html(text: str) -> Made { Made { type: "text/html;charset=utf-8", data: std.bytes.of_str(text) } }
+
+/// Has the browser answer with what is in it, as only that can read files of the user.
+pub fn Made.request(move m: Made, id: u32, address: str) -> Request {
+    Request {
+        id, url: address.clone(), method: "GET", headers: [("content-type", move m.type)], body: move m.data, lent: move m.lent, purpose: .Fetch, mode: .SameOrigin, credentials: .Omit,
+        redirect: .Follow, cache: .Default, referrer: "", referrer_policy: "", integrity: "",
+    }
+}
 
 /// What becomes of sound that would be heard later than it should, since the way to the ears takes a while.
 @derive(Copy, Eq, bind.Pack)
@@ -717,6 +751,10 @@ pub struct View {
     pub reduced_motion: bool
     /// The user finds it hard to tell things apart.
     pub contrast: bool = false
+    /// The desktop has a contrast theme with colours of its own.
+    pub forced: Option<css.Forced> = .None
+    /// F7: a caret in ordinary text, too.
+    pub caret_browsing: bool = false
     /// A phone: a finger instead of a mouse, and pages say how wide they want to be. See `Phone`.
     pub touch: bool
     /// The screen of a computer with a mouse takes fingers, too.
@@ -750,8 +788,12 @@ pub struct View {
     pub beside: bool = false
     /// It is in the small window that stays above all others: `display-mode: picture-in-picture`.
     pub is_little: bool = false
+    /// The page is on its way to paper, and so are its frames.
+    pub paper: bool = false
     /// The computer is a Mac, where people press other keys for the same.
     pub mac: bool = std.os.macos()
+    /// The user wants scrollbars only while something scrolls, as a Mac with a trackpad has them.
+    pub bars_rest: bool = false
     /// Letters go to whole rows of pixels, as in other programs for a screen with few of them.
     pub sharp: bool = false
     /// They use the three colours of a pixel one by one.
@@ -950,6 +992,8 @@ pub struct Request {
     pub method: str
     pub headers: Vec<(str, str)>
     pub body: Vec<u8>
+    /// Parts of the user's files that stand in it. With an address of `blob:` nothing goes out: the answer is what stands in the body.
+    pub lent: Vec<LentPart> = []
     pub purpose: Purpose
     /// An image chosen by `srcset` or `<picture>` has the initiator `imageset`.
     pub from_set: bool = false
@@ -1509,6 +1553,7 @@ pub struct Navigation {
     pub url: str
     pub method: str
     pub body: Vec<u8>
+    pub lent: Vec<LentPart> = []
     pub content_type: str
     /// Take the place of the current history entry.
     pub replace: bool
@@ -1560,6 +1605,8 @@ pub const NOTCH: u8 = 16
 pub const PINCH: u8 = 32
 /// Fingers on a touchpad go sideways. Where nothing scrolls that way they lead back or forward: `Out.Swipes`.
 pub const SWIPE: u8 = 64
+/// Fingers are on the trackpad of a Mac. Only the window hears of that.
+pub const PULL: u8 = 128
 
 /// Which of the places with a text to go to: none, the first from what is in view on, or by the last one or by all of them.
 @derive(Copy, Eq, bind.Pack)
@@ -1640,6 +1687,11 @@ pub enum FocusMove {
     Back
     /// The page in the frame would like to have it, if nothing around it does.
     Wish
+    /// The caret reached the end or the start of the frame.
+    CaretNext
+    CaretBack
+    /// The mouse went down in the frame, but its page leaves the focus where it was.
+    Stays
 }
 
 /// A part of the view of a frame that scrolls into view, and how: numbers that `web.show_around` gives and `web.show_in_frame` knows.
@@ -1657,6 +1709,8 @@ pub struct Caret {
     pub x: f32
     pub y: f32
     pub height: f32
+    /// It is in a field for a password.
+    pub secret: bool = false
 }
 
 @derive(bind.Pack)
@@ -1812,9 +1866,24 @@ pub struct Shot {
 
 @derive(bind.Pack)
 pub struct Upload {
+    /// With the way to it if it is out of a folder that the user chose: `Photos/sub/a.txt`. The folders are there, too, and end with `/`.
     pub name: str
     pub media_type: str
     pub data: Vec<u8>
+    /// When somebody changed it last, in milliseconds since 1970, or 0 for just now.
+    pub changed: f64 = 0.0
+    /// A large file stays on the disk. The page has a number for it that nobody can guess, for as long as it is there, and knows how large it is.
+    pub lent: str = ""
+    pub size: u64 = 0
+}
+
+/// A part of such a file, by its number, in front of byte `at` of what a body has besides.
+@derive(bind.Pack)
+pub struct LentPart {
+    pub at: u64
+    pub id: str
+    pub from: u64
+    pub to: u64
 }
 
 @derive(bind.Pack)

@@ -11,7 +11,7 @@ pub const SOURCE_INPUT: str = r##"
 const window = globalThis
 const { need } = $.use('base')
 const { fire } = $.use('events')
-const { moveFocus, commit, tab, childFocus, takeWindow } = $.use('focus')
+const { moveFocus, commit, tab, takeWindow, askFrame, leaveFocus, keysTo } = $.use('focus')
 const { clickOn, submitForm, navigate } = $.use('forms')
 
 const MOVE = 0, DOWN = 1, UP = 2, GONE = 3, STILL = 4
@@ -110,7 +110,11 @@ const lookAgain = (x, y) => {
   const hit = $.hit(x, y)
   cross(hit)
   // Over a frame the pointer is up to the page in it.
-  if ($.isConnected(hit) && !$.childOf(hit)) $.showPointer(hit, x, y)
+  const frame = $.isConnected(hit) && $.childOf(hit) ? hit : null
+  if (inFrame && inFrame.el !== frame) $.mouseToFrame(inFrame.el, GONE)
+  inFrame = frame && { el: frame }
+  if (frame) $.mouseToFrame(frame, STILL, x, y)
+  else if ($.isConnected(hit)) $.showPointer(hit, x, y)
 }
 
 const mouse = (kind, x, y, button, held, clicks, mods, about, left = farX, top = farY) => {
@@ -144,8 +148,10 @@ const mouse = (kind, x, y, button, held, clicks, mods, about, left = farX, top =
   // Listeners may have taken it away. Then what was around it is hovered.
   if (!$.isConnected(hit)) hit = $.hovered() ?? $.hit(x, y)
   if (isMove) move(hit, x, y)
-  else if (kind === DOWN) press(hit, x, y, clicks, mods)
-  else release(hit, x, y, clicks)
+  else if (kind === DOWN) {
+    press(hit, x, y, clicks, mods)
+    leaveFocus()
+  } else release(hit, x, y, clicks)
 }
 
 // --- The pointer lock
@@ -243,14 +249,16 @@ const hand = (kind, x, y, button, held, clicks, mods, about, left, top, finger, 
 // wherever it goes.
 let inFrame = null
 const toFrame = (hit, kind, x, y, button, held, clicks, mods) => {
-  const frame = inFrame && (held || kind === UP) ? inFrame.el : hit && $.childOf(hit) ? hit : null
+  // Not one that goes down now.
+  const wasHeld = kind === UP || (kind === DOWN ? held & held - 1 : held)
+  const frame = inFrame && wasHeld ? inFrame.el : hit && $.childOf(hit) ? hit : null
   if (inFrame && inFrame.el !== frame) $.mouseToFrame(inFrame.el, GONE)
   inFrame = frame && { el: frame }
   if (!frame) return false
   if (kind === DOWN) {
     $.pressed(false)
     if ($.topmost()) $.use('layers').dismiss(true, hit)
-    if ($.focused() !== frame) childFocus(frame, 0)
+    askFrame(frame)
   }
   $.mouseToFrame(frame, kind, x, y, button, held, clicks, mods, at.screenX, at.screenY)
   return true
@@ -292,7 +300,7 @@ const pull = (mine, ms) => {
   $.timer(() => {
     const { clientX: x, clientY: y } = at
     mine.pulls = false
-    if (doing !== mine || !$.pullAlong($.hit(x, y), x, y, 20)) return
+    if (doing !== mine || !mine.drag.along()) return
     mine.drag(MOVE, x, y)
     pull(mine, 50)
   }, ms)
@@ -328,7 +336,7 @@ const press = (hit, x, y, clicks, mods) => {
     if (button === LEFT && $.takeCorner(x, y)) return void (doing = { corner: true })
     // After a click that gives nothing the focus, one that a script gives still shows.
     if ($.focusTarget(hit)) $.pressed(false)
-    takeWindow()
+    takeWindow(true)
     // The options get the focus.
     if (button === LEFT && !isDeaf && $.fieldKind(hit) === 'select' && $.pickerOf(hit)) {
       doing = { opens: true, x, y }
@@ -466,15 +474,40 @@ const lift = (hit, x, y, clicks) => {
   }
 }
 
+// Something is held over this page that didn't begin here.
+const holdAt = (x, y) => { at = { view: window, clientX: x, clientY: y, screenX: x + farX, screenY: y + farY, button: LEFT, buttons: 1, movementX: 0, movementY: 0, ...keysHeld(0) } }
+
 // Files from another program are over the page, or dropped on it. `mouse` hears when they are elsewhere.
-// shortcut: a frame doesn't hear of files that are over it, send them on when a page needs that
 const files = (x, y, isDropped) => {
-  at = { view: window, clientX: x, clientY: y, screenX: x + farX, screenY: y + farY, button: LEFT, buttons: 1, movementX: 0, movementY: 0, ...keysHeld(0) }
+  holdAt(x, y)
+  const hit = $.hit(x, y), frame = !isDropped && $.childOf(hit) ? hit : null
+  if (inFrame && inFrame.el !== frame) {
+    $.mouseToFrame(inFrame.el, GONE)
+    $.filesToFrame(null)
+  }
+  inFrame = frame && { el: frame }
+  // Only the page in there hears of what is over a frame, and it gets that as well: the browser knows which one it is.
+  if (frame) {
+    if (doing?.drag) {
+      doing.drag(GONE, x, y)
+      letGo()
+    }
+    return $.filesToFrame(frame, x, y)
+  }
   if (!doing?.drag) doing = { drag: $.use('drag').carry(tell) }
   doing.drag(MOVE, x, y)
   if (!isDropped) return void (doing.pulls || pull(doing, 200))
   doing.drag(UP, x, y)
   letGo()
+}
+
+// What a page of the same website drags is over this one: `join` in `drag`, where the mouse has places.
+const join = (allowed, texts) => {
+  const part = $.use('drag').join(allowed, texts, tell), held = f => (x, y, last) => {
+    holdAt(x, y)
+    return f(x, y, last)
+  }
+  return { ...part, over: held(part.over), drop: held(part.drop) }
 }
 
 // The pointer is gone in the middle of what it did.
@@ -518,7 +551,7 @@ const key = (isDown, name, code, text, mods, repeat, ask, modifierCapsLock) => {
     return letGo()
   }
   $.use('focus').editPage()
-  const inner = $.focused()
+  const inner = keysTo()
   if (inner && $.childOf(inner)) return $.keyToFrame(inner, isDown, name, code, text, mods, repeat, ask, modifierCapsLock)
   const about = { view: window, key: name, code, repeat, location: $.keyLocation(code), isComposing: $.isDrafting(), modifierCapsLock, ...keysHeld(mods) }
   const keyCode = $.keyCode(name, code)
@@ -554,7 +587,10 @@ const key = (isDown, name, code, text, mods, repeat, ask, modifierCapsLock) => {
   // A listener may have moved the focus. The rest happens where it is now.
   const el = $.focused() ?? $.body()
   const kind = $.fieldKind(el)
-  if (name === 'Enter' && kind === 'link' && el === holder && !$.focusesLead()) return clickOn(el)
+  if (name === 'Enter' && el === holder && !$.focusesLead()) {
+    const link = kind === 'link' ? el : $.browses() && $.caretLink()
+    if (link) return clickOn(link)
+  }
   const option = el === holder && /^(|button|link)$/.test(kind) && $.optionAround(el)
   if (option && $.use('menu').press(option, el !== option, name, text, mods)) return
   const typed = text || (name === 'Enter' ? '\r' : '')
@@ -647,13 +683,13 @@ const enter = el => {
 
 const compose = (text, at, isDone) => {
   $.use('focus').editPage()
-  const inner = $.focused()
+  const inner = keysTo()
   if (inner && $.childOf(inner)) return $.composeToFrame(inner, text, at, isDone)
   $.use('edit').compose(inner, text, at, isDone)
 }
 
 const paste = (text, html, isPlain, image) => {
-  const inner = $.focused()
+  const inner = keysTo()
   if (inner && $.childOf(inner)) return $.pasteToFrame(inner, text, html, isPlain, image)
   if (refusesPaste) {
     refusesPaste = false
@@ -673,7 +709,7 @@ $.setHook($.hook('respell'), text => $.use('edit').respell($.focused(), text))
 $.setHook($.hook('compose'), compose)
 
 $.part({
-  mouse, hand, tap, stay, slide, cancel, wheel, key, paste, tell,
+  mouse, hand, tap, stay, slide, cancel, wheel, key, paste, tell, join,
   // What a drop would do right here while something is dragged.
   dropEffect: () => doing?.drag?.effect,
   takeDrop() {

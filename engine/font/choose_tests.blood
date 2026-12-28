@@ -84,6 +84,46 @@ test "a rule that goes takes the font data in its address with it" {
     assert f.sources.all({ s => s.urls.is_empty() })
 }
 
+test "the place of a forgotten source serves again but its number never does" {
+    let f = Fonts.new()
+    let old: Vec<u32> = []
+    for _ in 0..10 {
+        f.declare("Web", (400, 400), false, ["old"], [])
+        let id = f.declared()[0].id
+        old.push(id)
+        f.ask(id)
+        f.declare("Web", (400, 400), false, ["old"], [], AS_DRAWN, AS_IS, .Auto, true)
+    }
+    f.declare("Web", (400, 400), false, ["new"], [])
+    let id = f.declared()[0].id
+    assert f.sources.len() == 1
+    let q = Query { families: f.family_list(["Web"]), weight: 400, italic: false }
+    assert f.want_ahead(q, 10.0, 'A') == .Some(id)
+    f.ask(id)
+    for i in old { f.loaded(i, []) }
+    assert f.state(id) == .Asked
+    f.loaded(id, sample_for("A"))
+    assert f.state(id) is .Here(_)
+    f.declare("Next", (400, 400), false, ["b"], [])
+    f.declare("Web", (400, 400), false, ["new"], [], AS_DRAWN, AS_IS, .Auto, true)
+    f.declare("Last", (400, 400), false, ["c"], [])
+    assert [s.family.clone() for s in f.declared()] == ["Next", "Last"]
+}
+
+test "the names of discarded font rules do not pile up around a list in use" {
+    let f = Fonts.new()
+    f.declare("Web", (400, 400), false, ["a"], [])
+    let q = Query { families: f.family_list(["Other", "Web"]), weight: 400, italic: false }
+    let web = f.declared()[0].id
+    for i in 0..400 {
+        f.declare("Test$i", (400, 400), false, ["b"], [])
+        f.declare("Test$i", (400, 400), false, ["b"], [], AS_DRAWN, AS_IS, .Auto, true)
+    }
+    assert f.names.len() < 200
+    assert f.family_list(["other", "web"]) == q.families
+    assert f.declared_for(q, 10.0, "A") == [web]
+}
+
 test "a font that is here serves at once under another name" {
     let f = Fonts.new()
     let q = Query { families: f.family_list(["Web"]), weight: 400, italic: false }
@@ -432,6 +472,29 @@ test "a character no font has is wanted once for its script" {
     assert take_wants(mut f) == ""
 }
 
+test "signs come from as many fonts as that takes" {
+    let f = Fonts.new()
+    let q = Query { families: 0, weight: 400, italic: false }
+    let _ = faces_of(mut f, q, "A")
+    f.loaded(0, sample_for("A"))
+    for sign in ["⌘", "⌥", "⌦", "⌫", "⌶"] {
+        let _ = faces_of(mut f, q, "⌘⌥⌦⌫⌶")
+        f.loaded(asked(f), sample_for(sign))
+    }
+    let faces = faces_of(mut f, q, "⌘⌥⌦⌫⌶")
+    faces.dedup()
+    assert faces.len() == 5 && !faces.contains(0) && f.awaited == 0
+    // Of two other kinds the system has none, and isn't asked for each of them.
+    let _ = take_wants(mut f)
+    let wants = ""
+    for _ in 0..5 {
+        let _ = faces_of(mut f, q, "✓∀✗✘∃✔∄")
+        wants.push(take_wants(mut f))
+        while asked(f) != 0 { f.loaded(asked(f), []) }
+    }
+    assert wants == "6 U+10003 400;7 U+8704 400;8 U+10007 400;9 U+8707 400;10 U+10008 400;11 U+8708 400;"
+}
+
 test "what a caller gets wrong doesn't matter" {
     let f = Fonts.new()
     let q = Query { families: 77, weight: 0, italic: true }
@@ -555,6 +618,24 @@ test "the font of a rare sign doesn't take over what others are better for" {
     f.loaded(3, sample_for("中国家!"))
     let more = faces_of(mut f, q, "中国家")
     assert more[..2] == own[..] && more[2] != own[0] && more[2] != borrowed[0]
+}
+
+test "which of two Chinese fonts a sign gets doesn't depend on the one that comes first" {
+    for text in ["贰零", "零贰"] {
+        let f = Fonts.new()
+        let q = Query { families: f.family_list([]), weight: 400, italic: false }
+        let _ = faces_of(mut f, q, "A")
+        let _ = take_wants(mut f)
+        f.loaded(0, sample_for("A"))
+        let _ = faces_of(mut f, q, text)
+        assert take_wants(mut f) == "1 U+20013 400;"
+        f.loaded(1, sample_for("中零"))
+        let _ = faces_of(mut f, q, text)
+        assert take_wants(mut f) == "2 U+36144 400;"
+        f.loaded(2, sample_for("中零贰"))
+        let faces = faces_of(mut f, q, "零贰中")
+        assert faces[0] != faces[1] && faces[0] == faces[2] && take_wants(mut f) == ""
+    }
 }
 
 test "the font of other text on the page doesn't take over what the system has a better one for" {
