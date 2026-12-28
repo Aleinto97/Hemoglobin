@@ -4,12 +4,14 @@ namespace hemo.net
 
 /// A box takes no more answers from this size on. The oldest goes as a whole when there is too much.
 const BOX: u64 = 8 * 1024 * 1024
-/// So long is a line of the list: the key of an answer and that of its origin, the number of its box, its size, and where it begins there. The last line about
-/// an answer counts, and one without a size says that it is gone.
-priv const LINE: u64 = 32
+/// So long is a line of the list: the key of an answer and that of its origin, the number of its box, its size, where it begins there, and a sum of its bytes: after a
+/// power cut the list can know of more than what is there. The last line about an answer counts, and one without a size says that it is gone.
+priv const LINE: u64 = 40
+/// The first line. Nobody can read what another version left.
+priv const VERSION: str = "What Hemoglobin keeps, version 1        "
 
 @derive(Copy)
-priv struct Place { origin: u64, box: u32, size: u32, at: u64 }
+priv struct Place { origin: u64, box: u32, size: u32, at: u64, sum: u64 }
 
 @derive(Copy)
 priv struct Box { number: u32, file: i32, size: u64 }
@@ -58,10 +60,14 @@ priv fn Boxes.open(folder: str) -> Boxes needs { std.sys.Fs } {
         let size = std.sys.Fs.size(file) ?? 0
         b.all.push(Box { number: number.to_u32(), file: std.os.into_raw(move file), size })
     }
+    if b.listed < LINE || lines.view_range(0, LINE) != std.bytes.of_str(VERSION) {
+        b.clear()
+        return b
+    }
     b.all.sort_by_key { x => x.number }
-    for i in 0..b.listed / LINE {
+    for i in 1..b.listed / LINE {
         let (line, at) = (lines.view_of(), i * LINE)
-        let p = Place { origin: std.bytes.load_u64_le(line, at + 8), box: std.bytes.load_u32_le(line, at + 16), size: std.bytes.load_u32_le(line, at + 20), at: std.bytes.load_u64_le(line, at + 24) }
+        let p = Place { origin: std.bytes.load_u64_le(line, at + 8), box: std.bytes.load_u32_le(line, at + 16), size: std.bytes.load_u32_le(line, at + 20), at: std.bytes.load_u64_le(line, at + 24), sum: std.bytes.load_u64_le(line, at + 32) }
         let is_there = p.size > 0 && b.all.any({ x => x.number == p.box && p.at <= x.size && p.size.to_u64() <= x.size - p.at })
         if is_there { b.places.insert(std.bytes.load_u64_le(line, at), p) } else { let _ = b.places.remove(std.bytes.load_u64_le(line, at)) }
     }
@@ -75,7 +81,7 @@ fn Boxes.find(b: Boxes, key: u64, most: u64 = MAX_FILED) -> Option<(std.bytes.By
     let (file, out) = (std.os.from_raw(b.all[i].file), std.bytes.Bytes.new())
     let n = std.sys.Fs.read_at(file, p.at, p.size.to_u64(), mut out) ?? 0
     let _ = std.os.into_raw(move file)
-    if n != p.size.to_u64() { return .None }
+    if n != p.size.to_u64() || std.hash.wyhash(out.view_of(), 0) != p.sum { return .None }
     .Some((move out, b.all.len() - i > most / BOX * 3 / 4))
 }
 
@@ -88,7 +94,7 @@ fn Boxes.put(mut b: Boxes, key: u64, origin: u64, bytes: [u8], most: u64 = MAX_F
     let at = b.all[last].size
     if !write_at(b.all[last].file, at, bytes) { return }
     b.all[last].size = at + bytes.len()
-    b.note(key, Place { origin, box: b.all[last].number, size: bytes.len().to_u32(), at })
+    b.note(key, Place { origin, box: b.all[last].number, size: bytes.len().to_u32(), at, sum: std.hash.wyhash(bytes, 0) })
 }
 
 /// Begins another box, and lets the oldest go when there are enough.
@@ -99,6 +105,7 @@ priv fn Boxes.begin(mut b: Boxes, most: u64) -> bool needs { std.sys.Fs } {
     if b.all.len() <= std.num.max(most / BOX, 1) { return true }
     b.let_go(0)
     let (first, lines) = (b.all[0].number, std.bytes.Bytes.new())
+    lines.push_bytes(std.bytes.of_str(VERSION))
     b.places.retain({ _, p => p.box >= first })
     for key in b.places.keys() { if b.places.get_cloned(key) is .Some(p) { push_line(mut lines, key, p) } }
     // Emptied before, or an old line could count that is still behind the new ones.
@@ -130,7 +137,9 @@ fn Boxes.clear(mut b: Boxes) needs { std.sys.Fs } {
     while !b.all.is_empty() { b.let_go(0) }
     b.places = Map.new()
     b.listed = 0
-    if b.list >= 0 { cut_at(b.list, 0) }
+    if b.list < 0 { return }
+    cut_at(b.list, 0)
+    if write_at(b.list, 0, std.bytes.of_str(VERSION)) { b.listed = LINE }
 }
 
 fn Boxes.close(mut b: Boxes) needs { std.sys.Fs } {
@@ -150,7 +159,7 @@ priv fn Boxes.note(mut b: Boxes, key: u64, p: Place) needs { std.sys.Fs } {
 priv fn push_line(mut to: std.bytes.Bytes, key: u64, p: Place) {
     for x in [key, p.origin] { to.push_u64_le(x) }
     for x in [p.box, p.size] { to.push_u32_le(x) }
-    to.push_u64_le(p.at)
+    for x in [p.at, p.sum] { to.push_u64_le(x) }
 }
 
 /// Answers whether all of it is there. Nobody waits until it is on the disk.
