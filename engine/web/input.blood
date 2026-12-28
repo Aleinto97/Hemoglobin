@@ -32,6 +32,8 @@ pub struct Input {
     priv wrapped: dom.Point = dom.Point { node: dom.NONE, at: 0 }
     /// A place behind a table where the user put the caret: `beside.blood`.
     priv beside: dom.Point = dom.Point { node: dom.NONE, at: 0 }
+    /// The text in `Dom.start` that was pressed. Tab goes on from there, past what comes before it.
+    priv start_text: dom.NodeId = dom.NONE
     /// The field in which a script selected text last, until `MarkedIn` asks.
     priv marked: dom.NodeId = dom.NONE
     /// The list in which something was chosen last, with the options where that began and where it ended.
@@ -113,6 +115,7 @@ priv fn is_gone(d: dom.Dom, n: dom.NodeId) -> bool { n.is_some() && d.kind(n) ==
 /// Forgets nodes that are gone, since their numbers go to others.
 priv fn forget_nodes(mut p: page.Page) {
     if is_gone(p.dom, p.dom.start) { p.dom.start = dom.NONE }
+    if is_gone(p.dom, p.web.input.start_text) { p.web.input.start_text = dom.NONE }
     if p.web.input.draft is .Some(x) && is_gone(p.dom, x.node) { p.web.input.draft = .None }
     let d: view dom.Dom = p.dom
     if is_gone(d, p.web.input.picked.0) { p.web.input.picked = (dom.NONE, 0, 0) }
@@ -497,6 +500,8 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             if !p.vm.to_bool(p.vm.arg(a, 1)) {
                 p.dom.start = n
                 p.dom.start_gone = false
+                let (x, y) = (p.web.input.x, p.web.input.y)
+                p.web.input.start_text = hit_at(mut p, x, y).text
             }
             let box = lead_pressed(mut p)
             wrap(mut p, if box.is_some() { box } else { focus_target(p, n) })
@@ -1371,9 +1376,7 @@ priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool) {
             select_span(mut p, at, at)
             send_soon(mut p, n, "selectionchange")
         } else if (is_editable(p, n) || p.view.caret_browsing && is_live_link(p, n)) && !has_selection_in(p, n) {
-            let first = p.dom.following(n, n)
-            while first.is_some() && p.dom.kind(first) != .Text && !p.dom.is_tag(first, .Br) { first = p.dom.following(first, n) }
-            let at = if p.dom.is_tag(first, .Br) { dom.Point { node: p.dom.nodes[first.i].parent, at: p.dom.index_of(first) } } else { dom.Point { node: if first.is_some() { first } else { n }, at: 0 } }
+            let at = first_place(p, n)
             select_span(mut p, at, at)
         }
     }
@@ -1515,6 +1518,11 @@ priv fn next_focus(p: page.Page, back: bool) -> TabStop {
     // At its end a frame gives the focus back to the page around it.
     let (first, final) = if p.opening.kind is .Frame { (none, none) } else { (stops[0], stops[last]) }
     let is_gone = p.dom.start_gone && p.dom.focus.is_none()
+    let text = p.web.input.start_text
+    if !is_gone && p.dom.focus.is_none() && text.is_some() && from.is_some() && p.dom.parent_element(text) == from {
+        from = p.dom.element_before(text)
+        is_gone = true
+    }
     if !is_gone && stops.find_index({ x => x.node == from && x.lead == lead }) is .Some(i) { return if back { if i == 0 { final } else { stops[i - 1] } } else if i == last { first } else { stops[i + 1] } }
     // From anywhere else it goes to what is nearest in the document.
     let around = chain(p.dom, from)
@@ -1762,6 +1770,8 @@ priv fn drag_scroller(mut p: page.Page, n: dom.NodeId, dx: f32, dy: f32, zooms: 
 priv const EVERYTHING: f32 = 1.0e9
 
 priv fn scroll_by_key(mut p: page.Page, n: dom.NodeId, key: str, mods: u8) {
+    // With these held a key is for something else, except that Shift turns Space around and Control goes with the ends.
+    if mods & page.SHIFT != 0 && key != " " || mods & page.CONTROL != 0 && !(key is "Home" | "End") { return }
     let held = mods & (page.ALT | page.META)
     let key: str = if held == 0 { key.clone() } else {
         match key {

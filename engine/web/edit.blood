@@ -165,7 +165,9 @@ priv fn edit_help(mut p: page.Page, f: EditHelper, a: js.Args) -> js.Value fails
             let done = edit_host(mut p, n, type, data)
             // The focus comes back from the button of a toolbar.
             if done && version != p.web.chosen.version && !type.starts_with("formatJustify") { follow_selection(mut p)? }
-            js.Value.bool(done)
+            // With only a caret it is how the next letters look, and nobody hears of that.
+            let is_style = trait_of(type) is .Some(t) && !(t is .Side | .Link | .All) && ends(p) is .Some(s) && s.0 == s.1
+            if done && is_style { js.Value.int(2) } else { js.Value.bool(done) }
         }
         .Draft => {
             draft_text(mut p, n, text_arg(mut p, a, 1)?, number_arg(p, a, 2).to_u32(), p.vm.to_bool(p.vm.arg(a, 3)))
@@ -200,6 +202,7 @@ priv fn edit_help(mut p: page.Page, f: EditHelper, a: js.Args) -> js.Value fails
             if p.dom.is_text_field(n) { move_in_field(mut p, n, by, back, extend); return js.UNDEFINED }
             let frame = move_in_host(mut p, n, by, back, extend)
             if frame.is_some() { return wrap(mut p, frame) }
+            if !extend && !browses(p) { follow_selection(mut p)? }
             if !extend && browses(p) { wrap(mut p, caret_link(p)) } else { js.UNDEFINED }
         }
         .IsStretchable => js.Value.bool(ends(p) is .Some(s) && s.0 != s.1 && (p.dom.focus.is_none() || p.dom.is_inside(s.0.node, p.dom.focus)))
@@ -1079,7 +1082,7 @@ priv fn place_at(mut p: page.Page, within: dom.NodeId, x: f32, y: f32) -> Option
     for n in chain(p.dom, hit) {
         let at = place_inside(mut p, n, x + left, y + top)
         if at.is_some() || n == within { return at.map({ move q => settled(p, q) }) }
-        if n == hit && p.css.style(n).display != .Inline && !layout.is_replaced(p.dom, n) && !p.dom.is_tag(n, .Hr) && can_select(p, n) { return .Some(dom.Point { node: n, at: 0 }) }
+        if n == hit && p.css.style(n).display != .Inline && !layout.is_replaced(p.dom, n) && !p.dom.is_tag(n, .Hr) && (is_editable(p, n) || !is_fence(p, n)) && can_select(p, n) { return .Some(dom.Point { node: n, at: 0 }) }
         // On a drawing it stands in front of that.
         let around = p.dom.parent_element(n)
         if p.dom.is_tag(n, .Svg) && around.is_some() && p.dom.nodes[around.i].space != .Svg && can_select(p, n) { return .Some(dom.Point { node: around, at: p.dom.index_of(n) }) }
@@ -1223,7 +1226,7 @@ priv fn pick(mut p: page.Page, x: f32, y: f32, by: Unit, extend: bool) {
         } else if ends(p) is .Some(s) {
             // After a double click it goes on by words, and those of the double click stay.
             let first = p.web.input.picking
-            if first.by != .Character && s.0 != s.1 && (s.0 == first.from || s.0 == first.to) { return pick_to(mut p, x, y) }
+            if by == .Character && first.by != .Character && s.0 != s.1 && (s.0 == first.from || s.0 == first.to) { return pick_to(mut p, x, y) }
             from = s.0
         }
         to = from
@@ -1253,9 +1256,7 @@ priv fn pick_to(mut p: page.Page, x: f32, y: f32) {
     // What begins in an editing host stays there.
     let own = editing_host(p, first.from.node)
     let at = place_at(mut p, if p.dom.is_text_field(first.from.node) { first.from.node } else { own }, x, y) ?? return
-    // What begins elsewhere doesn't go into one.
-    let host = editing_host(p, at.node)
-    if own.is_none() && host.is_some() { at = dom.Point { node: host, at: if p.dom.cmp_points(first.from, at) == .Less { 0 } else { p.dom.length(host) } } }
+    if !p.dom.is_text_field(first.from.node) { at = held_by_fence(p, first.from, at) }
     if first.is_caret {
         select_places(mut p, at, at)
         p.web.input.picking.made = ends(p)
@@ -1389,8 +1390,14 @@ priv fn line_holder(p: page.Page, text: dom.NodeId) -> dom.NodeId {
 /// The letter, word or paragraph around a place in text.
 priv fn unit_around(p: page.Page, at: dom.Point, by: Unit) -> (dom.Point, dom.Point) {
     let is_field = p.dom.is_text_field(at.node)
-    // On an empty line there is nothing else.
-    if by == .Character || !is_field && p.dom.is_element(at.node) { return (at, at) }
+    // On an empty line there is nothing else. Beside a picture, that is the word.
+    if by == .Character || !is_field && p.dom.is_element(at.node) {
+        let after = next_in_line(p, at, false)
+        let n = if by != .Word { dom.NONE } else if after is .Thing(x) { x } else if !(after is .Letter(_, _, _)) && next_in_line(p, at, true) is .Thing(x) { x } else { dom.NONE }
+        if n.is_none() { return (at, at) }
+        let from = dom.Point { node: p.dom.nodes[n.i].parent, at: p.dom.index_of(n) }
+        return (from, dom.Point { at: from.at + 1, ..from })
+    }
     if !is_field { return if by == .Word { word_on_page(p, at) } else { paragraph_around(p, at) } }
     let text = p.dom.typed_value(at.node)
     let b = dom.byte_of(text, at.at)
@@ -1784,6 +1791,11 @@ priv fn nearest_place(mut p: page.Page, all: Vec<Spot>, way: paint.Matrix, x: f3
     }
     let (_, _, s) = best?
     let (r, is_back) = (way.bounds(s.r), is_read_back(p, s.node))
+    if s.kind is .Block | .Fence {
+        // A key comes to the side that it is on. The mouse goes by halves, but behind a rule it finds nothing.
+        let behind = if beyond is .Some((_, above)) { above } else { !p.dom.is_tag(s.node, .Hr) && (x >= r.x + r.w / 2.0) != is_back }
+        return .Some(spot_point(mut p, s, if behind { s.to } else { s.from }))
+    }
     // Beside all of its line, it is at the end that is on this side. A caret on the last pixel is at the end, too.
     let is_beside = if x <= r.x { !all.any({ o => o.line == s.line && way.bounds(o.r).x < r.x }) } else { x >= r.x + r.w - 1.0 && !all.any({ o => o.line == s.line && way.bounds(o.r).x > r.x }) }
     if is_beside { return end_of_line(mut p, all, s, (x <= r.x) != is_back) }
@@ -1820,8 +1832,8 @@ priv fn end_of_line(mut p: page.Page, all: Vec<Spot>, s: Spot, back: bool) -> Op
 priv fn spot_point(mut p: page.Page, s: Spot, at: u32) -> dom.Point {
     if p.dom.is_tag(s.node, .Br) { return dom.Point { node: p.dom.nodes[s.node.i].parent, at: p.dom.index_of(s.node) } }
     if s.kind != .Text {
-        // Nothing stands behind a rule, and in front of what can't be edited is at its start.
-        let behind = at == s.to && !p.dom.is_tag(s.node, .Hr)
+        // In front of what can't be edited is at its start.
+        let behind = at == s.to
         let place = if s.kind == .Fence && !behind && !is_editable(p, s.node) { dom.Point { node: s.node, at: 0 } } else { dom.Point { node: p.dom.nodes[s.node.i].parent, at: p.dom.index_of(s.node) + if behind { 1 } else { 0 } } }
         p.web.input.wrapped = if behind { place } else { dom.Point { node: dom.NONE, at: 0 } }
         return place

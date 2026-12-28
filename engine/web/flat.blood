@@ -234,6 +234,17 @@ priv fn Piece.start(x: Piece, d: dom.Dom) -> dom.Point {
     dom.Point { node: d.nodes[x.node.i].parent, at: d.index_of(x.node) }
 }
 
+/// Where the caret goes in an editor that gets the focus: in front of the first thing that shows, or of the table that is in.
+priv fn first_place(p: page.Page, n: dom.NodeId) -> dom.Point {
+    for x in flatten(p, n).pieces {
+        if x.kind == .Edge || x.kind == .Empty && !p.dom.is_tag(x.node, .Br) || x.kind == .Object && !is_whole(p.dom, x.node) && !is_fence(p, x.node) { continue }
+        let table = table_without(p, x.node, n, n)
+        if table.is_some() { return dom.Point { node: p.dom.nodes[table.i].parent, at: p.dom.index_of(table) } }
+        return if x.kind == .Text { dom.Point { node: x.node, at: dom.unit_of(p.dom.nodes[x.node.i].text, x.skip) } } else { x.start(p.dom) }
+    }
+    dom.Point { node: n, at: 0 }
+}
+
 /// The byte of the text that a place in the tree is at.
 priv fn offset_in(f: Flat, d: dom.Dom, at: dom.Point) -> u64 {
     // Most places are in a text that shows. Comparing places takes far longer.
@@ -330,6 +341,7 @@ priv fn move_in_host(mut p: page.Page, host: dom.NodeId, by: str, back: bool, ex
     }
     let to = step_from(mut p, n, f, offset_in(f, p.dom, focus), by, back)
     let place = step_beside(mut p, n, f, focus, to, by, back)
+    if !extend { place = across_fence(mut p, n, f, focus, place, by, back) }
     if by != "character" || place != focus { stop_typing(mut p, n) }
     let goal: Option<f32> = if by is "line" | "page" | "paragraph" { p.web.input.goal } else { .None }
     select_span(mut p, if extend { anchor } else { place }, place)
@@ -482,9 +494,16 @@ priv fn edit_host(mut p: page.Page, n: dom.NodeId, type: str, data: str) -> bool
     if type == "historyUndo" || type == "historyRedo" { return go_back(mut p, n, type == "historyRedo") }
     if ends(p) is .Some(s) && s.0 == s.1 && table_beside(p, s.1) is .Some((_, behind)) {
         if type.starts_with("delete") {
-            // The table is selected first, and goes with the next key.
-            if behind == type.ends_with("Backward") { select_span(mut p, dom.Point { at: if behind { s.1.at - 1 } else { s.1.at + 1 }, ..s.1 }, s.1) }
-            if behind || !type.ends_with("Backward") { return false }
+            // The table is selected first, and goes with the next key. The other way the caret goes on to what is there.
+            let from = dom.Point { at: if behind { s.1.at - 1 } else { s.1.at }, ..s.1 }
+            if behind == type.ends_with("Backward") {
+                select_span(mut p, from, dom.Point { at: from.at + 1, ..from })
+                return true
+            }
+            let f = flatten(p, n)
+            let place = step_beside(mut p, n, f, s.1, s.1, "character", !behind)
+            select_span(mut p, place, place)
+            return place != s.1
         } else if (type.starts_with("insert") || type is "pasteHTML" | "dropHTML") && !(type is "insertLink" | "insertOrderedList" | "insertUnorderedList") && (data != "" || type is "insertParagraph" | "insertLineBreak" | "insertHorizontalRule") {
             return insert_beside(mut p, n, s.1, type, data)
         }
@@ -531,6 +550,8 @@ priv fn edit_host(mut p: page.Page, n: dom.NodeId, type: str, data: str) -> bool
             return false
         }
         let alone = alone_beside(p, f, caret, back)
+        // As in Chrome what others can still write in stays.
+        if holds_editor(p, alone) { return false }
         if alone.is_some() && to - from == 1 {
             // Two lines with only such between them that can't be edited become one.
             if beyond_fixed(p, f, alone, back) is .Some(x) { if back { from = x } else { to = x } } else {
@@ -828,6 +849,12 @@ priv fn page_says(p: page.Page, n: dom.NodeId, prop: css.Prop) -> bool {
 
 /// Something between two spaces is gone, or beside one. Those that showed still do, and no others.
 priv fn join_spaces(mut p: page.Page, at: dom.Point, left: bool, right: bool, only: bool) -> dom.Point {
+    let at = at
+    if p.dom.is_element(at.node) && right && !(next_in_line(p, at, true) is .Letter(_, _, _) | .Thing(_)) {
+        // The line begins with that space now.
+        let next = p.dom.child_at(at.node, at.at)
+        if next.is_some() && p.dom.kind(next) == .Text { at = dom.Point { node: next, at: 0 } }
+    }
     if p.dom.kind(at.node) != .Text || !collapses(p, p.dom.parent_element(at.node)) { return at }
     let text = p.dom.nodes[at.node.i].text.clone()
     let b: [u8] = text
@@ -966,6 +993,13 @@ priv fn insert_text(mut p: page.Page, root: dom.NodeId, at: dom.Point, text: str
 /// Makes one space of the white space around a place in a text, or none where nothing of it shows. What comes in there
 /// would show it otherwise.
 priv fn tidy_spaces(mut p: page.Page, root: dom.NodeId, at: dom.Point) -> dom.Point {
+    if p.dom.is_element(at.node) {
+        let next = p.dom.child_at(at.node, at.at)
+        let is_space = next.is_some() && p.dom.kind(next) == .Text && is_blank(p.dom.nodes[next.i].text) && collapses(p, at.node)
+        // One that nobody sees would show now.
+        if is_space && !flatten(p, root).pieces.any({ x => x.node == next && x.len > 0 }) { p.dom.remove(next) }
+        return at
+    }
     if p.dom.kind(at.node) != .Text || !collapses(p, p.dom.parent_element(at.node)) { return at }
     let text = p.dom.nodes[at.node.i].text.clone()
     let b: [u8] = text
