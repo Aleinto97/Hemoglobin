@@ -37,7 +37,6 @@ fn Page.audit(mut p: Page) -> str {
     a.covered(mut p)
     a.on_top(mut p)
     a.under_bars(mut p)
-    a.see_through(mut p)
     a.cut_off(mut p, front.is_none())
     a.stretched(mut p)
     a.nameless(p)
@@ -110,8 +109,15 @@ priv fn Audit.covered(mut a: Audit, mut p: Page) {
 /// What a bar of the view still covers when the page is scrolled as far as it goes: nobody gets that out from under it.
 priv fn Audit.under_bars(mut a: Audit, mut p: Page) {
     let places = web.scroll_places(p)
+    let through: Vec<dom.NodeId> = []
     let (found, last): (Vec<(str, str, Vec<dom.NodeId>)>, Option<(f32, f32)>) = ([], .None)
-    for (y, end) in [(0.0f32, "start"), (1.0e7, "end")] {
+    let stops: Vec<(f32, str)> = [(0.0, "start"), (1.0e7, "end")]
+    // Sample the first sticky heading before another can take its place.
+    if a.all.find({ n => p.css.style(n).position == .Sticky && p.css.style(n).inset.top != .Auto && !is_solid(p, n) && has_own_text(p, n) }) is .Some(n) {
+        let r = web.bounds(mut p, n)
+        stops.push((r.y + 2.0 * r.h, ""))
+    }
+    for (y, end) in stops {
         web.scroll_to(mut p, web.page_scroller(p.dom), web.view_place(p).0, y, .Now)
         p.update_layout()
         let (at, seen) = (web.view_place(p), p.shows())
@@ -125,9 +131,21 @@ priv fn Audit.under_bars(mut a: Audit, mut p: Page) {
                 if p.dom.kind(c) != .Text { continue }
                 let bar = dom.NONE
                 for r in p.tree.text_rects(p.dom, p.css, c, 0, p.dom.nodes[c.i].text.len().to_u32()) {
-                    if r.w < 1.0 || r.intersect(view).h < r.h * 0.9 { continue }
+                    if r.w < 1.0 || r.intersect(view).h < r.h * 0.5 { continue }
                     let stack = [h.node for h in p.tree.hits(p.dom, p.css, r.x + r.w / 2.0, r.y + r.h / 2.0, true)]
-                    let cover = stack[..stack.index_of(n) ?? 0].to_vec().find({ x => !p.dom.is_inside(n, x) && is_solid(p, x) }) ?? continue
+                    let above = stack[..stack.index_of(n) ?? 0].to_vec()
+                    let cover = above.find({ x => !p.dom.is_inside(n, x) && is_solid(p, x) }) ?? dom.NONE
+                    if cover.is_none() {
+                        // A transparent sticky heading is a problem only if something really passes behind its words.
+                        if scrolls && end != "start" {
+                            for x in above {
+                                if !p.dom.is_element(x) || p.css.style(x).position != .Sticky || p.css.style(x).inset.top == .Auto { continue }
+                                if !p.dom.is_inside(n, x) && has_own_text(p, x) && !through.contains(x) { through.push(x) }
+                            }
+                        }
+                        continue
+                    }
+                    if end == "" || r.intersect(view).h < r.h * 0.9 { continue }
                     let fixed = web.held_in_view(p, cover)
                     if fixed.is_none() { continue }
                     // A line behind a footer at the start can pass above it. At the end it can pass below a header.
@@ -147,6 +165,7 @@ priv fn Audit.under_bars(mut a: Audit, mut p: Page) {
     }
     web.scroll_back(mut p, move places)
     a.tell_kinds(p, found, "is under a bar")
+    a.tell(p, "see-through: what scrolls below it shows in", through)
 }
 
 /// Text that lies on other text, or under something small, such as a badge.
@@ -240,31 +259,6 @@ priv fn shows_an_end(mut p: Page, n: dom.NodeId, r: paint.Rect) -> bool {
 
 /// Whether something behind `n` doesn't show through it.
 priv fn is_solid(p: Page, n: dom.NodeId) -> bool { p.dom.is_element(n) && (p.css.style(n).background_color.rgba & 255 > 200 || p.css.style(n).background != 0) }
-
-/// Headings that stay in sight while what is below them scrolls, and let it show through.
-priv fn Audit.see_through(mut a: Audit, mut p: Page) {
-    let found: Vec<dom.NodeId> = []
-    for n in a.all.clone() {
-        if p.css.style(n).position != .Sticky || is_solid(p, n) || one_line(p.dom.text_content(n)) == "" { continue }
-        let own = [c for c in p.dom.children(n) if p.dom.is_element(c) && one_line(p.dom.text_content(c)) != ""]
-        if !own.is_empty() && own.all({ c => is_solid(p, c) }) { continue }
-        let r = web.bounds(mut p, n)
-        // The rows of a table are not beside the cells of its head.
-        let (up, passes) = (n, false)
-        for _ in 0..3 {
-            let next = p.dom.next_element(up)
-            while next.is_some() && !passes {
-                let q = web.bounds(mut p, next)
-                passes = q.y + 1.0 > r.y + r.h && q.x < r.x + r.w && q.x + q.w > r.x && one_line(p.dom.text_content(next)) != ""
-                next = p.dom.next_element(next)
-            }
-            up = p.dom.parent_element(up)
-            if passes || up.is_none() { break }
-        }
-        if passes { found.push(n) }
-    }
-    a.tell(p, "see-through: what scrolls below it shows in", found)
-}
 
 priv fn kind_of(p: Page, n: dom.NodeId) -> str { "${p.dom.tag_name(n)} ${p.dom.attr_or_empty(n, "class")}" }
 
