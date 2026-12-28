@@ -77,19 +77,20 @@ fn Net.sign_in(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, str)], a
         i.password = password
     } else if !by_itself || !hemo.is_ours(q.who.user) { return .None }
     let who = h.signer(n, i)? ?? return .None
-    let r = try n.sign_on(mut h, q, from, sent, way, who)
+    let r = try n.sign_on(mut h, q, from, space, sent, way, who)
     std.sys.close_raw(who)
     r?
 }
 
-/// The same with somebody who says it. A connection on which they were let in is only for the same user, and for what they are known to at all: `Net.ask`.
-fn Net.sign_on(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, str)], way: str, who: i32) -> Option<(Conn, Answer)> from {} needs { Outside } fails { Error } {
+/// The same with somebody who says it. The new connection must lead no farther away than to `space`, whatever a name server says by now. Once they are let in it is only for the same
+/// user, and for what they are known to at all: `Net.ask`.
+fn Net.sign_on(n: Net, mut h: Hand, q: Quest, from: Space, space: Space, sent: [(str, str)], way: str, who: i32) -> Option<(Conn, Answer)> from {} needs { Outside } fails { Error } {
     h.binding = .Some([])
     let made = try n.connect(mut h, q.to, from, false)
     let binding = std.mem.replace(mut h.binding, .None) ?? []
     let c = made?
     // shortcut: nobody signs in to a server through a proxy that reads along, as that has one connection for many
-    let r = if c.forward.is_some() { Result<Option<Answer>, Error>.Ok(.None) } else {
+    let r = if c.forward.is_some() || c.space > space { Result<Option<Answer>, Error>.Ok(.None) } else {
         try n.introduce(mut h, mut c, who, way, binding, 401, q.method, n.head_of(h.tab, .None, q.method, q.to, without_length(sent, "Authorization")), q.body, q.asks)
     }
     if r is .Ok(.Some(a)) {
@@ -165,7 +166,7 @@ pub fn Net.keeps_password_from(n: Net, gate: str) -> bool { n.way_at(gate) != ""
 fn Net.hears_windows(n: Net, p: Proxy, asked: str) -> bool {
     let (way, by_name) = (way_of_windows(asked), takes_names(asked))
     std.sync.Shared.with_mutex(n.state, { mut s =>
-        if way == "" || s.ways_in.get_cloned(p.gate()).is_some() || by_name && !s.proxies.by_windows { return false }
+        if way == "" || s.ways_in.get_cloned(p.gate()).is_some() || by_name && p.by is .Environment { return false }
         s.ways_in.insert(p.gate(), (way.clone(), by_name))
         true
     })
@@ -175,13 +176,13 @@ fn Net.hears_windows(n: Net, p: Proxy, asked: str) -> bool {
 /// without it, and the proxy sees which computer asks anyway. A proxy that only the network named could be anybody's.
 priv fn Net.signer_at(n: Net, mut h: Hand, p: Proxy, way: str) -> Option<i32> needs { Outside } fails { Error } {
     let origin = "proxy ${p.gate()}"
-    let (login, by_windows, by_network) = std.sync.Shared.with_mutex(n.state, { mut s =>
+    let login = std.sync.Shared.with_mutex(n.state, { mut s =>
         let user = if s.tab(h.tab) is .Some(i) { s.pages[i].who.user } else { 0 }
-        ([(l.name.clone(), l.password.clone()) for l in s.logins if l.user == user && l.origin == origin], s.proxies.by_windows, s.proxies.script == BY_NETWORK)
+        [(l.name.clone(), l.password.clone()) for l in s.logins if l.user == user && l.origin == origin]
     })
     let (name, password) = login.try_pop() ?? (p.name.clone(), p.password.clone())
-    if name == "" && !by_windows { return .None }
-    h.signer(n, hemo.Introduction { way: way.clone(), goal: "HTTP/${p.host}", by_network, name, password })?
+    if name == "" && p.by is .Environment { return .None }
+    h.signer(n, hemo.Introduction { way: way.clone(), goal: "HTTP/${p.host}", by_network: p.by is .Network, name, password })?
 }
 
 /// Has a proxy that asks for this lead a new connection on. `Net.pass`
