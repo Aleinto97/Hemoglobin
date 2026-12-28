@@ -148,6 +148,8 @@ struct Job {
     warming: bool = false
     started: bool = false
     stopped: bool = false
+    /// Another script element of this page may want what this request puts in the cache.
+    script: Option<(str, page.RequestMode, page.Credentials, str)> = .None
     /// Until a request has a connection. A new trunk to that place can take it instead.
     dialing: Option<(str, Space)> = .None
     waker: Option<std.sys.Waker> = .None
@@ -787,8 +789,22 @@ priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { 
 /// Queues a job, or refuses it when the page has too many.
 fn Net.add(n: Net, tab: u64, id: u32, host: str, lasting: bool, size: u64, move work: Work) {
     let job = Job { key: std.sync.next_unique_id(), tab, id, outlives: work is .Load(q) && q.keepalive, is_socket: work is .Talk(_), work: .Some(work), host: host.clone(), lasting, size }
+    if job.work is .Some(.Load(q)) && q.purpose is .Script && q.method == "GET" && is_network(q.to) && q.cache is .Default && q.headers.is_empty() && !q.is_worker && !q.passes_on {
+        job.script = .Some((q.first.clone(), q.mode, q.credentials, q.integrity.clone()))
+    }
     let fits = std.sync.Shared.with_mutex(n.state, { mut s => s.add(move job) })
     if fits { n.schedule() } else { n.refuse(tab, id, TOO_MUCH) }
+}
+
+/// No answer to wait for: let a second request go out even before the first one ends.
+fn Net.not_kept(n: Net, key: u64) {
+    let waiting = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.job(key) ?? return false
+        let tab = s.jobs[i].tab
+        let script = std.mem.replace(mut s.jobs[i].script, .None)
+        script.is_some() && s.jobs.view_linear().any({ j => !j.started && j.tab == tab && j.script == script })
+    })
+    if waiting { n.schedule() }
 }
 
 /// Lets jobs start for which there is room now.
@@ -1252,6 +1268,8 @@ priv fn State.choose(mut s: State) -> Vec<u64> {
         } else if !lasting && !host.is_empty() && of_host >= MAX_HOST_WORKING && !s.trunks.view_linear().any({ t => t.host == host && t.is_carried() }) {
             full.push((tab, move host, lasting))
         } else {
+            // Both requests run. The second can use the first answer only if the cache says so.
+            if s.jobs[i].script.is_some() && s.jobs.view_linear().any({ j => j.started && !j.stopped && j.tab == tab && j.script == s.jobs[i].script }) { continue }
             s.jobs[i].started = true
             ready.push(s.jobs[i].key)
         }
