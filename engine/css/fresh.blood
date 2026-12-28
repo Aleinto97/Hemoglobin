@@ -321,6 +321,9 @@ priv fn Cascade.renumber(mut k: Cascade, c: Css, mut d: dom.Dom, to: Vec<u32>, f
     let trees: Set<u32> = Set.new()
     for key in fresh.keys() { let _ = trees.insert((key >> 35).to_u32()) }
     let is_wide = moves_anew || gone.any({ x => x }) || reaching.contains(0) || trees.contains(1)
+    // A bit for each name that they are for, by the kind of their bucket. Most elements have none of those.
+    let asked: [u64; 5] = [0; 5]
+    for key in fresh.keys() { asked[key >> 32 & 7] |= 1 << (key & 63) }
     let roots: Vec<dom.NodeId> = [dom.DOCUMENT]
     if !is_wide {
         for i in k.trees.keys() { roots.push(dom.NodeId { i }) }
@@ -353,7 +356,7 @@ priv fn Cascade.renumber(mut k: Cascade, c: Css, mut d: dom.Dom, to: Vec<u32>, f
             if at.i < k.rows.len() && k.rows[at.i].from != NOTHING && d.is_element(at) {
                 let turns = moves_anew && k.is_animated(c, at)
                 if turns { k.rows[at.i].from = NOTHING }
-                if turns || gone[k.rows[at.i].list] || k.try_fresh(d, at, tree, fresh) { mark(mut d, at) }
+                if turns || gone[k.rows[at.i].list] || k.try_fresh(d, at, tree, fresh, asked) { mark(mut d, at) }
             }
             at = d.following(at, root)
         }
@@ -369,15 +372,23 @@ priv fn Cascade.is_animated(k: Cascade, c: Css, n: dom.NodeId) -> bool {
     c.styles[c.of_node[n.i]].animation != 0 || m.at[1] != m.at[LISTS] && STYLED_PSEUDOS.any({ p => c.pseudo(n, p) is .Some(s) && c.styles[s].animation != 0 })
 }
 
+@inline(always)
+priv fn is_asked(asked: [u64; 5], kind: u32, w: dom.Word) -> bool { asked[kind] >> (w.id & 63) & 1 != 0 }
+
 /// Whether one of these new rules may fit `n`. Adds what is new about others to its marks.
 @overflow(wrap)
-priv fn Cascade.try_fresh(mut k: Cascade, d: dom.Dom, n: dom.NodeId, tree: u32, fresh: Map<u64, Vec<Slot>>) -> bool {
+priv fn Cascade.try_fresh(mut k: Cascade, d: dom.Dom, n: dom.NodeId, tree: u32, fresh: Map<u64, Vec<Slot>>, asked: [u64; 5]) -> bool {
     let e: view dom.Node = d.nodes[n.i]
-    let keys: Vec<u64> = [bucket(tree, ANY_ELEMENT, dom.NO_WORD), bucket(tree, WITH_NAME, k.sel.name_of(d, e))]
-    if State.Root.holds(d, k.m, n) { keys.push(bucket(tree, ANY_ELEMENT, ROOT)) }
-    if e.id != dom.NO_WORD { keys.push(bucket(tree, WITH_ID, k.sel.folded(e.id))) }
-    for w in e.classes { keys.push(bucket(tree, WITH_CLASS, k.sel.folded(w))) }
-    for a in e.attrs { if d.words.find(a.name) is .Some(w) { keys.push(bucket(tree, WITH_ATTR, w)) } }
+    let keys: Vec<u64> = []
+    if asked[ANY_ELEMENT] != 0 {
+        keys.push(bucket(tree, ANY_ELEMENT, dom.NO_WORD))
+        if State.Root.holds(d, k.m, n) { keys.push(bucket(tree, ANY_ELEMENT, ROOT)) }
+    }
+    if asked[WITH_NAME] != 0 && is_asked(asked, WITH_NAME, k.sel.name_of(d, e)) { keys.push(bucket(tree, WITH_NAME, k.sel.name_of(d, e))) }
+    if e.id != dom.NO_WORD && is_asked(asked, WITH_ID, k.sel.folded(e.id)) { keys.push(bucket(tree, WITH_ID, k.sel.folded(e.id))) }
+    if asked[WITH_CLASS] != 0 { for w in e.classes { if is_asked(asked, WITH_CLASS, k.sel.folded(w)) { keys.push(bucket(tree, WITH_CLASS, k.sel.folded(w))) } } }
+    if asked[WITH_ATTR] != 0 { for a in e.attrs { if d.words.find(a.name) is .Some(w) && is_asked(asked, WITH_ATTR, w) { keys.push(bucket(tree, WITH_ATTR, w)) } } }
+    if keys.is_empty() { return false }
     let found = false
     let more: Vec<u64> = []
     k.m.subject = n
