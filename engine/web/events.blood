@@ -184,7 +184,7 @@ priv struct EventClass {
     init: Option<str> = .None
 }
 
-priv const EVENT_CLASSES: [EventClass; 41] = [
+priv const EVENT_CLASSES: [EventClass; 42] = [
     EventClass { name: "Event", parent: 0, members: "", init: .Some("") },
     EventClass { name: "UIEvent", parent: 0, members: "view:o detail:i which:i", init: .Some("view detail") },
     EventClass {
@@ -245,6 +245,7 @@ priv const EVENT_CLASSES: [EventClass; 41] = [
     EventClass { name: "DeviceMotionEvent", parent: 0, members: "acceleration:o accelerationIncludingGravity:o rotationRate:o interval:n" },
     EventClass { name: "DeviceOrientationEvent", parent: 0, members: "alpha:d beta:d gamma:d absolute:b" },
     EventClass { name: "ContentVisibilityAutoStateChangeEvent", parent: 0, members: "skipped:b" },
+    EventClass { name: "GamepadEvent", parent: 0, members: "gamepad:o" },
     // Only the engine and `document.createEvent` make these.
     EventClass { name: "TextEvent", parent: 1, members: "data:s", init: .Some("view data") },
     EventClass { name: "FontFaceSetLoadEvent", parent: 0, members: "fontfaces:l" },
@@ -257,7 +258,7 @@ const POINTER_EVENT: u64 = 3
 const KEYBOARD_EVENT: u64 = 6
 const ERROR_EVENT: u64 = 16
 const BEFORE_UNLOAD_EVENT: u64 = 22
-const TEXT_EVENT: u64 = 37
+const TEXT_EVENT: u64 = 38
 
 /// Values of `class` in `js.Kind.Host`: an event, whose `id` is its place in `EVENT_CLASSES`, and
 /// what `new EventTarget()` makes.
@@ -348,13 +349,14 @@ priv const SENT: [(str, str, u32); 37] = [
 ]
 
 /// More of them, where the class follows from the type alone.
-priv const PLAIN_SENT: [(str, str); 17] = [
+priv const PLAIN_SENT: [(str, str); 19] = [
     ("scrollsnapchange", "SnapEvent"), ("scrollsnapchanging", "SnapEvent"),
     ("hashchange", "HashChangeEvent"), ("storage", "StorageEvent"), ("message", "MessageEvent"),
     ("messageerror", "MessageEvent"), ("close", "CloseEvent"), ("progress", "ProgressEvent"),
     ("rejectionhandled", "PromiseRejectionEvent"), ("finish", "AnimationPlaybackEvent"), ("remove", "AnimationPlaybackEvent"),
     ("addtrack", "TrackEvent"), ("removetrack", "TrackEvent"),
     ("loadingdone", "FontFaceSetLoadEvent"), ("loadingerror", "FontFaceSetLoadEvent"), ("pagereveal", "PageRevealEvent"), ("pageswap", "PageSwapEvent"),
+    ("gamepadconnected", "GamepadEvent"), ("gamepaddisconnected", "GamepadEvent"),
 ]
 
 /// What some events were called before there was a standard. Whoever only listens to that name hears
@@ -368,7 +370,7 @@ priv const OLDER_TYPES: [(str, str); 7] = [
 /// The `on...` properties of elements, documents and the window.
 const HANDLERS: str = "abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close command contentvisibilityautostatechange contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup mousewheel paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend scrollsnapchange scrollsnapchanging search securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting webkitAnimationEnd webkitAnimationIteration webkitAnimationStart webkitTransitionEnd wheel"
 /// Those of the window alone. On `<body>`, these and `BODY_HANDLERS` are the window's.
-const WINDOW_HANDLERS: str = "afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pagereveal pageshow pageswap popstate rejectionhandled storage unhandledrejection unload"
+const WINDOW_HANDLERS: str = "afterprint beforeprint beforeunload gamepadconnected gamepaddisconnected hashchange languagechange message messageerror offline online pagehide pagereveal pageshow pageswap popstate rejectionhandled storage unhandledrejection unload"
 const DOCUMENT_HANDLERS: str = "readystatechange visibilitychange pointerlockchange pointerlockerror freeze resume"
 /// Only phones have these, and pages find out in that way that they are on one.
 const TOUCH_HANDLERS: str = "touchcancel touchend touchmove touchstart"
@@ -937,12 +939,14 @@ priv fn places_of(mut p: page.Page, e: js.Object) -> Vec<js.Value> {
     let (far_x, far_y) = (event_member(mut p, e, "screenX").as_num() - x, event_member(mut p, e, "screenY").as_num() - y)
     let from = (x - event_member(mut p, e, "movementX").as_num(), y - event_member(mut p, e, "movementY").as_num())
     let class = class_of_event(p, e)
-    all.push((x.to_f32(), y.to_f32()))
-    for (left, top) in all {
+    all.push((x.to_f32(), y.to_f32(), .None))
+    for (left, top, pen) in all {
         let (x, y) = (left.to_f64(), top.to_f64())
         let o = make_event(mut p, class, p.vm.proto_of(e), .None, 0)
         let items = p.vm.objs[e.id].items.clone()
-        for (name, value) in [("clientX", x), ("clientY", y), ("screenX", x + far_x), ("screenY", y + far_y), ("movementX", x - from.0), ("movementY", y - from.1)] {
+        let news: Vec<(str, f64)> = [("clientX", x), ("clientY", y), ("screenX", x + far_x), ("screenY", y + far_y), ("movementX", x - from.0), ("movementY", y - from.1)]
+        if pen is .Some(q) { for n in said_by(q) { news.push(n.clone()) } }
+        for (name, value) in news {
             let k = p.vm.key(name)
             for m in p.web.events.classes[class].members { if m.key == k { items[m.at] = js.Value.num(value) } }
         }
@@ -1169,7 +1173,7 @@ pub fn hears_clicks(p: page.Page, n: dom.NodeId) -> bool {
         let name = p.dom.nodes[n.i].attrs[i].name
         if name.starts_with("on") && is_press(name[2..]) { return true }
     }
-    let o = js.Object { id: p.dom.nodes[n.i].wrapper }
+    let o = js.Object { id: p.dom.wrappers[n.i] }
     if o.is_none() { return false }
     for l in p.vm.objs[listener_list(p, o).id].items {
         let type = p.vm.objs[l.obj_or_none().id].items.get_cloned(LISTENER_TYPE) ?? js.UNDEFINED
@@ -1202,7 +1206,7 @@ priv fn add_listener(mut p: page.Page, o: js.Object, type: js.Str, call: js.Valu
         p.web.events.hears_motion = text.contains("transition") || text.contains("animation") || text is "beginevent" | "endevent" | "repeatevent"
     }
     p.web.events.hears_away = p.web.events.hears_away || text == "contentvisibilityautostatechange"
-    if text == "beforeunload" { mind_before(mut p) } else if text is "pagehide" | "visibilitychange" | "pageswap" | "freeze" { mind_end(mut p) }
+    if text == "beforeunload" { mind_before(mut p) } else if text is "pagehide" | "visibilitychange" | "pageswap" | "freeze" { mind_end(mut p) } else if text is "gamepadconnected" | "gamepaddisconnected" { p.out.push(.SeeksPads { stays: true }) }
     let list = listeners_of(mut p, o)
     if list.is_none() {
         list = p.vm.new_values([])
@@ -1237,7 +1241,7 @@ pub fn forget_listeners(mut p: page.Page) {
     let all: Vec<js.Object> = [p.vm.global]
     let n = dom.DOCUMENT
     while n.is_some() {
-        if p.dom.nodes[n.i].wrapper != js.NO_OBJECT.id { all.push(js.Object { id: p.dom.nodes[n.i].wrapper }) }
+        if p.dom.wrappers[n.i] != js.NO_OBJECT.id { all.push(js.Object { id: p.dom.wrappers[n.i] }) }
         n = p.dom.following_deep(n, dom.DOCUMENT)
     }
     for o in all { for l in p.vm.objs[listeners_of(mut p, o).id].items.clone() { drop_listener(mut p, o, l.as_obj()) } }
@@ -1617,7 +1621,7 @@ pub fn is_told_around(p: page.Page) -> bool {
     let (home, id) = p.around ?? return false
     let x = p.of_realm(home)
     let n = x.node_of_child(id) ?? return false
-    has_loaded(p.near.loaded, p.vm.global.id, x.dom.nodes[n.i].wrapper)
+    has_loaded(p.near.loaded, p.vm.global.id, x.dom.wrappers[n.i])
 }
 
 // Apart for the same reason as `Profile.keep_below`.

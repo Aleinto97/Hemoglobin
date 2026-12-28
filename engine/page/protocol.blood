@@ -113,6 +113,8 @@ pub enum In {
     Place(Option<Place>)
     /// The answer to `Out.Locate`, and again whenever this computer is elsewhere. Without a place nobody knows where that is, or the user `refused` to say.
     Located { place: Option<Place>, refused: bool }
+    /// What a game controller says in one of four places, or that it is there no more. The page doesn't hear of it before somebody uses it there.
+    Pad { at: u8, pad: Option<Pad> }
     /// What the page takes this computer for from now on.
     Dress(Costume)
     /// The answer to `Out.Dialog`. `None` when the user cancelled.
@@ -174,7 +176,7 @@ pub enum In {
     /// of it and answers with `Out.TookLaid`, before the page gets to hear it.
     ChildLaid { id: u32, x: u32, y: u32, width: u32, height: u32, from: u64, serial: u32 }
     /// What there is of it moved: `Out.Shift`. This comes before the pixels that are new.
-    ChildShift { id: u32, x: i32, y: i32, but: Vec<Patch> }
+    ChildShift { id: u32, x: i32, y: i32, but: Vec<Patch>, pane: Option<(u32, u32)> }
     /// What a frame says about a film in it, before the picture that it is about: `Out.Below`.
     ChildBelow { id: u32, shine: Shine }
     /// `Out.MindsCover`
@@ -370,7 +372,8 @@ pub enum Out {
     Event { name: str, text: str }
     /// The picture of the view moves by so many pixels, right and down, as when a page scrolls, all but these parts, `MOST_KEPT`
     /// at the most. What comes in at its edges follows. If it goes nowhere, its memory has room for more rows now, or for fewer: `Near.wants_spare`.
-    Shift { x: i32, y: i32, but: Vec<Patch> }
+    /// `pane`: it begins there now in the view of the frame, and that is a part of the way. If it goes nowhere then, nothing of it stays.
+    Shift { x: i32, y: i32, but: Vec<Patch>, pane: Option<(u32, u32)> }
     /// These pixels of the view changed. After the message comes how the picture lies in the memory that this process has together with
     /// the browser: how many pixels a row has and how many rows there are (4 bytes each), and which pixel is the first (8 bytes). If it
     /// isn't there these are 0, and `width * height * 4` bytes follow, row by row, blue first.
@@ -437,8 +440,8 @@ pub enum Out {
     Release(u32)
     /// Asks which microphones and cameras there are.
     Devices(u32)
-    /// Shows a notification, which takes the place of one with the same tag, or takes it back.
-    Notify { id: u32, title: str, text: str, tag: str }
+    /// Shows a notification, which takes the place of one with the same tag, or takes it back. One that `stays` is there until the user did something.
+    Notify { id: u32, title: str, text: str, tag: str, picture: Small, stays: bool }
     NotifyEnds(u32)
     /// How far the page has come.
     Reached(Stage)
@@ -573,6 +576,8 @@ pub enum Out {
     Awake(bool)
     /// Scripts want to know where this computer is, once or for as long as that `stays` so, or no more.
     Locate { on: bool, stays: bool }
+    /// Scripts look for game controllers: right now, or for as long as the page is there. Nobody looks for them while nobody sees it.
+    SeeksPads { stays: bool }
     /// The film or song that was heard here last, as long as somebody could go on with it.
     Media(Option<Media>)
     /// The picture that belongs to it, with so many pixels in a row, premultiplied as `0xAARRGGBB`, or none any more.
@@ -622,8 +627,28 @@ pub struct Media {
 /// Where in it it is by now, in seconds.
 pub fn Media.now(m: Media, now: f64) -> f64 { (m.at + (now - m.since).max(0.0) / 1000.0 * m.rate).max(0.0).min(if m.length > 0.0 { m.length } else { 1.0e9 }) }
 
-/// The width and the height of a cover have at most so many pixels.
+/// A game controller: how it is called, whether everything on it is where https://www.w3.org/TR/gamepad/#remapping has it, where its sticks are, from -1 at the left
+/// and at the top to 1, and how far its buttons are down, from 0 to 1.
+@derive(Eq, bind.Pack)
+pub struct Pad {
+    pub name: str = ""
+    pub is_standard: bool = false
+    pub axes: Vec<f32> = []
+    pub buttons: Vec<f32> = []
+}
+
+/// The width and the height of a cover have at most so many pixels, and those of the picture in a notification.
 pub const MOST_COVER: u32 = 512
+pub const MOST_FACE: u32 = 256
+/// The same for what goes along with the mouse when somebody drags it.
+pub const MOST_HELD: u32 = 800
+
+/// A picture for the desktop, with so many pixels in a row, premultiplied as `0xAARRGGBB`, or none.
+@derive(bind.Pack)
+pub struct Small {
+    pub across: u32 = 0
+    pub pixels: Vec<u32> = []
+}
 
 @derive(Copy, Eq, bind.Pack)
 pub enum MediaKey {
@@ -795,6 +820,8 @@ pub struct View {
     /// All that is behind this frame has this colour, as far as one sees it: `css.Color.rgba`. Only frames that live with the page around them hear of that, as it can
     /// change with each picture.
     pub ground: Option<u32> = .None
+    /// The part of a frame where the user looks, if a picture of all of it would be too large: `Page.pane_of`. In device pixels.
+    pub pane: Option<Patch> = .None
     /// How much of `scale` is because a phone shows the page smaller or larger, or two fingers do. Pages don't notice in `devicePixelRatio`.
     pub zoomed: f32 = 1.0
     /// How many pictures a second the screen shows.
@@ -912,6 +939,8 @@ pub struct Opening {
     pub top_is_near: bool = false
     /// The number that other pages of the tab know this one by, from `FAR` on.
     pub window: u32 = 0
+    /// What the browser calls the page of the tab: those that live here know by that whether they are in the same one.
+    pub top: u32 = 0
     /// The page around this one is in a frame itself.
     pub is_deep: bool = false
     /// The origins of the pages around a frame, the nearest first.
@@ -1018,6 +1047,8 @@ pub struct Request {
     pub purpose: Purpose
     /// An image chosen by `srcset` or `<picture>` has the initiator `imageset`.
     pub from_set: bool = false
+    /// A `<link rel=prefetch>`, not a preload or a script's `fetch()`.
+    pub prefetch: bool = false
     pub mode: RequestMode
     pub credentials: Credentials
     pub redirect: RedirectMode
@@ -1054,7 +1085,7 @@ pub enum ServiceAsk {
     TellClient { client: str, data: Vec<u8>, ports: Vec<u32> }
     SendClient { client: str, url: str }
     /// `showNotification`. `actions`: their names, and what stands on the buttons. `data`: all of it, for the page itself.
-    ShowNotice { registration: u32, title: str, text: str, tag: str, actions: Vec<(str, str)>, data: Vec<u8> }
+    ShowNotice { registration: u32, title: str, text: str, tag: str, actions: Vec<(str, str)>, data: Vec<u8>, picture: Small, stays: bool }
     /// `getNotifications`, those with this tag if it isn't empty, and what takes one back.
     Notices { registration: u32, tag: str }
     EndNotice(u32)
@@ -1641,10 +1672,12 @@ pub struct Dragged {
     /// Where the link leads or the picture is from, and what the link says.
     pub url: str
     pub name: str
-    /// The file of the picture. Not on Linux, where nobody takes it.
+    /// The file of the picture.
     pub file: Vec<u8>
     /// Where it is, counted from the place where the mouse button went down.
     pub area: ItemArea
+    /// What goes along with the mouse, with its corner there. Without that it is what the window shows.
+    pub look: Small = Small {}
 }
 
 /// What somebody copied.
@@ -1665,9 +1698,9 @@ pub struct Mouse {
     /// In CSS pixels, from the top left of the view.
     pub x: f32
     pub y: f32
-    /// 0 left, 1 middle, 2 right.
+    /// 0 left, 1 middle, 2 right, 5 the rubber at the other end of a pen.
     pub button: u8
-    /// The buttons held down: 1 left, 2 right, 4 middle.
+    /// The buttons held down: 1 left, 2 right, 4 middle, 32 the rubber.
     pub buttons: u8
     /// 1 for a click, 2 for the second of a double click.
     pub clicks: u8
@@ -1679,6 +1712,16 @@ pub struct Mouse {
     /// clock of the display, or 0 if nobody knows.
     pub finger: u8 = 0
     pub time: u32 = 0
+    /// It is a pen that does what the mouse would.
+    pub pen: Option<Pen> = .None
+}
+
+/// What only a pen says, on a drawing tablet or on the screen: how hard it is pressed, from 0 to 1, and how many degrees it leans to the right and to the user.
+@derive(Copy, bind.Pack)
+pub struct Pen {
+    pub pressure: f32 = 0.0
+    pub tilt_x: f32 = 0.0
+    pub tilt_y: f32 = 0.0
 }
 
 @derive(Copy, Eq, bind.Pack, js.Builtins)
@@ -1862,8 +1905,8 @@ pub enum Command {
     Screenshot { target: str, full: bool, now: bool = false, shot: Option<Shot> = .None }
     /// The page as a PDF, on sheets with the name `size` or so many millimetres wide and high: `210x297`. Without that the page says, or it is A4, or Letter
     /// in the window of somebody who has that: `View.letter`. `sheets`: only these, such as
-    /// `2-4, 7`. `bare`: without backgrounds.
-    Pdf { size: str, landscape: bool, sheets: str = "", bare: bool = false, paper: Option<Paper> = .None }
+    /// `2-4, 7`. `bare`: without backgrounds. `by_user`: if the user writes in a frame, or has selected some of it, that is for the page in there.
+    Pdf { size: str, landscape: bool, sheets: str = "", bare: bool = false, paper: Option<Paper> = .None, by_user: bool = false }
     /// A PNG for a printer, with so many pixels to an inch: one sheet of a PDF, by its number from 0 on among those that `sheets` says. Fails behind the
     /// last one.
     Sheet { number: u32, sheets: str, dots: f32 }
@@ -1926,6 +1969,8 @@ pub enum Condition {
     Text(str)
     /// A script gives something true.
     Script(str)
+    /// The page has something to read or use, or nothing more is on its way.
+    Readable
 }
 
 /// Stands before and after what a page calls an element in its answers: `web.reference`. The browser puts `e12` there, a number
@@ -1964,8 +2009,10 @@ pub enum Reply {
     Data(Vec<u8>)
     /// What went wrong, and what to try instead.
     Failed(str)
-    /// The keys are for the page in this child, which has the focus.
+    /// The keys are for the page in this child, which has the focus, or the user prints that alone.
     InFrame(u32)
+    /// The user prints all of the tab, and not only this frame.
+    Around
     /// Its frames have to paint first, some of them in another size. Then it wants the same command once more.
     FramesFirst
 }

@@ -77,6 +77,8 @@ struct Run {
     unasked: Vec<u32> = []
     /// The frames that have to paint before a screenshot, the inner ones last, and the one that does now.
     unpainted: Vec<u32> = []
+    /// They did because the page wanted that: `page.Reply.FramesFirst`.
+    is_repainted: bool = false
     painting: u32 = 0
     /// The pages that came to rest, and what is on them.
     rested: Vec<u32> = []
@@ -91,6 +93,8 @@ struct Run {
     text: str = ""
     /// The answer starts with the title and the address of the page.
     is_arrival: bool = false
+    /// Even if one empty page leads to another, it waits for words only once.
+    waited_for_words: bool = false
     /// The address that it was told to open.
     asked_for: str = ""
     /// It tells only what is new since the last answer: of the same page, or of the next one without what both have.
@@ -274,7 +278,7 @@ priv fn page_command(name: str, p: Params) -> Option<page.Command> needs { std.s
         }
         "key" => .Key { key: p.need("key")?, down: match p.need("do")? { "down" => true, "up" => false, x => fail Wrong { why: "A key goes down or up, not \"$x\"" } } }
         "screenshot" => .Screenshot { target, full: p.flag("full"), now: p.flag("now"), shot: driver.shot_of(p) }
-        "pdf" => .Pdf { size: p.text("size") ?? "", landscape: p.flag("landscape"), sheets: p.text("sheets") ?? "", bare: p.flag("bare"), paper: driver.paper_of(p) }
+        "pdf" => .Pdf { size: p.text("size") ?? "", landscape: p.flag("landscape"), sheets: p.text("sheets") ?? "", bare: p.flag("bare"), paper: driver.paper_of(p), by_user: p.flag("by_user") }
         // Only for `Shell.print_sheet`.
         "sheet" => .Sheet { number: (p.number("number")? ?? 0.0).to_u32(), sheets: p.text("sheets") ?? "", dots: 300.0 }
         "wait" => {
@@ -1056,7 +1060,7 @@ priv fn Browser.paint_next(mut b: Browser, id: u32) needs { Machine } {
     }
     b.runs[r].stage = .Doing
     b.runs[r].due = std.sys.Clock.now() + DOING_TIME
-    if std.mem.replace(mut b.runs[r].command, .None) is .Some(c) { b.ask(id, b.page_of(r), c) }
+    if b.runs[r].command is .Some(c) { b.ask(id, b.page_of(r), c.clone()) }
 }
 
 /// A frame sent its picture.
@@ -1123,12 +1127,23 @@ priv fn Browser.end_look(mut b: Browser, id: u32) needs { Machine } {
     let (tab, number, comes) = (b.runs[r].tab, b.page_of(r), b.runs[r].is_arrival)
     let is_news = b.runs[r].is_brief && (!comes || b.knows(number))
     let (is_brief, is_wait, told, still, keys, has_failed) = (b.runs[r].is_brief, b.runs[r].is_wait, b.runs[r].told, b.runs[r].still.clone(), b.runs[r].keys, b.runs[r].has_failed)
+    let empty = comes && !is_wait && b.runs[r].frame == 0 && b.runs[r].seen.all({ x => x.1.is_bare() })
+    if empty && !std.mem.replace(mut b.runs[r].waited_for_words, true) {
+        // The page can fill itself in or go on to another one. In either case look at its frames anew, too.
+        b.runs[r].seen = []
+        b.runs[r].rested.retain({ n => n != number })
+        b.runs[r].enter(.Settling)
+        return b.ask(id, number, .Wait { condition: .Readable, timeout: 5000 })
+    }
     let parts: Vec<(u32, str)> = []
     let is_other = !b.knows(number)
     let (seen, passed) = (std.mem.take(mut b.runs[r].seen), std.mem.take(mut b.runs[r].passed))
     let meant = b.meant_in(tab, seen, b.doing(id) is .Some(k) && b.agents[k].step.name == "snapshot" && b.is_seen(number))
     if passed != "" && is_news && seen.find_index({ x => x.0 == number }) is .Some(k) { passed = b.passing(number, passed, seen[k].1.lines) } else { passed = "" }
-    for (n, sight) in b.in_order(number, move seen) { parts.push((n, if is_news { b.tell_news(n, sight, if keys && n != told { focused_in(sight.lines) } else { "" }) } else { b.tell_all(n, sight, is_brief && n == number) })) }
+    for (n, sight) in b.in_order(number, move seen) {
+        let text = if is_news { b.tell_news(n, sight, if keys && n != told { focused_in(sight.lines) } else { "" }) } else { b.tell_all(n, sight, is_brief && n == number) }
+        parts.push((n, if empty && n == number { lines_of(text, "Nothing to read or click.") } else { text }))
+    }
     if is_news {
         let (text, title) = (b.runs[r].text.clone(), b.title_line(tab))
         if comes { text = lines_of(text, b.arrived_at(r)) }
@@ -1235,11 +1250,21 @@ fn Browser.hear_reply(mut b: Browser, number: u32, id: u32, move reply: page.Rep
         .Doing => match move reply {
             .InFrame(child) => {
                 let k = b.child(number, child) ?? return b.finish(id, tab, "The frame with the focus isn't here yet", [], true)
+                // From here on that is what gets printed, with the frames in it.
+                if b.runs[r].command is .Some(.Pdf { .. }) { b.runs[r].frame = b.pages[k].number }
                 if b.runs[r].command is .Some(c) { b.ask(id, b.pages[k].number, c.clone()) }
+            }
+            .Around => {
+                if std.mem.replace(mut b.runs[r].frame, 0) == 0 { return b.finish(id, tab, "The page could not be printed", [], true) }
+                if b.runs[r].command is .Some(.Pdf { size, landscape, sheets, bare, paper, .. }) {
+                    let all: page.Command = .Pdf { size: size.clone(), landscape, sheets: sheets.clone(), bare, paper: paper.clone() }
+                    b.runs[r].command = .Some(all.clone())
+                    b.ask(id, b.page_of(r), move all)
+                }
             }
             .FramesFirst => {
                 // Once is enough.
-                if b.runs[r].command.is_none() { return b.finish(id, tab, "The page could not be printed", [], true) }
+                if std.mem.replace(mut b.runs[r].is_repainted, true) || b.runs[r].command.is_none() { return b.finish(id, tab, "The page could not be printed", [], true) }
                 b.runs[r].unpainted = b.frames_in(number)
                 b.paint_next(id)
             }
@@ -1483,7 +1508,7 @@ fn Browser.next_due(b: Browser) -> u64 {
     for j in b.judged { due = std.num.min(due, j.due) }
     for t in b.tabs { if t.stale_until != 0 { due = std.num.min(due, t.stale_until) } }
     if b.driver is .Some(d) { due = std.num.min(due, d.next_due()) }
-    for x in [b.service_due(), b.save_at, b.trim_at, b.next_leave(), b.next_waking(), b.next_agent(), b.newer.due, b.next_offer(), b.names_due(), b.routes.check_at, b.next_ceremony(), b.next_key(), b.next_packing()] { due = std.num.min(due, x) }
+    for x in [b.service_due(), b.save_at, b.trim_at, b.next_leave(), b.next_waking(), b.next_agent(), b.newer.due, b.next_offer(), b.names_due(), b.routes.check_at, b.next_ceremony(), b.next_key(), b.next_pad(), b.next_packing()] { due = std.num.min(due, x) }
     for f in b.fronts { due = std.num.min(due, b.stuck_at(f.active)) }
     due
 }
@@ -1509,6 +1534,7 @@ fn Browser.tick(mut b: Browser) needs { Machine } {
     b.tend_offers(now)
     b.tend_ceremonies(now)
     b.tend_keys(now)
+    b.tend_pads(now)
     if b.newer.due <= now { b.look_for_newer() }
     b.tend_agents(now)
     b.tick_names()

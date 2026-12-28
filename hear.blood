@@ -36,7 +36,7 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
             b.tabs[t].cursor = c
             b.news.push(.Cursor { page: number, cursor: css.Cursor.at(c.to_u64()) })
         }
-        .Shift { x, y, but } => b.shift(number, Slid { x, y, but }, lies)
+        .Shift { x, y, but, .. } => b.shift(number, Slid { x, y, but }, lies)
         .Frame { x, y, width, height } => b.paint(number, x, y, width, height, pixels, lies)
         .Coast(c) => { b.pages[i].coast.coming = .Some(move c) }
         .Beyond { y, rows, above, below } => b.pages[i].hear_beyond(y, rows, above, below)
@@ -103,6 +103,7 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         .Sound { id: voice, rate, at, haste, volume, samples } => if b.has_window(t) && !b.tabs[t].is_silent { b.speaker.play(number, voice, rate, at, haste, samples, std.sys.Clock.now().to_f64() / 1.0e6, volume) }
         .Silence(voice) => b.speaker.hush(number, .Some(voice))
         .Locate { on, stays } => b.hear_locate(number, on, stays)
+        .SeeksPads { stays } => b.seek_pads(number, stays)
         .Awake(on) => {
             b.pages[i].is_awake = on
             b.news.push(.Tabs)
@@ -120,10 +121,9 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
             b.news.push(.Tabs)
         }
         .Cover { across, pixels } => {
-            let (wide, most) = (across.to_u64(), page.MOST_COVER.to_u64())
             b.last += 1
-            b.pages[i].cover = if wide > 0 && wide <= most && !pixels.is_empty() && pixels.len() <= wide * most && pixels.len() % wide == 0 {
-                paint.Bitmap { width: across, height: (pixels.len() / wide).to_u32(), pixels: move pixels, opaque: false, stamp: b.last }
+            b.pages[i].cover = if is_picture(across, pixels, page.MOST_COVER) {
+                paint.Bitmap { width: across, height: (pixels.len() / across.to_u64()).to_u32(), pixels: move pixels, opaque: false, stamp: b.last }
             } else { blank_picture() }
             b.news.push(.Tabs)
         }
@@ -150,7 +150,7 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
             // more in a file for a link.
             let given: Option<page.Dragged> = if what is .Some(x) && b.is_real(number) {
                 let address = if (try url.parse(cut(x.url, net.MAX_ADDRESS), .None)) is .Ok(to) && to.scheme is "http" | "https" { to.text() } else { "" }
-                .Some(page.Dragged { url: address, name: one_line(cut(x.name, MAX_TITLE)), text: x.text.clone(), html: x.html.clone(), file: x.file.clone(), area: x.area })
+                .Some(page.Dragged { url: address, name: one_line(cut(x.name, MAX_TITLE)), text: x.text.clone(), html: x.html.clone(), file: x.file.clone(), area: x.area, look: if is_picture(x.look.across, x.look.pixels, page.MOST_HELD) { page.Small { across: x.look.across, pixels: x.look.pixels.clone() } } else { page.Small {} } })
             } else { .None }
             b.news.push(.Drags { page: number, what: given })
         }
@@ -162,7 +162,7 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         .Release(source) => b.release_capture(number, source)
         .Devices(question) => b.tell_devices(number, question)
         .Credential { id: ask, ask: what } => b.hear_credential(id, number, ask, move what)
-        .Notify { id: mark, title, text, tag } => b.notify(id, number, mark, title, text, tag)
+        .Notify { id: mark, title, text, tag, picture, stays } => b.notify(id, number, mark, title, text, tag, move picture, stays)
         .NotifyEnds(mark) => b.notify_ends(number, mark)
         .Access(news) => if b.options.window { b.news.push(.Access { page: number, news }) }
         .Selected(text) => if b.has_window(t) && b.is_real(number) { b.news.push(.Selected(text)) }
@@ -343,7 +343,7 @@ fn tame(x: f32) -> f32 { if x.abs() <= 32768.0 { x } else { 0.0 } }
 priv fn Browser.serve_trusted(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
     let Letter { message, pixels, lies } = move x
     match move message {
-        .Shift { x, y, but } => b.shift(number, Slid { x, y, but }, lies)
+        .Shift { x, y, but, .. } => b.shift(number, Slid { x, y, but }, lies)
         .Frame { x, y, width, height } => b.paint(number, x, y, width, height, pixels, lies)
         .Painted => b.show_picture(number)
         .Caret(at) => b.hear_caret(number, at)
@@ -389,6 +389,12 @@ fn harmless(text: str) -> str {
 /// The same on one line: whoever reads our answers must be able to tell our lines from what a page says.
 /// A number of seconds, or whatever else can't be less than nothing.
 fn some_time(x: f64) -> f64 { if x.is_finite() { x.max(0.0) } else { 0.0 } }
+
+/// Whether what a page sent is a picture, and none that is wider or higher than that.
+fn is_picture(across: u32, pixels: [u32], most: u32) -> bool {
+    let wide = across.to_u64()
+    wide > 0 && across <= most && !pixels.is_empty() && pixels.len() <= wide * most.to_u64() && pixels.len() % wide == 0
+}
 
 fn one_line(text: str) -> str { harmless(text).replace("\n", " ").replace("\t", " ").replace("\u{2028}", " ").replace("\u{2029}", " ") }
 
@@ -724,7 +730,7 @@ priv fn Browser.show_picture(mut b: Browser, number: u32) needs { std.sys.Clock 
     let (slid, parts) = (std.mem.replace(mut b.pages[i].slid, .None), std.mem.take(mut b.pages[i].fresh))
     let (l, by) = (b.pages[i].sheet.lies, b.pages[i].coast.by)
     let is_other = Lies { first: 0, ..b.pages[i].shows } != (Lies { first: 0, ..l })
-    if is_other || b.pages[i].below.shine is .Through(_) { b.pages[i].coast.stop() }
+    if is_other { b.pages[i].coast.stop() }
     b.pages[i].coast.take(l, milliseconds_now(), if slid is .Some(s) { -s.y } else { 0 })
     if slid.is_none() && parts.is_empty() && !is_other && b.pages[i].coast.by == by || b.pages[i].role is .Tab(id) && b.tab(id) is .Some(t) && !b.has_window(t) { return b.painted(number) }
     if !(b.pages[i].role is .Interface(_) || b.pages[i].role is .Tab(id) && b.is_up(id)) {
