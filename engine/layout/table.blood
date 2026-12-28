@@ -477,10 +477,10 @@ pub fn Work.table_widths(mut w: Work, b: BoxId) -> Widths {
     // A table with its border is never narrower than a word of its caption.
     let least = 0.0f32
     for c in w.items(b) { if w.info[c.i].role == .TableCaption { least = least.max(w.outer_widths(c).min - w.around(b).0) } }
+    // Only widths that are set count in a fixed one, whatever is in the cells.
+    let set = around
+    if w.is_fixed_table(b, true) { for x in w.set_widths(t, gap) { if x is .Some((px, share)) && share == 0.0 { set += px } } }
     if w.is_fixed_table(b) {
-        // Only widths that are set count, whatever is in the cells.
-        let set = around
-        for x in w.set_widths(t, gap) { if x is .Some((px, share)) && share == 0.0 { set += px } }
         w.tables[n] = move t
         // A share of the room means nothing if the room is up to the table, so it asks for all there is.
         return Widths { min: set.max(least), max: set.max(least).max(if has_percent(w.style(b).width) { ALL_ROOM } else { 0.0 }) }
@@ -499,10 +499,11 @@ pub fn Work.table_widths(mut w: Work, b: BoxId) -> Widths {
         if p > 0.0 { wide = wide.max(in_64ths(bounded(c.max * 100.0 / p))) }
     }
     // As wide as it takes for each share to be enough, and for the rest to have room beside them.
-    if t.crowded || percent >= 100.0 && plain > 0.0 { wide = LARGEST }
+    if t.crowded || percent >= 100.0 && plain > 0.0 { wide = ALL_ROOM }
     else if percent > 0.0 && plain > 0.0 { wide = wide.max(in_64ths(bounded(plain * 100.0 / (100.0 - percent)))) }
     if t.columns.is_empty() || t.rows.is_empty() { out = Widths { min: 0.0, max: 0.0 } }
-    out.min = out.min.max(least)
+    // With `fit-content`, what is in the cells is only what it would like.
+    out.min = (if w.is_fixed_table(b, true) { set } else { out.min }).max(least)
     out.max = out.max.max(out.min)
     // The widest useful width when columns want a share of the table, which has to be wide enough then.
     // Tables in cells and in items don't ask for that much, but take it when there is room. Those with `width: max-content` never do.
@@ -529,9 +530,12 @@ priv fn Work.measure_columns(mut w: Work, b: BoxId, mut t: Table) {
     if t.measured { return }
     t.measured = true
     w.ask_columns(mut t)
-    // First the cells in one column, then those that cover two, and so on.
+    // First the cells in one column, then those that cover two, and so on, from the first column to the last.
     let wide: Vec<Cell> = []
+    let is_fixed = w.is_fixed_table(b, true)
     for cell in t.cells {
+        // Only the first row says how wide those of a fixed table are.
+        if is_fixed && cell.row > 0 { break }
         if cell.span > 1 { wide.push(cell); continue }
         let x = w.cell_widths(cell.box)
         let c = cell.column
@@ -544,7 +548,7 @@ priv fn Work.measure_columns(mut w: Work, b: BoxId, mut t: Table) {
         } else if !t.columns[c].fixed { t.columns[c].max = t.columns[c].max.max(x.max) }
     }
     for c in mut t.columns { c.max = c.max.max(c.min) }
-    js.sort_by(mut wide, { a, b => a.span.cmp(b.span) })
+    js.sort_by(mut wide, { a, b => (a.span.to_u64() << 32 | a.column.to_u64()).cmp(b.span.to_u64() << 32 | b.column.to_u64()) })
     let (gap, _) = w.spacing(b)
     for cell in wide {
         let x = w.cell_widths(cell.box)
@@ -1128,7 +1132,7 @@ priv fn Work.wants_height(mut w: Work, cell: BoxId) -> bool {
 priv fn Work.finds_percent(w: Work, cell: BoxId) -> bool {
     for c in w.items(cell) {
         // What stands in a table without a cell is in a block that nobody made.
-        if w.heights_in_percent(c) || w.t.boxes[c.i].style == 0 && w.lines_find_percent(c) { return true }
+        if w.heights_in_percent(c) || w.t.boxes[c.i].style == 0 && w.lines_find_percent(c) || w.is_around_blocks(c) && w.finds_percent(c) { return true }
     }
     w.lines_find_percent(cell)
 }
@@ -1140,7 +1144,7 @@ priv fn Work.heights_in_percent(w: Work, b: BoxId) -> bool {
 
 priv fn Work.lines_find_percent(w: Work, b: BoxId) -> bool {
     let .Some(p) = w.info[b.i].passage else { return false }
-    for item in w.passages[p].items { if item.kind == .Atom && w.heights_in_percent(item.box) { return true } }
+    for item in w.passages[p].items { if item.kind is .Atom | .Float && w.heights_in_percent(item.box) { return true } }
     false
 }
 
