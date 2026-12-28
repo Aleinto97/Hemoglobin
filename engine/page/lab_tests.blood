@@ -2539,6 +2539,31 @@ test "an important picture starts with the script before it, and only once" {
     assert said.contains("blocked") && !said.contains("shown")
 }
 
+test "preloads of sheets, fonts and marked pictures need not wait for a script" {
+    let l = lab_with([
+        ("https://a.example/", r##"<script src=/wait.js></script>
+            <link rel=preload as=style href=/main.css><link rel=preload as=font crossorigin href=/type.woff2>
+            <link rel=preload as=image fetchpriority=HIGH href=/other imagesrcset="/one.svg 1x, /two.svg 2x" referrerpolicy=no-referrer onload="console.log('ready')">
+            <img src=/one.svg><link rel=preload as=image href=/ordinary><link rel=preload as=image href=/print fetchpriority=high media=print>
+            <meta name=referrer content=no-referrer><link rel=preload as=image href=/later fetchpriority=high>"##),
+        ("https://a.example/wait.js", ""), ("https://a.example/main.css", ""), ("https://a.example/type.woff2", ""),
+        ("https://a.example/one.svg", "<svg xmlns='http://www.w3.org/2000/svg'/>")
+    ])
+    l.holds = true
+    l.run(1000.0)
+    assert [r.url[18..].clone() for r in l.waiting] == ["wait.js", "main.css", "type.woff2", "one.svg"]
+    assert l.waiting[2].mode == .Cors && l.waiting[3].referrer_policy == "no-referrer"
+    for r in std.mem.take(mut l.waiting) { l.answer(r) }
+    l.run(1000.0)
+    assert [r.url[18..].clone() for r in l.waiting] == ["ordinary", "later"] && l.log() == "ready"
+    let blocked = lab(r##"<meta http-equiv=Content-Security-Policy content="font-src 'none'"><script src=/wait.js></script>
+        <link rel=preload as=image fetchpriority=high href=http://a.example/no><link rel=preload as=style href=/low fetchpriority=low>
+        <link rel=preload as=font href=/forbidden>"##)
+    blocked.holds = true
+    blocked.run(1000.0)
+    assert blocked.waiting.len() == 1 && blocked.log() == ""
+}
+
 test "preconnect in a link and in a header asks for no file" {
     let l = lab(r##"<link rel=PRECONNECT href=//b.example crossorigin><link rel=dns-prefetch href=//c.example>
         <link rel=preconnect href=//d.example media=print><meta http-equiv=Content-Security-Policy content="connect-src 'self'">
