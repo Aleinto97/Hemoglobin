@@ -131,7 +131,7 @@ pub fn Cascade.build_more(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts:
         let key = [x.mark for x in all]
         let i = numbers.get_cloned(key) ?? NOTHING
         if i == NOTHING {
-            if !all.all({ x => x.is_plain && !x.has_names }) { return .None }
+            if !all.all({ x => x.is_plain && x.names.is_empty() }) { return .None }
             i = (k.stood.len() + came.len()).to_u32()
             numbers.insert(move key, i)
             came.push(all.clone())
@@ -140,7 +140,7 @@ pub fn Cascade.build_more(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts:
         let _ = used.insert(i)
     }
     // What had a name in a tree that went, such as `@keyframes`, would still be found by it, without its sheet.
-    for i in 2..k.stood.len() { if !used.contains(i.to_u32()) && !k.stood[i].all({ x => x.is_plain && !x.has_names }) { return .None } }
+    for i in 2..k.stood.len() { if !used.contains(i.to_u32()) && !k.stood[i].all({ x => x.is_plain && x.names.is_empty() }) { return .None } }
     // From the first sheet of the document on that isn't where it was, all are collected anew: later ones have higher numbers.
     let same: u64 = 0
     while same < now.len() && same < k.stood[0].len() && now[same].mark == k.stood[0][same].mark { same += 1 }
@@ -149,10 +149,10 @@ pub fn Cascade.build_more(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts:
     for x in left { size += (x.blocks.to - x.blocks.from).to_u64() }
     let news = now.slice(same, now.len())
     if size > k.whole / 4 || !left.all({ x => x.is_plain }) || !news.all({ x => x.is_plain }) { return .None }
-    // The same with one here, and those of other trees count more.
-    let has_names = news.any({ x => x.has_names })
-    if left.any({ x => x.has_names && !news.any({ y => y.mark == x.mark }) }) { return .None }
-    for i in if has_names { 2 } else { k.stood.len() }..k.stood.len() { if k.stood[i].any({ x => x.has_names }) { return .None } }
+    // The same with one here, though a script may have put other rules beside it. And those of other trees count more.
+    let has_names = news.any({ x => !x.names.is_empty() })
+    if left.any({ x => !x.names.all({ n => news.any({ y => y.names.contains(n) }) }) }) { return .None }
+    for i in if has_names { 2 } else { k.stood.len() }..k.stood.len() { if k.stood[i].any({ x => !x.names.is_empty() }) { return .None } }
 
     let g = Gathered { tree: 0, copy: 0, slots: [], layers: [], named: [], within: 0, scope: 0, starts: false, owner: dom.NONE, marked: std.mem.replace(mut k.built.marks, Set.new()), subjects: [] }
     let first = k.blocks.len()
@@ -166,7 +166,7 @@ pub fn Cascade.build_more(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts:
         k.empty_buckets(to)
     }
     k.stood[0].truncate(same)
-    for x in news { k.stood[0].push(x) }
+    for x in news { k.stood[0].push(x.clone()) }
     k.gather_tree(mut c, 0, same, false, mut g)
     let moves_anew = false
     if has_names {
@@ -184,18 +184,16 @@ pub fn Cascade.build_more(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts:
         let frames = k.frames_hashes().0
         moves_anew = std.mem.replace(mut k.built.frames, frames) != frames
     }
-    // Sheets that only stand behind others now have the same rules as before.
-    let (is_old, used) = (Vec.filled<bool>(k.blocks.len() - first, false), Set<u32>.new())
-    for x in left {
-        for y in k.stood[0].slice(same, k.stood[0].len()) {
-            if y.mark != x.mark || !used.insert(y.blocks.from) { continue }
-            for b in 0..x.blocks.to - x.blocks.from {
-                to[x.blocks.from + b] = y.blocks.from + b
-                is_old[(y.blocks.from + b).to_u64() - first] = true
-            }
-            break
-        }
-    }
+    // Rules that only stand behind others now are the same as before, but for those that another one overtook.
+    let (is_old, places, next) = (Vec.filled<bool>(k.blocks.len() - first, false), Map<BlockId, u64>.new(), first)
+    if !left.is_empty() { for i in first..k.blocks.len() { places.insert(k.built.ids[i], i) } }
+    for x in left { for b in x.blocks.from..x.blocks.to {
+        let i = places.get_cloned(BlockId { tree: 0, ..k.built.ids[b] }) ?? continue
+        if i < next { continue }
+        to[b] = i.to_u32()
+        is_old[i - first] = true
+        next = i + 1
+    } }
     for all in came {
         k.stood.push(all.clone())
         k.gather_tree(mut c, (k.stood.len() - 1).to_u32(), 0, true, mut g)

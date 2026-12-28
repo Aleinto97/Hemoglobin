@@ -234,7 +234,7 @@ fn Cascade.name_frames(mut k: Cascade, mut c: Css, name: dom.Word, poses: Vec<Po
 fn Cascade.standing(k: Cascade, d: dom.Dom) -> Vec<(dom.NodeId, Vec<Stood>)> {
     let roots: Map<dom.NodeId, Vec<Owned>> = Map.new()
     for o in k.owned { if o.on && !k.sheets[o.sheet].off { roots.push_entry(d.root(o.node), o.clone()) } }
-    let marks: Map<u32, (u64, bool, bool)> = Map.new()
+    let marks: Map<u32, (u64, bool, Vec<u64>)> = Map.new()
     let out: Vec<(dom.NodeId, Vec<Stood>)> = []
     for (root, some) in roots.into_entries() {
         let owned = some.clone()
@@ -254,8 +254,8 @@ fn Cascade.standing(k: Cascade, d: dom.Dom) -> Vec<(dom.NodeId, Vec<Stood>)> {
         let all: Vec<Stood> = []
         for o in owned {
             if !marks.contains(o.sheet) { marks.insert(o.sheet, k.mark_of(o.sheet)) }
-            let (mark, is_plain, has_names) = marks.get_cloned(o.sheet) ?? (0, false, true)
-            all.push(Stood { sheet: o.sheet, around: element_around(d, o.node), mark, is_plain, has_names, blocks: Span { from: 0, to: 0 } })
+            let (mark, is_plain, names) = marks.get_cloned(o.sheet) ?? (0, false, [])
+            all.push(Stood { sheet: o.sheet, around: element_around(d, o.node), mark, is_plain, names: move names, blocks: Span { from: 0, to: 0 } })
         }
         out.push((root, move all))
     }
@@ -264,22 +264,44 @@ fn Cascade.standing(k: Cascade, d: dom.Dom) -> Vec<(dom.NodeId, Vec<Stood>)> {
 
 /// A number for all that `gather` goes by in a sheet, and the rest of `Stood`.
 @overflow(wrap)
-priv fn Cascade.mark_of(k: Cascade, sheet: u32) -> (u64, bool, bool) {
+priv fn Cascade.mark_of(k: Cascade, sheet: u32) -> (u64, bool, Vec<u64>) {
     let s: view Sheet = k.sheets[sheet]
-    let (h, is_plain, has_names) = (s.serial.to_u64() << 32 | sheet.to_u64(), !s.for_cues, false)
+    let start = s.serial.to_u64() << 32 | sheet.to_u64()
+    let (h, is_plain) = (start, !s.for_cues)
     for r in s.top { h = (h ^ r.to_u64()).rotate_left(23) * 0x9E37_79B9_7F4A_7C15 }
     for i in 0..s.rules.len() {
         let r: view Rule = s.rules[i]
         is_plain = is_plain && r.kind is .Style | .Nested | .Media | .Supports | .Container | .StartingStyle | .Keyframes | .Keyframe | .FontFace | .Property | .Page | .Margin | .Namespace
-        has_names = has_names || r.kind is .Keyframes | .FontFace | .Property
-        let inner = if r.kind == .Import && k.imports[r.import].on && k.imports[r.import].sheet != NOTHING { k.mark_of(k.imports[r.import].sheet).0 } else { 0 }
-        for x in [
-            inner, r.list.to_u64() << 1 | if r.on { 1 } else { 0 }, r.serial.to_u64() << 32 | r.text.to_u64(), r.decls.from.to_u64() << 32 | r.decls.to.to_u64(), r.head.from.to_u64() << 32 | r.head.to.to_u64(),
-            r.block.from.to_u64() << 32 | r.head_text.to_u64(), r.start.to_u64() << 32 | r.end.to_u64(),
-        ] { h = (h ^ x).rotate_left(23) * 0x9E37_79B9_7F4A_7C15 }
-        for x in r.rules { h = (h ^ x.to_u64()).rotate_left(23) * 0x9E37_79B9_7F4A_7C15 }
+        if r.kind == .Import && k.imports[r.import].on && k.imports[r.import].sheet != NOTHING { h = (h ^ k.mark_of(k.imports[r.import].sheet).0).rotate_left(23) * 0x9E37_79B9_7F4A_7C15 }
+        h = r.mark(h)
     }
-    (h ^ h >> 32, is_plain, has_names)
+    let names: Vec<u64> = []
+    s.note_names(s.top, start, mut names)
+    (h ^ h >> 32, is_plain, move names)
+}
+
+/// Goes on with a number for all that a rule says.
+@overflow(wrap)
+priv fn Rule.mark(r: Rule, h: u64) -> u64 {
+    let h = h
+    for x in [
+        r.list.to_u64() << 1 | if r.on { 1 } else { 0 }, r.serial.to_u64() << 32 | r.text.to_u64(), r.decls.from.to_u64() << 32 | r.decls.to.to_u64(), r.head.from.to_u64() << 32 | r.head.to.to_u64(),
+        r.block.from.to_u64() << 32 | r.head_text.to_u64(), r.start.to_u64() << 32 | r.end.to_u64(),
+    ] { h = (h ^ x).rotate_left(23) * 0x9E37_79B9_7F4A_7C15 }
+    for x in r.rules { h = (h ^ x.to_u64()).rotate_left(23) * 0x9E37_79B9_7F4A_7C15 }
+    h
+}
+
+/// Adds a number for each of these rules that apply, and of those inside, that gives something a name.
+priv fn Sheet.note_names(s: Sheet, all: Vec<u32>, start: u64, mut out: Vec<u64>) {
+    for i in all {
+        let r: view Rule = s.rules[i]
+        if r.kind is .Keyframes | .FontFace | .Property {
+            let h = r.mark(start)
+            for x in r.rules { h = s.rules[x].mark(h) }
+            out.push(h)
+        } else if r.on || !(r.kind is .Media | .Supports) { s.note_names(r.rules, start, mut out) }
+    }
 }
 
 /// The same for everything else that `build` goes by.
@@ -307,7 +329,8 @@ fn Cascade.gather_tree(mut k: Cascade, mut c: Css, i: u32, from: u64, is_new: bo
         // `@scope` without selectors deep in a shadow tree
         g.owner = k.stood[i][j].around
         // Pictures in the page often bring the same few rules along.
-        g.copy = k.stood[i].slice(0, j).count({ x => x.sheet == sheet }).to_u32()
+        g.copy = 0
+        for x in k.stood[i].view_of()[..j] { if x.sheet == sheet { g.copy += 1 } }
         g.scope = if k.sheets[sheet].for_cues { k.add_scope(NO_LIST, NO_LIST, g.owner, 0) } else { 0 }
         let before = k.blocks.len()
         k.gather(mut c, sheet, PAGE, 0, mut g)
