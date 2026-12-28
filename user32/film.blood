@@ -94,10 +94,12 @@ priv fn bed(s: desk.Spot) -> Rect { Rect { left: s.x.floor().to_i32(), top: s.y.
 /// `Order.Trays`: `memory` is a section.
 fn take_trays(w: u64, memory: u64, size: u64) needs { System } {
     let (p, only_read) = (see<Pane>(own(w)), 4u32)
-    if p.film.trays != 0 { let _ = kernel(c"UnmapViewOfFile", [p.film.trays]) }
+    p.film.leave_trays()
     set(own(w), Pane { film: Film { trays: Kit.MapViewOfFile(memory, only_read, 0, 0, size), room: size, ..p.film }, ..p })
     let _ = Kit.CloseHandle(memory)
 }
+
+priv fn Film.leave_trays(f: Film) needs { System } { if f.trays != 0 { let _ = kernel(c"UnmapViewOfFile", [f.trays]) } }
 
 /// `Order.Film`. Until the window has its hole nobody sees it, and `lay` draws it with that.
 fn show_film(w: u64, from: u64, width: u32, height: u32, planes: bool) needs { System } {
@@ -106,41 +108,18 @@ fn show_film(w: u64, from: u64, width: u32, height: u32, planes: bool) needs { S
     let size = if planes { n * 3 / 2 } else { n * 4 }
     if p.film.trays == 0 || size == 0 || from > p.film.room || size > p.film.room - from { return }
     set(own(w), Pane { film: Film { from, width, height, planes, ..p.film }, ..p })
-    if p.film.stage.above.face != 0 && !lay(w, true, desk.NOTHING) { show_all(w) }
+    if p.film.stage.below.face != 0 && !lay(w, true, desk.NOTHING) { show_all(w) }
 }
 
-/// The window's next picture is there, and the hole with that, or none any more. Then GDI draws all of the window before the card lets go of it, so that nothing of before shows.
+/// The window's next picture is there, and the hole with that, or none any more. Then GDI draws all of the window before the card clears it, so that nothing of before shows.
 fn move_hole(w: u64) needs { System } {
     let p = see<Pane>(own(w))
     set(own(w), Pane { film: Film { place: p.film.next, waits: false, ..p.film }, ..p })
     if p.film.next != NOWHERE { return }
     show_all(w)
-    forget_film(w)
-    let (hidden, is_once) = (see<Head>(p.head).hidden, 0u64)
-    let _ = user(c"SetTimer", [hidden, CARD_RESTS, CARD_STAYS, is_once])
-}
-
-/// There is no film any more, but the card stays.
-priv fn forget_film(w: u64) needs { System } {
-    let p = see<Pane>(own(w))
-    let s = p.film.stage
-    for l in [s.below, s.above] {
-        let _ = method(l.visual, 15, [0])
-        let_go([l.face])
-    }
-    let_go(s.planes)
-    let _ = method(s.table, 3, [])
-    if p.film.trays != 0 { let _ = kernel(c"UnmapViewOfFile", [p.film.trays]) }
-    set(own(w), Pane { film: Film { stage: Stage { below: Layer { visual: s.below.visual }, above: Layer { visual: s.above.visual }, planes: [0; 3], ..s } }, ..p })
-}
-
-/// The window goes.
-fn drop_film(w: u64) needs { System } {
-    forget_film(w)
-    let p = see<Pane>(own(w))
-    let s = p.film.stage
-    let_go([s.below.visual, s.above.visual, s.target, s.table, s.hand, s.card])
-    set(own(w), Pane { film: Film {}, ..p })
+    p.film.leave_trays()
+    set(own(w), Pane { film: Film { stage: p.film.stage.clear() }, ..see<Pane>(own(w)) })
+    let _ = user(c"SetTimer", [see<Head>(p.head).hidden, CARD_RESTS, CARD_STAYS, 0])
 }
 
 /// Lets go of the cards of all windows that have no film.
@@ -153,39 +132,60 @@ fn rest_cards(head: u64) needs { System } {
     }
 }
 
+/// The window or its card goes.
+fn drop_film(w: u64) needs { System } {
+    let p = see<Pane>(own(w))
+    p.film.leave_trays()
+    p.film.stage.end()
+    set(own(w), Pane { film: Film {}, ..p })
+}
+
 // --- Drawing ------------------------------------------------------------------------------------
 
 /// Shows what is new in a window with a film: the next picture of that if it `turns`, and a part of the window's. Both come to the screen together. Answers false if there is no card to draw
 /// with, not even Windows in place of one.
 fn lay(w: u64, turns: bool, a: desk.Area) -> bool needs { System } {
-    let p = see<Pane>(own(w))
+    let (p, works) = (see<Pane>(own(w)), false)
     let f = p.film
     if p.front.bits == 0 || f.trays == 0 || f.width == 0 { return false }
-    let works = false
     // With a new driver the card of before is gone, and everything on it.
     while !works && f.fails < 3 {
-        let kind: u64 = if f.fails < 2 { 1 } else { 5 }
-        if f.stage.target == 0 { f.stage = new_stage(w, kind) }
-        let s = f.stage
-        works = s.target != 0 && (!turns && s.below.face != 0 || draw_film(mut f)) && draw_window(mut f.stage, p.front, a)
-        if works {
-            let (wide, high) = ((f.place.right - f.place.left).to_f32() / f.width.to_f32(), (f.place.bottom - f.place.top).to_f32() / f.height.to_f32())
-            let how = lend([wide, 0.0f32, 0.0, high, f.place.left.to_f32(), f.place.top.to_f32()])
-            let _ = method(s.below.visual, 8, [how])
-            Kit.free(how)
-            works = method(s.table, 3, []) >= 0
-        }
-        set(own(w), Pane { film: f, ..see<Pane>(own(w)) })
+        if f.stage.card == 0 { f.stage = new_stage(w, if f.fails < 2 { 1 } else { 5 }) }
+        works = (!turns && f.stage.below.face != 0 || draw_film(mut f)) && draw_window(mut f.stage, p.front, a) && set_down(f)
         if !works {
-            let (trays, room) = (f.trays, f.room)
-            f.trays = 0
-            set(own(w), Pane { film: f, ..see<Pane>(own(w)) })
-            drop_film(w)
-            f = Film { trays, room, stage: Stage {}, fails: f.fails + 1, ..f }
-            set(own(w), Pane { film: f, ..see<Pane>(own(w)) })
+            f.stage.end()
+            f.stage = Stage {}
+            f.fails += 1
         }
     }
+    set(own(w), Pane { film: f, ..see<Pane>(own(w)) })
     works
+}
+
+/// Puts the film where it belongs. All that was drawn since the last time shows from now on.
+priv fn set_down(f: Film) -> bool needs { System } {
+    let (wide, high) = ((f.place.right - f.place.left).to_f32() / f.width.to_f32(), (f.place.bottom - f.place.top).to_f32() / f.height.to_f32())
+    let how = lend([wide, 0.0f32, 0.0, high, f.place.left.to_f32(), f.place.top.to_f32()])
+    let _ = method(f.stage.below.visual, 8, [how])
+    Kit.free(how)
+    method(f.stage.table, 3, []) >= 0
+}
+
+/// Nothing lies there any more, but the card stays.
+priv fn Stage.clear(s: Stage) -> Stage needs { System } {
+    for l in [s.below, s.above] {
+        let _ = method(l.visual, 15, [0])
+        let_go([l.face])
+    }
+    let_go(s.planes)
+    let _ = method(s.table, 3, [])
+    Stage { below: Layer { visual: s.below.visual }, above: Layer { visual: s.above.visual }, planes: [0; 3], ..s }
+}
+
+/// Nor does that.
+priv fn Stage.end(s: Stage) needs { System } {
+    let left = s.clear()
+    let_go([left.below.visual, left.above.visual, left.target, left.table, left.hand, left.card])
 }
 
 /// The card, and two things that lie above one another in the window, with nothing drawn on them so far. `kind`: 1 is a graphics card, and 5 Windows in place of one.
