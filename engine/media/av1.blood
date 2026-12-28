@@ -401,18 +401,37 @@ pub fn Av1.close(mut v: Av1) -> Vec<Av1Plan> fails { Broken } {
 /// Takes the memory of a plan back that is over, for the next one.
 pub fn Av1.take_back(mut v: Av1, move p: Av1Plan) { if p.again.is_none() && v.spare.len() < 6 { v.spare.push(move p) } }
 
+/// Goes behind the next unit of a sample, `open_bitstream_unit`: of which kind it is, its layer if it says that, and where what is in it begins and ends.
+priv fn next_unit(data: [u8], mut at: u64) -> (u8, Option<u8>, (u64, u64)) {
+    let head = data[at]
+    at += 1
+    let layer: Option<u8> = if head & 4 == 0 { .None } else { .Some(if at < data.len { data[at] } else { 0 }) }
+    if layer.is_some() { at += 1 }
+    let size = data.len.saturating_sub(at)
+    if head & 2 != 0 { size = std.num.min(small_number(data, mut at), data.len.saturating_sub(at)) }
+    let from = std.num.min(at, data.len)
+    at += size
+    (head >> 3 & 15, layer, (from, std.num.min(from + size, data.len)))
+}
+
+/// Whether pictures can begin with a sample: there is a series in it, and the first picture is made from no other.
+pub fn is_av1_key(data: [u8]) -> bool {
+    let (at, series): (u64, Option<u8>) = (0, .None)
+    while at < data.len {
+        let (kind, _, (from, to)) = next_unit(data, mut at)
+        if from == to { continue }
+        if kind == 1 { series = .Some(data[from]) }
+        // The series says with a bit that there are only key frames, whose heads don't say it then.
+        if kind is 3 | 6 { return if series is .Some(s) { s & 8 != 0 || data[from] >> 5 == 0 } else { false } }
+    }
+    false
+}
+
 /// Goes on in the sample until there is a whole picture, and answers its tiles; or none when there is nothing more to read.
 priv fn Av1.next_picture(mut v: Av1, data: [u8]) -> Vec<Av1Tile> fails { Broken } {
     while v.at < data.len {
-        let head = data[v.at]
-        let (kind, has_layer, has_size) = (head >> 3 & 15, head & 4 != 0, head & 2 != 0)
-        v.at += 1
-        let layer = if has_layer && v.at < data.len { data[v.at] } else { 0 }
-        if has_layer { v.at += 1 }
-        let size = data.len.saturating_sub(v.at)
-        if has_size { size = std.num.min(small_number(data, mut v.at), data.len.saturating_sub(v.at)) }
-        let part = data[std.num.min(v.at, data.len)..std.num.min(v.at + size, data.len)]
-        v.at += size
+        let (kind, said, (from, to)) = next_unit(data, mut v.at)
+        let (part, has_layer, layer) = (data[from..to], said.is_some(), said ?? 0)
         // Somebody who wants less than all layers may leave these out: `drop_obu`.
         let wanted = v.q.layers[0]
         if kind != 1 && has_layer && wanted != 0 && (wanted >> (layer >> 5).to_u32() & 1 == 0 || wanted >> ((layer >> 3 & 3) + 8).to_u32() & 1 == 0) { continue }
