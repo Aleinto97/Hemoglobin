@@ -79,6 +79,16 @@ test "with preload=none a film waits for somebody who plays it, or for a script 
     ]) == ""
 }
 
+test "pausing for a preview once a film can play doesn't reject play" {
+    let l = cinema("<video id=v muted></video>")
+    assert l.plays([
+        ("var told; v.onloadedmetadata = () => v.pause(); v.src = film; v.play().catch(e => told = e.name); 'early'", "early"),
+        ("[told, v.paused].join()", "AbortError,true"),
+        ("v.onloadedmetadata = null; v.onloadeddata = () => v.pause(); v.load(); v.play().then(() => told = 'played', e => told = e.name); said(); 'ready'", "ready"),
+        ("[told, v.paused, heard.includes('playing')].join()", "played,true,true"),
+    ]) == ""
+}
+
 test "what can't be played says so, and the next source gets its turn" {
     let l = cinema("<video id=v></video><video id=w><source src='data:video/mp4,x' type='video/x-odd'><source id=second src='data:video/mp4,nothing to see here'></video><audio id=a></audio>")
     l.run(300.0)
@@ -160,6 +170,25 @@ test "how long a song lasts is known before it plays, also from a server that gi
     }
     l.run(100.0)
     assert l.eval("[lasts, a.duration, a.readyState].join()") == "\"0.3,0.3,4\""
+}
+
+test "of a film that nobody here can play no more is loaded than what says so" {
+    for has_parts in [true, false] {
+        let l = cinema("<video id=v preload=metadata></video>")
+        l.holds = true
+        let _ = l.eval("v.src = 'https://a.example/a.mp4'; 1")
+        l.run(100.0)
+        // Its pictures and its sound are packed in ways that we don't know, and only its head has come so far.
+        let bytes = url.base64(packed(media.WHOLE)) ?? []
+        bytes.truncate(1600)
+        for at in [461u64, 1161] { bytes[at] = 'x' }
+        assert l.waiting.len() == 1
+        let r = l.waiting.pop()?
+        l.p.hear(.Head(Head { id: r.id, url: r.url.clone(), redirected: false, status: 206, status_text: "", headers: [], visibility: .Basic, part: if has_parts { .Some((0, 900_000_000)) } else { .None } }), l.now)
+        l.p.hear(.Body { id: r.id, data: bytes.clone(), done: false }, l.now)
+        l.run(100.0)
+        assert l.p.films.players.all({ x => x.supply.request == 0 }) && l.waiting.is_empty() && l.eval("[v.error.code, v.networkState].join()") == "\"4,3\""
+    }
 }
 
 test "a song in Ogg plays to its end" {
