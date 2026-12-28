@@ -45,6 +45,11 @@ fn Page.audit(mut p: Page) -> str {
     a.unfocused(p)
     a.order(p)
     a.small(mut p)
+    // WCAG 1.4.4. Some phones honour this request, others let people zoom anyway.
+    if front.is_none() {
+        let w = wish_of(p.phone.asks, p.phone.glass)
+        if w.fixed || w.most.max(w.least) < 2.0 { a.lines.push("zoom: the viewport asks phones not to allow 200%") }
+    }
     let where = if front.is_some() { "in ${web.describe(p, front)}, which is in front of everything" } else { "" }
     if a.lines.is_empty() { return "Nothing found${if where == "" { "" } else { " $where" }}.$LOOKS_FOR" }
     if where != "" { a.lines.insert(0, "Only $where:") ?? () }
@@ -357,17 +362,32 @@ priv fn aria_hidden(d: dom.Dom, n: dom.NodeId) -> bool {
 priv fn Audit.nameless(mut a: Audit, p: Page) {
     let (none, hints, pictures): (Vec<dom.NodeId>, Vec<dom.NodeId>, Vec<dom.NodeId>) = ([], [], [])
     let some: Vec<(dom.NodeId, str, dom.NodeId)> = []
+    let different: Vec<dom.NodeId> = []
     for n in a.used {
         let role = role_of(p, n)
         if role is "clickable" | "draggable" | "gridcell" || aria_hidden(p.dom, n) { continue }
         let name = name_of(p, n, role)
         if name == "" { none.push(n); continue }
+        // WCAG 2.5.3: voice commands use the words printed on the control. Leave pictures and long cards alone.
+        if role is "link" | "button" | "tab" | "menuitem" && given_name(p, n) != "" {
+            let child = p.dom.first_element(n)
+            let label = if child.is_some() { child } else { n }
+            if p.dom.first_element(label).is_none() && has_own_text(p, label) && web.shows(p, label) && p.css.style(label).color.rgba & 255 != 0 {
+                let shown = one_line(seen(shown_text(p, n, 0)))
+                if shown.len() <= 80 && shown == one_line(seen(shown_text(p, label, 0))) && web.says_more(shown, name) { different.push(n) }
+            }
+        }
         if p.dom.nodes[n.i].tag is .Input | .Textarea && role != "button" && given_name(p, n) == "" && p.dom.attr_or_empty(n, "title") == "" && web.labels_of(p.dom, n).is_empty() { hints.push(n) }
         if role == "button" { some.push((p.dom.nodes[n.i].parent, name, n)) }
         else if role is "textbox" | "spinbutton" | "combobox" && web.row_of(p, n) is .Some(row) { some.push((row, name, n)) }
     }
     for n in a.all {
-        if p.dom.is_tag(n, .Img) && !p.dom.has_attr(n, "alt") && p.dom.attr_or_empty(n, "role") == "" && !aria_hidden(p.dom, n) && !css.is_inert(p.css, p.dom, n) && p.label_of(n) == "" { pictures.push(n) }
+        let role = p.dom.attr_or_empty(n, "role")
+        let image = p.dom.is_tag(n, .Img) && !p.dom.has_attr(n, "alt") && role == "" || role is "img" | "image"
+        let dialog = p.dom.is_tag(n, .Dialog) || role is "dialog" | "alertdialog"
+        let frame = p.dom.nodes[n.i].tag is .Iframe | .Frame && !(role is "none" | "presentation") && p.tree.rects(p.dom, p.css, n).any({ r => r.w > 1.0 && r.h > 1.0 })
+        if !(image || dialog || frame) || aria_hidden(p.dom, n) || css.is_inert(p.css, p.dom, n) || p.label_of(n) != "" { continue }
+        if image { pictures.push(n) } else { none.push(n) }
     }
     // Where there are just two in one place, one of them does something else: a "+" with the name of the "-".
     // In the row of a table, fields have to tell what they are for, too: "Quantity" for the price.
@@ -376,6 +396,7 @@ priv fn Audit.nameless(mut a: Audit, p: Page) {
     a.tell(p, "no name", none)
     a.tell(p, "no label, only a placeholder", hints)
     a.tell(p, "no alt text", pictures)
+    a.tell(p, "name leaves out visible text", different)
 }
 
 /// Pictures that didn't load, links to a part of the page that isn't there, and labels of nothing.
@@ -395,10 +416,10 @@ priv fn Audit.dead(mut a: Audit, p: Page) {
 priv fn Audit.hard_to_read(mut a: Audit, p: Page) {
     let found: Vec<(u32, u32, f32, dom.NodeId, u64)> = []
     for n in a.all {
-        if !has_own_text(p, n) || p.dom.is_disabled(n) || p.dom.attr_or_empty(n, "aria-disabled") == "true" { continue }
+        if !has_own_text(p, n) { continue }
         let s: view css.Style = p.css.style(n)
         // It gave its place to something else, such as a tick.
-        if s.color.rgba & 255 == 0 { continue }
+        if s.color.rgba & 255 == 0 || s.text_shadow != 0 { continue }
         let .Some(ground) = ground_of(p, n) else { continue }
         let color = over(s.color, ground)
         let need = if s.font_size >= 24.0 || s.font_size >= 18.6 && s.font_weight >= 700.0 { 3.0f32 } else { 4.5 }
@@ -433,7 +454,7 @@ priv fn ground_of(p: Page, n: dom.NodeId) -> Option<css.Color> {
     while at.is_some() {
         if p.dom.is_element(at) {
             let s: view css.Style = p.css.style(at)
-            if s.opacity < 1.0 || s.background != 0 { return .None }
+            if s.opacity < 1.0 || s.background != 0 || s.filter != 0 || p.dom.is_disabled(at) || p.dom.attr_or_empty(at, "aria-disabled") == "true" { return .None }
             if s.background_color.rgba & 255 == 255 { base = .Some(s.background_color); break }
             if s.background_color.rgba & 255 != 0 { layers.push(s.background_color) }
             // It can lie over anything.
