@@ -51,13 +51,13 @@ pub fn mix_pixel(d: u32, s: u32, mix: u64) -> u32 {
     packed_pixel(out)
 }
 
-/// The same for a row of pixels on another, as long as `to`: the ways that only canvases have, `multiply` and `screen` eight at a time. There a colour may be one step from that of
+/// The same for a row of pixels on another, as long as `to`: eight at a time, but for the ways that look at all colours of a pixel together. There a colour may be one step from that of
 /// `mix_pixel`.
 @overflow(wrap)
 pub fn mix_row(mut to: [u32], from: [u32], mix: u64) {
     if from.len < to.len { return }
     let (i, keeps): (u64, bool) = (0, !clears(mix))
-    while mix < 13 && to.len - i >= 8 {
+    while mix < 22 && to.len - i >= 8 {
         let (d, s) = (std.simd.u32x8.load_slice(to, i), std.simd.u32x8.load_slice(from, i))
         if !keeps || (s != std.simd.u32x8.splat(0)).any() { mixed8(d, s, mix).store_slice(mut to, i) }
         i += 8
@@ -86,8 +86,41 @@ priv fn mixed8(d: simd<u32, 8>, s: simd<u32, 8>, mix: u64) -> simd<u32, 8> {
         9 => s
         10 => sum8(times8(s, rest_d), times8(d, rest_s))
         11 => sum8(both8(d, s), sum8(times8(s, rest_d), times8(d, rest_s)))
-        _ => s + both8(d, ~s)
+        12 => s + both8(d, ~s)
+        _ => blended8(d, s, mix)
     }
+}
+
+/// The ways from 13 to 21: `blend_channel` times both alphas, so that the colours needn't be divided by them first. All go up to 255.
+@inline(always)
+@overflow(wrap)
+priv fn blended8(d: simd<u32, 8>, s: simd<u32, 8>, mix: u64) -> simd<u32, 8> {
+    let (none, one, most, sa, da) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0), std.simd.f32x8.splat(255.0), floats8(s >> 24), floats8(d >> 24))
+    let (all, part) = (sa * da, std.simd.f32x8.splat(1.0 / 255.0))
+    let out = std.simd.u32x8.from_array(rounded8(sa + da - all * part)) << 24
+    for i in [0u32, 8, 16] {
+        let (cs, cd) = (floats8(s >> i), floats8(d >> i))
+        let (below, above, twice) = (cd * sa, cs * da, (cs + cs) * cd)
+        let light = below + below + above + above - twice - all
+        let both = match mix {
+            13 => std.simd.f32x8.select(cd + cd <= da, twice, light)
+            14 => below.min(above)
+            15 => below.max(above)
+            16 => std.simd.f32x8.select(cd == none, none, std.simd.f32x8.select(cs >= sa, all, (below * sa / (sa - cs)).min(all)))
+            17 => std.simd.f32x8.select(cd >= da, all, std.simd.f32x8.select(cs == none, none, all - ((all - below) * sa / cs).min(all)))
+            18 => std.simd.f32x8.select(cs + cs <= sa, twice, light)
+            19 => {
+                let c = cd / da.max(one)
+                let bright = ((std.simd.f32x8.splat(16.0) * c - std.simd.f32x8.splat(12.0)) * c + std.simd.f32x8.splat(4.0)) * c
+                bright = std.simd.f32x8.select(c <= std.simd.f32x8.splat(0.25), bright, std.simd.f32x8.sqrt(c))
+                below + (cs + cs - sa) * std.simd.f32x8.select(cs + cs <= sa, cd * (one - c), da * (bright - c))
+            }
+            20 => (below - above).abs()
+            _ => below + above - twice
+        }
+        out = out | std.simd.u32x8.from_array(rounded8(((cs * (most - da) + cd * (most - sa) + both) * part).max(none).min(most))) << i
+    }
+    out
 }
 
 /// `sum_of` for eight.
