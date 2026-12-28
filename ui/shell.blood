@@ -697,7 +697,7 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
             }
             return d.turn(false)
         }
-        .Downloads => { for s in mut shells { s.tell_files(mut b) }; return }
+        .Downloads => { for s in mut shells { s.tell_files(mut d, mut b) }; return }
         .Notify { page: number, id, key, title, text, buttons } => {
             // The window itself tells whoever looks at it.
             if key == hemo.PLEA && shells.any({ s => s.is_focused }) { return }
@@ -867,6 +867,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
         .Start(x) => s.start(mut d, x)
         .Popup { page: number, address } => s.tell(mut b, "popup", "{\"url\":${quote(address)},\"tab\":${b.tab_with(number)}}")
         .Refuses(w) => s.tell(mut b, "refused", "{\"who\":${quote(w.who())},\"what\":${quote(w.what)},\"system\":${quote(if !w.by_system { "" } else if std.os.windows() { "Windows" } else if std.os.macos() { "macOS" } else { "This computer" })}}")
+        .Locate(on) => d.display.locate(on)
         .WantsScreen { page: number, capture } => b.share_screen(number, capture, d.display.handle_of(s.w))
         .Raise(token) => d.display.raise(s.w, token)
         .Place { pose, view } => {
@@ -1153,7 +1154,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             s.files_at = 0
             s.tell_frame(mut d, mut b)
             s.follow(mut d, mut b)
-            s.tell_files(mut b)
+            s.tell_files(mut d, mut b)
         }
         "ui.cover" => {
             s.covered = places(p, "rects")
@@ -1517,7 +1518,7 @@ priv fn Shell.do_file(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, id: u32
 }
 
 /// Tells the interface how the downloads are, but not more often than somebody could read it.
-priv fn Shell.tell_files(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
+priv fn Shell.tell_files(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
     let now = std.sys.Clock.now()
     let (files, running) = (b.downloads.count({ x => x.is_users() }), b.downloads.count({ x => x.is_users() && x.is_running() }))
     if files == s.files && running == s.running && running > 0 && now < s.files_at + FILES_PAUSE { return }
@@ -1525,6 +1526,8 @@ priv fn Shell.tell_files(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
     s.running = running
     s.files_at = now
     s.tell(mut b, "files", describe_files(b.downloads))
+    let (got, of) = hemo.how_far(b.downloads)
+    d.display.show_loads(s.w, got, of)
 }
 
 /// With a capital letter.
@@ -1671,6 +1674,17 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
         "reopen" => b.reopen()
         // One that is pinned doesn't go from the side by a key that somebody presses by mistake.
         "bookmark" => if d.side.how != .Top && b.is_pinned(tab) { s.tell(mut b, "notice", quote("This page is pinned at the side. The right button of the mouse unpins it there.")) } else { b.star(tab) }
+        "caret" | "start caret" => {
+            let mode = b.caret_browsing()
+            if mode.is_none() && what == "caret" {
+                s.focus(mut d, mut b, true)
+                s.tell(mut b, "caret", "null")
+            } else {
+                let on = what == "start caret" || mode != .Some(true)
+                b.set_caret_browsing(on)
+                s.tell(mut b, "notice", quote(if on { "Caret browsing on. F7 turns it off." } else { "Caret browsing off." }))
+            }
+        }
         "downloads" | "history" | "bookmarks" | "clear" | "more" => {
             s.focus(mut d, mut b, true)
             s.tell(mut b, what, "null")
@@ -1818,6 +1832,7 @@ priv fn read_here(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser) n
         if e.kind is .Spelled { ask, here, wrong } { if !(std.os.target() is .Linux) { b.spelled(ask, here, wrong) }; continue }
         if e.kind is .Signed { ask, got, why } { if std.os.target() is .Windows { b.signed_by_windows(ask, got, why) }; continue }
         if e.kind is .CanSign(on) { b.found_keyring(on); continue }
+        if e.kind is .Located { at, why } { b.located(at, why); continue }
         if e.kind is .Usual(on) { d.usual = .Some(on); continue }
         if e.kind is .Ways { b.use_ways(d.display.ways()); continue }
         if e.kind is .Pressed(key) {
@@ -2513,7 +2528,7 @@ priv fn Shell.view(s: Shell, d: Desktop) -> page.View {
     let scale = s.scale(d)
     let (width, height) = d.display.screen_size(s.w)
     page.View {
-        width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, scale, rate: d.display.rate_of(s.w), dark: s.look.dark, reduced_motion: s.look.still, contrast: s.look.contrast, touch: false, fingers: d.display.has_touch(),
+        width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, scale, rate: d.display.rate_of(s.w), dark: s.look.dark, reduced_motion: s.look.still, contrast: s.look.contrast, forced: s.look.forced, touch: false, fingers: d.display.has_touch(),
         left: s.left, top: s.above, screen_width: width.to_f32() / scale, screen_height: height.to_f32() / scale, sharp: std.os.windows() || !std.os.macos() && scale < 1.5 && d.wishes.is_sharp(),
         stripes: if std.os.linux() { d.wishes.stripes() } else { d.display.stripes() }, strength: d.display.strength(),
     }
@@ -2724,7 +2739,7 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
     }
     s.through = through
     if through is .Some((page, at)) { if b.sheet_picture(page) is .Some(x) { d.display.show_page(s.w, x, at) } } else { d.display.end_page(s.w) }
-    let (sheet, ground, columns) = (s.sheet(d), if s.look.dark { GROUND[1] } else { GROUND[0] }, s.columns(d))
+    let (sheet, ground, columns) = (s.sheet(d), if s.look.forced is .Some(f) { 0xFF00_0000 | f.canvas } else if s.look.dark { GROUND[1] } else { GROUND[0] }, s.columns(d))
     let parts = std.mem.take(mut s.soiled)
     if is_late {
         // The name of the tab and the bar are there right away, and the rest is drawn once there is something.
@@ -2917,14 +2932,16 @@ struct Look {
     /// Without movements.
     still: bool = false
     contrast: bool = false
+    /// The colours of a contrast theme, which is dark or light itself.
+    forced: Option<css.Forced> = .None
 }
 
 priv fn Desktop.look(d: Desktop) -> Look needs { std.sys.Fs, std.sys.Env } {
     let look = if std.os.target() is .MacOs | .Windows {
         let ((dark, still), (contrast, _)) = (d.display.look(), d.display.colours())
-        Look { dark, still, contrast }
+        Look { dark, still, contrast, forced: d.display.forced() }
     } else { Look.now(d.wishes) }
-    Look { dark: d.dark ?? look.dark, night: d.night, ..look }
+    if look.forced.is_some() { look } else { Look { dark: d.dark ?? look.dark, night: d.night, ..look } }
 }
 
 fn Look.now(wishes: hemo.window.Wishes) -> Look needs { std.sys.Fs, std.sys.Env } {
