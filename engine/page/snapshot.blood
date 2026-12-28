@@ -678,15 +678,16 @@ priv fn given_name(p: Page, n: dom.NodeId) -> str {
 /// The text of `n` as it is shown, with the names of pictures in it.
 priv fn shown_text(p: Page, n: dom.NodeId, level: u64) -> str { shown_without(p, n, level, [], false) }
 
-/// The same without the text of some things in it.
-priv fn shown_without(p: Page, n: dom.NodeId, level: u64, without: Vec<dom.NodeId>, in_label: bool) -> str {
+/// The same without the text of some things in it. A word can begin in the text before an inline element.
+priv fn shown_without(p: Page, n: dom.NodeId, level: u64, without: Vec<dom.NodeId>, in_label: bool, before: str = "") -> str {
     if p.dom.kind(n) == .Text {
         // Only words on the page change case, not an aria-label or a title.
         let how = p.css.style(css.flat_parent(p.dom, n)).text_transform
         let text: view str = p.dom.nodes[n.i].text
         if how == .None { return text.to_owned() }
         let tongue = layout.tongue_of(p.dom, n)
-        let (out, i, in_word) = ("", 0u64, false)
+        let in_word = how == .Capitalize && before != "" && std.text.is_alphabetic(before.decode_char(std.text.prev_grapheme(before, before.len())).c)
+        let (out, i) = ("", 0u64)
         while i < text.len() {
             let next = layout.push_cased(mut out, text, i, text.len(), how, in_word, tongue)
             in_word = layout.stays_in_word(in_word, text.decode_char(i).c)
@@ -696,7 +697,8 @@ priv fn shown_without(p: Page, n: dom.NodeId, level: u64, without: Vec<dom.NodeI
     }
     if without.contains(n) { return " " }
     if level > MAX_LEVELS || !p.dom.is_element(n) || p.css.style(n).display == .None { return "" }
-    if p.dom.nodes[n.i].tag is .Script | .Style | .Template | .Br || p.dom.attr_or_empty(n, "aria-hidden") == "true" { return " " }
+    if p.dom.attr_or_empty(n, "aria-hidden") == "true" { return "" }
+    if p.dom.nodes[n.i].tag is .Script | .Style | .Template | .Br { return " " }
     let hidden = p.css.style(n).visibility != .Visible
     if (level > 0 || in_label) && !hidden {
         // A field embedded in a label stands for its value, never for a password or a file name.
@@ -716,7 +718,12 @@ priv fn shown_without(p: Page, n: dom.NodeId, level: u64, without: Vec<dom.NodeI
         if p.dom.is_tag(n, .Img) && !p.dom.has_attr(n, "alt") { return " ${p.dom.attr_or_empty(n, "title")} " }
     }
     let out = if hidden { "" } else { web.made_text(p, n, .Before) }
-    for c in inside(p, n) { if !(hidden && p.dom.kind(c) == .Text) { out.push(shown_without(p, c, level + 1, without, in_label)) } }
+    for c in inside(p, n) {
+        if hidden && p.dom.kind(c) == .Text { continue }
+        let previous: view str = if out == "" && p.css.style(n).display is .Inline | .Ruby { before } else { out }
+        let part = shown_without(p, c, level + 1, without, in_label, previous)
+        out.push(part)
+    }
     if !hidden { out.push(web.made_text(p, n, .After)) }
     match p.css.style(n).display { .Inline | .Ruby => out, .RubyText => "($out)", _ => " $out " }
 }
