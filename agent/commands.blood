@@ -608,9 +608,11 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
             let patience = match command { .Wait { timeout, .. } => timeout.to_u64() * 1_000_000, .Eval { .. } => 5 * SECOND, _ => 0u64 }
             if frame != 0 && !(b.top_of(frame) is .Some((top, _)) && top == b.tabs[t].live && b.pages[b.page(frame) ?? 0].is_open) { fail Wrong { why: "There is no frame f$frame. \"snapshot\" shows what is there." } }
             let run = Run { id, tab, frame, stage: .Loading, due: now + DOING_TIME + patience, again: .Some((name.clone(), params.clone())) }
+            if command is .Wait { .. } { run.last = run.due }
             // Who asks while another page is on its way means that one.
             if b.tabs[t].going.is_some() {
                 run.due += LOADING_TIME
+                if command is .Wait { .. } { run.last = run.due }
                 run.command = .Some(command)
                 return b.runs.push(move run)
             }
@@ -952,6 +954,9 @@ fn Browser.runs_shown(mut b: Browser, tab: u32) -> bool needs { Machine } {
     !all.is_empty()
 }
 
+/// How many milliseconds are left of a wait. They go on from page to page, as some lead on and on.
+priv fn Run.time_left(r: Run) -> u32 needs { std.sys.Clock } { std.num.min(r.last.saturating_sub(std.sys.Clock.now() + DOING_TIME) / 1_000_000, std.u32.MAX.to_u64()).to_u32() }
+
 /// A run begins with something new, which may take its time.
 priv fn Run.enter(mut r: Run, stage: RunStage) needs { std.sys.Clock } {
     if r.stage != stage { r.due = std.num.min(std.sys.Clock.now() + DOING_TIME, r.last) }
@@ -1084,8 +1089,8 @@ fn Browser.runs_frame(mut b: Browser, number: u32) needs { Machine } {
     let (_, tab) = b.top_of(number) ?? return
     for id in [r.id for r in b.runs if r.tab == tab && r.is_wait && r.stage is .Doing && !r.needs_all] {
         let r = b.run_at(id) ?? continue
-        let left = (b.runs[r].due.saturating_sub(std.sys.Clock.now() + DOING_TIME) / 1_000_000).to_u32()
-        if b.runs[r].command is .Some(.Wait { condition, .. }) && can_be_in_frame(condition) && left > 0 { b.ask(id, number, .Wait { condition: condition.clone(), timeout: left }) }
+        let left = b.runs[r].time_left()
+        if b.runs[r].command is .Some(.Wait { condition, timeout, .. }) && can_be_in_frame(condition) && left > 0 { b.ask(id, number, .Wait { condition: condition.clone(), timeout: std.num.min(left, timeout), goes_on: true }) }
     }
 }
 
@@ -1219,7 +1224,7 @@ priv fn Browser.end_look(mut b: Browser, id: u32) needs { Machine } {
     let shown = b.with_frames(number, mut parts)
     if !b.runs[r].is_arrival { return b.finish(id, tab, "${if is_other { "${b.title_line(tab)}\n\n" } else { "" }}$shown$meant", [], false) }
     let t = b.tab(tab) ?? return
-    let failed = b.tabs[t].status == 0 && b.tabs[t].origin_failed
+    let failed = has_failed || b.tabs[t].status == 0 && b.tabs[t].origin_failed
     b.finish(id, tab, "${lines_of(b.runs[r].text, b.arrived_at(r))}\n\n$shown", [], failed)
 }
 
@@ -1500,7 +1505,13 @@ fn Browser.runs_arrived(mut b: Browser, tab: u32) needs { Machine } {
 
 /// The answer of a run is about the page that comes now. What it did isn't done again there, but whoever waits for something may find it.
 priv fn Browser.go_along(mut b: Browser, r: u64) needs { Machine } {
-    if !b.runs[r].is_wait && !(b.runs[r].stage is .Finding) { b.runs[r].command = .None }
+    let (left, finds) = (b.runs[r].time_left(), b.runs[r].stage is .Finding)
+    let next: Option<page.Command> = match b.runs[r].command {
+        .Some(.Wait { condition, timeout, .. }) => .Some(.Wait { condition: condition.clone(), timeout: std.num.clamp(left, 1, timeout), goes_on: true })
+        .Some(c) if finds => .Some(c.clone())
+        _ => .None
+    }
+    b.runs[r].command = move next
     b.runs[r].enter(.Loading)
     b.runs[r].is_arrival = true
     b.runs[r].seen = []
