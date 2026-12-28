@@ -35,8 +35,8 @@ Tell Claude Code and Codex about it once:
 
 Then open a page with `hemo`, and say something like "I'm on this page, and the total is wrong. Could you look?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
 
-    The user has selected "NaN" in e6 <span id="total">
-    The user has the mouse on button "Pay now" e5
+    = The user has selected "NaN" in e6 <span id="total">
+    = The user has the mouse on button "Pay now" e5
     ! error: cart: the total is no number ['49.00', '129.00', '1,20'] (http://shop.localhost/cart:10:99)
 
 - What you allow is this one tab, at this one website. If it goes elsewhere, whoever led it there, the agent only hears where that is, and you are asked again. Your other tabs, your cookies for other websites and the settings of your browser are out of its reach.
@@ -160,9 +160,9 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
     ~ textbox "What needs doing?" e1 (focused)
     + checkbox "Buy bread" e3
     ~ 3 left (was 2)
-    sent: POST /api/todos 201
+    = sent: POST /api/todos 201
 
-- Commands wait until the page is at rest, and answers tell what is new since the last one: `+` came, `-` went, `~` is different now.
+- Commands wait until the page is at rest, and answers tell what is new since the last one: `+` came, `-` went, `~` is different now, `=` is a word of the browser.
 - `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo styles e5` says why something looks as it does: its box, and the CSS rules that apply to it with their files and lines.

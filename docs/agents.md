@@ -19,10 +19,11 @@ The same at a terminal, and with the tools of `hemo mcp`:
 
 ## What answers say
 
-- `+` came, `-` went, and `~` is different now, also in frames and around them. `sent:` and `copied:` say what went to the server and to the clipboard, `meanwhile: Loading…` what showed only until the page had an answer. An address is told unless it is the one that you opened, and the focus when it isn't where the command was.
-- Lines with `!` say what went wrong meanwhile or needs a look: errors in the console, failed requests with what the server said, those that got no answer yet, a lost focus, a page that scrolls sideways, dialogs, crashes.
+- `+` came, `-` went, `~` is different now, `=` is a word of the browser, and `!` went wrong or needs a look. Lines without a sign are on the page. One there that begins with a sign itself is in quotes, so no page can speak for the browser.
+- `= sent:` and `= copied:` say what went to the server and to the clipboard, `= meanwhile: Loading…` what showed only until the page had an answer. An address is told unless it is the one that you opened, and the focus when it isn't where the command was.
+- `!` stands before errors in the console, failed requests with what the server said, those that got no answer yet, a lost focus, a page that scrolls sideways, dialogs and crashes.
 - What looks like the row of a table is told as one: `row: Tea | 2 € | button "Pay" e7`. So are short items of lists, and boxes of one kind: `item: Tea | 4.5 of 5`.
-- Of a page that you saw before only what is different is told, with `As before in tab 2 at /list?page=1` if it was like that elsewhere: `snapshot` shows what is there now. Of long lists some lines are left out, and of a log all but the last 20. The answer says how many, and `snapshot '[role=log]'` has them all.
+- Of a page that you saw before only what is different is told, with `= As before in tab 2 at /list?page=1` if it was like that elsewhere: `snapshot` shows what is there now. Of long lists some lines are left out, and of a log all but the last 20. The answer says how many, and `snapshot '[role=log]'` has them all.
 - An empty page gets up to 5 s more if something is still on its way. Where scripts only draw, as in a game, it says `canvas`: take a `screenshot`.
 
 ## What commands act on
