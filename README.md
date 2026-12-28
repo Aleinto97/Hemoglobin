@@ -81,13 +81,16 @@ Twelve news sites in tabs of a window, each with a yes to its question about coo
 
 | For agents | `hemo mcp` | Playwright MCP |
 |---|---:|---:|
-| A first look at 17 well-known pages, version 0.1.0 | 77,000 tokens | 191,000 tokens |
-| How many of their words that has | 94% | 100% |
-| The description of the tools | 700 tokens | 4,700 tokens |
+| A first look at 17 well-known pages | 75,000 tokens | 187,000 tokens |
+| Share of the page's words in the answer, on average | 95% | 100% |
+| The description of the tools, once | 1,100 tokens | 4,700 tokens |
+| Sign in, edit tasks and download a ZIP in Vikunja | 8,200 tokens | 24,900 tokens |
+
+We counted what the agent reads, not what it writes. Playwright MCP gives more of a long page. We left three of the 20 pages out of this table because `hemo` stopped at its limit. In Vikunja we took the middle of three runs with a fresh agent each time.
 
 Agents that looked for 90 bugs hidden in three web apps found 88 with `hemo mcp` and 89 with Playwright MCP. With `hemo mcp` they took two thirds of the time, and read half as much again.
 
-[`bench/`](bench) has the scripts, the pages one by one, how we chose them, and the hunt for bugs.
+[`bench/`](bench) has the scripts, the pages one by one, how we chose them, the job in Vikunja and the hunt for bugs.
 
 ## Browse
 
