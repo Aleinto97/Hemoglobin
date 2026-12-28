@@ -1124,6 +1124,13 @@ priv fn Browser.go_on(mut b: Browser, i: u64, k: u64) {
 /// Stops a page and forgets it.
 fn Browser.drop_page(mut b: Browser, number: u32) needs { Machine } {
     let i = b.page(number) ?? return
+    if b.pages[i].waits_until != 0 {
+        match b.pages[i].role {
+            .Tab(id) | .Resting(id) => if b.tab(id) is .Some(t) { b.call_back(b.tabs[t].live) }
+            .Child(parent) => if b.child(parent, b.pages[i].child) is .Some(k) { b.call_back(b.pages[k].number) }
+            _ => {}
+        }
+    }
     b.end_process(i)
     if b.page(number) is .Some(i) {
         b.pages[i].sheet.close()
@@ -1822,11 +1829,14 @@ fn Browser.load_now(mut b: Browser, id: u32, from: Option<u32>, move n: page.Nav
     b.news.push(.Tabs)
 }
 
+/// Once a document has arrived, the previous page has its last words but can't keep it out.
+fn Browser.is_leaving(b: Browser, id: u32) -> bool { b.pages.any({ p => p.waits_until != 0 && (p.role == .Tab(id) || p.role == .Resting(id)) }) }
+
 /// Stops loading: the page on its way, or what is still missing in the one that is there.
 pub fn Browser.stop(mut b: Browser, id: u32) needs { Machine } {
     let t = b.tab(id) ?? return
     let loads = b.tabs[t].loading
-    if b.give_up(id) { b.stay(id, "Stopped loading", false) }
+    if !b.is_leaving(id) && b.give_up(id) { b.stay(id, "Stopped loading", false) }
     if loads { for n in b.all_in(b.tabs[t].live) { if b.page(n) is .Some(i) && !b.pages[i].is_loaded { b.halt(n) } } }
 }
 
@@ -1841,6 +1851,15 @@ fn Browser.give_up(mut b: Browser, id: u32) -> bool needs { Machine } {
         let number = g.page
         b.tabs[t].going = .None
         b.drop_page(number)
+    } else if b.pages.find_index({ p => p.role == .Resting(id) && p.waits_until != 0 }) is .Some(i) {
+        // It still sleeps. Only the return to it was given up, not what arrived for it meanwhile.
+        let number = b.pages[i].number
+        b.pages[i].waits_until = 0
+        b.pages[i].leavers = []
+        b.pages[i].turns_from = 0
+        b.pages[i].cast = .None
+        b.call_back(live)
+        for m in move std.mem.take(mut b.pages[i].heard) { if !(m is .Leave(_)) { b.hear_for(number, move m) } }
     }
     b.tabs[t].loading = false
     b.news.push(.Tabs)
