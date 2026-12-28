@@ -1855,6 +1855,16 @@ test "what an action moves step by step has ended before the answer, unless it g
     assert l.time_of(turn.clone()) > 900.0 && l.time_of(turn) < 500.0
 }
 
+test "an action is over at once if nothing else is under way" {
+    let l = lab(r##"<button id=a onclick="b.textContent = 'done'">a</button><p id=b></p><button id=soon onclick="setTimeout(() => b.textContent = 'soon', 30)">c</button>
+        <button id=asks onclick="navigator.locks.request('x', () => b.textContent = 'asked')">d</button><button id=back onclick="history.back()">e</button>"##)
+    l.run(1000.0)
+    // What is due soon, or went to somebody else, takes its time as before.
+    for (target, is_quick) in [("#a", true), ("#soon", false), ("#asks", false), ("#back", false), ("#a", true)] {
+        assert (l.time_of(.Click { target: target.clone(), button: 0, clicks: 1, mods: 0 }) < 40.0) == is_quick
+    }
+}
+
 test "an answer that takes long is waited for if an action asked for it, or somebody waits" {
     let l = played("<button onclick=\"fetch('/slow.txt').then(r => r.text()).then(t => { out.textContent = t })\">Load</button><p id=out>none</p>")
     l.files.push(("https://a.example/slow.txt", "here"))
@@ -2506,14 +2516,14 @@ test "while the head waits only five ordinary pictures at a time go to each serv
     let script = lab("<script defer src=/a.js></script>$pictures<img fetchpriority=high src=/img7>")
     script.holds = true
     script.run(1000.0)
-    assert script.waiting.len() == 7 && script.waiting.any({ r => r.url.ends_with("/img7") })
+    assert script.waiting.len() == 7 && script.waiting.any({ r => r.url.ends_with("/img7") && r.important })
     script.answer(script.waiting[0])
     script.run(1000.0)
     assert script.waiting.len() == 9
     let plain = lab(pictures)
     plain.holds = true
     plain.run(1000.0)
-    assert plain.waiting.len() == 8
+    assert plain.waiting.len() == 8 && !plain.waiting.any({ r => r.important })
 }
 
 test "the sheets in the head go before the scripts that need not run yet" {
@@ -2553,7 +2563,7 @@ test "an important picture starts with the script before it, and only once" {
     l.run(1000.0)
     assert [r.url.clone() for r in l.waiting] == ["https://a.example/wait.js", "https://a.example/one.svg"]
     assert l.waiting[1].mode == .Cors && l.waiting[1].referrer_policy == "no-referrer"
-    assert l.waiting[1].from_set
+    assert l.waiting[1].from_set && l.waiting[1].important
     for r in std.mem.take(mut l.waiting) { l.answer(r) }
     l.run(1000.0)
     assert !l.waiting.any({ r => r.url.ends_with(".svg") })
@@ -2586,7 +2596,7 @@ test "preloads of sheets, fonts and marked pictures need not wait for a script" 
     l.holds = true
     l.run(1000.0)
     assert [r.url[18..].clone() for r in l.waiting] == ["wait.js", "main.css", "type.woff2", "one.svg"]
-    assert l.waiting[2].mode == .Cors && l.waiting[3].referrer_policy == "no-referrer"
+    assert l.waiting[2].mode == .Cors && l.waiting[3].referrer_policy == "no-referrer" && l.waiting[3].important
     for r in std.mem.take(mut l.waiting) { l.answer(r) }
     l.run(1000.0)
     assert [r.url[18..].clone() for r in l.waiting] == ["ordinary", "later"] && l.log() == "ready"
@@ -3384,6 +3394,27 @@ test "several threads paint a large picture in bands, and it is the one that one
         banded += l.banded
     }
     assert banded > 12
+}
+
+test "a drawing that comes after a picture was painted in bands has its fonts in the next one" {
+    let drawing = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='400'><foreignObject width='300' height='400'><input xmlns='http://www.w3.org/1999/xhtml' style='font-family: Another' value='text'/></foreignObject></svg>"
+    let l = lab_with([("https://a.example/", """
+        <body style='margin: 0'><p>text</p><div id=d style='height: 540px'></div><script>const i = new Image()
+        setTimeout(() => { d.style.background = 'red'; i.src = 'late.svg' }, 1300)
+        setTimeout(() => { d.style.background = 'blue'; d.append(i) }, 1800)</script>
+        """), ("https://a.example/late.svg", drawing)])
+    l.run(1000.0)
+    l.p.near.hands = 2
+    for _ in 0..2 {
+        // As if the last picture had taken a while, a moment ago.
+        l.p.screen.paints = 50.0
+        l.p.screen.alone = 50.0
+        l.p.screen.efforts = []
+        l.p.screen.painted = l.now
+        l.p.screen.alone_until = 0.0
+        l.run(500.0)
+    }
+    assert "${l.banded} ${l.p.images.drawings.len()} ${l.wrong_pixels(1)}" == "2 1 0"
 }
 
 test "several threads draw on a canvas that much is drawn on, and it is the one that one of them would have made" {
