@@ -24,14 +24,22 @@ priv struct Waiting {
 
 priv fn Waiting.new() -> Waiting { Waiting { vertices: [], instances: [], known: Vec.filled(CACHE, (0, 0, 0)), round: 1, shapes: [] } }
 
+@inline(always)
 priv fn Waiting.place(mut w: Waiting, vertex: u32, instance: u32) -> u32 {
     let i = vertex.to_u64() % CACHE
     let (v, round, at) = w.known[i]
     if v == vertex && round == w.round { return at }
+    let at = w.put(vertex, instance)
+    w.known[i] = (vertex, w.round, at)
+    at
+}
+
+/// The same for a corner that isn't there yet for sure.
+@inline(always)
+priv fn Waiting.put(mut w: Waiting, vertex: u32, instance: u32) -> u32 {
     let at = w.vertices.len().to_u32()
     w.vertices.push(vertex)
     w.instances.push(instance)
-    w.known[i] = (vertex, w.round, at)
     at
 }
 
@@ -576,11 +584,30 @@ fn Draw.walk(mut d: Draw, x: Raw, f: Former, seen: Seen, textures: [Texture], st
             n = 0
         }
         let instance = w.instance
-        for k in w.k..w.corners.1 {
+        let k = w.k
+        while k < w.corners.1 {
+            // Triangles each for itself are most of what there is, and go at once.
+            if mode == 4 && n == 0 && k + 3 <= w.corners.1 && w.waiting.vertices.len() + 6 <= ROOM {
+                let at = at + k.to_u64() * unit
+                if unit == 0 {
+                    let shape: [u32; 4] = [w.waiting.put(first + k, instance), w.waiting.put(first + k + 1, instance), w.waiting.put(first + k + 2, instance), 2]
+                    w.waiting.shapes.push(shape)
+                    k += 3
+                    continue
+                }
+                let (p, q, r) = (index_at(data, unit, at), index_at(data, unit, at + unit), index_at(data, unit, at + unit * 2))
+                if !(x.has_breaks && (p == restart || q == restart || r == restart)) {
+                    let shape: [u32; 4] = [w.waiting.place(p, instance), w.waiting.place(q, instance), w.waiting.place(r, instance), 2]
+                    w.waiting.shapes.push(shape)
+                    k += 3
+                    continue
+                }
+            }
             let i = if unit == 0 { first + k } else { index_at(data, unit, at + k.to_u64() * unit) }
             if x.has_breaks && i == restart {
                 if mode == 2 && n > 1 { w.waiting.add(1, [b, a, 0, 0], instance) }
                 n = 0
+                k += 1
                 continue
             }
             if w.waiting.vertices.len() + 6 > ROOM {
@@ -627,6 +654,7 @@ fn Draw.walk(mut d: Draw, x: Raw, f: Former, seen: Seen, textures: [Texture], st
                     b = i
                 }
             }
+            k += 1
         }
         if mode == 2 && n > 1 { w.waiting.add(1, [b, a, 0, 0], instance) }
         w.k = w.corners.0
@@ -694,6 +722,15 @@ priv fn fetch_source(mut regs: [Reg], r: u32, rows: u32, s: Source, data: [u8], 
     let unit = unit_bytes(s.kind).to_u64()
     let count = std.num.min(rows, s.size)
     for k in count..rows { regs[r + k] = filled(if k == 3 { one } else { 0 }) }
+    if s.kind == FLOAT_TYPE {
+        // Most are floats, which stay as they are. Numbers past the end read as 0.
+        for i in 0..vertices.len {
+            let at = s.offset.to_u64() + step * (if s.divisor == 0 { vertices[i] } else { instances[i] / s.divisor }).to_u64()
+            let is_there = at + size <= data.len
+            for k in 0..count { regs[r + k].set(i, if is_there { std.bytes.load_u32_le(data, at + k.to_u64() * 4) } else { 0 }) }
+        }
+        return
+    }
     for i in 0..vertices.len {
         let at = s.offset.to_u64() + step * (if s.divisor == 0 { vertices[i] } else { instances[i] / s.divisor }).to_u64()
         if at + size > data.len {
@@ -718,7 +755,6 @@ priv fn fetch_source(mut regs: [Reg], r: u32, rows: u32, s: Source, data: [u8], 
         for k in 0..count {
             let p = at + k.to_u64() * unit
             let v: u32 = match s.kind {
-                FLOAT_TYPE => std.bytes.load_u32_le(data, p)
                 HALF_FLOAT => std.f16.from_bits(std.bytes.load_u16_le(data, p)).to_f32().to_bits()
                 _ => {
                     let (n, most): (i64, f64) = match s.kind {
@@ -743,15 +779,16 @@ priv fn Draw.collect(mut d: Draw, f: Former, r: [Reg], n: u64) {
     d.made.outs.append_copy(d.outs)
     d.made.outs.truncate(first + n * out)
     for g in 0..(n + 7) / 8 {
-        // Eight numbers of eight corners at a time, but for the last of those that aren't as many.
-        let k: u64 = 0
-        while k + 8 <= out {
+        // Eight numbers of eight corners at a time. The last ones begin a bit earlier, if they are fewer.
+        let next: u64 = if out < 8 { out } else { 0 }
+        while next < out {
+            let k = std.num.min(next, out - 8)
             let v: [[f32; 8]; 8] = [[0.0; 8]; 8]
             for j in 0..8u64 { if f.gives[k + j] != NONE { v[j] = std.simd.f32x8.to_array(float_at(r, f.gives[k + j].to_u64(), g)) } }
             for i in 0..std.num.min(n - g * 8, 8) { std.simd.f32x8.store_slice(std.simd.f32x8.from_array([v[0][i], v[1][i], v[2][i], v[3][i], v[4][i], v[5][i], v[6][i], v[7][i]]), mut d.made.outs, first + (g * 8 + i) * out + k) }
-            k += 8
+            next += 8
         }
-        for j in k..out { if f.gives[j] != NONE { for i in 0..std.num.min(n - g * 8, 8) { d.made.outs[first + (g * 8 + i) * out + j] = r[f.gives[j]].float(g * 8 + i) } } }
+        if out < 8 { for j in 0..out { if f.gives[j] != NONE { for i in 0..std.num.min(n - g * 8, 8) { d.made.outs[first + (g * 8 + i) * out + j] = r[f.gives[j]].float(g * 8 + i) } } } }
         let some = d.corners_at(float_at(r, 0, g), float_at(r, 1, g), float_at(r, 2, g), float_at(r, 3, g))
         for i in 0..std.num.min(n - g * 8, 8) { d.made.corners.push(if f.has_point_size { Corner { size: r[POINT_SIZE].float(g * 8 + i), ..some[i] } } else { some[i] }) }
     }
