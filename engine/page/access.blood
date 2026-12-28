@@ -438,21 +438,18 @@ priv fn Teller.role(t: Teller, p: Page, n: dom.NodeId, around: Open) -> str {
         _ => role_of(p, n)
     }
     if role.starts_with("heading") { return if around.is_whole { "" } else { "heading" } }
-    if role == "rowgroup" || role == "row" && tag == .Tr && t.is_plain_table(p, n) { return "" }
+    if role == "rowgroup" || role == "row" && tag == .Tr && is_plain_table(p, n) { return "" }
     if around.is_whole { return if is_used(role) && is_used_here { role } else { "" } }
-    if role == "table" && t.is_plain_table(p, n) { return "" }
+    if role == "table" && is_plain_table(p, n) { return "" }
     if role != "" && role != "text" { return role }
+    let structure = structure_role(p, n)
+    if structure != "" { return structure }
     match tag {
-        .Ul | .Ol | .Menu | .Dir => { return "list" }
-        .Li => { return "listitem" }
         .P => { return "paragraph" }
         .Dl => { return "dl" }
-        .Dt | .Dfn => { return "term" }
-        .Dd => { return "definition" }
         .Blockquote => { return "blockquote" }
         .Figure => { return "figure" }
         .Figcaption | .Caption => { return "caption" }
-        .Fieldset | .Details | .Hgroup | .Optgroup => { return "group" }
         .Label | .Legend => { return "label" }
         .Article => { return "article" }
         .Header => { return "sectionheader" }
@@ -471,11 +468,6 @@ priv fn Teller.role(t: Teller, p: Page, n: dom.NodeId, around: Open) -> str {
         .Mark => { return "mark" }
         .Sub => { return "subscript" }
         .Sup => { return "superscript" }
-        .Td | .Th => {
-            if t.is_plain_table(p, n) { return if t.holds_lines(p, n) { "generic" } else { "" } }
-            if tag == .Td { return "cell" }
-            return if p.dom.attr_or_empty(n, "scope") is "row" | "rowgroup" || p.dom.attr_or_empty(n, "scope") == "" && begins_row(p.dom, n) { "rowheader" } else { "columnheader" }
-        }
         _ => {}
     }
     if p.dom.nodes[n.i].space == .Svg && p.dom.tag_name(n) == "svg" { return "image" }
@@ -489,14 +481,39 @@ priv fn Teller.holds_lines(t: Teller, p: Page, n: dom.NodeId) -> bool {
     b.is_some() && p.tree.boxes[b.i].kind == .Block && p.tree.boxes[b.i].lines.len > 0 && n != p.dom.body()
 }
 
-/// Whether a header stands at the start of a row in which it is the only one.
-priv fn begins_row(d: dom.Dom, n: dom.NodeId) -> bool {
-    let next = d.next_element(n)
-    d.prev_element(n).is_none() && next.is_some() && d.is_tag(next, .Td)
+/// Native roles shared with WebDriver. A wrapper without list semantics needn't be the list itself.
+pub fn structure_role(p: Page, n: dom.NodeId) -> str {
+    let d: view dom.Dom = p.dom
+    if d.nodes[n.i].space != .Html { return "" }
+    match d.nodes[n.i].tag {
+        .Address | .Fieldset | .Details | .Hgroup | .Optgroup => "group"
+        .Dt | .Dfn => "term"
+        .Dd => "definition"
+        .Ul | .Ol | .Menu | .Dir => "list"
+        .Li => {
+            let at = d.parent_element(n)
+            while at.is_some() {
+                let role = explicit_role(p, at)
+                if role == "list" { return "listitem" }
+                if d.nodes[at.i].tag is .Ul | .Ol | .Menu | .Dir { return if role == "" { "listitem" } else { "" } }
+                if role != "" && !(role is "none" | "generic") { break }
+                at = d.parent_element(at)
+            }
+            ""
+        }
+        .Td | .Th => {
+            if is_plain_table(p, n) { return "" }
+            if d.is_tag(n, .Td) { return "cell" }
+            let kind = d.attr_or_empty(n, "scope").ascii_lower_str()
+            let next = d.next_element(n)
+            if kind is "row" | "rowgroup" || kind == "" && d.prev_element(n).is_none() && next.is_some() && d.is_tag(next, .Td) { "rowheader" } else { "columnheader" }
+        }
+        _ => ""
+    }
 }
 
 /// Whether a table, or the one around a row or a cell, is only there to put things beside each other, by its `role`.
-priv fn Teller.is_plain_table(t: Teller, p: Page, n: dom.NodeId) -> bool {
+priv fn is_plain_table(p: Page, n: dom.NodeId) -> bool {
     let at = n
     while at.is_some() && !p.dom.is_tag(at, .Table) { at = p.dom.parent_element(at) }
     at.is_some() && explicit_role(p, at) == "none"
