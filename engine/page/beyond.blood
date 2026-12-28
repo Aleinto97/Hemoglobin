@@ -42,9 +42,9 @@ pub fn Under.holds(u: Under, x: u32, y: i32, width: u32, height: u32) -> bool {
 }
 
 /// Finds a place for so many pixels among `room`.
-priv fn place_for(all: [(Under, bool)], size: u64, room: u64) -> Option<u64> {
+priv fn place_for(all: [Under], size: u64, room: u64) -> Option<u64> {
     let at = 0u64
-    while all.find_index({ x => x.0.at < at + size && at < x.0.at + x.0.size() }) is .Some(i) { at = all[i].0.at + all[i].0.size() }
+    while all.find_index({ u => u.at < at + size && at < u.at + u.size() }) is .Some(i) { at = all[i].at + all[i].size() }
     if at + size <= room { .Some(at) } else { .None }
 }
 
@@ -59,6 +59,8 @@ struct Beyond {
     /// When something in there changed last, and whether the page went down last.
     spoilt: f64 = 0.0
     is_down: bool = true
+    /// So many rows went out of the view with the last picture. Until the browser has taken that, it may still show those.
+    held: u32 = 0
 }
 
 /// So many rows at a time, or whatever comes in between would have to wait.
@@ -79,6 +81,7 @@ pub const MOST_SPARE: u64 = 8 * 1024 * 1024
 fn Beyond.go(mut b: Beyond, down: i32, spare: u32) {
     let n = down.abs().to_u32()
     b.is_down = down < 0
+    b.held = std.num.min(n, spare)
     if b.is_down {
         b.below = b.below.saturating_sub(n)
         b.good_below = b.good_below.saturating_sub(n)
@@ -123,7 +126,8 @@ fn Beyond.forget(mut b: Beyond, y0: i32, y1: i32, high: i32) {
 /// since old ones are better than none, and then those that changed, once it `is_calm`. Most of them are where the user goes. To look through the page for what
 /// is in a few rows takes nearly as long as for many, so these are as many as `least`. `near`: so many are for where they come from.
 fn Beyond.next(b: Beyond, high: u32, below: u32, above: u32, spare: u32, near: u32, least: u32, is_calm: bool) -> Option<(i32, u32)> {
-    let (most_below, most_above) = if b.is_down { (std.num.min(below, spare - near), std.num.min(above, near)) } else { (std.num.min(below, near), std.num.min(above, spare - near)) }
+    let (far, near) = (spare - std.num.max(near, b.held), if b.held > 0 { 0 } else { near })
+    let (most_below, most_above) = if b.is_down { (std.num.min(below, far), std.num.min(above, near)) } else { (std.num.min(below, near), std.num.min(above, far)) }
     for (is_new, down, up) in [(true, b.below, b.above), (false, b.good_below, b.good_above)] {
         if !is_new && !is_calm { break }
         let (lacks_below, lacks_above) = (most_below.saturating_sub(down), most_above.saturating_sub(up))
@@ -174,11 +178,19 @@ priv fn Page.ask_room(mut p: Page) {
 fn Page.drop_rows(mut p: Page) {
     p.screen.beyond = Beyond {}
     p.screen.under = []
+    p.screen.gone = []
+}
+
+/// The browser has taken the last picture, and with it all that the page had said before that.
+fn Page.free_rows(mut p: Page) {
+    p.screen.beyond.held = 0
+    p.screen.gone.retain({ x => !x.1 })
 }
 
 /// The picture moved so far down, or up below 0, and all that is painted ahead goes along. What stayed at the edge over which rows left the view is still in those.
 fn Page.move_rows(mut p: Page, down: i32) {
     p.screen.beyond.go(down, p.spare())
+    if !p.screen.is_answered { p.screen.beyond.held = 0 }
     for x in mut p.screen.under { x.0.y += down }
     let (n, high, k) = (down.abs(), p.screen.prints.height.to_i32(), p.view.scale)
     let (from, end) = if down < 0 { (0i32, n) } else { (high - n, high) }
@@ -242,28 +254,36 @@ fn Page.next_under(p: Page, is_calm: bool) -> Option<paint.Area> {
         // shortcut: a film can't show through that, as the rows below it have no hole there; have those begin below what stays once somebody misses it
         if all + pixels_in(part) > p.near.under || std.num.max(film.0, part.y0) < std.num.min(film.1, part.y1) { continue }
         all += pixels_in(part)
-        if !p.screen.under.any({ x => x.0.holds(a.x, a.y.to_i32(), a.width, a.height) && (x.1 || !is_calm) }) { return .Some(part) }
+        if !p.screen.under.any({ x => x.0.holds(a.x, a.y.to_i32(), a.width, a.height) && (x.1 || !is_calm) }) && p.plan_under(part).is_some() { return .Some(part) }
     }
     .None
 }
 
-/// Paints that.
-priv fn Page.paint_under(mut p: Page, a: paint.Area) {
-    let ((left, top), k, size) = (p.corner(), p.view.scale, pixels_in(a))
-    let stays = p.screen.stays.clone() ?? []
+/// Where that goes, with those that are left then, and those that nobody needs any more. Until the browser has taken the last picture it may still show them, so there
+/// may be no place yet.
+priv fn Page.plan_under(p: Page, a: paint.Area) -> Option<(Vec<(Under, bool)>, Vec<Under>, u64)> {
+    let (all, gone, size): (Vec<(Under, bool)>, Vec<Under>, u64) = ([], [], pixels_in(a))
+    for x in p.screen.under { if (x.0.x.to_i32() != a.x0 || x.0.width.to_u64() != a.width()) && p.screen.kept.any({ s => x.0.holds(s.x, s.y.to_i32(), s.width, s.height) }) { all.push(x) } else { gone.push(x.0) } }
+    let taken = [x.0 for x in all]
+    taken.append_copy(gone)
+    for x in p.screen.gone { taken.push(x.0) }
+    if place_for(taken, size, p.near.under) is .Some(at) { return .Some((all, gone, at)) }
+    if p.screen.waits { return .None }
+    if place_for([x.0 for x in all], size, p.near.under) is .Some(at) { .Some((all, gone, at)) } else { .Some(([], gone, 0)) }
+}
+
+priv fn Page.paint_under(mut p: Page, a: paint.Area) -> bool {
+    let (all, gone, at) = p.plan_under(a) ?? return false
+    let ((left, top), k, stays) = (p.corner(), p.view.scale, p.screen.stays.clone() ?? [])
     let without = [o.b for o in p.screen.parts.loose if stays.contains(o.who)]
     let strip = paint.Canvas.new(a.width().to_u32(), a.height().to_u32())
     p.draw(mut strip, left + a.x0.to_f32() / k, top + a.y0.to_f32() / k, k, false, false, without)
     p.near.strip = std.mem.replace(mut strip.bitmap, paint.Bitmap { width: 0, height: 0, pixels: [], opaque: true })
-    // The browser may still show the last one, so this goes elsewhere if there is room.
-    let old = p.screen.under.clone()
-    let kept = p.screen.kept.clone()
-    old.retain({ x => kept.any({ s => x.0.holds(s.x, s.y.to_i32(), s.width, s.height) }) })
-    let rest = [x for x in old if x.0.x.to_i32() != a.x0 || x.0.width.to_u64() != a.width()]
-    let (all, at) = if place_for(old, size, p.near.under) is .Some(at) { (rest, at) } else if place_for(rest, size, p.near.under) is .Some(at) { (rest, at) } else { (Vec<(Under, bool)>.new(), 0u64) }
     all.push((Under { x: a.x0.to_u32(), y: a.y0, width: a.width().to_u32(), height: a.height().to_u32(), at }, true))
     p.out.push(.Under([x.0 for x in all]))
     p.screen.under = move all
+    for u in gone { p.screen.gone.push((u, false)) }
+    true
 }
 
 priv fn Page.next_rows(p: Page, is_calm: bool) -> Option<(i32, u32)> {
@@ -301,10 +321,7 @@ fn Page.paint_beyond(mut p: Page) -> bool {
         return true
     }
     let is_calm = p.now >= p.screen.beyond.spoilt + CALMS
-    if p.next_under(is_calm) is .Some(a) {
-        p.paint_under(a)
-        return true
-    }
+    if p.next_under(is_calm) is .Some(a) && p.paint_under(a) { return true }
     let (y, n) = p.next_rows(is_calm) ?? return false
     let ((left, top), k) = (p.corner(), p.view.scale)
     let strip = paint.Canvas.new(p.screen.prints.width, n)
@@ -328,6 +345,7 @@ pub fn Page.shown_end(p: Page, at: f64) -> f32 { ((if at < p.screen.grew { p.scr
 fn Page.say_coast(mut p: Page) {
     let c = p.coast()
     p.screen.kept = if c is .Some(x) { x.stays.clone() } else { [] }
+    for x in mut p.screen.gone { x.1 = true }
     if move c is .Some(x) { p.out.push(.Coast(move x)) }
 }
 
@@ -364,7 +382,10 @@ test "rows beyond the view go round with the picture, new ones are painted first
     assert painted == [(1000, 200), (1200, 200), (1400, 200), (1600, 100), (-90, 90)] && b == Beyond { above: 90, below: 700, good_above: 90, good_below: 700 }
     // Down by 150, and all rows of the memory are somewhere. As long as it goes on that is not enough to look for more.
     b.go(-150, spare)
-    assert b == Beyond { above: 240, below: 550, good_above: 240, good_below: 550 } && b.next(high, 4850, 240, spare, 100, 200, true).is_none() && b.next(high, 4850, 240, spare, 100, 1, false) == .Some((1550, 150))
+    // The browser may still show those that left the view, so nothing goes there.
+    assert b == Beyond { above: 240, below: 550, good_above: 240, good_below: 550, held: 150 } && b.next(high, 4850, 240, spare, 100, 1, false) == .Some((1550, 100))
+    b.held = 0
+    assert b.next(high, 4850, 240, spare, 100, 200, true).is_none() && b.next(high, 4850, 240, spare, 100, 1, false) == .Some((1550, 150))
     // Something becomes different below the view, and in it, which is painted anyway.
     b.spoil(1300, 1350, 1000, 7.0)
     b.spoil(20, 700, 1000, 9.0)
@@ -378,13 +399,14 @@ test "rows beyond the view go round with the picture, new ones are painted first
     assert b == Beyond { above: 100, below: 700, spoilt: 8.0 }
     // Up, where the page begins soon.
     b.go(100, spare)
+    b.held = 0
     assert b == Beyond { above: 0, below: 800, good_below: 100, spoilt: 8.0, is_down: false } && b.next(high, 4950, 60, spare, 100, 1, false) == .Some((-60, 60)) && b.next(high, 0, 0, spare, 100, 1, true).is_none()
     b.take(-60, 60, high, spare)
     assert b == Beyond { above: 60, below: 740, good_above: 60, good_below: 100, spoilt: 8.0, is_down: false }
     // Nearly all of the view at once, and more than there is.
     assert b.reaches(-1739, 1000) && !b.reaches(-1740, 1000) && b.reaches(1059, 1000) && !b.reaches(1060, 1000) && !b.reaches(0, 1000)
     b.go(-999, spare)
-    assert b == Beyond { above: 800, good_above: 800, spoilt: 8.0 }
+    assert b == Beyond { above: 800, good_above: 800, spoilt: 8.0, held: 800 } && b.next(high, 5000, 900, spare, 100, 1, true).is_none()
     b.go(std.i32.MIN + 1, spare)
     assert b.above == 800 && b.below == 0
 }
