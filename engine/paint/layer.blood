@@ -53,7 +53,8 @@ fn Canvas.open_layer(mut c: Canvas, opacity: f32, move effects: Vec<Effect>, gro
     for l in c.layers { held += l.below.pixels.len() }
     // Nobody will see it, or it is one of too many.
     if area.is_empty() || !(opacity > 0.0) || held > MAX_PIXELS { w = 0 }
-    let below = std.mem.replace(mut c.bitmap, new_bitmap(w.to_u32(), h.to_u32()))
+    let fresh = new_or_spare(mut c.spare, w.to_u32(), h.to_u32())
+    let below = std.mem.replace(mut c.bitmap, move fresh)
     c.layers.push(Layer {
         below: move below, drawn: c.drawn, opacity, effects: move effects, x: area.x0, y: area.y0, k, saved: c.saved.len(), group, picture: c.picture,
     })
@@ -77,6 +78,7 @@ pub fn Canvas.pop_mixed(mut c: Canvas, how: u64) {
     }
     let (x, y, k, opacity, effects) = (layer.x, layer.y, layer.k, layer.opacity, std.mem.take(mut layer.effects))
     let (done, part) = take_layer(mut c, move layer)
+    let (drawn, stays) = (part, effects.is_empty())
     // These leave nothing of what is below where nothing is above.
     if clears(how) { part = done.area() }
     let (all, from) = (done.area(), part.rect())
@@ -98,7 +100,11 @@ pub fn Canvas.pop_mixed(mut c: Canvas, how: u64) {
             part = part.meet(next)
         }
         if part.is_empty() { return }
-        if next != at { done = cut(done, at, next) }
+        if next != at {
+            let less = cut(done, at, next)
+            let rest = std.mem.replace(mut done, move less)
+            if at == all { c.spare_layer(move rest, drawn) }
+        }
         at = next
         match e {
             .Plain(f) => filter(mut done, f, m, k)
@@ -106,18 +112,43 @@ pub fn Canvas.pop_mixed(mut c: Canvas, how: u64) {
         }
         from = Rect { x: (part.x0 - at.x0).to_f32(), y: (part.y0 - at.y0).to_f32(), ..part.rect() }
     }
-    if part.is_empty() { return }
+    if part.is_empty() { return if stays { c.spare_layer(move done, drawn) } }
     let size = k.to_f32()
     let to = Rect { x: x.to_f32() + part.x0.to_f32() * size, y: y.to_f32() + part.y0.to_f32() * size, w: from.w * size, h: from.h * size }
     let paper = c.on_paper() && how != 0
-    if how != 0 && !paper { return mix_onto(mut c, done, from, to, opacity, how) }
     if paper { c.push_effects(1.0, []) }
-    c.save()
-    c.now.matrix = IDENTITY
-    c.draw_bitmap(done, from, to, opacity, false)
-    c.restore()
+    if how != 0 && !paper { mix_onto(mut c, done, from, to, opacity, how) } else {
+        c.save()
+        c.now.matrix = IDENTITY
+        c.draw_bitmap(done, from, to, opacity, false)
+        c.restore()
+    }
     if paper { c.pop_mixed(how) }
+    if stays { c.spare_layer(move done, drawn) }
 }
+
+/// Keeps the picture of a layer that is done for the next one of its size, and clears what was drawn on it: to clear all of a new one takes longer than most
+/// layers do, and a drawing can have hundreds.
+priv fn Canvas.spare_layer(mut c: Canvas, move b: Bitmap, drawn: Area) {
+    if b.pixels.is_empty() { return }
+    if drawn.width() > 0 { for y in drawn.y0..drawn.y1 {
+        let row = y.to_u64() * b.width.to_u64()
+        fill(mut b.pixels.slice_mut(row + drawn.x0.to_u64(), row + drawn.x1.to_u64()), 0)
+    } }
+    // Two are enough for a layer in another.
+    if c.spare.len() == 2 { let _ = c.spare.try_remove(0) }
+    c.spare.push(move b)
+}
+
+priv fn new_or_spare(mut spare: Vec<Bitmap>, width: u32, height: u32) -> Bitmap {
+    let n = width.to_u64() * height.to_u64()
+    let i = spare.find_index({ b => b.pixels.len() == n }) ?? return new_bitmap(width, height)
+    let b = spare.try_remove(i) ?? return new_bitmap(width, height)
+    Bitmap { width, height, pixels: std.mem.take(mut b.pixels), opaque: false }
+}
+
+/// Once all is painted nobody needs them any more.
+pub fn Canvas.forget_layers(mut c: Canvas) { c.spare.clear() }
 
 /// Closes on paper what is still open in a group.
 priv fn Canvas.leave_group(mut c: Canvas, layer: Layer) { while c.saved.len() > layer.saved { c.restore() } }
