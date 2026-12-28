@@ -338,7 +338,7 @@ html:not(.side) :is(#sheet, #panes, #slot, #faves, #here, #lists, #agents, #foot
 .side .tab:is(.rests, .folder) button, .tab:not(.gone) .home { display: none; }
 .tab em { font-style: normal; color: var(--soft); }
 .names { flex: 1; min-width: 0; height: 24px; margin: 0 -7px; padding: 0 6px; border: 1px solid var(--ink); border-radius: 6px; background: var(--raised); outline: 0; user-select: text; }
-.aims, .tab:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+.aims, .tab:focus-visible, .book:focus-visible, #shelf:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
 /* Between what stays and the tabs of today. */
 #line { position: relative; display: flex; align-items: center; gap: 8px; height: 26px; padding: 0 8px; }
 #line::before { content: ''; flex: 1; height: 1px; background: color-mix(in srgb, var(--soft) 30%, transparent); }
@@ -1621,6 +1621,7 @@ function rename(row) {
         field.replaceWith(label)
         if (keeps && name && name !== had) run('ui.name_pin', { what: key, folder: k.folder, name })
         if (label.closest('#menu')) close_sheet()
+        else if (!keeps) row.focus()
         else to_page()
     }
     field.onkeydown = e => {
@@ -1818,7 +1819,7 @@ function draw_shelf() {
     $('shelf').replaceChildren(...all.map(k => {
         const e = make('div', { className: 'book', k, key: k.url || k.folder, tabIndex: -1, title: k.url ? `${book_name(k)}\n${short(k.url)}` : '' }, book_sign(k), make('span', { textContent: book_name(k) }))
         e.setAttribute('role', 'button')
-        if (!k.url) e.setAttribute('aria-haspopup', 'menu')
+        if (!k.url) e.setAttribute('aria-haspopup', 'menu'), e.setAttribute('aria-expanded', false)
         return e
     }), ...all.length ? [] : [make('p', { className: 'soft', textContent: 'Drag the button in front of an address here, or a link from a page.' })], $('beyond'))
     fit_shelf()
@@ -1833,6 +1834,9 @@ function fit_shelf() {
         const least = room - $('beyond').offsetWidth - 2, first = all.findIndex(e => end(e) > least)
         for (const e of all.slice(first)) e.hidden = true
     }
+    // Even an empty bar has a menu, to put the first bookmark or folder there.
+    $('shelf').tabIndex = all.length ? -1 : 0
+    $('beyond').tabIndex = all[0]?.hidden ? 0 : -1
     all.forEach((e, i) => e.tabIndex = i ? -1 : 0)
 }
 function put_bar(on) {
@@ -1854,22 +1858,23 @@ const open_book = (k, apart) => apart ? run('ui.open', { url: k.url, new_tab: tr
 /// Those that don't fit into the bar.
 const unseen = () => [...$('shelf').querySelectorAll('.book[hidden]')].map(e => e.k)
 /// A menu of these below something in the bar.
-function open_books(all, from) {
+function open_books(all, from, name = from.k ? book_name(from.k) : 'More bookmarks') {
     const { left, bottom } = from.getBoundingClientRect()
     open_menu(all.length ? all.map(k => {
         const e = line(book_name(k), '', k.url ? '' : '›')
         e.prepend(book_sign(k))
         Object.assign(e, { k, key: k.url || k.folder, title: k.url ? short(k.url) : '' })
         e.setAttribute('role', 'menuitem')
+        if (!k.url) e.setAttribute('aria-haspopup', 'menu')
         e.onclick = e.onauxclick = m => {
             if (m.button > 1 || m.target.closest('input')) return
-            if (!k.url) return open_books(books_in(k.folder), from)
+            if (!k.url) return open_books(books_in(k.folder), from, book_name(k))
             close_sheet()
             open_book(k, m.ctrlKey || m.metaKey || m.button === 1)
         }
         e.oncontextmenu = m => { m.preventDefault(); book_menu(k, m.clientX, m.clientY, from) }
         return e
-    }) : [['Nothing is in there yet', '', null]], left, bottom + 4, from)
+    }) : [['Nothing is in there yet', '', null]], left, bottom + 4, from, name + (all.length ? '' : ', empty'))
 }
 /// Somebody types a new name for one where it stands: in the bar, or in the menu of its folder below `from`.
 function name_book(key, folder, from) {
@@ -1891,6 +1896,7 @@ function book_menu(k, x, y, from = $('beyond')) {
         ...k?.url ? [['Open in a new tab', '', () => take({ url: k.url }, true)], null] : [],
         ...k ? [['Rename', '', () => name_book(what, around, from)], ...around === BAR ? [] : [['Out of its folder', '', move(BAR)]], ...ways_into(k, around, move, kept)] : [],
         ['New folder', '', add],
+        ...can_star(tab()) ? [['Bookmark this page here', '', () => run('ui.pin', { tab: state.active, into: around })]] : [],
         ...k ? [null, [k.url ? 'Delete' : 'Remove the folder, and keep what is in it', '', () => {
             run('ui.unpin', { what, folder: k.folder })
             if (k.url) notify(`“${book_name(k)}” is deleted.`, 'Undo', () => run('ui.pin', { what, into: around, before: next?.url || next?.folder || '', name: k.title }))
@@ -2438,7 +2444,7 @@ addEventListener('keydown', e => {
     else if (!$('dialog').hidden) answer()
     else if (open) close_sheet(true)
     // From a button of the toolbar, or from the developer tools, back to the page.
-    else if (document.activeElement?.matches('#bar button, #bar .tab, #pull, #tools *')) document.activeElement.blur(), to_page()
+    else if (document.activeElement?.matches('#bar button, #bar .tab, #shelf, #shelf .book, #pull, #tools *')) document.activeElement.blur(), to_page()
 })
 /// Tab stays in what lies over everything else.
 addEventListener('keydown', e => {
@@ -2484,9 +2490,9 @@ const is_dark = () => matchMedia('(prefers-color-scheme: dark)').matches
 
 /// `items` are `[text, keys, what to do]`, with `null` for a line between them, or rows of their own. An item without
 /// something to do is off.
-function open_menu(items, x, y, from) {
+function open_menu(items, x, y, from, name = from === $('more') ? 'Hemoglobin' : 'Context') {
     const box = $('menu')
-    box.ariaLabel = from === $('more') ? 'Hemoglobin' : 'Context'
+    box.ariaLabel = name
     menu_from = [x, y, performance.now()]
     box.replaceChildren(...items.map(item => {
         if (!item) return document.createElement('hr')
