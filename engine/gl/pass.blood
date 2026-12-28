@@ -42,6 +42,14 @@ struct Plan {
     query: u32
 }
 
+const NO_PLAN: Plan = Plan {
+    made: 0, shapes: (0, 0), brush: 0, seen: 0, inks: 0, wide: 0, plane: 0, out: 0, from: (0, 0), left: 0, right: 0, low: 0, high: 0, area: 0, is_solid: false, is_early: false, needs_depth: false, has_colors: false, alpha: NONE, cost: 0, query: 0,
+    tests: Tests {
+        left: 0, low: 0, right: 0, high: 0, has_depth: false, writes_depth: false, depth_function: 0, depth_step: 0.0, is_depth_float: false, stencil: .None, blend: .None, mask: [true; 4], cull: 0, is_front_clockwise: false, offset: .None,
+        is_smooth: false, samples: 0,
+    },
+}
+
 /// An area gets a colour, a depth and a stencil, each if there is one. `which` is the number of a colour, or `NONE` for all.
 @derive(Copy)
 struct Clear { area: [u64; 4], which: u32, color: Option<[u32; 4]>, mask: [bool; 4], depth: Option<f32>, stencil: Option<(i32, u32)> }
@@ -178,9 +186,8 @@ fn Gl.free_buffer(mut g: Gl, i: u32, is_new: bool) {
 
 // --- Away ---------------------------------------------------------------------------------------
 
-/// A pass that others go through: its number, how many shares it has, and the images and textures that are without their pixels
-/// until it comes back.
-struct Away { number: u64, count: u64, colors: Vec<Surface>, depth: Surface, reads: Vec<u32> }
+/// A pass that others go through: its number, and the images and textures that are without their pixels until it comes back.
+struct Away { number: u64, colors: Vec<Surface>, depth: Surface, reads: Vec<u32> }
 
 /// Gets the pass ready for what the current framebuffer draws on. If that was something else, it goes to the painters first.
 fn Gl.aim(mut g: Gl) {
@@ -217,7 +224,7 @@ priv fn Owner.is_texture(o: Owner, t: u32) -> bool { if o is .Texture(x, _) { x 
 
 /// After a draw, or once a script is over: gives what waits to the painters if it is enough for them, and they have nothing to do.
 fn Gl.go_on(mut g: Gl, least: u64) {
-    if g.pass.is_full() || g.easel != 0 && g.pass.work > least && (g.away.is_empty() || is_back(g.easel, g.away[0].count)) { g.start() }
+    if g.pass.is_full() || g.easel != 0 && g.pass.work > least && (g.away.is_empty() || is_back(g.easel, g.away[0].number)) { g.start() }
 }
 
 /// Gives what waits to whoever helps. What isn't worth it to wake them is done right here.
@@ -251,28 +258,24 @@ fn Gl.start(mut g: Gl) {
     let is_worth_it = pass.work > WORTH
     g.wants_help = g.wants_help || is_worth_it
     let painters = share_out(mut colors, mut depth, is_worth_it && g.easel != 0)
-    let count: u64 = 0
-    for r in pass.rounds { count += r.jobs.len() + painters.len() }
-    let a = Away { number: 0, count, colors: move colors, depth: move depth, reads: pass.reads.clone() }
-    let progress = Progress { painters: move painters, ..Progress.default() }
-    if is_worth_it && g.easel != 0 && count > 1 {
-        a.number = hand_out(g.easel, mut pass, mut progress)
+    let a = Away { number: 0, colors: move colors, depth: move depth, reads: pass.reads.clone() }
+    if is_worth_it && g.easel != 0 && (painters.len() > 1 || pass.rounds.any({ r => !r.jobs.is_empty() })) {
+        a.number = hand_out(g.easel, mut pass, mut painters)
         if a.number != 0 { return g.away.push(move a) }
     }
-    go_through(mut pass, mut progress)
-    g.put_back(move a, mut progress, mut pass)
+    let out = go_through(pass, move painters)
+    g.put_back(move a, mut out, mut pass)
 }
 
 /// Waits for what others paint, and helps them.
 fn Gl.collect(mut g: Gl) {
     let a = g.away.try_pop() ?? return
-    let progress = Progress.default()
-    let pass = bring_back(g.easel, a.number, a.count, mut progress)
-    g.put_back(move a, mut progress, mut pass)
+    let (pass, out) = bring_back(g.easel, a.number)
+    g.put_back(move a, mut out, mut pass)
 }
 
 /// Everything goes back to where it was. A pass that took too long makes the context `is_tired`.
-priv fn Gl.put_back(mut g: Gl, move away: Away, mut done: Progress, mut pass: Pass) {
+priv fn Gl.put_back(mut g: Gl, move away: Away, mut done: Outcome, mut pass: Pass) {
     let a = away
     for d in mut done.painters {
         for (q, n) in d.counts { g.queries.items[q].result += n }
@@ -459,8 +462,8 @@ const WORTH: u64 = 100_000
 
 /// How many corners a piece of a call has that can be cut. Two and three go into it.
 const PIECE: u64 = 4092
-/// About as many numbers come of the corners in one round. They are eight megabytes.
-priv const ROUND: u64 = 1 << 21
+/// About as many numbers come of the corners in one round. They are four megabytes.
+priv const ROUND: u64 = 1 << 20
 
 /// Some corners of a call that waits: from here to there, of these instances.
 @derive(Copy)
@@ -521,13 +524,14 @@ struct Job { made: Made, plans: Vec<Plan>, spent: u64, is_tired: bool }
 impl std.Default for Job { fn default() -> Job { Job { made: Made.default(), plans: [], spent: 0, is_tired: false } } }
 
 /// The corners of some items through their shaders.
-priv fn Pass.make(p: Pass, from: u64, to: u64, move room: Made) -> Job {
-    let out = Job { made: move room, ..Job.default() }
-    out.made.clear()
+priv fn Pass.make(p: Pass, items: (u64, u64), move room: Made) -> Job {
+    let out = Job.default()
     // The registers of each shader, and which of `seen` they are ready for.
     let kits: Vec<(Vec<Reg>, u32)> = [([], NONE) for _ in p.formers]
-    let w = Walk.new()
-    for i in from..to {
+    let (d, w) = (Draw.new(), Walk.new())
+    d.made = move room
+    d.made.clear()
+    for i in items.0..items.1 {
         let .Piece(x) = p.items[i] else { continue }
         let raw: view Raw = p.raws[x.raw]
         let (f, seen): (view Former, view Seen) = (p.formers[raw.former], p.seen[raw.plan.seen])
@@ -538,74 +542,166 @@ priv fn Pass.make(p: Pass, from: u64, to: u64, move room: Made) -> Job {
             f.stage.prepare(mut kits[k].0, seen, is_first)
             kits[k].1 = raw.plan.seen
         }
-        let d = Draw.new(std.mem.take(mut out.made), raw.plan)
         d.begin(raw)
         w.go(x.corners, x.instances)
         let _ = d.walk(raw, f, seen, p.textures, p.stock, mut kits[k].0, mut w, std.u64.MAX)
         out.plans.push(d.end())
-        out.made = std.mem.take(mut d.made)
         out.spent += raw.fuel - d.course.fuel
         out.is_tired = d.is_tired
         if d.is_tired { break }
     }
+    out.made = std.mem.take(mut d.made)
     out
 }
 
-/// How far those are who go through a pass.
+/// So many rounds are at work at the same time: some paint one while others do the corners of those behind it. More take more memory.
+priv const OPEN: u64 = 5
+
+/// How far those are who go through a pass. Everybody takes what can be done now, and each piece of the images goes on to the next round by itself.
 struct Progress {
-    /// Who paints, while nobody does.
-    painters: Vec<Painter>
-    /// What the jobs of this round made so far, and the number of each.
-    jobs: Vec<(u64, Job)>
+    /// Who paints, while nobody does, and which round comes next for each. And how many there are.
+    painters: Vec<(Painter, u64)>
+    count: u64
+    /// The rounds at work, and the number of the first of them.
+    open: Vec<Open>
+    first: u64
     /// Room of earlier ones.
     spare: Vec<Made>
-    round: u64
-    /// Whether some do the corners of it now, or paint it.
-    phase: Phase
-    /// How many are still at that.
+    /// How many things there are still to do, and how many shares were given out for that.
     left: u64
-    /// What everything took, and what painting took in this round.
+    shares: u64
+    /// What all of it took.
     spent: u64
-    painted: u64
     is_tired: bool
 }
 
-@derive(Copy, Eq)
-priv enum Phase { Start, Corners, Rows }
-
-impl std.Default for Progress { fn default() -> Progress { Progress { painters: [], jobs: [], spare: [], round: 0, phase: .Start, left: 0, spent: 0, painted: 0, is_tired: false } } }
+/// A round at work.
+struct Open {
+    /// The next of its jobs that nobody has, how many aren't through, and what the others made.
+    next: u64
+    left: u64
+    jobs: Vec<(u64, Job)>
+    /// What there is to paint, once all jobs are through. How many still have to paint it, and what that took.
+    sheet: Vec<std.sync.Shared<Sheet>>
+    painters: u64
+    painted: u64
+}
 
 /// What is painted in one round: strokes, and what the corners among them became.
 struct Sheet { strokes: Vec<Stroke>, made: Vec<Made>, wipes: bool }
 
-priv enum Next { Nothing, Corners(Vec<(u64, u64)>), Rows(Sheet, Vec<Painter>) }
+/// Something to do: a job of a round, with room for what it makes, or some rows of the images.
+priv enum Task { Corners(u64, u64, Made), Rows(u64, std.sync.Shared<Sheet>, Painter), Nothing }
 
-/// What comes next, once nobody is at anything any more.
-priv fn Pass.next(p: Pass, mut s: Progress) -> Next {
-    if s.left > 0 { return .Nothing }
-    if s.phase == .Rows {
-        s.phase = .Start
-        s.round += 1
-        s.is_tired = s.is_tired || s.painted > p.fuel
-        s.painted = 0
+/// What came of a pass.
+struct Outcome { painters: Vec<Painter>, spent: u64, is_tired: bool }
+
+/// Starts with a pass.
+priv fn Pass.begin(p: Pass, move painters: Vec<Painter>) -> Progress {
+    let count = painters.len()
+    let s = Progress { painters: [], count, open: Vec.new_linear(), first: 0, spare: [], left: p.rounds.len() * count, shares: 0, spent: 0, is_tired: false }
+    for r in p.rounds { s.left += r.jobs.len() }
+    for d in move painters { s.painters.push((d, 0)) }
+    for _ in 0..OPEN { s.shares += p.open_round(mut s) }
+    s
+}
+
+/// Puts the next round to work. Answers how many more things can be done now.
+priv fn Pass.open_round(p: Pass, mut s: Progress) -> u64 {
+    let i = s.first + s.open.len_linear()
+    let .Some(r) = p.rounds.get_view(i) else { return 0 }
+    let jobs = r.jobs.len()
+    s.open.push_linear(Open { next: 0, left: jobs, jobs: [], sheet: Vec.new_linear(), painters: s.count, painted: 0 })
+    if jobs == 0 { p.lay_out(mut s, i) } else { jobs }
+}
+
+/// All corners of a round are through, and it can be painted. Answers how many wait for that.
+priv fn Pass.lay_out(p: Pass, mut s: Progress, i: u64) -> u64 {
+    let k = i - s.first
+    let jobs = std.mem.take(mut s.open[k].jobs)
+    s.open[k].sheet.push_linear(std.sync.Shared.new(p.sheet(i, move jobs)))
+    let n: u64 = 0
+    for d in s.painters { if d.1 == i { n += 1 } }
+    n
+}
+
+/// Something that can be done now. Whoever is farthest behind paints first, so that the memory of a round is free again.
+priv fn Pass.pick(p: Pass, mut s: Progress) -> Task {
+    let best: Option<u64> = .None
+    for k in 0..s.painters.len() {
+        let at = s.painters[k].1 - s.first
+        if at >= s.open.len_linear() || s.open[at].sheet.is_empty_linear() { continue }
+        if best is .Some(b) { if s.painters[b].1 <= s.painters[k].1 { continue } }
+        best = .Some(k)
     }
-    let .Some(r) = p.rounds.get_view(s.round) else { return .Nothing }
-    if s.phase == .Start && !r.jobs.is_empty() {
-        s.phase = .Corners
-        s.left = r.jobs.len()
-        return .Corners(r.jobs.clone())
+    if best is .Some(k) {
+        let (d, i) = s.painters.swap_remove(k) ?? return .Nothing
+        d.course.fuel = p.fuel
+        return .Rows(i, s.open[i - s.first].sheet.view_linear()[0].share(), move d)
     }
-    s.phase = .Rows
-    s.left = s.painters.len()
-    for d in mut s.painters { d.course.fuel = p.fuel }
-    .Rows(p.sheet(r, mut s), std.mem.take(mut s.painters))
+    for k in 0..s.open.len_linear() {
+        let job = s.open[k].next
+        if job >= p.rounds[s.first + k].jobs.len() { continue }
+        s.open[k].next += 1
+        return .Corners(s.first + k, job, s.spare.try_pop() ?? Made.default())
+    }
+    .Nothing
+}
+
+/// A job is through. Answers how many more things can be done now.
+priv fn Pass.put_corners(p: Pass, mut s: Progress, i: u64, job: u64, move x: Job) -> u64 {
+    s.left -= 1
+    s.spent += x.spent
+    s.is_tired = s.is_tired || x.is_tired
+    let k = i - s.first
+    s.open[k].jobs.push((job, move x))
+    s.open[k].left -= 1
+    if s.open[k].left == 0 { p.lay_out(mut s, i) } else { 0 }
+}
+
+/// Somebody painted a round. Answers how many more things can be done now.
+priv fn Pass.put_rows(p: Pass, mut s: Progress, i: u64, move d: Painter) -> u64 {
+    let took = p.fuel - std.num.min(p.fuel, d.course.fuel)
+    let k = i - s.first
+    s.left -= 1
+    s.spent += took
+    s.open[k].painted += took
+    s.is_tired = s.is_tired || d.is_tired || s.open[k].painted > p.fuel
+    s.painters.push((move d, i + 1))
+    let more: u64 = if k + 1 < s.open.len_linear() && !s.open[k + 1].sheet.is_empty_linear() { 1 } else { 0 }
+    s.open[k].painters -= 1
+    if s.open[k].painters > 0 { return more }
+    // All are through with it. It is the first, since each takes them one after the other.
+    let through = s.open.remove(0) ?? return more
+    through.close(mut s.spare)
+    s.first += 1
+    more + p.open_round(mut s)
+}
+
+/// Leaves the room that it had.
+priv fn Open.close(move o: Open, mut spare: Vec<Made>) {
+    let Open { sheet, .. } = move o
+    for x in move sheet {
+        let last = x.try_unwrap()
+        match move last { .Ok(x) => spare.append_move(x.made), .Err(x) => x.release() }
+    }
+}
+
+priv fn Progress.end(move s: Progress) -> Outcome {
+    let Progress { painters, open, spent, is_tired, .. } = move s
+    let rooms: Vec<Made> = []
+    for o in move open { o.close(mut rooms) }
+    let all: Vec<Painter> = []
+    for (d, _) in move painters { all.push(move d) }
+    Outcome { painters: move all, spent, is_tired }
 }
 
 /// Puts together what is painted in a round.
-priv fn Pass.sheet(p: Pass, r: Round, mut s: Progress) -> Sheet {
-    let out = Sheet { strokes: [], made: [Made.default() for _ in r.jobs], wipes: p.wipes && s.round == 0 }
+priv fn Pass.sheet(p: Pass, i: u64, move jobs: Vec<(u64, Job)>) -> Sheet {
+    let r: view Round = p.rounds[i]
+    let out = Sheet { strokes: [], made: [Made.default() for _ in r.jobs], wipes: p.wipes && i == 0 }
     let plans: Vec<Vec<Plan>> = [[] for _ in r.jobs]
-    for (k, x) in move std.mem.take(mut s.jobs) {
+    for (k, x) in move jobs {
         let Job { made, plans: some, .. } = move x
         out.made[k] = move made
         plans[k] = move some
@@ -628,20 +724,68 @@ priv fn Pass.sheet(p: Pass, r: Round, mut s: Progress) -> Sheet {
     out
 }
 
-/// Something to do for a pass, for whoever has time: the corners of a job, or some rows of the images.
-priv enum Task { Corners(u64, (u64, u64)), Rows(std.sync.Shared<Sheet>, Painter), Nothing }
+/// A share of the work on a pass, for whoever has time: something can be done there now.
+pub struct Share { number: u64, pass: std.sync.Shared<Pass>, state: std.sync.Shared<std.sync.Mutex<Progress>> }
 
-/// A share of the work on a pass.
-pub struct Share { number: u64, pass: std.sync.Shared<Pass>, state: std.sync.Shared<std.sync.Mutex<Progress>>, task: Task }
+/// Does it, and goes on as long as that makes more possible. Others get shares of the rest.
+priv fn Share.work(s: Share, puts: std.sync.Sink<Share>) {
+    let task = s.pass.with({ p => std.sync.Shared.with_mutex(s.state, { mut x => p.pick(mut x) }) })
+    loop {
+        // Once it took too long nobody needs the rest.
+        let is_tired = std.sync.Shared.with_mutex(s.state, { mut x => x.is_tired })
+        let more: u64 = 0
+        let next = match move task {
+            .Corners(round, job, room) => {
+                let made = if is_tired { Job.default() } else { s.pass.with({ p => p.make(p.rounds[round].jobs[job], std.mem.take(mut room)) }) }
+                s.pass.with({ p => std.sync.Shared.with_mutex(s.state, { mut x =>
+                    more = p.put_corners(mut x, round, job, std.mem.take(mut made))
+                    p.go_on(mut x, more)
+                }) })
+            }
+            .Rows(round, sheet, painter) => {
+                if !is_tired { s.pass.with({ p => sheet.with({ x => painter.paint(p, x) }) }) }
+                sheet.release()
+                let done: Vec<Painter> = [move painter]
+                s.pass.with({ p => std.sync.Shared.with_mutex(s.state, { mut x =>
+                    if done.try_pop() is .Some(d) { more = p.put_rows(mut x, round, d) }
+                    p.go_on(mut x, more)
+                }) })
+            }
+            .Nothing => return
+        }
+        for _ in 1..more { put_share(puts, s.share()) }
+        task = move next
+    }
+}
 
-/// The page's end of the two channels between it and those who help it: what waits for somebody, and what is done. And what is done
-/// of passes that nobody asked for yet, since canvases share it, and the number of the last pass.
-priv struct Easel { puts: std.sync.Sink<Share>, takes: std.sync.Receiver<Share>, done: std.sync.Receiver<Share>, kept: Vec<Share>, last: u64 }
+/// The next thing for whoever made `more` possible. The others are for others.
+priv fn Pass.go_on(p: Pass, mut s: Progress, more: u64) -> Task {
+    if more == 0 { return .Nothing }
+    s.shares += more - 1
+    p.pick(mut s)
+}
+
+priv fn Share.share(s: Share) -> Share { Share { number: s.number, pass: s.pass.share(), state: s.state.share() } }
+
+pub fn Share.release(move s: Share) {
+    let Share { pass, state, .. } = move s
+    pass.release()
+    state.release_mutex_with({ move x => { let _ = x.end() } })
+}
+
+priv fn put_share(puts: std.sync.Sink<Share>, move s: Share) {
+    let sent = puts.try_send(move s)
+    match move sent { .Ok(_) => {}, .Err(e) => match move e { .Full { item } => item.release(), .Closed { item } => item.release() } }
+}
+
+/// The page's end of the two channels between it and those who help it: what waits for somebody, and what is done. What is done of passes that nobody
+/// asked for yet, since canvases share it, the passes that others go through, and the number of the last one.
+priv struct Easel { puts: std.sync.Sink<Share>, takes: std.sync.Receiver<Share>, done: std.sync.Receiver<Share>, kept: Vec<Share>, runs: Vec<Share>, last: u64 }
 
 /// A page can't hold on to that, only to its number, which is `Gl.easel`. 0 if there can't be one. The first one takes 4 MB of addresses, and 2 MB of memory where
 /// the system gives that in large pieces, so there is none before a page draws enough.
 pub fn new_easel(waiting: std.sync.Channel<Share>, done: std.sync.Channel<Share>) -> u64 {
-    let e = Easel { puts: waiting.sink(), takes: waiting.with_receiver({ r => r.share() }), done: done.with_receiver({ r => r.share() }), kept: Vec.new_linear(), last: 0 }
+    let e = Easel { puts: waiting.sink(), takes: waiting.with_receiver({ r => r.share() }), done: done.with_receiver({ r => r.share() }), kept: Vec.new_linear(), runs: Vec.new_linear(), last: 0 }
     let made = std.hot.try_box_new_shared(move e)
     match move made {
         .Ok(key) => key
@@ -658,191 +802,123 @@ pub fn drop_easel(key: u64) {
 }
 
 priv fn Easel.release(move e: Easel) {
-    let Easel { puts, takes, done, kept, .. } = move e
+    let Easel { puts, takes, done, kept, runs, .. } = move e
     puts.release()
     takes.release()
     done.release()
     for s in move kept { s.release() }
+    for s in move runs { s.release() }
 }
-
-/// Does it. Whoever does the last of something finds out what comes next, and leaves that in `more`.
-priv fn Share.work(move s: Share, mut more: Vec<Share>) -> Share {
-    let Share { number, pass, state, task } = move s
-    match move task {
-        .Corners(k, (from, to)) => {
-            let (is_tired, room) = std.sync.Shared.with_mutex(state, { mut p => (p.is_tired, p.spare.try_pop() ?? Made.default()) })
-            // Once it took too long nobody needs the rest.
-            let x = if is_tired { Job.default() } else { pass.with({ p => p.make(from, to, std.mem.take(mut room)) }) }
-            let next = pass.with({ p => std.sync.Shared.with_mutex(state, { mut s =>
-                s.spent += x.spent
-                s.is_tired = s.is_tired || x.is_tired
-                s.jobs.push((k, std.mem.take(mut x)))
-                s.left -= 1
-                p.next(mut s)
-            }) })
-            hand_on(pass, state, number, move next, mut more)
-        }
-        .Rows(sheet, painter) => {
-            let is_tired = std.sync.Shared.with_mutex(state, { mut p => p.is_tired })
-            if !is_tired { pass.with({ p => sheet.with({ x => painter.paint(p, x) }) }) }
-            // Whoever has the last of these keeps its room for the next round.
-            let last = sheet.try_unwrap()
-            let rooms: Vec<Made> = match move last {
-                .Ok(x) => x.made
-                .Err(x) => {
-                    x.release()
-                    []
-                }
-            }
-            let (left, gave_up) = (painter.course.fuel, painter.is_tired)
-            let done: Vec<Painter> = [move painter]
-            let next = pass.with({ p => std.sync.Shared.with_mutex(state, { mut s =>
-                s.spent += p.fuel - std.num.min(p.fuel, left)
-                s.painted += p.fuel - std.num.min(p.fuel, left)
-                s.is_tired = s.is_tired || gave_up
-                s.painters.append_move(std.mem.take(mut done))
-                s.spare.append_move(std.mem.take(mut rooms))
-                s.left -= 1
-                p.next(mut s)
-            }) })
-            hand_on(pass, state, number, move next, mut more)
-        }
-        .Nothing => {}
-    }
-    Share { number, pass: move pass, state: move state, task: .Nothing }
-}
-
-/// Shares for what comes next.
-priv fn hand_on(pass: std.sync.Shared<Pass>, state: std.sync.Shared<std.sync.Mutex<Progress>>, number: u64, move next: Next, mut more: Vec<Share>) {
-    match move next {
-        .Nothing => {}
-        .Corners(jobs) => for k in 0..jobs.len() { more.push_linear(Share { number, pass: pass.share(), state: state.share(), task: .Corners(k, jobs[k]) }) }
-        .Rows(sheet, painters) => {
-            let all = std.sync.Shared.new(move sheet)
-            for d in move painters { more.push_linear(Share { number, pass: pass.share(), state: state.share(), task: .Rows(all.share(), move d) }) }
-            all.release()
-        }
-    }
-}
-
-pub fn Share.release(move s: Share) {
-    let Share { pass, state, task, .. } = move s
-    pass.release()
-    state.release_mutex()
-    match move task { .Rows(sheet, _) => sheet.release(), .Corners(_, _) => {}, .Nothing => {} }
-}
-
-/// What a channel didn't take.
-priv fn unsent(move e: std.sync.SendError<Share>) -> Share { match move e { .Full { item } => item, .Closed { item } => item } }
 
 /// Helps pages with WebGL until nothing came for so many nanoseconds.
 pub fn help(waiting: std.sync.Channel<Share>, done: std.sync.Channel<Share>, patience: u64) {
+    let puts = waiting.sink()
     loop {
         let got = waiting.recv_timeout(patience)
-        let s = match move got { .Ok(s) => s, .Err(_) => return }
-        let more: Vec<Share> = Vec.new_linear()
-        let through = s.work(mut more)
-        for x in move more {
-            let sent = waiting.try_send(move x)
-            match move sent { .Ok(_) => {}, .Err(e) => unsent(move e).release() }
-        }
-        let sent = done.try_send(move through)
-        match move sent { .Ok(_) => {}, .Err(e) => unsent(move e).release() }
+        let s = match move got { .Ok(s) => s, .Err(_) => break }
+        s.work(puts)
+        let sent = done.try_send(move s)
+        match move sent { .Ok(_) => {}, .Err(e) => match move e { .Full { item } => item.release(), .Closed { item } => item.release() } }
     }
+    puts.release()
 }
 
 /// Goes through a pass right here.
-priv fn go_through(mut pass: Pass, mut progress: Progress) {
-    let next = pass.next(mut progress)
+priv fn go_through(p: Pass, move painters: Vec<Painter>) -> Outcome {
+    let s = p.begin(move painters)
     loop {
-        match move next {
-            .Nothing => return
-            .Corners(jobs) => {
-                for k in 0..jobs.len() {
-                    let x = if progress.is_tired { Job.default() } else { pass.make(jobs[k].0, jobs[k].1, progress.spare.try_pop() ?? Made.default()) }
-                    progress.spent += x.spent
-                    progress.is_tired = progress.is_tired || x.is_tired
-                    progress.jobs.push((k, move x))
-                }
+        let task = p.pick(mut s)
+        match move task {
+            .Corners(round, job, room) => {
+                let x = if s.is_tired { Job.default() } else { p.make(p.rounds[round].jobs[job], move room) }
+                let _ = p.put_corners(mut s, round, job, move x)
             }
-            .Rows(sheet, painters) => {
-                let all = painters
-                for d in mut all {
-                    if !progress.is_tired { d.paint(pass, sheet) }
-                    let took = pass.fuel - std.num.min(pass.fuel, d.course.fuel)
-                    progress.spent += took
-                    progress.painted += took
-                    progress.is_tired = progress.is_tired || d.is_tired
-                }
-                progress.painters = move all
-                progress.spare = move sheet.made
+            .Rows(round, sheet, painter) => {
+                let d = painter
+                if !s.is_tired { sheet.with({ x => d.paint(p, x) }) }
+                sheet.release()
+                let _ = p.put_rows(mut s, round, move d)
             }
+            .Nothing => break
         }
-        progress.left = 0
-        next = pass.next(mut progress)
     }
+    s.end()
 }
 
 /// Gives a pass to whoever helps. Answers its number, or 0 if that can't be, and it is still here.
-priv fn hand_out(key: u64, mut pass: Pass, mut progress: Progress) -> u64 {
+priv fn hand_out(key: u64, mut pass: Pass, mut painters: Vec<Painter>) -> u64 {
     let found = std.hot.try_box_take<Easel>(key)
     let e = match move found { .Some(e) => e, .None => return 0 }
     e.last += 1
     let number = e.last
-    let next = pass.next(mut progress)
-    let (all, state) = (std.sync.Shared.new(std.mem.take(mut pass)), std.sync.Shared.new_mutex(std.mem.take(mut progress)))
-    let first: Vec<Share> = Vec.new_linear()
-    hand_on(all, state, number, move next, mut first)
-    for x in move first { e.put(move x) }
-    all.release()
-    state.release_mutex()
+    let state = pass.begin(std.mem.take(mut painters))
+    let count = state.shares
+    let s = Share { number, pass: std.sync.Shared.new(std.mem.take(mut pass)), state: std.sync.Shared.new_mutex(move state) }
+    for _ in 0..count { put_share(e.puts, s.share()) }
+    e.runs.push_linear(move s)
     std.hot.box_put(key, move e)
     number
 }
 
-priv fn Easel.put(e: Easel, move x: Share) {
-    let sent = e.puts.try_send(move x)
-    match move sent { .Ok(_) => {}, .Err(x) => unsent(move x).release() }
-}
-
-/// Whether so many shares are done.
-priv fn is_back(key: u64, count: u64) -> bool {
+/// Whether a pass is through.
+priv fn is_back(key: u64, number: u64) -> bool {
     let found = std.hot.try_box_take<Easel>(key)
     let e = match move found { .Some(e) => e, .None => return false }
-    let is_so = e.done.len() >= count
+    let is_so = true
+    for s in e.runs.view_linear() { if s.number == number { is_so = std.sync.Shared.with_mutex(s.state, { mut x => x.left == 0 }) } }
     std.hot.box_put(key, move e)
     is_so
 }
 
 /// Helps until there is nothing left of a pass, and waits for what others are at. Then it is whole again.
-priv fn bring_back(key: u64, number: u64, count: u64, mut progress: Progress) -> Pass {
-    let pass = Pass.default()
+priv fn bring_back(key: u64, number: u64) -> (Pass, Outcome) {
+    let (pass, out) = (Pass.default(), Outcome { painters: [], spent: 0, is_tired: false })
     let found = std.hot.try_box_take<Easel>(key)
-    let e = match move found { .Some(e) => e, .None => return pass }
-    let mine: Vec<Share> = Vec.new_linear()
-    for s in move std.mem.replace(mut e.kept, Vec.new_linear()) { if s.number == number { mine.push_linear(move s) } else { e.kept.push_linear(move s) } }
-    while mine.len_linear() < count {
-        let got = e.takes.try_recv()
-        let s = match move got {
-            .Ok(s) => {
-                let more: Vec<Share> = Vec.new_linear()
-                let through = s.work(mut more)
-                for x in move more { e.put(move x) }
-                through
-            }
-            .Err(_) => e.done.recv() ?? break
+    let e = match move found { .Some(e) => e, .None => return (pass, out) }
+    for own in move std.mem.replace(mut e.runs, Vec.new_linear()) {
+        if own.number != number {
+            e.runs.push_linear(move own)
+            continue
         }
-        if s.number == number { mine.push_linear(move s) } else { e.kept.push_linear(move s) }
-    }
-    std.hot.box_put(key, move e)
-    // Whoever has the last one has all of it.
-    for s in move mine {
-        let Share { pass: shared, state, task, .. } = move s
-        match move task { .Rows(sheet, _) => sheet.release(), .Corners(_, _) => {}, .Nothing => {} }
+        let back: u64 = 0
+        for s in move std.mem.replace(mut e.kept, Vec.new_linear()) {
+            if s.number == number {
+                s.release()
+                back += 1
+            } else { e.kept.push_linear(move s) }
+        }
+        loop {
+            let (left, shares) = std.sync.Shared.with_mutex(own.state, { mut x => (x.left, x.shares) })
+            if left == 0 && back == shares { break }
+            // Whoever has something to do now does it, and looks again soon if there is nothing.
+            let got: Option<Share> = if left > 0 {
+                let some = e.takes.recv_timeout(100_000)
+                match move some {
+                    .Ok(s) => {
+                        s.work(e.puts)
+                        .Some(s)
+                    }
+                    .Err(_) => {
+                        let done = e.done.try_recv()
+                        match move done { .Ok(s) => .Some(s), .Err(_) => .None }
+                    }
+                }
+            } else { .Some(e.done.recv() ?? break) }
+            match move got {
+                .Some(s) => if s.number == number {
+                    s.release()
+                    back += 1
+                } else { e.kept.push_linear(move s) }
+                .None => {}
+            }
+        }
+        // All others gave theirs back.
+        let Share { pass: shared, state, .. } = move own
         let whole = shared.try_unwrap()
         match move whole { .Ok(p) => { pass = move p }, .Err(s) => s.release() }
         let all = state.try_unwrap_mutex()
-        match move all { .Ok(p) => { progress = move p }, .Err(s) => s.release_mutex() }
+        match move all { .Ok(x) => { out = x.end() }, .Err(s) => s.release_mutex_with({ move x => { let _ = x.end() } }) }
     }
-    pass
+    std.hot.box_put(key, move e)
+    (pass, out)
 }
