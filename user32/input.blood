@@ -14,7 +14,7 @@ pub const DEAD: u32 = 1 << 24
 /// Everything about mouse and keyboard, or nothing if Windows does what it always does.
 fn take_input(w: u64, what: u32, a: u64, b: u64) -> Option<u64> needs { System } {
     // What a pen did, which `hear_pen` has told already, as the mouse that Windows makes of it.
-    if what >= 0x200 && what <= 0x20E && user(c"GetMessageExtraInfo", []) & 0xFFFF_FF80 == 0xFF51_5700 { return .Some(0) }
+    if (what >= 0x200 && what <= 0x20E || what is 0xA0 | 0xA1 | 0xA2 | 0xA3 && is_button(a)) && user(c"GetMessageExtraInfo", []) & 0xFFFF_FF80 == 0xFF51_5700 { return .Some(0) }
     match what {
         0x200 => { // WM_MOUSEMOVE
             move_mouse(w, Point { x: half(b, false), y: half(b, true) }, a)
@@ -49,7 +49,8 @@ fn take_input(w: u64, what: u32, a: u64, b: u64) -> Option<u64> needs { System }
             if see<Pane>(own(w)).holds { go(w, b) }
             return .None
         }
-        0x246 | 0x245 | 0x247 | 0x24A => return touch(w, what, a, b) // WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP, WM_POINTERLEAVE
+        // WM_POINTERUPDATE, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERLEAVE, and the first three over the frame.
+        0x245 | 0x246 | 0x247 | 0x24A | 0x241 | 0x242 | 0x243 => return touch(w, what, a, b)
         0x100 | 0x101 | 0x104 | 0x105 => return take_key(w, what, a, b) // WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP
         0x102 => type_units(w, [(a & 0xFFFF).to_u16()]) // WM_CHAR without a key
         0x319 => { // WM_APPCOMMAND: keys of their own, on the keyboard or the mouse.
@@ -105,6 +106,15 @@ fn is_over(w: u64) -> bool needs { System } {
 fn mouse_is_down() -> bool needs { System } {
     let swapped: u64 = 23
     low(user(c"GetAsyncKeyState", [if low(user(c"GetSystemMetrics", [swapped])) != 0 { 2 } else { 1 }])) & 0x8000 != 0
+}
+
+/// The same for whoever wants to drag something with it. For Windows a pen only presses the button once it has moved a little further, or when it goes up.
+fn holds_on(w: u64) -> bool needs { System } {
+    let m = lend(Message {})
+    // Somebody can close it meanwhile.
+    while own(w) != 0 && !mouse_is_down() && see<Pane>(own(w)).is_drawing && do_next(m) {}
+    Kit.free(m)
+    own(w) != 0 && mouse_is_down()
 }
 
 priv fn packed(at: Point) -> u64 { (at.x & 0xFFFF).cast_unsigned().to_u64() | (at.y & 0xFFFF).cast_unsigned().to_u64() << 16 }
@@ -197,15 +207,14 @@ priv fn go(w: u64, raw: u64) needs { System } {
     tell(.Mouse { id: p.id, kind: .Go, x: points(r.x, scale), y: points(r.y, scale), button: 0, clicks: 0, held: 1, flags: flags() })
 }
 
-/// A finger on the screen, or a pen. Whoever gets no answer here is a mouse for Windows.
+/// A finger on the screen, or a pen. Whoever gets no answer here is a mouse for Windows, as fingers are over the frame.
 priv fn touch(w: u64, what: u32, a: u64, b: u64) -> Option<u64> needs { System } {
-    let (number, kind) = ((a & 0xFFFF).to_u32(), lend(0u32))
+    let (number, kind, on_frame) = ((a & 0xFFFF).to_u32(), lend(0u32), what < 0x245)
     let _ = user(c"GetPointerType", [number.to_u64(), kind])
-    let (finger, scale, at, was_lost) = (2u32, scale_of(w), inside(w, b), a >> 16 & 0x8000 != 0)
-    let (kind, pen): (u32, u32) = (back(kind), 3)
-    if kind == pen { hear_pen(w, what, number, at) }
+    let (kind, finger, pen, scale, at, was_lost) = (back<u32>(kind), 2u32, 3u32, scale_of(w), inside(w, b), a >> 16 & 0x8000 != 0)
+    if kind == pen && (!on_frame || is_button(a >> 16)) { hear_pen(w, if on_frame { what + 4 } else { what }, number, at) }
     // Nobody waits for a finger to leave: `Up` was before that.
-    if kind != finger || what == 0x24A { return .None }
+    if kind != finger || on_frame || what == 0x24A { return .None }
     // Whoever holds our own buttons for the window presses them.
     let kind: desk.Finger = match what { 0x246 => .Down, 0x245 => .Move, _ => if was_lost { .Gone } else { .Up } }
     tell(.Touch { id: see<Pane>(own(w)).id, finger: number, kind, x: points(at.x, scale), y: points(at.y, scale), flags: flags(), time: (user(c"GetMessageTime", []) & 0xFFFF_FFFF).to_u32() })
@@ -224,9 +233,10 @@ priv fn hear_pen(w: u64, what: u32, number: u32, at: Point) needs { System } {
     let (into, owner) = (lend(Pen {}), user(c"GetCapture", []))
     let _ = user(c"GetPointerPenInfo", [number.to_u64(), into])
     let x: Pen = back(into)
+    let touches = x.does & 4 != 0
+    set(own(w), Pane { is_drawing: touches, ..see<Pane>(own(w)) })
     // Somebody else has it: what it drags goes over other windows.
     if owner != 0 && owner != w { return }
-    let touches = x.does & 4 != 0
     let pressure = if x.says & 1 != 0 { x.pressure.to_f32() / 1024.0 } else if touches { 0.5 } else { 0.0 }
     let pen: Option<(f32, f32, f32)> = .Some((if touches { pressure } else { 0.0 }, x.tilt_x.to_f32(), x.tilt_y.to_f32()))
     match what {
