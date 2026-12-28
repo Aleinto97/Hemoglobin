@@ -237,8 +237,8 @@ test "the pictures of a film come into the page when they are due" {
 
 test "the next picture of a film paints its own pixels and no others, whatever lies below and above it" {
     let l = cinema("""
-        <!doctype html><body style="margin: 0; background: red"><div style="position: absolute; left: 30.4px; top: 20.3px; padding: 3px; background: lime; box-shadow: 0 0 40px blue">
-        <video id=v loop style="width: 64px; height: 48px; display: block"></video></div><p style="position: absolute; left: 50px; top: 30px">over it
+        <!doctype html><body style="margin: 0; background: red"><div id=o style="position: absolute; left: 30.4px; top: 20.3px; padding: 3px; background: lime; box-shadow: 0 0 40px blue">
+        <div id=d style="position: absolute; left: 10px; top: 10px; width: 90px; height: 20px; background: orange"></div><video id=v loop style="width: 64px; height: 48px; display: block; position: relative"></video></div><p style="position: absolute; left: 50px; top: 30px">over it
         """)
     let _ = l.eval("v.src = film; v.muted = true; v.play()", 100.0)
     l.run(500.0)
@@ -247,6 +247,14 @@ test "the next picture of a film paints its own pixels and no others, whatever l
     l.run(400.0)
     let pictures = l.p.films.players[0].frames - before
     assert pictures > 3 && l.painted() == pictures.to_u64() * 64 * 48 && l.wrong_pixels() == 0
+    // Also where others mix with what is below it, or frosted glass is. But through what is half there one sees that.
+    for (more, alone) in [("d.style.mixBlendMode = 'luminosity'", true), ("o.style.backdropFilter = 'blur(3px)'; o.style.isolation = 'isolate'", true), ("o.style.opacity = '.5'", false)] {
+        let _ = l.eval("$more; 1", 100.0)
+        l.run(200.0)
+        let (_, before) = (l.painted(), l.p.films.players[0].frames)
+        l.run(400.0)
+        assert (l.painted() == (l.p.films.players[0].frames - before).to_u64() * 64 * 48) == alone && l.wrong_pixels() == 0
+    }
 }
 
 test "the screen stays on for a film that plays and for a script that asks, but not for what only looks nice" {
@@ -303,6 +311,27 @@ test "keys for songs are for the one that was heard last, or for what its page d
     l.run(100.0)
     assert l.told_of("media") == "media false Next by Band from  false true, media none"
     assert l.eval("[() => s.metadata = {}, () => s.setActionHandler('x', null), () => new MediaMetadata({ artwork: [{}] }), () => s.setPositionState({ position: 1 }), () => s.setPositionState({ duration: 2, position: 3 })].map(f => { try { f(); return 'fine' } catch (e) { return e.name } }).join() + s.playbackState + new MediaMetadata({ artwork: [{ src: '/x.png' }] }).artwork[0].src") == "\"TypeError,TypeError,TypeError,TypeError,TypeErrornonehttps://a.example/x.png\""
+}
+
+test "keys for songs are for radio, too, which has no end" {
+    let l = cinema("<audio id=a></audio>")
+    l.holds = true
+    l.p.web.input.pressed = l.now
+    let _ = l.eval("a.src = 'https://a.example/live'; a.play(); 1")
+    l.run(100.0)
+    // Silence as MP3, 26 ms in each frame.
+    let bytes = Vec.filled<u8>(300 * 417, 0)
+    for i in 0..300u64 { for (k, x) in [(0u64, 0xFFu8), (1, 0xFB), (2, 0x90)] { bytes[i * 417 + k] = x } }
+    for r in std.mem.take(mut l.waiting) {
+        l.p.hear(.Head(Head { id: r.id, url: r.url.clone(), redirected: false, status: 200, status_text: "OK", headers: [("content-type", "audio/mpeg")], visibility: .Basic }), l.now)
+        l.p.hear(.Body { id: r.id, data: bytes.clone(), done: false }, l.now)
+    }
+    l.run(6000.0)
+    // After five seconds, as nobody knows how long it is going to be.
+    assert l.eval("a.duration + ' ' + a.paused") == "\"Infinity false\"" && l.told_of("place").starts_with("place 5 of 0 by 1.0 false")
+    l.p.hear(.MediaKey(.Pause), l.now)
+    l.run(100.0)
+    assert l.told_of("media") == "media true  by  from  false false, media false  by  from  false false" && l.eval("a.paused") == "true"
 }
 
 test "the desktop hears how far a song is and which picture belongs to it, and can send it elsewhere" {

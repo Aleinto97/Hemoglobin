@@ -316,6 +316,7 @@ priv fn move_in_host(mut p: page.Page, host: dom.NodeId, by: str, back: bool, ex
     let (anchor, focus) = ends(p) ?? (point_in(f, p.dom, from), point_in(f, p.dom, to))
     if by == "character" && !extend && from != to {
         // As in a field.
+        stop_typing(mut p, n)
         let place = point_in(f, p.dom, if back != run_against_line(p, anchor, focus).is_some() { from } else { to })
         select_span(mut p, place, place)
         return dom.NONE
@@ -327,6 +328,7 @@ priv fn move_in_host(mut p: page.Page, host: dom.NodeId, by: str, back: bool, ex
         }
     }
     let place = step_from(mut p, n, f, offset_in(f, p.dom, focus), by, back)
+    if by != "character" || place != focus { stop_typing(mut p, n) }
     let goal: Option<f32> = if by is "line" | "page" | "paragraph" { p.web.input.goal } else { .None }
     select_span(mut p, if extend { anchor } else { place }, place)
     p.web.input.goal = goal
@@ -336,7 +338,7 @@ priv fn move_in_host(mut p: page.Page, host: dom.NodeId, by: str, back: bool, ex
 
 /// Where the caret goes from byte `at` of the text in `root`.
 priv fn step_from(mut p: page.Page, root: dom.NodeId, f: Flat, at: u64, by: str, back: bool) -> dom.Point {
-    let .Some(next) = step_in_text(f.text, at, by, back) else { return host_line(mut p, root, f, at, by, back) }
+    let .Some(next) = step_in_text(f.text, at, by, back, p.view.windows) else { return host_line(mut p, root, f, at, by, back) }
     p.web.input.wrapped = dom.Point { node: dom.NONE, at: 0 }
     point_in(f, p.dom, next)
 }
@@ -398,7 +400,7 @@ priv fn affected(mut p: page.Page, n: dom.NodeId, f: Flat, type: str) -> (u64, u
     if from != to || !type.starts_with("delete") { return (from, to) }
     // Only a look: the caret stays at its end of the line.
     let was = p.web.input.wrapped
-    let end = if line_of(type) is .Some(back) { past(f.text, from, offset_in(f, p.dom, host_line(mut p, n, f, from, "lineboundary", back)), back) } else { reach(f.text, from, type) }
+    let end = if line_of(type) is .Some(back) { past(f.text, from, offset_in(f, p.dom, host_line(mut p, n, f, from, "lineboundary", back)), back) } else { reach(f.text, from, type, p.view.windows) }
     p.web.input.wrapped = was
     (std.num.min(from, end), std.num.max(to, end))
 }
@@ -544,9 +546,9 @@ priv fn edit_host(mut p: page.Page, n: dom.NodeId, type: str, data: str) -> bool
     // The end of a line goes, and with an empty one all of that.
     let was_feed = is_delete && to - from == 1 && f.text.byte(from) == '\n'
     let first = f.pieces.find({ x => x.kind == .Text && x.from <= from && x.from + x.len > from })
-    if first is .Some(x) && x.from == from && from < to && to < x.from + x.len && type is "insertText" | "insertFromPaste" && data != "" && !data.contains("\n") {
-        // What is typed over the first letters of a text goes on with its look and its link. White space in front of them shows
-        // nothing.
+    if first is .Some(x) && x.from == from && from < to && to <= x.from + x.len && type is "insertText" | "insertFromPaste" && data != "" && !data.contains("\n") {
+        // What is typed over a text or its first letters stays in the same elements, with its look and its link. White space in front of
+        // them shows nothing.
         let (text, skip) = (p.dom.nodes[x.node.i].text.clone(), x.skip)
         while data.starts_with(" ") && skip > 0 && collapses(p, p.dom.parent_element(x.node)) && is_gap(text.byte(skip - 1), keeps_feeds(p, p.dom.parent_element(x.node))) { skip -= 1 }
         let (a, b) = (dom.unit_of(text, skip), dom.unit_of(text, x.skip + to - from))
@@ -654,6 +656,8 @@ priv fn delete_between(mut p: page.Page, root: dom.NodeId, from: dom.Point, to: 
         // What is left of the last line goes on in the first one.
         let c = if to.node == last { p.dom.child_at(last, if rest.node == last { rest.at } else { 0 }) } else if last == root || p.dom.is_inside(first, last) { p.dom.child_towards(last, to.node) } else { p.dom.nodes[last.i].first }
         if c.is_some() { join_line(mut p, first, last, c) }
+        // Editors for Markdown have hidden line feeds there, for scripts to read.
+        if !p.dom.is_inside(first, last) && flatten(p, last).pieces.all({ x => x.kind == .Empty && x.node == last }) { for x in p.dom.children(last) { p.dom.remove(x) } }
         let empty = last
         while empty != root && empty.is_some() && p.dom.nodes[empty.i].first.is_none() {
             let (outer, next) = (p.dom.nodes[empty.i].parent, p.dom.nodes[empty.i].next)
