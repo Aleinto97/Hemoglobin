@@ -767,6 +767,43 @@ priv fn hear_socket(net: Net, mut l: Loop, id: u32) -> str needs { std.sys.Poll 
     }
 }
 
+test "long messages of many sockets come one after the other, not all at once" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let _ = open(net, mut l, 1, "$site/")
+            let long = Vec.filled<u8>(MAX_COMING / 4, 7)
+            for id in 1u32..10 {
+                net.open_socket(1, id, "${site.replace("http", "ws")}/socket", [])
+                assert hear_socket(net, mut l, id) == "opened " && hear_socket(net, mut l, id) == "text welcome"
+            }
+            for id in 1u32..10 { net.send_data(1, id, long.clone()) }
+            // Until nothing more arrives from the server.
+            let came: u64 = 0
+            for _ in 0..100 {
+                std.tasks.sleep(std.time.millis(300)) ?? ()
+                let now: u64 = 0
+                for e in net.log(1) { if e.messages.len() == 3 { now += 1 } }
+                if now >= 5 && now == came { break }
+                came = now
+            }
+            let all: u64 = 0
+            for _ in 0..100 {
+                let bytes: u64 = 0
+                for (_, m) in move net.take() {
+                    if m is .SocketData { data, .. } {
+                        bytes += data.len()
+                        all += 1
+                    }
+                }
+                assert bytes <= MAX_COMING + long.len()
+                if all == 9 { break }
+                let _ = std.sys.Poll.wait(mut l.poller, mut l.events, .Some(SECOND)) ?? 0
+            }
+            assert all == 9
+        }
+    }
+}
+
 /// What came of looking for somebody.
 priv fn hear_place(net: Net, mut l: Loop, wanted: u32) -> Vec<rtc.Place> needs { std.sys.Poll } {
     loop {
