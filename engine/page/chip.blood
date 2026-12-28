@@ -2,8 +2,7 @@
 /// our own code has made pictures of it: so it is known that they are such as the desktop takes, and nobody waits for the chip to begin. Each film goes over to it
 /// with a picture that stands alone, and the same way back. What it can't do goes on in our own code.
 ///
-/// The browser hands the packets to a process of its own, and that puts the pictures into the trays by itself. The page gets their planes, too, for whoever looks
-/// at them in there.
+/// The browser hands the packets to a process of its own, and that puts the pictures into the trays by itself. Whoever wants to see one in here has it fetched.
 namespace page
 
 /// How MP4 files call a codec, or 0 for one that no chip is asked about.
@@ -11,14 +10,17 @@ namespace page
 priv fn letters_of(c: media.Codec) -> u32 { match c { .H264 => 0x6176_6331, .Vp9 => 0x7670_3039, .Av1 => 0x6176_3031, _ => 0 } }
 
 /// Whether the pictures of a film from here on are better made by a chip.
-fn Page.wants_chip(mut p: Page, i: u64, t: media.Track) -> bool {
-    if !p.films.players[i].shots.is_empty() { p.films.players[i].suits_chip = p.films.players[i].shots[0].picture.is_usual() }
+fn Page.wants_chip(p: Page, i: u64, t: media.Track) -> bool {
     let x: view Player = p.films.players[i]
-    if x.lost_chip || !x.suits_chip || t.turn != 0 || p.shows_below() != x.node || !p.films.below.planes || p.films.below.aim.width != 0 { return false }
-    if p.near.chips is .Some(all) { return all.contains(letters_of(t.codec)) }
+    !x.lost_chip && x.suits_chip && t.turn == 0 && p.shows_below() == x.node && p.films.below.planes && p.films.below.aim.width == 0 && p.near.chips is .Some(all) && all.contains(letters_of(t.codec))
+}
+
+/// A picture that our own code made of a film lies in a tray, as it was unpacked or not. With the first such one the page asks what a chip here can do.
+fn Page.note_tray(mut p: Page, i: u64, t: Tray) {
+    p.films.players[i].suits_chip = t.planes
+    if !t.planes || p.near.chips.is_some() { return }
     p.near.chips = .Some([])
     p.out.push(.Chip(.Which))
-    false
 }
 
 /// `track`: what a chip has to know first, unless it goes on with the last.
@@ -34,18 +36,80 @@ priv fn vp9_setup(t: media.Track) -> Vec<u8> {
     [whole, 0, 0, 0, 0, level, bits_and_colours, hd, hd, hd, 0, 0]
 }
 
+/// Whether the browser shows the pictures of a film out of trays, and gives those back.
+priv fn Page.has_trays(p: Page, i: u64) -> bool { p.is_below(i) && p.films.below.aim.trays }
+
+/// Gives those back that the page has for itself, with pictures from before the one that is due at `now`, or all.
+fn Page.return_trays(mut p: Page, i: u64, now: Option<f64>) {
+    let (is_theirs, all) = (p.has_trays(i), std.mem.take(mut p.films.players[i].owed))
+    let due = if now is .Some(at) { all.fold(NEVER, { last, x => if x.0 <= at + EARLY { last.max(x.0) } else { last } }) } else { std.f64.INFINITY }
+    for (time, serial) in all {
+        if is_theirs { continue }
+        if time < due { p.out.push(.Chip(.Took(serial))) } else { p.films.players[i].owed.push((time, serial)) }
+    }
+}
+
 /// `In.Chip`
 fn Page.hear_chip(mut p: Page, move x: OfChip) {
     match move x {
-        .Can(all) => { p.near.chips = .Some(all) }
-        .Made { round, time, tray, planes } => {
+        .Can(all) => {
+            // With nothing it can do it is gone, and with it what it had of films.
+            if all.is_empty() { for i in 0..p.films.players.len() { if p.films.players[i].has_chip { p.call_back(i) } } }
+            p.near.chips = .Some(all)
+        }
+        .Made { round, time, tray } => {
             let made: Upshot = .Nothing
-            if tray is .Some(t) && media.webcam_picture(media.NV12_HD, t.width, t.height, planes, time) is .Some(picture) { made = .Shot(FilmShot { picture, pixels: .None, tray }) }
+            if tray is .Some(t) {
+                if p.film_of_round(round) is .Some(i) {
+                    if !p.has_trays(i) { p.films.players[i].owed.push((time, t.serial)) }
+                } else { p.out.push(.Chip(.Took(t.serial))) }
+                made = .Shot(FilmShot { picture: media.Picture { width: t.width, height: t.height, time, y: [], u: [], v: [], is_full: false, matrix: 1 }, pixels: .None, tray })
+            }
             p.unpacked(Unpacked { round, made: move made, terms: FilmTerms { order: .Helps, late: std.f64.INFINITY, size: (0, 0), is_read: false, aimed: true, time }, turn: 0 })
         }
         .Fails(round) => if p.film_of_round(round) is .Some(i) && p.films.players[i].has_chip {
             p.films.players[i].lost_chip = true
             p.call_back(i)
         }
+    }
+}
+
+// --- A look into a tray ---------------------------------------------------------------------------
+
+/// The page's end of two channels to a thread that has the memory with the trays: it asks for a picture, and gets the planes.
+priv struct TrayReader { asks: std.sync.Sink<Tray>, said: std.sync.Receiver<Option<media.Picture>> }
+
+/// A page can't hold on to that, only to its number, which is `Near.reader`. 0 if there can't be one.
+pub fn new_reader(asks: std.sync.Channel<Tray>, said: std.sync.Channel<Option<media.Picture>>) -> u64 {
+    let made = std.hot.try_box_new_shared(TrayReader { asks: asks.sink(), said: said.with_receiver({ r => r.share() }) })
+    match move made {
+        .Ok(key) => key
+        .Err(r) => {
+            r.release()
+            0
+        }
+    }
+}
+
+pub fn drop_reader(key: u64) { if move std.hot.try_box_into_inner<TrayReader>(key) is .Some(r) { r.release() } }
+
+priv fn TrayReader.release(move r: TrayReader) {
+    let TrayReader { asks, said } = move r
+    asks.release()
+    said.release()
+}
+
+/// Has the planes of a picture there that only lies in a tray, for whoever paints it or reads it in here. If there is another one in that by now it is the next.
+fn Page.fetch(mut p: Page, i: u64, k: u64) {
+    if k >= p.films.players[i].shots.len() || !p.films.players[i].shots[k].picture.y.is_empty() { return }
+    let t = p.films.players[i].shots[k].tray ?? return
+    let found = std.hot.try_box_take<TrayReader>(p.near.reader)
+    let r = match move found { .Some(r) => r, .None => return }
+    let got: Option<media.Picture> = .None
+    if r.asks.try_send(t).is_ok() { got = r.said.recv() ?? .None }
+    std.hot.box_put(p.near.reader, move r)
+    if move got is .Some(picture) {
+        picture.time = p.films.players[i].shots[k].picture.time
+        p.films.players[i].shots[k].picture = move picture
     }
 }

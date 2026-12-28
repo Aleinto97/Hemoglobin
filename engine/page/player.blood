@@ -91,6 +91,8 @@ pub struct Player {
     has_chip: bool = false
     suits_chip: bool = false
     lost_chip: bool = false
+    /// Its pictures in trays that this page shows by itself, by their time and `Tray.serial`. The browser takes none of them, so the page gives them back.
+    owed: Vec<(f64, u32)> = []
     /// When that one began.
     begun: f64 = NEVER
     /// How many pixels of the screen they show in, or 0 when nobody painted one yet, and when a script read one last.
@@ -804,6 +806,8 @@ priv fn Page.lend(mut p: Page, i: u64) {
     let (node, is_secret, time) = (x.node, x.is_secret, x.shots[at].picture.time)
     let to = [k for k in 0..p.films.lent.len() if p.films.lent[k].node == node && p.films.lent[k].last != time && !(is_secret && p.films.lent[k].by_script)]
     if to.is_empty() { return }
+    p.fetch(i, at)
+    let x: view Player = p.films.players[i]
     let picture = if x.shots[at].picture.y.is_empty() {
         // Those that were made before anybody read them have only what shows. Others follow, unless it stands still.
         if x.moves { return }
@@ -833,8 +837,9 @@ priv fn Page.unpack_ahead(mut p: Page, i: u64) -> bool {
         p.films.players[i].shots.truncate(1)
         return false
     }
+    let now = p.films.players[i].now(p.step_at(p.now))
+    p.return_trays(i, .Some(now))
     let x: view Player = p.films.players[i]
-    let now = x.now(p.step_at(p.now))
     if x.moves && !p.lacks_shots(i, now) { return false }
     // What stands still needs no more than the picture for this moment.
     if !x.moves && p.film_shot(i) is .Some(due) && x.seen >= due.decode { return false }
@@ -1031,9 +1036,11 @@ priv fn Page.film_picture(mut p: Page, i: u64, all: bool) -> Option<(paint.Bitma
     p.films.players[i].shown = shown
     p.films.players[i].frames += 1
     if p.films.players[i].shots[k].tray.is_some() && p.films.players[i].node == p.films.below.node && p.hole_for(i).is_some() { return .Some(p.go_below(i, k)) }
+    p.fetch(i, k)
+    if p.films.players[i].shots[k].pixels.is_none() && p.films.players[i].shots[k].picture.y.is_empty() { return .None }
     let ready = std.mem.replace(mut p.films.players[i].shots[k].pixels, .None)
     // The one that showed until now gave its pixels away, so nothing is left of it that could be due again.
-    p.films.players[i].shots.retain({ s => s.picture.time == shown || s.pixels.is_some() || !s.picture.y.is_empty() })
+    p.films.players[i].shots.retain({ s => s.picture.time == shown || s.pixels.is_some() || s.tray.is_some() || !s.picture.y.is_empty() })
     let k = p.films.players[i].shots.find_index({ s => s.picture.time == shown })?
     let x: view media.Picture = p.films.players[i].shots[k].picture
     let (turn, size) = p.film_shape(i, x.width, x.height)
@@ -1119,9 +1126,9 @@ priv fn Page.read_film(mut p: Page, n: dom.NodeId) -> Option<(u64, u64)> {
     p.hurry(i, now)
     p.films.players[i].read_at = p.now
     p.films.players[i].rests = 0.0
-    let x: view Player = p.films.players[i]
-    let last = x.shots.find_index({ s => s.picture.time > now + 0.002 }) ?? x.shots.len()
-    .Some((i, last.saturating_sub(1)))
+    let last = (p.films.players[i].shots.find_index({ s => s.picture.time > now + 0.002 }) ?? p.films.players[i].shots.len()).saturating_sub(1)
+    p.fetch(i, last)
+    .Some((i, last))
 }
 
 /// What a film shows at this moment, as it was unpacked. Nothing while only the pixels of that are left, or if no script may see it.
@@ -1154,6 +1161,7 @@ pub fn Page.film_still(mut p: Page, n: dom.NodeId) -> Option<paint.Bitmap> {
         h = size.1
         b.clone()
     } else { p.images.nodes.get_cloned(n.i)? }
+    if b.pixels.is_empty() { return .None }
     let secret = x.is_secret
     b.secret = secret
     if (b.width, b.height) == (w, h) { return .Some(b) }

@@ -23,6 +23,7 @@ fn Browser.ask_chip(mut b: Browser, number: u32, move x: page.ToChip) needs { Ma
         if move made is .Ok(p) { b.pages[i].chip = Sense { process: .Some(p) } } else { b.pages[i].send(.Chip(.Can([]))) }
         return
     }
+    if x is .Took(serial) { return b.pages[i].took(serial) }
     let is_sound = match x { .Begin { width, height, setup, .. } => width <= MAX_SIDE && height <= MAX_SIDE && setup.len() <= MOST_SETUP, .Packet { time, data, .. } => time.is_finite() && data.len() <= MOST_PACKET, _ => true }
     if !is_sound { return }
     if move std.mem.replace(mut b.pages[i].chip.process, .None) is .Some(p) {
@@ -76,8 +77,6 @@ priv fn Browser.end_chip(mut b: Browser, i: u64) needs { Machine } {
 
 /// What we ask the chip about: H.264, VP9 and AV1.
 priv const CODECS: [u32; 3] = [0x6176_6331, 0x7670_3039, 0x6176_3031]
-/// So many milliseconds until it looks again whether a tray is free. The browser gives one back at the end of a picture.
-priv const TRAY_FREE: i32 = 4
 
 /// Unpacks what the browser hands on, until that is gone. Its standard input is the socket, and `TRAYS` the memory with the trays.
 fn unpack_alone() -> u8 needs { std.os.Libc, Paper, cocoa.Kit, cocoa.Pointer, std.Unsafe } {
@@ -89,10 +88,10 @@ fn unpack_alone() -> u8 needs { std.os.Libc, Paper, cocoa.Kit, cocoa.Pointer, st
     // Films by their numbers, and what the browser wants next.
     let (films, wants): (Vec<(u32, cocoa.Chip)>, Vec<page.ToChip>) = ([], [])
     loop {
-        if !hear_all(mut inbox, mut wants, if wants.is_empty() { -1 } else { 0 }) { return 0 }
+        if !hear_all(mut inbox, mut wants, wants.is_empty()) { return 0 }
         let .Some(x) = move wants.try_remove(0) else { continue }
         match move x {
-            .Which => {}
+            .Which | .Took(_) => {}
             .Begin { round, codec, width, height, setup } => {
                 drop_film(mut films, round)
                 if cocoa.Chip.new(codec, width, height, setup) is .Some(r) { films.push((round, r)) } else { cocoa.write_letter(0, page.OfChip.Fails(round)) }
@@ -109,16 +108,18 @@ fn unpack_alone() -> u8 needs { std.os.Libc, Paper, cocoa.Kit, cocoa.Pointer, st
                 let tray: Option<page.Tray> = .None
                 while shows && width | height != 0 && (width | height) & 1 == 0 {
                     if trays.take(page.Tray { round, time, width, height, planes: true }, sheet.words(page.DONE_AT, page.TRAYS)) is .Some((n, t)) {
+                        // While it changes nothing is in there.
+                        let _ = Paper.put(sheet.address + n * page.TRAY_WORDS * 4, [0u32], 4)
                         films[k].1.put(sheet.address + t.from * 4)
                         let _ = Paper.put(sheet.address + n * page.TRAY_WORDS * 4, t.words(), page.TRAY_WORDS * 4)
                         tray = .Some(t)
                         break
                     }
-                    // Nobody has to see it any more if the film jumped meanwhile.
-                    if !hear_all(mut inbox, mut wants, TRAY_FREE) { return 0 }
+                    // Until the browser gives one back. Nobody has to see it any more if the film jumped meanwhile.
+                    if !hear_all(mut inbox, mut wants, true) { return 0 }
                     if wants.any({ w => w is .End(over) && over == round }) { break }
                 }
-                cocoa.write_letter(0, page.OfChip.Made { round, time, tray, planes: [] })
+                cocoa.write_letter(0, page.OfChip.Made { round, time, tray })
             }
         }
     }
@@ -128,10 +129,10 @@ priv fn drop_film(mut films: Vec<(u32, cocoa.Chip)>, round: u32) needs { cocoa.K
     if films.find_index({ f => f.0 == round }) is .Some(k) && films.try_remove(k) is .Some(f) { f.1.close() }
 }
 
-/// Reads what the browser said, for so many milliseconds until there is something, or without an end below 0. `false` once it is gone.
-priv fn hear_all(mut inbox: std.bytes.Bytes, mut wants: Vec<page.ToChip>, milliseconds: i32) -> bool needs { std.os.Libc } {
+/// Reads what the browser said. `waits` until there is something. `false` once it is gone.
+priv fn hear_all(mut inbox: std.bytes.Bytes, mut wants: Vec<page.ToChip>, waits: bool) -> bool needs { std.os.Libc } {
     let batch = std.os.poll_batch(0, std.os.POLLIN)
-    if (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), milliseconds) catch { std.os.Errno { .. } => 0 }) <= 0 { return true }
+    if (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), if waits { -1 } else { 0 }) catch { std.os.Errno { .. } => 0 }) <= 0 { return true }
     let n = read_more(0, mut inbox) catch { std.os.Errno { code } => return code == std.os.EINTR }
     if n == 0 { return false }
     loop {
