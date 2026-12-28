@@ -154,7 +154,7 @@ priv fn Tree.way_to(t: Tree, m: Memory, d: dom.Dom, c: css.Css, n: dom.NodeId, t
         k += 1
     }
     let up = x.parent
-    if up.is_none() || t.boxes[up.i].kind == .Replaced || m.info[up.i].legend == b || m.info[up.i].role.is_math() { return .None }
+    if up.is_none() || t.boxes[up.i].kind == .Replaced || legend_in(t, d, c, t.boxes[up.i]) == .Some(b) || m.info[up.i].role.is_math() { return .None }
     let at = up
     while at.is_some() {
         if m.info[at.i].cut || has_columns(c.styles[t.boxes[at.i].style]) { return .None }
@@ -208,6 +208,7 @@ priv fn Tree.mend_box(
     w.effects = std.mem.take(mut m.effects)
     w.puts = std.mem.take(mut m.puts)
     w.round = m.round
+    w.gaps = m.gaps
     w.t.glyphs = std.mem.take(mut w.old.glyphs)
     w.t.grids = std.mem.take(mut w.old.grids)
     w.t.areas = std.mem.take(mut w.old.areas)
@@ -246,6 +247,7 @@ priv fn Tree.mend_box(
     t.gaps = std.mem.take(mut w.t.gaps)
     m.info = std.mem.take(mut w.old_info)
     m.out = std.mem.take(mut w.old_out)
+    m.gaps = w.gaps
     m.sizes = std.mem.take(mut w.sizes)
     m.effects = std.mem.take(mut w.effects)
     m.puts = std.mem.take(mut w.puts)
@@ -547,6 +549,7 @@ priv fn Graft.move_pieces(g: Graft, mut r: Range) { if r.from > 0 { r.from = r.f
 
 /// Where a range is of something that `finish` made `after` these or before. `holds`: it is that of a box around, and has the first of them in it.
 priv fn moved_range(r: Range, all: Vec<Patch>, after: [bool; 2], holds: bool) -> Range {
+    if r.from == VACANT.from { return r }
     let from = r.from
     for i in 0..all.len() {
         let x = all[i]
@@ -570,6 +573,7 @@ priv fn Graft.brought(g: Graft, chain: Vec<BoxId>, b: BoxId) -> BoxId {
 
 /// Where a range from here goes that is one of the things of number `part`.
 priv fn brought_range(r: Range, all: Vec<Patch>, part: u64) -> Range {
+    if r.from == VACANT.from { return r }
     let x = all[part]
     // Not everything was finished.
     if r.from < x.new { return NOTHING }
@@ -611,10 +615,28 @@ priv fn Work.graft(mut w: Work, n: BoxId, b: BoxId, mut news: Changes, sees: boo
         for o in chain { if w.c.styles[w.old.boxes[o.i].style].overflow_y != .Visible { for a in stage.edges(o) { news.areas.push(stage.on_page(a)) } } }
     }
 
+    // What is placed in it, or fixed, hangs on these, which can be pieces in a line and no boxes around it.
+    let (own, around) = (w.old_info[b.i], w.old_info[w.old.boxes[b.i].parent.i])
+    let holder = g.moved(if own.absolute_in == b { around.absolute_in } else { own.absolute_in })
+    let fixer = g.moved(if own.fixed_in == b { around.fixed_in } else { own.fixed_in })
+
+    // Numbers that nobody has go with it, and come.
+    for k in b.i..b.i + size { if w.old.boxes[k].lines.from == VACANT.from { w.gaps[0] -= 1 } }
+    for x in g.pieces { for k in x.from..x.from + x.len { if w.old.boxes[k].lines.from == VACANT.from { w.gaps[0] -= 1 } } }
+    for x in g.lines {
+        for k in x.from..x.from + x.len { if w.old.lines[k].runs.from == VACANT.from { w.gaps[1] -= 1 } }
+        for k in x.new..x.new + x.count { if w.t.lines[k].runs.from == VACANT.from { w.gaps[1] += 1 } }
+    }
+    for x in g.runs {
+        for k in x.from..x.from + x.len { if w.old.runs[k].parent.is_none() { w.gaps[2] -= 1 } }
+        for k in x.new..x.new + x.count { if w.t.runs[k].parent.is_none() { w.gaps[2] += 1 } }
+    }
+
     // What came out, with the numbers that it gets.
     let (boxes, infos): (Vec<Box>, Vec<Info>) = ([], [])
     for k in n.i..w.t.boxes.len().to_u32() {
         let (x, i) = (w.t.boxes[k], w.info[k])
+        if x.lines.from == VACANT.from { w.gaps[0] += 1 }
         // Whether it has its things with the box itself, or with one that is placed in it.
         let y = g.pieces[1]
         let part: u64 = if k >= y.new && k < y.new + y.count || w.out.any({ o => k >= o.i && k < o.i + w.info[o.i].size }) { 1 } else { 0 }
@@ -637,8 +659,8 @@ priv fn Work.graft(mut w: Work, n: BoxId, b: BoxId, mut news: Changes, sees: boo
         }
         i.within = g.brought(chain, i.within)
         i.origin = g.brought(chain, i.origin)
-        i.absolute_in = g.brought(chain, i.absolute_in)
-        i.fixed_in = g.brought(chain, i.fixed_in)
+        i.absolute_in = if i.absolute_in.is_some() { g.brought(chain, i.absolute_in) } else { holder }
+        i.fixed_in = if i.fixed_in.is_some() { g.brought(chain, i.fixed_in) } else { fixer }
         let pieces = brought_range(i.made.pieces, g.pieces, part)
         if pieces.from > 0 { pieces.from = pieces.from.wrapping_add(g.count).wrapping_sub(g.size) }
         i.made = Made { pieces, lines: brought_range(i.made.lines, g.lines, part), runs: brought_range(i.made.runs, g.runs, part) }
