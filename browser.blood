@@ -36,6 +36,8 @@ pub struct Options {
     pub starts_private: Option<Vec<str>> = .None
     /// The languages of the user, best first, if somebody knows them already: `Display.languages`.
     pub languages: Vec<str> = []
+    /// How programs get to the network, as the system is set: `Display.ways`.
+    pub ways: Vec<str> = []
     /// Folders of plugins besides the user's own.
     pub plugins: Vec<str> = []
     /// A socket for commands from outside, or -1, and the file it has. This closes it.
@@ -207,8 +209,8 @@ pub enum News {
     Caret { page: u32, left: bool }
     /// After a right click in a page, or in the frame `by` in it.
     Menu { page: u32, by: u32, menu: page.Menu }
-    /// The page wants files; `send` it `Picked`.
-    Pick { page: u32, many: bool, accept: str }
+    /// The page wants files, or all of a folder; `send` it `Picked`.
+    Pick { page: u32, many: bool, accept: str, folder: bool }
     /// It wants a date, a time or a colour; `send` it `Chosen`. `top`: the page of the tab that it is in.
     Choose { page: u32, top: u32, choose: page.Choose }
     /// The user is in a field of this page where they may sign in with one of these names: `pick_login`. Or they may take the password `made` there:
@@ -586,11 +588,12 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             network.load_cookies(profile.cookies) ?? ()
             network.load_cookies(profile.guests) ?? ()
             for s in profile.spaces { if s.is_apart && profile.folder != "" { for name in ["cookies", GUESTS] { network.load_cookies(std.sys.Fs.read("${profile.folder_of_user(s.user())}/$name") ?? [], s.user()) ?? () } } }
-            network.use_proxies(net.Proxies.here())
+            network.use_proxies(net.Proxies.here(options.ways))
             if std.sys.Env.var("SSL_CERT_FILE") is .Some(path) { network.trust_file(std.sys.Fs.read_text(path) ?? "") }
             if profile.folder != "" {
                 let answers = "${cache_folder()}/answers/${file_name(profile.folder)}"
                 make_private(answers)
+                clean_leftovers(answers)
                 network.keep_answers(answers)
             }
             let installed: std.sync.Channel<Vec<FontFile>> = std.sync.Channel.new(1)
@@ -1675,6 +1678,9 @@ fn Browser.moves_page(mut b: Browser, number: u32, n: page.Navigation) -> bool {
     true
 }
 
+/// `Options.ways` are others now.
+pub fn Browser.use_ways(b: Browser, ways: [str]) needs { Machine } { b.net.use_proxies(net.Proxies.here(ways)) }
+
 /// Loads a document into a tab, unless its page has a reason to stay. `from`: the page that leads there.
 fn Browser.load(mut b: Browser, id: u32, from: Option<u32>, move n: page.Navigation, how: Arrival) needs { Machine } {
     let t = b.tab(id) ?? return
@@ -1928,7 +1934,7 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
             b.pages[i].storage = ""
             // Tests and agents alone have nobody to ask.
             let print: Option<str> = if message.contains("its certificate") && !is_form && b.is_seen(b.pages[i].number) && !b.is_driven { b.net.doubted_at(url) } else { .None }
-            b.pages[i].send_error(url, message, !is_form, print)
+            b.pages[i].send_error(url, b.why_none(url, message), !is_form, print)
         }
         _ => {}
     }
@@ -1943,6 +1949,13 @@ fn Browser.begin_page(mut b: Browser, number: u32, move h: page.Head) {
     b.pages[i].storage = ""
     b.pages[i].send_error(h.url, "The server answered ${h.status} and said nothing else", true)
 }
+
+/// Why there is no page, and that a script would know the way, if that is so.
+fn Browser.why_none(b: Browser, url: str, message: str) -> str {
+    let script = b.net.script_for(url)
+    if script == "" || message.contains("its certificate") { message.clone() } else { "$message. This computer finds its proxy $BY_SCRIPT ($script), which Hemoglobin can't run yet" }
+}
+priv const BY_SCRIPT: str = "by a script"
 
 /// Whether pages can show files of this type.
 fn can_show(kind: str) -> bool {
@@ -2031,6 +2044,7 @@ priv fn certificate_advice(host: str, reason: str) -> (str, str) {
 
 /// What a person can do about it.
 priv fn advice(why: str) -> str {
+    if why.contains(BY_SCRIPT) { return "Ask whoever looks after your network for the address of the proxy, and enter it in the settings of this computer." }
     for (words, hint) in [
         ("refused", "Is the server running, and is the port right?"),
         ("no name server", "Is this computer online?"), ("unreachable", "Is this computer online?"),
@@ -2044,6 +2058,7 @@ test "why there is no page, and what to do about it" {
     let refused = error_page("http://localhost:3000/?a=\"<b>", "Could not connect to localhost:3000: connection refused", true)
     assert refused.contains("connection refused.<p class=soft>Is the server running") && refused.contains("href=\"http://localhost:3000/?a=&quot;&lt;b>\"")
     assert !error_page("http://a.example/", "The server doesn't answer", false).contains("<a href") && !error_page("javascript:1", "x", true).contains("<a href")
+    assert advice("There is no server called a.example. This computer finds its proxy $BY_SCRIPT (http://b.example/a.pac), which Hemoglobin can't run yet").contains("address of the proxy")
 }
 
 test "the certificate warning names the site that failed and says what to do" {
@@ -2249,6 +2264,7 @@ fn safety_of(address: str) -> Safety {
 
 /// What to go to for a text in the address bar, best first: open tabs, then the history.
 pub fn Browser.suggest(b: Browser, text: str, most: u64) -> Vec<Suggestion> needs { std.sys.Clock, std.sys.Fs } {
+    if text.trim() == "" && !b.profile.lists_places { return [] }
     let out = b.profile.suggest(text, most)
     for s in mut out {
         // Best one in the space where somebody types.

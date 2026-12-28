@@ -141,8 +141,42 @@ enum Got {
     End
 }
 
-/// Where `u` leads, apart from the path.
-fn destination(u: url.Url) -> str { "${u.scheme}://${u.host ?? ""}:${u.port ?? 0}" }
+/// Where `u` leads, apart from the path, and by which proxy: once that is another one, what is open already is no good any more.
+fn destination(u: url.Url, by: Option<Proxy>) -> str { "${u.scheme}://${u.host ?? ""}:${u.port ?? 0}${if by is .Some(p) { " by ${p.kind}://${p.host}:${p.port}" } else { "" }}" }
+fn Net.destination(n: Net, u: url.Url) -> str { destination(u, std.sync.Shared.with_mutex(n.state, { mut s => s.proxies.find(u) })) }
+
+/// A request still dialing can switch connections: nothing of it has gone out yet.
+fn Net.request_line(n: Net, mut h: Hand, u: url.Url, from: Space) -> Conn needs { Outside } fails { Error } {
+    if u.scheme != "https" { return n.connect(mut h, u, from, true)? }
+    let to = n.destination(u)
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.job(h.key) is .Some(i) { s.jobs[i].dialing = .Some((to.clone(), from)) }
+    })
+    let until = std.sys.Clock.now() + CONNECT_TIME
+    let made = try n.connect(mut h, u, from, true)
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.job(h.key) is .Some(i) { s.jobs[i].dialing = .None } })
+    match move made {
+        .Ok(c) => c
+        .Err(.Aborted) => {
+            // A real cancellation still wins, even if a trunk has just arrived.
+            h.check(n)?
+            if move n.join_trunk(to, from, false) is .Some(c) { return c }
+            // It can have gone away again before the dial came to a stop.
+            n.connect(mut h, u, from, true, until.saturating_sub(std.sys.Clock.now()))?
+        }
+        .Err(e) => fail e
+    }
+}
+
+fn Net.wake_dials(n: Net, to: str) {
+    call(std.sync.Shared.with_mutex(n.state, { mut s =>
+        let wakers: Vec<std.sys.Waker> = Vec.new_linear()
+        for j in s.jobs.view_linear() {
+            if j.dialing is .Some((there, _)) && there == to && j.waker is .Some(w) { wakers.push_linear(w.share()) }
+        }
+        wakers
+    }))
+}
 
 /// Connects to the server of `u`. A page in `from` gets no farther in than where it is itself. With `many` the
 /// connection may be one for many requests, and then this answers a line on that. A socket is nothing that an HTTP proxy can read.
@@ -153,6 +187,7 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u
     let host = bare_host(u.host ?? "")
     let name = if u.port is .Some(_) { u.authority() } else { host.clone() }
     let proxy = n.proxy_for(u)?
+    let to = destination(u, proxy)
     let (goal, gate) = if proxy is .Some(p) { (p.host.clone(), p.port) } else { (host.clone(), port) }
     let trouble = ""
     let places: Vec<(std.sys.SocketAddr, Space)> = []
@@ -180,9 +215,9 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u
     let road = Road { address, host: host.clone(), port, proxy: move proxy }
     if is_socket { bound(fd.borrow(), SOCKET_TIME) }
     let fd = n.pass(mut h, move fd, road, until)?
-    if !secure { return Conn { line: .Plain(tls.io.Wire.new(move fd)), to: destination(u), space } }
+    if !secure { return Conn { line: .Plain(tls.io.Wire.new(move fd)), to, space } }
     h.steps.locking = wall_ms()
-    let shared = many && n.has_trunk_room(destination(u))
+    let shared = many && n.has_trunk_room(to)
     // By the address that it really leads to, whatever the name is.
     let any = space is .Local && std.sync.Shared.with_mutex(n.state, { mut s => s.trusts_here })
     let is_device = road.proxy.is_none() && is_device(host, space) && !n.is_strict(host)
@@ -202,10 +237,11 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u
             n.secure(mut h, move again, road, host, until, shared)?
         }
     }
-    let c = Conn { line: move line, to: destination(u), space }
+    let c = Conn { line: move line, to: to.clone(), space }
     if !(c.line is .Secure(s) && s.alpn() == .Some("h2")) && !(c.line is .Older(o) && o.many) && !(c.line is .Curved(o) && o.many) { return c }
-    n.lay_trunk(move c, u.authority())
-    n.join_trunk(destination(u), space, true) ?? fail .Failed("The connection to $name broke")
+    n.lay_trunk(move c, u.authority(), h.key)
+    if !n.wait_for_carrier(mut h, to, space)? { return n.connect(mut h, u, from, false, until.saturating_sub(std.sys.Clock.now()))? }
+    n.join_trunk(to, space, true) ?? fail .Failed("The connection to $name broke")
 }
 
 /// Addresses of both kinds in turn, as often only one kind works. The first one stays first.
