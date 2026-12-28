@@ -135,6 +135,8 @@ pub struct Browser {
     peers: Peers = Peers {}
     finder: Finder = Finder {}
     routes: Routes
+    /// `Browser.use_ways`
+    guide: Option<Process> = .None
     /// The folder with the picture that the user dragged out last, or nothing: `file_to_give`.
     given: str = ""
     /// `Options.driver`, except while it works, and what pages answered it.
@@ -613,8 +615,6 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             network.load_cookies(profile.cookies) ?? ()
             network.load_cookies(profile.guests) ?? ()
             for s in profile.spaces { if s.is_apart && profile.folder != "" { for name in ["cookies", GUESTS] { network.load_cookies(std.sys.Fs.read("${profile.folder_of_user(s.user())}/$name") ?? [], s.user()) ?? () } } }
-            network.use_proxies(net.Proxies.here(options.ways))
-            network.trust(options.trusts)
             if std.sys.Env.var("SSL_CERT_FILE") is .Some(path) { network.trust_file(std.sys.Fs.read_text(path) ?? "") }
             if profile.folder != "" {
                 let answers = "${cache_folder()}/answers/${file_name(profile.folder)}"
@@ -652,6 +652,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 let runs: std.tasks.Task<(), std.tasks.NoError> = fork { while chores.do_next() { bell.wake() } }
                 let runs_too: std.tasks.Task<(), std.tasks.NoError> = fork { while chores.do_next() { bell.wake() } }
                 let keeps: std.tasks.Task<(), std.tasks.NoError> = fork { while keeper.do_next() { bell.wake() } }
+                b.use_ways(b.options.ways.clone(), b.options.trusts.clone())
                 b.start_plugins(b.options.plugins.clone())
                 body(mut b)
                 b.say_goodbye()
@@ -698,6 +699,8 @@ priv fn Browser.close(move b: Browser) needs { Machine } {
     for t in 0..b.tabs.len() { b.end_print(t) }
     for p in mut b.pages { p.stop() }
     b.speaker.close(0.0)
+    // So nobody of the network waits for an answer of it any more.
+    if move std.mem.replace(mut b.guide, .None) is .Some(g) { g.stop() }
     std.sys.close_raw(b.routes.fd)
     if b.host.listener >= 0 {
         // The file goes first: once nobody listens the next one puts theirs there.
@@ -1731,11 +1734,21 @@ fn Browser.moves_page(mut b: Browser, number: u32, n: page.Navigation) -> bool {
     true
 }
 
-/// `Options.ways` and `Options.trusts` are others now.
-pub fn Browser.use_ways(b: Browser, ways: [str], trusts: Vec<Vec<u8>>) needs { Machine } {
-    b.net.use_proxies(net.Proxies.here(ways))
+/// `Options.ways` and `Options.trusts` are these now.
+pub fn Browser.use_ways(mut b: Browser, ways: [str], trusts: Vec<Vec<u8>>) needs { Machine } {
+    let (p, older) = (net.Proxies.here(ways), std.mem.replace(mut b.guide, .None))
+    if std.os.target() is .MacOs && p.by_script() && (try Process.start(first_program(), WAYS, [("${x.0}=${x.1}") for x in std.sys.Env.vars()])) is .Ok(g) {
+        b.net.use_guide(std.mem.replace(mut g.fd, -1))
+        b.guide = .Some(move g)
+    }
+    b.net.use_proxies(p)
     b.net.trust(trusts)
+    // Whoever waits for this one asks the other one now.
+    if move older is .Some(x) { x.stop() }
 }
+
+/// What starts the process that has macOS run the scripts which choose a proxy: `Net.ask_guide`.
+const WAYS: str = "--ways"
 
 /// Loads a document into a tab, unless its page has a reason to stay. `from`: the page that leads there.
 fn Browser.load(mut b: Browser, id: u32, from: Option<u32>, move n: page.Navigation, how: Arrival) needs { Machine } {
@@ -2029,7 +2042,7 @@ priv fn Page.empty_error(mut p: Page, h: page.Head) {
 /// Why there is no page, and that a script would know the way, if that is so.
 fn Browser.why_none(b: Browser, url: str, message: str) -> str {
     let script = b.net.script_for(url)
-    if script == "" || message.contains("its certificate") { message.clone() } else { "$message. This computer finds its proxy $BY_SCRIPT ($script), which ${if std.os.windows() { "Windows couldn't run" } else { "Hemoglobin can't run yet" }}" }
+    if script == "" || message.contains("its certificate") { message.clone() } else { "$message. This computer finds its proxy $BY_SCRIPT (${cut(script, 200)}), which ${if std.os.windows() { "Windows" } else { "macOS" }} couldn't run" }
 }
 priv const BY_SCRIPT: str = "by a script"
 
@@ -2134,7 +2147,7 @@ test "why there is no page, and what to do about it" {
     let refused = error_page("http://localhost:3000/?a=\"<b>", "Could not connect to localhost:3000: connection refused", true)
     assert refused.contains("connection refused.<p class=soft>Is the server running") && refused.contains("href=\"http://localhost:3000/?a=&quot;&lt;b>\"")
     assert !error_page("http://a.example/", "The server doesn't answer", false).contains("<a href") && !error_page("javascript:1", "x", true).contains("<a href")
-    assert advice("There is no server called a.example. This computer finds its proxy $BY_SCRIPT (http://b.example/a.pac), which Hemoglobin can't run yet").contains("address of the proxy")
+    assert advice("There is no server called a.example. This computer finds its proxy $BY_SCRIPT (http://b.example/a.pac), which macOS couldn't run").contains("address of the proxy")
 }
 
 test "the certificate warning names the site that failed and says what to do" {
