@@ -50,6 +50,7 @@ const MOST_TURNS: u64 = 500
 priv fn is_sound(x: page.Coast, l: Lies) -> bool {
     x.above.to_u64() + x.below.to_u64() <= l.spare.to_u64() && x.stays.len() <= MOST_STAYING && x.left.is_finite() && x.left.abs() < 1.0e6 && x.speed.is_finite() && x.speed.abs() < 1.0e4 && x.up >= 0.0 && x.down >= 0.0 && x.at.is_finite() && x.heard.is_finite()
         && x.stays.all({ a => a.x < l.across && a.y < l.high && a.width > 0 && a.height > 0 && a.width <= l.across - a.x && a.height <= l.high - a.y }) && are_sound(x.under, l)
+        && (x.copy ?? 0) <= l.below().1 && x.size() <= l.below().1 - (x.copy ?? 0)
 }
 
 /// The same for what lies below them.
@@ -178,14 +179,23 @@ priv fn trace(a: page.Patch, stays: [page.Patch], by: i32, l: Lies) -> Vec<ui.Pa
 }
 
 /// What lies over the picture once that is so many rows further: where something that stays would show twice what is below it, and then what stays. Nothing if the page
-/// didn't paint that: `page.Under`. One that goes on behind the last row is two.
+/// didn't put that there: `page.Under`, `page.Coast.copy`.
 priv fn Coasting.over(c: Coasting, l: Lies, by: i32) -> Option<Vec<Stay>> {
-    let (said, out): (view page.Coast, Vec<Stay>) = (c.said ?? return if by == 0 { .Some([]) } else { .None }, [])
+    let (said, out, room): (view page.Coast, Vec<Stay>, u64) = (c.said ?? return if by == 0 { .Some([]) } else { .None }, [], l.below().0)
     for a in said.stays { if by != 0 && !trace(a, said.stays, by, l).is_empty() {
         let u = said.under.find({ u => u.holds(a.x, a.y.to_i32(), a.width, a.height) })?
-        let from = l.below().0 + u.at + (a.y.to_i32() - u.y).to_u64() * u.width.to_u64() + (a.x - u.x).to_u64()
-        out.push(Stay { x: a.x, y: a.y.to_i32() - by, width: a.width, height: a.height, from, across: u.width })
+        out.push(Stay { x: a.x, y: a.y.to_i32() - by, width: a.width, height: a.height, from: room + u.at + (a.y.to_i32() - u.y).to_u64() * u.width.to_u64() + (a.x - u.x).to_u64(), across: u.width })
     } }
+    if said.copy is .Some(at) {
+        let from = room + at
+        for a in said.stays {
+            out.push(Stay { x: a.x, y: a.y.to_i32(), width: a.width, height: a.height, from, across: a.width })
+            from += a.width.to_u64() * a.height.to_u64()
+        }
+        return .Some(out)
+    }
+    if by != 0 && !said.stays.is_empty() { return .None }
+    // As long as the picture is where the page has it, it is in there, too, and one that goes on behind the last row is two.
     for a in said.stays {
         let y = a.y
         for (x0, y0, x1, y1) in l.spots(a.x, a.y, a.x + a.width, a.y + a.height) {
@@ -327,9 +337,11 @@ priv fn Long.paint(mut p: Long, mut s: Sheet, mut c: Coasting, now: f64) needs {
     assert s.put(Long.part(base, 0, 100), 0, 0, (8, 100), 0, 0, 8, 100)
     s.make_spare(100)
     assert below == 0 || s.put_beyond(Long.part(base, 100, below), 100)
-    let head: Vec<page.Under> = if p.above == 0 { [] } else { [page.Under { x: 0, y: 0, width: 8, height: 10, at: 7 }] }
-    if p.above > 0 { assert s.put_beyond(Long.part(base, -p.above.to_i32(), p.above), -p.above.to_i32()) && s.put_under(paint.Bitmap { width: 8, height: 10, pixels: [Long.bare(base, (k % 8).to_u32(), (k / 8).to_i32()) for k in 0..80u64], opaque: true }, 7) }
-    c.coming = .Some(page.Coast { above: p.above, below, under: move head, stays: [page.Patch { x: 0, y: 0, width: 8, height: 10 }, page.Patch { x: 7, y: 0, width: 1, height: 100 }], left: p.way.to - base.to_f32(), speed: p.way.speed, at: now, up: base.to_f32(), down: p.most - base.to_f32(), heard: p.heard })
+    let head: Vec<page.Under> = if p.above == 0 { [] } else { [page.Under { x: 0, y: 0, width: 8, height: 10, at: 3 }] }
+    let stays = [page.Patch { x: 0, y: 0, width: 8, height: 10 }, page.Patch { x: 7, y: 0, width: 1, height: 100 }]
+    s.keep(stays, 84)
+    if p.above > 0 { assert s.put_beyond(Long.part(base, -p.above.to_i32(), p.above), -p.above.to_i32()) && s.put_under(paint.Bitmap { width: 8, height: 10, pixels: [Long.bare(base, (k % 8).to_u32(), (k / 8).to_i32()) for k in 0..80u64], opaque: true }, 3) }
+    c.coming = .Some(page.Coast { above: p.above, below, under: move head, stays: stays.to_vec(), copy: .Some(84), left: p.way.to - base.to_f32(), speed: p.way.speed, at: now, up: base.to_f32(), down: p.most - base.to_f32(), heard: p.heard })
     c.take(s.lies, now, moved)
 }
 
@@ -396,13 +408,13 @@ test "a picture goes on as its page would have it, and is where the page is when
 }
 
 test "what a page says of how it goes on is checked, and lasts for some seconds" {
-    let l = Lies { across: 8, high: 100, spare: 100 }
-    let good = page.Coast { above: 20, below: 80, stays: [page.Patch { x: 0, y: 0, width: 8, height: 10 }], left: 60.0, speed: 0.0, at: 1000.0, up: 1.0e5, down: 1.0e9, heard: 0.0 }
+    let l = Lies { across: 8, high: 100, spare: 100, under: 20 }
+    let good = page.Coast { above: 20, below: 80, stays: [page.Patch { x: 0, y: 0, width: 8, height: 10 }], copy: .Some(80), left: 60.0, speed: 0.0, at: 1000.0, up: 1.0e5, down: 1.0e9, heard: 0.0 }
     let bad = [
         page.Coast { up: -1.0, ..good.clone() }, page.Coast { down: 0.0f32 / 0.0, ..good.clone() },
         page.Coast { below: 81, ..good.clone() }, page.Coast { above: std.u32.MAX, below: std.u32.MAX, ..good.clone() }, page.Coast { left: 0.0f32 / 0.0, ..good.clone() }, page.Coast { left: 1.0e30, ..good.clone() }, page.Coast { speed: std.f32.INFINITY, ..good.clone() },
         page.Coast { at: 0.0 / 0.0, ..good.clone() }, page.Coast { heard: std.f64.INFINITY, ..good.clone() }, page.Coast { stays: [page.Patch { x: 0, y: 91, width: 8, height: 10 }], ..good.clone() }, page.Coast { stays: [page.Patch { x: std.u32.MAX, y: 0, width: std.u32.MAX, height: 1 }], ..good.clone() },
-        page.Coast { stays: Vec.filled(20, page.Patch { x: 0, y: 0, width: 1, height: 1 }), ..good.clone() },
+        page.Coast { copy: .Some(81), ..good.clone() }, page.Coast { copy: .Some(std.u64.MAX), ..good.clone() }, page.Coast { stays: Vec.filled(20, page.Patch { x: 0, y: 0, width: 1, height: 1 }), ..good.clone() },
     ]
     for x in bad {
         let c = Coasting {}
@@ -486,18 +498,21 @@ test "what stays leaves no trace in the rest where the page painted what lies be
         let stays = [page.Patch { x: 0, y: 0, width: 8, height: 10 }, page.Patch { x: 2, y: 85, width: 3, height: 9 }, page.Patch { x: 7, y: 0, width: 1, height: 100 }]
         let s = Sheet.new()
         assert s.grow(3200) && s.put(paint.Bitmap { width: 8, height: 100, pixels: [Long.buttoned(500, (k % 8).to_u32(), (k / 8).to_i32()) for k in 0..800u64], opaque: true }, 0, 0, (8, 100), 0, 0, 8, 100)
-        s.make_spare(100)
-        assert s.lies.below() == (s.lies.from + 1600, 200)
+        s.make_spare(150)
+        assert s.lies.below() == (s.lies.from + 2000, 400)
         for (y, n) in [(-20i32, 20u32), (100, 80)] { assert s.put_beyond(Long.part(500, y, n), y) }
         // Some more of each than it needs for now.
         let under = [page.Under { x: 0, y: -5, width: 8, height: 15, at: 4 }, page.Under { x: 1, y: 85, width: 5, height: 11, at: 140 }]
         for u in under { assert s.put_under(paint.Bitmap { width: u.width, height: u.height, pixels: [Long.bare(500, u.x + (k % u.width.to_u64()).to_u32(), u.y + (k / u.width.to_u64()).to_i32()) for k in 0..u.size()], opaque: true }, u.at) }
-        assert !s.put_under(paint.Bitmap { width: 8, height: 1, pixels: Vec.filled<u32>(8, 0), opaque: true }, 193)
-        let (l, said) = (s.lies, page.Coast { above: 20, below: 80, stays: stays.to_vec(), under: under.to_vec(), left: 0.0, speed: 0.0, at: 1000.0, up: 500.0, down: 500.0, heard: 0.0 })
+        assert !s.put_under(paint.Bitmap { width: 8, height: 1, pixels: Vec.filled<u32>(8, 0), opaque: true }, 393)
+        s.keep(stays, 193)
+        let (l, said) = (s.lies, page.Coast { above: 20, below: 80, stays: stays.to_vec(), under: under.to_vec(), copy: .Some(193), left: 0.0, speed: 0.0, at: 1000.0, up: 500.0, down: 500.0, heard: 0.0 })
         let c = Coasting { coming: .Some(said.clone()) }
         c.take(l, 1000.0)
         let row = Vec.filled<u32>(8, 0)
         for by in [0i32, -1, -9, -14, -20, 1, 8, 30, 80] {
+            // Once the picture goes on by itself the page may put the next one where the head and the button were.
+            if by == -1 { for y in 0..94u32 { if y < 10 { s.write(0, y, [7u32; 8]) } else if y > 84 { s.write(2, y, [7u32; 3]) } } }
             assert c.over(l, by).is_some()
             c.by = by
             let shown = Vec.filled<u32>(800, 0)
@@ -516,7 +531,7 @@ test "what stays leaves no trace in the rest where the page painted what lies be
         assert c.over(l, -3).is_none() && c.over(l, 3).is_some()
         c.hear_under([under[0]], l)
         assert c.over(l, -3).is_none() && c.over(l, 3).is_none()
-        for bad in [page.Under { at: 81, ..under[0] }, page.Under { at: std.u64.MAX, ..under[0] }, page.Under { x: 1, ..under[0] }, page.Under { width: std.u32.MAX, ..under[0] }, page.Under { height: std.u32.MAX, ..under[0] }, page.Under { y: std.i32.MIN, ..under[0] }] {
+        for bad in [page.Under { at: 281, ..under[0] }, page.Under { at: std.u64.MAX, ..under[0] }, page.Under { x: 1, ..under[0] }, page.Under { width: std.u32.MAX, ..under[0] }, page.Under { height: std.u32.MAX, ..under[0] }, page.Under { y: std.i32.MIN, ..under[0] }] {
             c.hear_under([bad], l)
             assert c.said is .Some(x) && x.under.is_empty()
         }
