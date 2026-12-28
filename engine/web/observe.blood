@@ -100,6 +100,7 @@ priv fn observer_do(mut p: page.Page, x: ObserverDo, this: js.Value, a: js.Args)
             let i = known ?? p.web.watchers.len()
             if i == p.web.watchers.len() { p.web.watchers.push(Watcher { object: o, targets: [], records: [] }) }
             p.web.watchers[i].watch(Watched { node, wants, only: move only })
+            let _ = p.web.watched.insert(node.i)
             p.dom.watching = true
             js.UNDEFINED
         }
@@ -134,6 +135,7 @@ priv fn watch_on(mut p: page.Page, move all: Vec<(js.Object, Watched)>) {
     for (object, target) in move all {
         let i = place_of_watcher(p.web.watchers, object) ?? p.web.watchers.len()
         if i == p.web.watchers.len() { p.web.watchers.push(Watcher { object, targets: [], records: [] }) }
+        let _ = p.web.watched.insert(target.node.i)
         p.web.watchers[i].targets.push(move target)
         p.dom.watching = true
     }
@@ -158,8 +160,20 @@ priv fn forget_watched(mut p: page.Page) {
     let all = std.mem.take(mut p.web.watchers)
     for w in mut all { w.targets.retain { t => p.dom.kind(t.node) != .Free } }
     all.retain { w => !p.vm.is_gone(w.object) && (!w.targets.is_empty() || !w.records.is_empty()) }
+    p.web.watched.clear()
+    for w in all { for t in w.targets { let _ = p.web.watched.insert(t.node.i) } }
     p.dom.watching = !all.is_empty()
     p.web.watchers = move all
+}
+
+/// `n` and those around it that somebody may watch: hardly ever more than a few, however many there are elsewhere.
+priv fn watched_around(p: page.Page, n: dom.NodeId) -> Vec<dom.NodeId> {
+    let (out, at): (Vec<dom.NodeId>, dom.NodeId) = ([], n)
+    while at.is_some() {
+        if p.web.watched.contains(at.i) { out.push(at) }
+        at = p.dom.nodes[at.i].parent
+    }
+    out
 }
 
 /// Turns the changes since the last time into records for those who watch.
@@ -175,12 +189,14 @@ priv fn note_changes(mut p: page.Page) {
             .Text { node, .. } => (node, CHARACTERS, OLD_CHARACTERS)
             .Children { parent, .. } => (parent, CHILD_LIST, 0u8)
         }
+        let around = watched_around(p, node)
+        if around.is_empty() { continue }
         // With and without the old value: observers of one kind share a record.
         let made = [js.UNDEFINED, js.UNDEFINED]
         for i in 0..p.web.watchers.len() {
             let bits: u8 = 0
             for t in p.web.watchers[i].targets {
-                let fits = t.wants & kind != 0 && (t.node == node || t.wants & SUBTREE != 0 && p.dom.is_inside(node, t.node))
+                let fits = t.wants & kind != 0 && (t.node == node || t.wants & SUBTREE != 0 && around.contains(t.node))
                 let left_out = c is .Attribute { name, space, .. } && t.only is .Some(only) && !(space == dom.NO_WORD && only.contains(name))
                 if fits && !left_out { bits |= t.wants }
             }
@@ -190,16 +206,18 @@ priv fn note_changes(mut p: page.Page) {
             p.web.watchers[i].records.push(made[which])
             notify_soon(mut p)
         }
-        if c is .Children { parent, removed, .. } { follow_removed(mut p, parent, removed) }
+        if c is .Children { removed, .. } { follow_removed(mut p, around, removed) }
     }
 }
 
-/// Goes on watching what left a tree that is watched, until the observers are told.
-priv fn follow_removed(mut p: page.Page, parent: dom.NodeId, removed: Vec<dom.NodeId>) {
+/// Goes on watching what left a tree that is watched, until the observers are told. `around`: `watched_around` of what it was in.
+priv fn follow_removed(mut p: page.Page, around: Vec<dom.NodeId>, removed: Vec<dom.NodeId>) {
+    if removed.is_empty() { return }
+    for n in removed { let _ = p.web.watched.insert(n.i) }
     for i in 0..p.web.watchers.len() {
         let more: Vec<Watched> = []
         for t in p.web.watchers[i].targets {
-            if t.wants & SUBTREE == 0 || !p.dom.is_inside(parent, t.node) { continue }
+            if t.wants & SUBTREE == 0 || !around.contains(t.node) { continue }
             for n in removed { more.push(Watched { node: n, wants: t.wants, only: t.only.clone(), source: if t.source.is_some() { t.source } else { t.node } }) }
         }
         if more.is_empty() { continue }
