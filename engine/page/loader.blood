@@ -24,6 +24,7 @@ pub struct Loader {
     streams: Vec<Stream> = []
     /// Looks for what the document will want while a script holds it up. What came of that and nobody wanted yet.
     scout: htm.Scout
+    sought_sheets: bool = false
     ahead: Vec<Load>
     /// During the wait for the head: ordinary pictures by request and server, with the request until it goes out.
     paced: Vec<(u32, str, Option<Request>)> = []
@@ -599,7 +600,27 @@ pub fn Page.load_track(mut p: Page, n: dom.NodeId, address: str) -> u32 {
 
 /// While a script holds up the parser, ask for scripts, stylesheets and pictures marked as important.
 fn Page.look_ahead(mut p: Page) {
-    for f in p.loader.scout.look(p.loader.parser) {
+    let found = p.loader.scout.look(p.loader.parser)
+    p.ask_ahead(found)
+}
+
+/// Once, before sending the first batch of scripts that don't stop the parser, give the sheets in the rest of the head their turn.
+priv fn Page.sheets_first(mut p: Page, before: u64) {
+    if p.loader.sought_sheets || p.loader.parsing != .Ready || p.dom.body().is_some() { return }
+    let scripts: Vec<Out> = []
+    while p.out.len() > before && p.out[p.out.len() - 1] is .Fetch(r) && r.purpose == .Script {
+        scripts.push(p.out.try_pop() ?? break)
+    }
+    if scripts.is_empty() { return }
+    p.loader.sought_sheets = true
+    let scout = htm.Scout.new()
+    let links = scout.look(p.loader.parser, true)
+    p.ask_ahead(links)
+    while scripts.try_pop() is .Some(m) { p.out.push(move m) }
+}
+
+priv fn Page.ask_ahead(mut p: Page, found: Vec<htm.Find>) {
+    for f in found {
         let how = manner_in(f.attr("crossorigin"))
         let purpose: Purpose = match f.name { "img" => .Image, "script" => .Script, _ => .Style }
         let wanted = if purpose == .Image {
@@ -731,7 +752,9 @@ fn Page.load_step(mut p: Page) -> bool {
     }
     // As much of the document as there is comes first: scripts that don't wait for it may count on the rest.
     if p.loader.parsing == .Ready {
+        let before = p.out.len()
         p.parse()
+        if p.out.len() > before { p.sheets_first(before) }
         return true
     }
     if p.screen.seen.dom == std.u64.MAX && p.loader.has_module() {
@@ -1302,6 +1325,7 @@ pub fn Page.reopen(mut p: Page) {
     p.dom.limited_quirks = false
     p.loader.parser = htm.Parser.new()
     p.loader.scout = htm.Scout.new()
+    p.loader.sought_sheets = false
     p.loader.shape = .Html
     p.loader.parsing = .Hungry
     p.loader.refresh = .None
