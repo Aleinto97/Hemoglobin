@@ -59,14 +59,14 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 33 MB | 481 MB |
-| Start, read a page, end | 81 ms | 347 ms |
-| Memory with one page open | 39 MB | 332 MB |
-| Read a website of 597 pages in 4 tabs | 11.8 s | 27.6 s |
-| Most memory for that | 774 MB | 1,699 MB |
-| Speedometer 3.1, more is better | 16.6 | 23.9 |
+| The program on the disk | 34 MB | 481 MB |
+| Start, read a page, end | 67 ms | 322 ms |
+| Memory with one page open | 39 MB | 333 MB |
+| Read a website of 597 pages in 4 tabs | 10.5 s | 26.3 s |
+| Most memory for that | 749 MB | 1,653 MB |
+| Speedometer 3.1, more is better | 17.1 | 26.3 |
 
-Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.1, the middle of three runs for each number. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.2, the middle of three runs for each number. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 We also visited 100 websites in turns, each with a new profile and all of its ads. The one in the middle shows its first content after 275 ms and is loaded after 1.03 seconds, and in Chrome 159 after 326 ms and 1.04 seconds.
 
@@ -116,7 +116,7 @@ With `Tab` you reach this bar just after the menu button, even when it is empty.
 
 The window is dark or light as your system is, or as you choose in the settings, and so are websites that have both looks. With "Dark for websites without such a look, too" all others get a dark one as well: light grounds turn dark and text light, blue stays blue, and photos, films and what a website draws itself stay as they are. The button at the front of the address says for a single website that it is always dark, or always light. Websites don't notice, and what you print and what agents see is the page as it was made.
 
-A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab. Your desktop shows its picture, too, and how far it is, and there you can go to another place in it. The screen stays on while a film runs. "Film in the small window", in the menu of the right button, keeps it above your other windows while you do something else, and a call can go there by itself when you change to another tab. Games in a page hear your controller on Linux and Windows, once you press a button on it. If links in other programs shall open here, the settings can see to that. There you can also have each of those open in a small window: look at it and close it, or "Move to my tabs" keeps it.
+A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab. Your desktop shows its picture, too, and how far it is, and there you can go to another place in it. The screen stays on while a film runs. "Film in the small window", in the menu of the right button, keeps it above your other windows while you do something else, and a call can go there by itself when you change to another tab. Games in a page hear your controller, once you press a button on it. If links in other programs shall open here, the settings can see to that. There you can also have each of those open in a small window: look at it and close it, or "Move to my tabs" keeps it.
 
 A website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it. On a Mac macOS asks you as well, one time for all websites. It can show others your screen or one of your windows, too: your system asks you which, and "Stop sharing" ends it. Calls go from browser to browser, or over a server as in Jitsi, LiveKit and whatever is built on mediasoup, with sound, pictures and messages. Others hear Opus and see VP8 or H.264 of you, and you see VP8, VP9 and H.264 of them. Without the camera or the microphone you still hear and see the others. In the same way a website learns where you are, once you allow it, for "Use my location" at a map or a shop, and has the sign while it follows you. Your system finds that out, as long as location is on in its settings. macOS and Windows 11 ask you themselves as well, one time for all websites. We write it down nowhere, and agents never hear it.
 
@@ -128,7 +128,7 @@ Screen readers such as Orca read the pages and the window itself, over AT-SPI. N
 
 `F7` puts a caret in the page. Move it with the arrows, `Home`, `End`, `Page Up` and `Page Down`. Hold `Shift` as you go to select text. `Enter` opens the link at the caret. `F7` again turns it off. The first time it asks, and your profile remembers the choice.
 
-`Ctrl+L` selects the address of a page. Press it again for the tabs. Move between them with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
+`F6` leads from the page to its address, on to the tabs, and back. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
 
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` a bar of them, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data, `Ctrl+,` settings, `F12` developer tools.
 
@@ -198,7 +198,6 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - Extensions of other browsers.
 - A graphics card: WebGL is drawn by the processor, in the process of the page.
 - Films with copy protection.
-- Game controllers on a Mac.
 - Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
 - In calls: the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.

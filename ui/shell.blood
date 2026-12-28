@@ -116,6 +116,8 @@ priv struct Shell {
     /// The film that shows through the window as it was drawn last: of which page, and where. And whether another picture of it may be due.
     film: Option<(u32, hemo.window.FilmSpot)> = .None
     turns_film: bool = false
+    /// The screen began with another picture, and that of a busy page may have to go on by itself.
+    rolls: bool = false
     /// Where the display can't have a film below the window, it goes in there by hand, over all that shows of it. This is what lies over the film then, the page and
     /// the interface, as of when the page last stood still for that: whoever read it again for each picture of the film would meet pages that are half painted.
     veil: Vec<u32> = []
@@ -218,6 +220,8 @@ priv struct Shell {
     /// What the user drags in the page, as long as they do, and where the mouse button went down.
     drags: Option<page.Dragged> = .None
     pressed_at: (f32, f32)
+    /// Its picture, as long as the mouse is in the window. Beyond that the desktop has it.
+    held: Option<Held> = .None
     /// The page that this came from, once the desktop has it: that goes on with it as soon as the mouse is back.
     gives: u32 = 0
     /// Files from another program are over the page, or a tab over the window.
@@ -654,6 +658,8 @@ priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
     if s.read != 0 && !d.display.reads_page(s.w) { b.painted(std.mem.replace(mut s.read, 0)) }
     // What a key just did to the tabs is in the news only the next time. Until then the page that showed may be gone, and its place would be drawn empty.
     if !s.done && !b.tabs.any({ t => t.id == b.active_in(s.id) && t.page == s.shown }) { s.follow(mut d, mut b) }
+    // It goes on once the window shows its last step, and the window hears of this one before it draws any row of it: the browser has them elsewhere from then on.
+    if std.mem.replace(mut s.rolls, false) && (s.through.is_some() || s.soiled.is_empty() && s.slid.is_none()) && b.coast(s.shown) is .Some(n) { s.hear(mut d, mut b, move n) }
     s.draw(mut d, mut b)
     if s.first != "" && s.is_ready && !d.display.is_unseen(s.w) { s.act(mut d, mut b, std.mem.take(mut s.first)) }
     if (b.wants_beat(s.id) || b.film_runs(s.shown) || b.may_coast(s.shown) || b.springs(s.id)) && s.asked_at == 0 { if d.display.next_beat(s.w) { s.asked_at = now } else { b.beat(s.id, 0) } }
@@ -726,10 +732,11 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
         }
         .Downloads => { for s in mut shells { s.tell_files(mut d, mut b) }; return }
         .Saved(path) => return d.display.note_saved(path)
-        .Notify { page: number, id, key, title, text, buttons } => {
+        .Notify { page: number, id, key, title, text, buttons, picture, stays } => {
             // The window itself tells whoever looks at it.
             if key == hemo.PLEA && shells.any({ s => s.is_focused }) { return }
-            return if !std.os.linux() { d.display.notify((number, id), key, title, text, buttons) } else { d.notices.show((number, id), key, title, text, buttons) }
+            // shortcut: on a Mac and on Windows without its picture, which has to be a file there, and as long as the system likes
+            return if !std.os.linux() { d.display.notify((number, id), key, title, text, buttons) } else { d.notices.show((number, id), key, title, text, buttons, picture, stays) }
         }
         .Spell { ask, by, words } => return d.display.ask_spelling(ask, by, words)
         .NotifyEnds { page: number, id } => return if !std.os.linux() { d.display.end_notice((number, id)) } else { d.notices.end((number, id)) }
@@ -869,6 +876,9 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             if hemo.scheme_of(address) is "http" | "https" { s.tell(mut b, "dropped", "{\"url\":${quote(address)},\"name\":${quote(name)},\"x\":${s.mouse_at.0},\"y\":${s.mouse_at.1}}") }
         }
         .Drags { page, what } => if b.window_of(page) == s.id {
+            s.drop_held()
+            if what is .Some(x) && s.is_held { s.held = .Some(s.look_of(d, b, x)) }
+            s.move_held(d)
             s.drags = what
             if d.side.bar && s.drags.is_none() { s.tell(mut b, "hovers", "null") }
         }
@@ -896,6 +906,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
         .Popup { page: number, address } => s.tell(mut b, "popup", "{\"url\":${quote(address)},\"tab\":${b.tab_with(number)}}")
         .Refuses(w) => s.tell(mut b, "refused", "{\"who\":${quote(w.who())},\"what\":${quote(w.what)},\"system\":${quote(if !w.by_system { "" } else if std.os.windows() { "Windows" } else if std.os.macos() { "macOS" } else { "This computer" })}}")
         .Locate(on) => d.display.locate(on)
+        .Pads(on) => d.display.watch_pads(on)
         .WantsScreen { page: number, capture } => b.share_screen(number, capture, d.display.handle_of(s.w))
         .Raise(token) => d.display.raise(s.w, token)
         .Place { pose, view } => {
@@ -906,7 +917,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             let scale = s.scale(d)
             s.left = view.left
             s.above = view.top
-            d.display.move_window(s.w, (view.left * scale).to_i32(), (view.top * scale).to_i32(), ((view.width + s.start_at + s.edge) * scale).to_u32(), ((view.height + s.top + s.edge) * scale).to_u32())
+            d.display.move_window(s.w, (view.left * scale).to_i32(), (view.top * scale).to_i32(), ((view.width + s.start_at + s.edge) * scale).round().to_u32(), ((view.height + s.top + s.edge) * scale).round().to_u32())
         }
         .Answer(a) => if a.id == s.saving { s.save(mut b, a) } else if move std.mem.replace(mut s.on_paper, .None) is .Some(x) { s.take_sheet(mut d, mut b, move x, a) }
         _ => {}
@@ -1055,7 +1066,7 @@ priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, ful
     let all: Vec<str> = []
     for t in tabs {
         if t.window != window { continue }
-        let safety = match t.safety { .Https => "https", .LetIn => "let_in", .Http => "http", .Local => "local" }
+        let safety = match t.safety { .Https => "https", .LetIn => "let_in", .Rusty => "rusty", .Http => "http", .Local => "local" }
         let dialog = "null"
         if t.dialog is .Some(d) {
             let kind = match d.kind { .Alert => "alert", .Confirm => "confirm", .Prompt => "prompt", .Leave => "leave" }
@@ -1698,12 +1709,12 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
     let tab = b.active_in(s.id)
     if d.is_guest && (what is "new window" | "private window") { return d.display.pass_on_pick(what) }
     if what == "new window" { return b.open_window("about:blank") }
-    if what == "new tab" || what == "address" {
+    if what is "new tab" | "address" | "onward" {
         // Without the toolbar there is nothing to type into.
         if s.lacks_place() || s.page_full { s.act(mut d, mut b, "full screen") }
         // With the tabs at the side one says first where to, unless there is nothing yet to say it over.
-        if what == "address" || tab != 0 && d.side.how != .Top && s.may_have_side(b.size_of(s.id).is_some()) && s.view(d).width >= LEAST {
-            s.tell(mut b, "address", "${what == "new tab"}")
+        if what != "new tab" || tab != 0 && d.side.how != .Top && s.may_have_side(b.size_of(s.id).is_some()) && s.view(d).width >= LEAST {
+            s.tell(mut b, if what == "onward" { what } else { "address" }, "${what == "new tab"}")
         } else {
             let _ = b.open_tab("about:blank", true, 0, 0, s.id)
             // The interface has to know of it before the next key comes.
@@ -1886,6 +1897,7 @@ priv fn read_here(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser) n
         if e.kind is .Signed { ask, got, why } { if std.os.target() is .Windows { b.signed_by_windows(ask, got, why) }; continue }
         if e.kind is .CanSign(on) { b.found_keyring(on); continue }
         if e.kind is .Located { at, why } { b.located(at, why); continue }
+        if e.kind is .Pad { at, kind, name, parts } { b.give_pad(at, kind, name, parts); continue }
         if e.kind is .Usual(on) { d.usual = .Some(on); continue }
         if e.kind is .Ways { b.use_ways(d.display.ways(), d.display.trusts()); continue }
         if e.kind is .Pressed(key) {
@@ -1970,9 +1982,10 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
             s.fit(d, mut b)
             s.point(mut d)
         }
-        .Exposed { x, y, width, height } => s.soil(Part.of(x, y, width, height))
+        // A hole goes along with what slides next.
+        .Exposed { x, y, width, height } => if s.slid.is_some() { s.soil_all() } else { s.soil(Part.of(x, y, width, height)) }
         .Close => s.leave(d, mut b)
-        .Gone(_) | .Noticed { .. } | .Secret(_) | .Pressed(_) | .Spelled { .. } | .Signed { .. } | .CanSign(_) | .Usual(_) | .Ways | .Located { .. } | .Lists { .. } => {}
+        .Gone(_) | .Noticed { .. } | .Secret(_) | .Pressed(_) | .Spelled { .. } | .Signed { .. } | .CanSign(_) | .Usual(_) | .Ways | .Located { .. } | .Pad { .. } | .Lists { .. } => {}
         .Asks { ask, of, name, with } => if !(std.os.target() is .Linux) { s.access.hear_ask(ask, of, name, with) }
         .Does { of, name, with } => if !(std.os.target() is .Linux) { s.access.hear_wish(mut b, of, name, with) }
         .Refused(why) => s.tell(mut b, "notice", quote("The display refused something: $why"))
@@ -2193,8 +2206,11 @@ priv fn Shell.is_outside(s: Shell, d: Desktop, x: f32, y: f32) -> bool {
 /// The mouse left the window with something from the page, and the system takes that to other programs from here on, where it does. Answers whether it does.
 priv fn Shell.give_away(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) -> bool needs { Desk } {
     let .Some(x) = std.mem.take(mut s.drags) else { return false }
-    let (file, (at, across, pixels)) = (b.file_to_give(x.url, x.file), s.look_of(d, b, x.area, x.url == ""))
-    if !d.display.give(s.w, desk.Load { text: x.text.clone(), html: x.html.clone(), url: x.url.clone(), name: x.name.clone(), files: if file == "" { [] } else { [file] } }, at, across, pixels) { return false }
+    let (file, h) = (b.file_to_give(x.url, x.file), std.mem.take(mut s.held) ?? s.look_of(d, b, x))
+    let is_taken = d.display.give(s.w, desk.Load { text: x.text.clone(), html: x.html.clone(), url: x.url.clone(), name: x.name.clone(), files: if file == "" { [] } else { [file] } }, h.spot, h.across, h.pixels)
+    s.held = .Some(move h)
+    if !is_taken { return false }
+    s.drop_held()
     if std.os.linux() {
         // The page hears where the mouse is now, and that the button is still down.
         s.gives = s.under()
@@ -2206,17 +2222,33 @@ priv fn Shell.give_away(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) -> bo
     true
 }
 
-/// How something in the page looks, for the mouse to take along: where that picture is in the window, how many pixels it has in a row, and they. `area`: where the
-/// thing is, counted from where the mouse button went down. What is large becomes smaller, but of a text only what is around the mouse goes along.
-priv fn Shell.look_of(s: Shell, d: Desktop, b: hemo.Browser, area: page.ItemArea, is_text: bool) -> (desk.Spot, u32, Vec<u32>) needs { Desk } {
-    let (v, zoom, scale, (x, y)) = (s.view(d), s.zoom(b), s.scale(d), s.pressed_at)
-    let nothing = desk.Spot { x: x - 8.0, y: y - 8.0, width: 16.0, height: 16.0 }
+/// The picture is where the mouse is now.
+priv fn Shell.move_held(mut s: Shell, d: Desktop) {
+    let (h, scale) = (std.mem.take(mut s.held) ?? return, s.scale(d))
+    s.soil(h.part())
+    h.at = [((s.mouse_at.0 - s.pressed_at.0 + h.spot.x) * scale).round().to_i32(), ((s.mouse_at.1 - s.pressed_at.1 + h.spot.y) * scale).round().to_i32()]
+    s.soil(h.part())
+    s.held = .Some(move h)
+}
+
+priv fn Shell.drop_held(mut s: Shell) { if std.mem.take(mut s.held) is .Some(h) { s.soil(h.part()) } }
+
+/// How something in the page looks, for the mouse to take along. If the page has no picture for that it is what the window shows: what is large becomes smaller, but of
+/// a text only what is around the mouse goes along.
+priv fn Shell.look_of(s: Shell, d: Desktop, b: hemo.Browser, what: page.Dragged) -> Held needs { Desk } {
+    let (v, zoom, scale, (x, y), area) = (s.view(d), s.zoom(b), s.scale(d), s.pressed_at, what.area)
+    let nothing = Held { spot: desk.Spot { x: x - 8.0, y: y - 8.0, width: 16.0, height: 16.0 }, across: 0, pixels: [] }
     // The page chose these numbers.
-    for n in [area.x, area.y, area.width, area.height] { if !(n.abs() < 1.0e6) { return (nothing, 0, []) } }
-    let far: f32 = if is_text { 160.0 } else { 1.0e6 }
+    for n in [area.x, area.y, area.width, area.height] { if !(n.abs() < 1.0e6) { return nothing } }
+    let own = what.look.across
+    if own != 0 {
+        let down = what.look.pixels.len().to_f32() / own.to_f32()
+        return Held { spot: desk.Spot { x: x + area.x * zoom, y: y + area.y * zoom, width: own.to_f32() / scale, height: down / scale }, across: own, pixels: [faded(c) for c in what.look.pixels] }
+    }
+    let far: f32 = if what.url == "" { 160.0 } else { 1.0e6 }
     let (left, top) = ((x + area.x * zoom).max(x - far).max(s.side), (y + area.y * zoom).max(y - far).max(s.top))
     let (right, bottom) = ((x + (area.x + area.width) * zoom).min(x + far).min(v.width - s.right), (y + (area.y + area.height) * zoom).min(y + far).min(v.height - s.edge))
-    if right - left < 1.0 || bottom - top < 1.0 { return (nothing, 0, []) }
+    if right - left < 1.0 || bottom - top < 1.0 { return nothing }
     let every = ((right - left).max(bottom - top) / 320.0).ceil().max(1.0)
     // Only pixels that are its own from one edge to the other.
     let (from, upper, step) = ((left * scale).ceil().to_u32(), (top * scale).ceil().to_u32(), every.to_u32())
@@ -2226,7 +2258,7 @@ priv fn Shell.look_of(s: Shell, d: Desktop, b: hemo.Browser, area: page.ItemArea
         let _ = b.row(s.shown, from.saturating_sub(sheet.x0), (upper + k * step).saturating_sub(sheet.y0), mut row)
         for i in 0..across { out.push(faded(row[i * step])) }
     }
-    (desk.Spot { x: x - (x - left) / every, y: y - (y - top) / every, width: across.to_f32() / scale, height: down.to_f32() / scale }, across, out)
+    Held { spot: desk.Spot { x: x - (x - left) / every, y: y - (y - top) / every, width: across.to_f32() / scale, height: down.to_f32() / scale }, across, pixels: out }
 }
 
 /// Only so much of a premultiplied colour, which lets through what is below it.
@@ -2333,8 +2365,8 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: p
     if s.locked != 0 { return s.move_locked(mut d, mut b, m) }
     s.mouse_at = (m.x, m.y)
     s.leave_files(mut b)
-    if m.button > 2 && m.kind != .Move {
-        // The buttons at the side.
+    if m.button > 2 && m.kind != .Move && !(m.button == 5 && m.pen.is_some()) {
+        // The buttons at the side. The rubber of a pen is for the page.
         if m.kind == .Down {
             if !s.covers(m.x, m.y) { s.turn_to(mut d, mut b, s.tab_at(m.x)) }
             b.go(b.active_in(s.id), if m.button == 3 { -1 } else { 1 })
@@ -2355,6 +2387,7 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: p
         if !s.over_face { s.turn_to(mut d, mut b, s.over) }
         s.press_on(mut d, mut b, s.over_face)
     }
+    if m.kind == .Up { s.drop_held() } else { s.move_held(d) }
     if m.kind == .Move && s.is_held && s.drags.is_some() && s.is_outside(d, m.x, m.y) && s.give_away(mut d, mut b) { return }
     // The bar of bookmarks shows where a link would go.
     if m.kind == .Move && d.side.bar && m.y < s.top + 60.0 && s.drags is .Some(x) && x.url != "" { s.tell(mut b, "hovers", "{\"x\":${m.x},\"y\":${m.y}}") }
@@ -2636,8 +2669,9 @@ priv fn Shell.sight(s: Shell, d: Desktop, b: hemo.Browser) -> hemo.access.Sight 
 
 /// What pages see: the window without what is above and beside them.
 priv fn Shell.page_view(s: Shell, d: Desktop) -> page.View {
-    let v = s.view(d)
-    page.View { width: std.num.max(v.width - s.start_at - s.edge, 1.0), height: std.num.max(v.height - s.top - s.edge, 1.0), night: s.look.dark && s.look.night, ..v }
+    let (p, scale) = (s.part_of(d, s.start_at, s.edge), s.scale(d))
+    // To the pixel: of a page with one row more than its place that row would stay behind with each step of a scroll.
+    page.View { width: std.num.max(p.x1 - p.x0, 1).to_f32() / scale, height: std.num.max(p.y1 - p.y0, 1).to_f32() / scale, night: s.look.dark && s.look.night, ..s.view(d) }
 }
 
 /// The page has another place in the window, together with those beside it. Answers whether that is so.
@@ -2681,11 +2715,25 @@ priv fn Shell.sheet_of(s: Shell, d: Desktop, page: u32) -> Option<Part> {
 
 /// The pixels between the bar and the lower edge, from `side` on, with so much free at the right.
 priv fn Shell.part_of(s: Shell, d: Desktop, side: f32, right: f32) -> Part {
-    let scale = s.scale(d)
-    let (x0, y0) = (std.num.min((side * scale).round().to_u32(), s.width), std.num.min((s.top * scale).round().to_u32(), s.height))
+    let ((x0, x1), (y0, y1)) = (span(side, right, s.width, s.scale(d)), span(s.top, s.edge, s.height, s.scale(d)))
+    Part { x0, y0, x1, y1 }
+}
+
+/// From which pixel to which something goes that begins at `from` in so many of them, with so much free at the end, in CSS pixels.
+priv fn span(from: f32, free: f32, whole: u32, scale: f32) -> (u32, u32) {
+    let start = std.num.min((from * scale).round().to_u32(), whole)
     // Without a margin it goes to the end of the window, whatever was rounded.
-    let (right, edge) = ((right * scale).round().to_u32(), (s.edge * scale).round().to_u32())
-    Part { x0, y0, x1: std.num.max(s.width.saturating_sub(right), x0), y1: std.num.max(s.height.saturating_sub(edge), y0) }
+    (start, std.num.max(whole.saturating_sub((free * scale).round().to_u32()), start))
+}
+
+test "a page has as many rows as its place in the window, at every scale and zoom" {
+    let wrong = ""
+    for scale in [1.0f32, 1.1, 1.25, 1.5, 1.6, 1.75, 2.0, 2.25, 3.0] { for top in [0.0f32, 8.0, 30.0, 45.0, 81.0, 113.0] { for whole in 700..780u32 { for zoom in [0.9f32, 1.0, 1.1, 1.25] {
+        let (from, end) = span(top, 0.0, whole, scale)
+        let height = (end - from).to_f32() / scale
+        if page.pixels_of(page.View { width: 100.0, height: height / zoom, scale: scale * zoom, dark: false, reduced_motion: false, touch: false }).1 != end - from { wrong = "$whole rows from $top at $scale, $zoom" }
+    } } } }
+    assert wrong == ""
 }
 
 /// The pages that show, each with its pixels and with the columns of the window that are drawn with it: those up to the next one.
@@ -2735,6 +2783,7 @@ priv fn Shell.slide(mut s: Shell, d: Desktop, move by: hemo.Slid) {
     stays.append_move(rows_over(s.filled, sheet))
     if s.free_edges(d) != 0 { stays.append_move(edges(right, down, sheet, s.width, s.height)) }
     if !s.veil.is_empty() && s.film is .Some((_, spot)) { stays.push(spot.seen) }
+    if s.held is .Some(h) && h.part().inside(s.width, s.height) is .Some(p) { stays.push(p) }
     for p in left_behind(stays, right, down, sheet) { s.soil(p) }
 }
 
@@ -2755,8 +2804,8 @@ priv fn Shell.point(mut s: Shell, mut d: Desktop) needs { Desk } { d.display.set
 priv fn Shell.beat(mut s: Shell, mut b: hemo.Browser, at: u64) needs { std.sys.Clock } {
     s.asked_at = 0
     s.turns_film = true
+    s.rolls = true
     b.beat(s.id, at)
-    b.coast(s.shown)
     b.spring(s.id)
 }
 
@@ -2789,9 +2838,8 @@ priv fn Shell.film_spot(s: Shell, d: Desktop, b: hemo.Browser) -> Option<(u32, h
 }
 
 /// The page that shows, if the display can read its picture from where that lies, and which pixels of the window it fills.
-// shortcut: a page with a film below it is copied, let both be below the window once somebody scrolls there for long
 priv fn Shell.page_spot(s: Shell, d: Desktop, b: hemo.Browser) -> Option<(u32, Part)> {
-    if s.is_empty || !s.beside.is_empty() || s.film.is_some() || !d.display.shows_page(s.w) { return .None }
+    if s.is_empty || !s.beside.is_empty() || !d.display.shows_page(s.w) { return .None }
     let ((width, height), sheet) = (b.sheet_size(s.shown)?, s.sheet(d))
     let at = Part { x1: std.num.min(sheet.x1, sheet.x0 + width), y1: std.num.min(sheet.y1, sheet.y0 + height), ..sheet }
     if at.x0 < at.x1 && at.y0 + 1 < at.y1 { .Some((s.shown, at)) } else { .None }
@@ -2802,9 +2850,10 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
     let is_late = s.lacks_page(d, b)
     if d.display.is_hidden(s.w) || !is_late && s.waits_for_rest(d, b) { return s.let_paint(mut b) }
     if d.display.busy(s.w) { return }
-    let film = if is_late { s.film } else { s.film_spot(d, b) }
+    let (film, through) = if is_late { (s.film, s.through) } else { (s.film_spot(d, b), s.page_spot(d, b)) }
     if film != s.film {
-        if film is .Some((_, spot)) {
+        // A page that the display reads itself has the hole, and otherwise the window has.
+        if through.is_none() && film is .Some((_, spot)) {
             s.soil(Part.of(spot.seen.x0, spot.seen.y0, 1, 1))
             // What was closed until now, or is from now on, looks different even if the page has the same pixels there.
             if s.film is .Some((_, was)) {
@@ -2813,7 +2862,7 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
             }
         }
         // Until now all of the window was opaque, or it is from now on.
-        if film.is_some() != s.film.is_some() {
+        if through.is_none() && film.is_some() != s.film.is_some() {
             s.slid = .None
             s.soil_all()
         }
@@ -2825,7 +2874,6 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
         d.display.place_film(s.w, if film is .Some((_, spot)) { .Some(spot) } else { .None })
         if b.film(s.shown) is .Some(x) { d.display.show_film(s.w, x) }
     }
-    let through = if is_late { s.through } else { s.page_spot(d, b) }
     let (hole, was): (Option<Part>, Option<Part>) = (if through is .Some((_, at)) { .Some(at) } else { .None }, if s.through is .Some((_, at)) { .Some(at) } else { .None })
     if hole != was {
         s.slid = .None
@@ -2869,6 +2917,7 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
             if hole.is_none() { close_row(mut row[known.0..known.1], p.x0 + known.0.to_u32(), y, if film is .Some((_, spot)) { spot.seen } else { Part.of(0, 0, 0, 0) }) }
             let n = b.row(s.face, p.x0, y, mut face)
             compose(mut row, p.x0, y, known, face.view_of()[..n], s.filled, sheet, ground, film.is_some() || hole.is_some())
+            if s.held is .Some(h) { h.lay(mut row, p.x0, y) }
             if mixed is .Some((x, spot)) && p.of_both(spot.seen) is .Some(at) && y >= at.y0 && y < at.y1 {
                 let (from, to) = ((at.x0 - p.x0).to_u64(), (at.x1 - p.x0).to_u64())
                 let (stride, left) = ((spot.seen.x1 - spot.seen.x0).to_u64() + 1, (at.x0 - spot.seen.x0).to_u64())
