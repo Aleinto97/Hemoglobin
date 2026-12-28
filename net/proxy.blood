@@ -12,6 +12,8 @@ struct Proxy {
     name: str = ""
     password: str = ""
     by: Namer = .Environment
+    /// Whether the script names yet another way, for when nobody gets to this one.
+    has_more: bool = false
 }
 
 /// Who named it: the environment, the settings of Windows, also by a script that they name, or nobody but a script of the network, which could be anybody's.
@@ -28,11 +30,13 @@ pub struct Proxies {
     /// Where a script is that chooses one, or that script itself, or `BY_NETWORK`, and what it chose, by `place_of`.
     priv script: str = ""
     priv chosen: Map<str, Choice> = Map.new()
+    /// Proxies that nobody got to while another way led on, by their gate, and until when they stand behind the others.
+    priv down: Map<str, u64> = Map.new()
     priv desktop: Option<LinuxDesktop> = .None
 }
 
-/// What the script said, or that nobody could run it, and until when that counts.
-priv struct Choice { way: Option<Proxy>, is_known: bool, until: u64 }
+/// The ways that the script named, of which one without a proxy leads there directly, or that nobody could run it, and until when that counts.
+priv struct Choice { ways: Vec<Option<Proxy>>, is_known: bool, until: u64 }
 
 /// Stands for the script that the network names by itself.
 priv const BY_NETWORK: str = "wpad"
@@ -85,7 +89,13 @@ fn Proxies.find(p: Proxies, u: url.Url) -> Option<Proxy> {
     let (host, port) = (bare_host(u.host ?? ""), u.port ?? if secure { 443 } else { 80 })
     if is_here(host) { return .None }
     // What is named only counts where nobody could run the script, as in other browsers.
-    if p.chosen.get_cloned(place_of(u)) is .Some(c) && c.is_known { return p.named(c.way, if p.script == BY_NETWORK { .Network } else { .Windows }) }
+    if p.chosen.get_cloned(place_of(u)) is .Some(c) && c.is_known {
+        let up = [w.clone() for w in c.ways if !(w is .Some(x) && p.down.contains(x.gate()))]
+        // If all are down, the first one has to say so.
+        let ways = if up.is_empty() { c.ways.clone() } else { up.clone() }
+        let x = p.named(if ways.is_empty() { .None } else { ways[0].clone() }, if p.script == BY_NETWORK { .Network } else { .Windows }) ?? return .None
+        return .Some(Proxy { has_more: up.len() > 1, ..x })
+    }
     if p.near.any({ x => is_about(x, u.scheme, host, port, p.by_windows) }) { return .None }
     p.named(if secure { p.secure.clone() } else { p.plain.clone() }, .Windows)
 }
@@ -98,12 +108,12 @@ priv fn Proxies.named(p: Proxies, way: Option<Proxy>, by: Namer) -> Option<Proxy
 /// All that a script hears of an address, for a socket, too.
 priv fn place_of(u: url.Url) -> str { "${if u.scheme is "https" | "wss" { "https" } else { "http" }}://${u.authority()}" }
 
-/// The first of `a.example:8080;https://b.example:3130` that we can speak to, or the first one, if there is none, so that somebody hears of it.
-// shortcut: the others only stand by for one that doesn't answer; try them then, once somebody has such a script without a balancer in front of its proxies
-priv fn first_usable(ways: str) -> Option<Proxy> {
-    let all = [proxy_in(x) for x in ways.replace(";", " ").split(" ") if x != ""]
-    for x in all { if x is .Some(p) && p.kind is "http" | "socks5" { return .Some(p.clone()) } }
-    if all.is_empty() { .None } else { all[0].clone() }
+/// The ways in `a.example:8080;https://b.example:3130;direct://` that we can go, one after the other. If there is none but to go there directly instead of by a proxy that we can't
+/// speak to, only that one, so that somebody hears of it.
+priv fn ways_of(said: str) -> Vec<Option<Proxy>> {
+    let all = [if x == "direct://" { Option<Proxy>.None } else { proxy_in(x) } for x in said.replace(";", " ").split(" ") if x != ""]
+    let ours = [x.clone() for x in all if x.is_none() || x is .Some(p) && p.kind is "http" | "socks5"]
+    if ours.is_empty() || ours[0].is_none() { all.truncate(1); all } else { ours }
 }
 
 /// Whether an entry of `no_proxy` means this server: `*`, `corp.example` with all that is below it unless it stands `alone`, `*.corp.example`, `10.1.2.3`, `10.1.*`,
@@ -153,7 +163,7 @@ priv fn halves(address: str) -> Option<(bool, u64, u64)> {
 /// From now on requests go this way.
 pub fn Net.use_proxies(n: Net, p: Proxies) { std.sync.Shared.with_mutex(n.state, { mut s => s.proxies = p.clone() }) }
 
-pub fn Net.has_proxy(n: Net) -> bool { std.sync.Shared.with_mutex(n.state, { mut s => s.proxies.secure is .Some(_) || s.proxies.plain is .Some(_) || s.proxies.chosen.values().any({ c => c.way is .Some(_) }) }) }
+pub fn Net.has_proxy(n: Net) -> bool { std.sync.Shared.with_mutex(n.state, { mut s => s.proxies.secure is .Some(_) || s.proxies.plain is .Some(_) || s.proxies.chosen.values().any({ c => c.ways.any({ w => w is .Some(_) }) }) }) }
 
 /// Windows has the proxies for all programs, and maybe others in the next network, or once a VPN is there. So it is asked again before something goes out, but not each time,
 /// as that takes 0.6 ms.
@@ -174,7 +184,10 @@ fn Net.ask_windows(n: Net, mut a: Asked) needs { Outside } {
     let p = Proxies.of_windows(servers, near, script)
     std.sync.Shared.with_mutex(n.state, { mut s => if s.proxies.by_windows || s.proxies.secure.is_none() && s.proxies.plain.is_none() {
         // At home nobody gets to the proxy of the office.
-        if s.proxies.script == p.script && !is_elsewhere { p.chosen = std.mem.take(mut s.proxies.chosen) }
+        if s.proxies.script == p.script && !is_elsewhere {
+            p.chosen = std.mem.take(mut s.proxies.chosen)
+            p.down = std.mem.take(mut s.proxies.down)
+        }
         s.proxies = p.clone()
     } })
 }
@@ -217,12 +230,13 @@ fn Net.ask_script(n: Net, u: url.Url) needs { Outside } {
     if is_here(bare_host(u.host ?? "")) { return }
     let (place, now) = (place_of(u), std.sys.Clock.now())
     let (script, bus) = std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.proxies.down.retain({ _, until => until > now })
         (if s.proxies.chosen.get_cloned(place) is .Some(c) && c.until > now { "" } else { s.proxies.script.clone() }, if s.proxies.desktop is .Some(d) { d.bus.clone() } else { "" })
     })
     if script == "" { return }
     // The desktop on Linux runs the one that its settings name.
     let said = if std.os.target() is .Windows { hemo.way_by_script(if script == BY_NETWORK { "" } else { script }, "$place/") } else { n.ask_guide(if std.os.target() is .Linux { bus } else { script }, "$place/") }
-    let c = Choice { way: first_usable(said ?? ""), is_known: said.is_some(), until: std.sys.Clock.now() + if said.is_some() { 300 * SECOND } else { 30 * SECOND } }
+    let c = Choice { ways: ways_of(said ?? ""), is_known: said.is_some(), until: std.sys.Clock.now() + if said.is_some() { 300 * SECOND } else { 30 * SECOND } }
     std.sync.Shared.with_mutex(n.state, { mut s => if s.proxies.script == script {
         if s.proxies.chosen.len() > 1000 { s.proxies.chosen = Map.new() }
         s.proxies.chosen.insert(place.clone(), c.clone())
@@ -298,6 +312,26 @@ fn Net.proxy_for(n: Net, u: url.Url) -> Option<Proxy> fails { Error } {
     let p = p ?? return .None
     if p.host == "" || !(p.kind is "http" | "socks5") { fail .Failed("Could not connect to ${u.host ?? ""}: ${if by_windows { "Windows" } else { "the environment" }} names a proxy that this browser can't use, only http:// and socks5:// work") }
     .Some(p)
+}
+
+/// How long a proxy has to answer if the script names another way, too. Other browsers don't ask one that didn't for so long either.
+priv const PATIENCE: u64 = 8 * SECOND
+priv const REST: u64 = 300 * SECOND
+
+/// `Net.connect` by the next way that the script names, as nobody got to this one. `why`: what to say if there is none.
+fn Net.go_around(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, until: u64, is_socket: bool, proxy: Option<Proxy>, why: Error) -> Conn needs { Outside } fails { Error } {
+    let now = std.sys.Clock.now()
+    let .Some(p) = proxy else { fail why.clone() }
+    if !p.has_more || now >= until { fail why.clone() }
+    std.sync.Shared.with_mutex(n.state, { mut s => s.proxies.down.insert(p.gate(), now + REST) })
+    match move try n.connect(mut h, u, from, many, until - now, is_socket) {
+        .Ok(c) => c
+        .Err(e) => {
+            // It isn't this proxy alone, so the next request asks it first again.
+            std.sync.Shared.with_mutex(n.state, { mut s => let _ = s.proxies.down.remove(p.gate()) })
+            fail e
+        }
+    }
 }
 
 /// A proxy's login is for this host and port alone. Its key is never a website's origin.
