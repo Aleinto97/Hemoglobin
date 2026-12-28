@@ -45,6 +45,8 @@ struct Way {
     is_gnome: bool = false
     /// It is Hyprland, which gives each surface of a window round corners, also those in the middle of it, where the wallpaper shows then.
     rounds: bool = false
+    /// It can't put windows away, so it lays them all out itself, as sway does. People there want no bar but that of their desktop, if any.
+    lays_out: bool = false
     tops: Vec<Top> = []
     /// The window for which the screen stays on, and what the compositor made for that.
     priv awake: u32 = 0
@@ -75,6 +77,8 @@ struct Top {
     priv most: (u32, u32)
     priv wish: (u32, u32, u32)
     state: u32 = 0
+    /// What the desktop can do with it, a bit for each of `xdg_toplevel.wm_capabilities`. Older ones don't say.
+    can: u32 = std.u32.MAX
     /// The wish that the next picture answers, by its number, and one that came meanwhile.
     priv answers: Option<u32> = .None
     priv later: Option<((u32, u32, u32), u32)> = .None
@@ -90,16 +94,20 @@ struct Top {
     is_coming: bool = false
     patience: u64 = 0
     is_hidden: bool = false
+    /// What we told the page, and when an unanswered frame request can change it.
+    is_seen: bool = true
+    unseen_at: u64 = 0
     leaves: Vec<Leaf> = [Leaf {}, Leaf {}]
     /// The one that shows, or will once all of it was drawn: these parts are new since the last time.
     priv front: u64 = 0
     priv fresh: Vec<hemo.ui.Part> = []
     has_frame: bool = false
     priv shade: Shade = Shade {}
-    /// What lies below it, where its pictures have a hole: `below.blood`, `through.blood`. And its size and that hole, as the compositor knows what is opaque.
+    /// What lies below it, where its pictures have a hole: `below.blood`, `through.blood`. And its size, that hole and whether it has round corners, as the
+    /// compositor knows what is opaque.
     film: Film = Film {}
     through: Through = Through {}
-    solid: Option<(u32, u32, [i32; 4])> = .None
+    solid: Option<(u32, u32, [i32; 4], bool)> = .None
     /// The compositor says the scale itself, so nobody has to guess it from the screens.
     priv knows_scale: bool = false
 }
@@ -146,13 +154,29 @@ fn Way.find(w: Way, id: u32) -> Option<u64> { w.tops.find_index({ t => t.surface
 /// Bits of `Top.state`, by the numbers of `xdg_toplevel.state`.
 const LARGE: u32 = 1 << 1
 const FULL: u32 = 1 << 2
+const ACTIVATED: u32 = 1 << 4
 /// The desktop chose the size: also where the window lies at an edge of the screen.
 const PLACED: u32 = 0x1E6
+/// It lies at both edges of the screen, above and below, or at the sides.
+const TALL: u32 = 3 << 7
+const WIDE: u32 = 3 << 5
 /// Nobody sees it.
 const SUSPENDED: u32 = 1 << 9
+/// Bits of `Top.can`.
+const CAN_LARGE: u32 = 1 << 2
+const CAN_PUT_AWAY: u32 = 1 << 4
+/// Who draws the frame, by the numbers of `zxdg_toplevel_decoration_v1.mode`.
+const WE_DO: u32 = 1
+const DESKTOP_DOES: u32 = 2
+
+/// Which edges of a window in this state aren't at the edge of the screen or at another window: 1 above, 2 below, 4 at the left, 8 at the right.
+priv fn free_in(state: u32) -> u32 { if state & (LARGE | FULL) != 0 { 0 } else { 15 & ~(state >> 7 & 3 | (state >> 5 & 3) << 2) } }
 
 /// No window is larger, in CSS pixels as well as in those of the screen.
 const MOST: u32 = 16_384
+
+/// Whether the desktop draws a frame around window `t`. Plasma says so of one that fills the screen as well, and means that it has none.
+priv fn is_framed(d: Display, t: u64) -> bool { d.way.tops[t].has_frame && (d.way.lays_out || d.way.tops[t].state & FULL == 0) }
 
 // --- Messages -----------------------------------------------------------------------------------
 
@@ -222,6 +246,13 @@ priv fn version(d: Display, name: str) -> u32 { (d.way.globals.get_cloned(name) 
 priv fn fixed(word: u32) -> f32 { word.to_i32().to_f32() / 256.0 }
 
 priv fn to_fixed(x: f32) -> u32 { (x * 256.0).to_i32().cast_unsigned() }
+
+/// A list of small numbers in a message, a bit for each.
+priv fn bits_at(m: [u8], at: u64) -> u32 {
+    let out: u32 = 0
+    for i in 0..std.num.min(word_at(m, at) / 4, 32).to_u64() { out |= 1 << (word_at(m, at + 4 + i * 4) & 31) }
+    out
+}
 
 /// A text in a message, where it ends with a zero.
 priv fn words_at(m: [u8], at: u64) -> str { text_at(m, at).replace("\0", "") }
@@ -306,6 +337,7 @@ priv fn hear_top(mut d: Display, mut events: Vec<Event>, t: u64, kind: Kind, wha
     match kind {
         .Drawn => {
             d.way.tops[t].next = 0
+            d.way.tops[t].unseen_at = 0
             d.way.tops[t].is_coming = false
             d.way.tops[t].is_hidden = false
             d.way.tops[t].began = .Some(a)
@@ -315,17 +347,20 @@ priv fn hear_top(mut d: Display, mut events: Vec<Event>, t: u64, kind: Kind, wha
         .Shell => take_wish(mut d, mut events, t, d.way.tops[t].wish, a)
         .Handle => d.way.tops[t].handle = words_at(m, 8)
         .Top => match what {
-            0 => { // configure
-                let state: u32 = 0
-                for i in 0..std.num.min(word_at(m, 16) / 4, 32).to_u64() { state |= 1 << (word_at(m, 20 + i * 4) & 31) }
-                d.way.tops[t].wish = (std.num.min(a, MOST), std.num.min(b, MOST), state)
-            }
+            0 => d.way.tops[t].wish = (std.num.min(a, MOST), std.num.min(b, MOST), bits_at(m, 16)) // configure
             1 => add(d, mut events, us, .Close)
             2 => d.way.tops[t].most = (a, b) // configure_bounds
+            3 => { // wm_capabilities
+                let (can, frame) = (bits_at(m, 8), d.way.tops[t].frame)
+                d.way.tops[t].can = can
+                d.way.lays_out = can & CAN_PUT_AWAY == 0
+                if d.way.lays_out && frame != 0 { say(mut d, frame, 1, [DESKTOP_DOES]) } // set_mode
+                add(d, mut events, us, .Framed)
+            }
             _ => {}
         }
         .Frame => {
-            d.way.tops[t].has_frame = a == 2
+            d.way.tops[t].has_frame = a == DESKTOP_DOES
             add(d, mut events, us, .Framed)
         }
         .Scale => {
@@ -398,8 +433,8 @@ priv fn Display.catch_up(mut d: Display) needs { std.os.Libc, Memory } fails { N
     d.settle()?
 }
 
-/// Opens the window. Its size is in device pixels.
-priv fn open_top(mut d: Display, title: str, width: u32, height: u32, large: bool) -> Window {
+/// Opens the window. Its size is in device pixels. `lacks_bar`: it has none of ours, so the desktop shall draw one if it can.
+priv fn open_top(mut d: Display, title: str, width: u32, height: u32, large: bool, lacks_bar: bool) -> Window {
     let surface = get_from(mut d, global(d, "wl_compositor"), 0, .Surface, [])
     let own = ((width.to_f32() / d.scale).round().to_u32(), (height.to_f32() / d.scale).round().to_u32())
     let x = Top { surface, size: own, own, most: (0, 0), wish: (0, 0, 0) }
@@ -410,9 +445,9 @@ priv fn open_top(mut d: Display, title: str, width: u32, height: u32, large: boo
     x.shell = get_from(mut d, global(d, "xdg_wm_base"), 2, .Shell, [surface])
     x.top = get_from(mut d, x.shell, 1, .Top, [])
     x.frame = get_from(mut d, global(d, "zxdg_decoration_manager_v1"), 1, .Frame, [x.top])
-    // Until it says something else.
-    x.has_frame = x.frame != 0
-    if x.frame != 0 { say(mut d, x.frame, 1, [2]) } // set_mode: the desktop shall draw it
+    x.has_frame = x.frame != 0 && (d.way.lays_out || lacks_bar)
+    // Our bar has all that the desktop's own would have, and one is enough.
+    if x.frame != 0 { say(mut d, x.frame, 1, [if x.has_frame { DESKTOP_DOES } else { WE_DO }]) } // set_mode
     x.exported = get_from(mut d, global(d, "zxdg_exporter_v2"), 1, .Handle, [surface])
     // Desktops look for the app of a window by the name of its file: `packaging/hemoglobin.desktop`.
     say_text(mut d, x.top, 3, [], "hemoglobin", [])
@@ -506,7 +541,10 @@ priv fn take_wish(mut d: Display, mut events: Vec<Event>, t: u64, wish: (u32, u3
     let changed = std.mem.replace(mut d.way.tops[t].state, state) ^ state
     let us = d.way.tops[t].surface
     if changed & LARGE != 0 { add(d, mut events, us, .Framed) }
-    if changed & SUSPENDED != 0 { add(d, mut events, us, .Seen(state & SUSPENDED == 0)) }
+    if changed & (SUSPENDED | ACTIVATED) != 0 {
+        d.way.tops[t].unseen_at = 0
+        tell_seen(mut d, mut events, t, state & SUSPENDED == 0)
+    }
     // Whoever hides it says nothing more, so it may be back.
     if state & SUSPENDED == 0 { d.way.tops[t].is_hidden = false }
     if is_same {
@@ -587,6 +625,25 @@ const PLANES: u32 = 0x3231_5559
 
 /// Whether the next picture has to wait.
 fn Top.is_busy(w: Top) -> bool { w.is_new || w.is_coming || w.leaves.all({ l => l.is_taken }) }
+
+priv fn tell_seen(mut d: Display, mut events: Vec<Event>, t: u64, seen: bool) {
+    if std.mem.replace(mut d.way.tops[t].is_seen, seen) != seen { add(d, mut events, d.way.tops[t].surface, .Seen(seen)) }
+}
+
+/// Some compositors never say `suspended`. Leave the request with them: its answer brings the page back. A slow desktop may still answer once a second.
+fn screen_due(mut d: Display, mut events: Vec<Event>, t: u64, now: u64) -> u64 {
+    let due = d.way.tops[t].wait_for_screen(now)
+    if d.way.tops[t].state & SUSPENDED != 0 { return due }
+    if d.way.tops[t].next == 0 || d.way.tops[t].state & ACTIVATED != 0 {
+        d.way.tops[t].unseen_at = 0
+        tell_seen(mut d, mut events, t, true)
+    } else {
+        if d.way.tops[t].unseen_at == 0 { d.way.tops[t].unseen_at = now + 3_000_000_000 }
+        if now < d.way.tops[t].unseen_at { return std.num.min(due, d.way.tops[t].unseen_at) }
+        tell_seen(mut d, mut events, t, false)
+    }
+    due
+}
 
 /// The last picture has a second to get to the screen, and the compositor to give one back. Some keep them as long as nobody sees the window.
 /// Answers until when to wait.
@@ -700,7 +757,7 @@ priv fn turn_leaf(mut d: Display, t: u64, width: u32, height: u32, new: [hemo.ui
     if d.way.tops[t].leaves[i].is_taken { return false }
     // From the first one on, also as long as nothing lies below it: Hyprland goes by the first format that it got for a size, and what is to show through a later
     // picture would be black.
-    let format = if d.shows_below() { SEE_THROUGH } else { OPAQUE }
+    let format = if d.shows_below() || has_corners(d, t) { SEE_THROUGH } else { OPAQUE }
     if (d.way.tops[t].leaves[i].width, d.way.tops[t].leaves[i].height, d.way.tops[t].leaves[i].format) != (width, height, format) {
         let size = width.to_u64() * height.to_u64()
         if d.way.tops[t].leaves[i].sheet.fd < 0 { d.way.tops[t].leaves[i].sheet = hemo.Sheet.new() }
