@@ -49,6 +49,8 @@ pub struct Input {
     priv chosen: js.Key
     /// Earlier states of what the user typed into, by node.
     priv undo: Map<u32, History>
+    /// How many changes the user made on the page.
+    priv edits: u32 = 0
     /// How the next text will look, until the caret goes elsewhere.
     typing: Option<Typing>
     /// Text of an input method that isn't final yet. It is one step to undo, however often it changes.
@@ -193,7 +195,7 @@ pub enum InputHelper {
     /// Whether the keyboard is in this page or in a frame of it. `(on)` sets that.
     HasFocus
     CanFocus
-    /// `(element)`: what gets the focus when the user clicks on it.
+    /// `(element, isGone)`: what gets the focus when the user clicks on it. Tab goes on from there, unless what was clicked is gone.
     FocusTarget
     /// `(element)`: what `element.focus()` is about: itself, or the first thing in its shadow tree.
     FocusInside
@@ -303,6 +305,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
     match f {
         .Pressed => {
             p.web.input.pressed = p.vm.now
+            p.screen.prompt = std.f64.INFINITY
             let is_key = p.vm.arg(a, 0)
             if !is_key.is_undefined() { p.web.input.by_key = is_key == js.TRUE }
             // What has it already shows it now, too.
@@ -486,8 +489,10 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         }
         .FocusTarget => {
             p.update_layout()
-            p.dom.start = n
-            p.dom.start_gone = false
+            if !p.vm.to_bool(p.vm.arg(a, 1)) {
+                p.dom.start = n
+                p.dom.start_gone = false
+            }
             let box = lead_pressed(mut p)
             wrap(mut p, if box.is_some() { box } else { focus_target(p, n) })
         }
@@ -547,7 +552,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             p.out.push(.DroppedAbove(text_arg(mut p, a, 0)?))
             js.UNDEFINED
         }
-        .PullAlong => js.Value.bool(pull_along(mut p, n, number_arg(p, a, 1), number_arg(p, a, 2), number_arg(p, a, 3)))
+        .PullAlong => js.Value.bool(pull_along(mut p, n, number_arg(p, a, 1), number_arg(p, a, 2), number_arg(p, a, 3), if a.len > 4 { number_arg(p, a, 4) } else { 0.0 }))
         .Wheeled => {
             if p.opening.kind is .Frame { p.out.push(.Wheeled(p.vm.to_bool(p.vm.arg(a, 0)))) }
             js.UNDEFINED
@@ -1069,9 +1074,9 @@ priv fn shown_elements(d: dom.Dom, root: dom.NodeId) -> Vec<dom.NodeId> {
     out
 }
 
-/// Whether `n` is, or is inside of, a control that can't be used.
+/// Whether `n` is, or is inside of, a control that can't be used. What else is in a `<fieldset>` that is turned off, such as links, works.
 priv fn is_disabled_at(d: dom.Dom, n: dom.NodeId) -> bool {
-    for x in chain(d, n) { if d.is_disabled(x) { return true } }
+    for x in chain(d, n) { if d.is_disabled(x) && !d.is_tag(x, .Fieldset) { return true } }
     false
 }
 
@@ -1490,7 +1495,8 @@ priv fn next_focus(p: page.Page, back: bool) -> TabStop {
     let (from, lead) = if p.dom.focus.is_some() { (p.dom.focus, p.web.leads.focus) } else { (p.dom.start, Lead {}) }
     // At its end a frame gives the focus back to the page around it.
     let (first, final) = if p.opening.kind is .Frame { (none, none) } else { (stops[0], stops[last]) }
-    if !p.dom.start_gone && stops.find_index({ x => x.node == from && x.lead == lead }) is .Some(i) { return if back { if i == 0 { final } else { stops[i - 1] } } else if i == last { first } else { stops[i + 1] } }
+    let is_gone = p.dom.start_gone && p.dom.focus.is_none()
+    if !is_gone && stops.find_index({ x => x.node == from && x.lead == lead }) is .Some(i) { return if back { if i == 0 { final } else { stops[i - 1] } } else if i == last { first } else { stops[i + 1] } }
     // From anywhere else it goes to what is nearest in the document.
     let around = chain(p.dom, from)
     let at = (if around.is_empty() { Option<u64>.None } else { places.get_cloned(around[0].i) }) ?? return stops[if back { last } else { 0 }]
@@ -1498,7 +1504,7 @@ priv fn next_focus(p: page.Page, back: bool) -> TabStop {
     for x in stops {
         let place = x.at / 8
         // Where something is gone, the place is behind what came before it.
-        if if back { place > at || place == at && !p.dom.start_gone } else { place <= at } { continue }
+        if if back { place > at || place == at && !is_gone } else { place <= at } { continue }
         let is_nearer = if best is .Some(b) { if back { x.at > b.at } else { x.at < b.at } } else { true }
         if is_nearer { best = .Some(x) }
     }
@@ -1624,8 +1630,9 @@ priv fn gives_way(p: page.Page, held: dom.NodeId) -> bool {
     p.view.mac && !(p.opening.kind is .Frame) && (held.is_none() || held == page) && user_scrolls(p, page, false) && p.css.scrollings[p.css.style(p.dom.html()).scrolling].past_y != .None
 }
 
-/// Scrolls what is around `n` towards a point that is beyond it or in its last `edge` pixels. Answers whether something moved.
-priv fn pull_along(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, edge: f32) -> bool {
+/// Scrolls what is around `n` towards a point that is beyond it or in its last `edge` pixels. Answers whether something moved. `frames`: how many of them
+/// this is for while text is selected, or 0 for something that is dragged.
+priv fn pull_along(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, edge: f32, frames: f32) -> bool {
     p.update_layout()
     let page = page_scroller(p.dom)
     let around: Vec<dom.NodeId> = [el for el in chain(p.dom, n) if el != page && (user_scrolls(p, el, false) || user_scrolls(p, el, true))]
@@ -1637,14 +1644,17 @@ priv fn pull_along(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, edge: f32) -
             r = bounds(mut p, el)
             r = paint.Rect { x: r.x - left, y: r.y - top, ..r }
         }
-        let (dx, dy) = (beyond(x, r.x, r.x + r.w, edge), beyond(y, r.y, r.y + r.h, edge))
+        let (dx, dy) = (beyond(x, r.x, r.x + r.w, edge, frames), beyond(y, r.y, r.y + r.h, edge, frames))
         if (dx != 0.0 || dy != 0.0) && scroll_from(mut p, el, dx, dy, .Fingers, el).is_some() { return true }
     }
     false
 }
 
-/// How far a point is beyond a stretch, of which the last pixels don't count.
-priv fn beyond(at: f32, from: f32, to: f32, edge: f32) -> f32 { if at < from + edge { (at - from).min(-10.0) } else if at > to - edge { (at - to).max(10.0) } else { 0.0 } }
+/// How far to go for a point beyond a stretch, of which the last pixels don't count. As in Chrome text goes along by that and 21 pixels in each frame.
+priv fn beyond(at: f32, from: f32, to: f32, edge: f32, frames: f32) -> f32 {
+    let (least, more, times) = if frames > 0.0 { (0.0f32, 21.0f32, frames) } else { (10.0f32, 0.0f32, 1.0f32) }
+    if at < from + edge { ((at - from).min(-least) - more) * times } else if at > to - edge { ((at - to).max(least) + more) * times } else { 0.0 }
+}
 
 /// Scrolls the nearest thing around `n` that can go that way, for each axis alone, or only `held`, and answers which. The distance is
 /// in pixels, or in pages of whatever scrolls.
