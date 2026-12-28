@@ -148,9 +148,12 @@ struct Made {
     /// or a square its corners, too, to the left around it and in parts of 256 of a pixel.
     planes: Vec<f32>
     squares: Vec<[(i32, i32); 4]>
+    /// For each plan that is sorted by the pieces of the image: where the shapes of each piece begin in what follows, and where the last end, and then the places
+    /// of all in `shapes`.
+    sorted: Vec<u32>
 }
 
-impl std.Default for Made { fn default() -> Made { Made { shapes: [], corners: [], outs: [], planes: [], squares: [] } } }
+impl std.Default for Made { fn default() -> Made { Made { shapes: [], corners: [], outs: [], planes: [], squares: [], sorted: [] } } }
 
 /// Another one. It keeps the room that it has.
 fn Made.clear(mut m: Made) {
@@ -159,10 +162,11 @@ fn Made.clear(mut m: Made) {
     m.outs.clear()
     m.planes.clear()
     m.squares.clear()
+    m.sorted.clear()
 }
 
 /// How many numbers there are, about.
-fn Made.size(m: Made) -> u64 { m.planes.len() + m.outs.len() + (m.corners.len() + m.shapes.len()) * 8 }
+fn Made.size(m: Made) -> u64 { m.planes.len() + m.outs.len() + m.sorted.len() + (m.corners.len() + m.shapes.len()) * 8 }
 
 /// A draw call at work: corners go through the vertex shader and make shapes.
 struct Draw {
@@ -236,6 +240,33 @@ priv fn Draw.add(mut d: Draw, s: Patch, area: u64) {
     d.plan.low = std.num.min(d.plan.low, s.low)
     d.plan.high = std.num.max(d.plan.high, s.high)
 }
+
+/// Sorts the shapes of the plan at work by the pieces of the image that they are in, so that whoever paints one doesn't look at all.
+fn Draw.sort(mut d: Draw, count: u64) {
+    let (from, at) = (d.plan.shapes.0, d.made.sorted.len())
+    if count < 2 || d.made.shapes.len() - from < 64 { return }
+    let (first, most) = (at + count + 1, d.made.shapes.len())
+    for _ in 0..count + 1 { d.made.sorted.push(0) }
+    for i in from..most {
+        let (low, high) = pieces_of(d.made.shapes[i])
+        for k in low..high { d.made.sorted[at + k + 1] += 1 }
+    }
+    for k in 0..count { d.made.sorted[at + k + 1] += d.made.sorted[at + k] }
+    let next: Vec<u32> = [d.made.sorted[at + k] for k in 0..count]
+    for _ in 0..d.made.sorted[at + count] { d.made.sorted.push(0) }
+    for i in from..most {
+        let (low, high) = pieces_of(d.made.shapes[i])
+        for k in low..high {
+            d.made.sorted[first + next[k].to_u64()] = i.to_u32()
+            next[k] += 1
+        }
+    }
+    d.plan.sorted = at + 1
+}
+
+/// Which pieces of the image a shape is in, from here to there. It is never empty, nor outside.
+@inline(always)
+priv fn pieces_of(s: Patch) -> (u64, u64) { (s.low.to_u64() / ROWS.to_u64(), (s.high - 1).to_u64() / ROWS.to_u64() + 1) }
 
 fn Draw.triangle(mut d: Draw, ia: u32, ib: u32, ic: u32, provoking: u32) {
     d.spend(4)
@@ -356,11 +387,60 @@ fn Painter.shape(mut d: Painter, pass: Pass, m: Made, x: Plan, s: Patch) {
     d.patch = s
     d.begin(m, x, s)
     match s.form {
-        .Triangle => d.fill(pass, m, x, s, 3)
+        .Triangle => if !x.tests.is_smooth && s.right - (s.left & ~7) <= 16 && s.high - s.low <= 16 { d.fill_small(pass, m, x, s) } else { d.fill(pass, m, x, s, 3) }
         .Square => d.fill(pass, m, x, s, 4)
         .Box => d.fill_box(pass, m, x, s)
         .Line => d.line(pass, m, x, s)
     }
+}
+
+/// The same for a triangle of a few pixels, which is most of what a scene has: each strip that it can be in is looked at once, against all three edges.
+@overflow(wrap)
+priv fn Painter.fill_small(mut d: Painter, pass: Pass, m: Made, plan: Plan, s: Patch) {
+    let (a, b, c) = (m.corners[s.of[0]], m.corners[s.of[1]], m.corners[s.of[2]])
+    // Of a large one only a bit may be in the view.
+    if (a.x - b.x).abs() > SMALL || (b.x - c.x).abs() > SMALL || (a.y - b.y).abs() > SMALL || (b.y - c.y).abs() > SMALL { return d.fill(pass, m, plan, s, 3) }
+    let (low, high) = (std.num.max(s.low, d.low), std.num.min(s.high, d.high))
+    d.spend(pieces(s.left, s.right, 8) * pieces(low, high, 8) * 2)
+    if d.is_tired { return }
+    let (x0, y0) = (s.left & ~7, low & ~1)
+    let (p, q, r) = (inner(a, b, x0, y0), inner(b, c, x0, y0), inner(c, a, x0, y0))
+    let ramp = std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let (bp, bq, br) = (whole(p.1.to_u32()) * ramp, whole(q.1.to_u32()) * ramp, whole(r.1.to_u32()) * ramp)
+    let x = x0
+    while x < s.right {
+        let columns = (0xFFu32 << std.num.max(s.left - x, 0).to_u32() & 0xFF) & 0xFFu32 >> std.num.max(x + 8 - s.right, 0).to_u32()
+        let (vp, vq, vr) = (p.0 + p.1 * (x - x0), q.0 + q.1 * (x - x0), r.0 + r.1 * (x - x0))
+        let y = y0
+        while y < high {
+            let pixels: u32 = 0
+            for k in 0..2i32 {
+                if y + k >= low && y + k < high {
+                    // Outside of any edge is what is below 0, and so has the highest bit.
+                    let all = (whole(vp.to_u32()) + bp) | (whole(vq.to_u32()) + bq) | (whole(vr.to_u32()) + br)
+                    pixels |= (std.simd.boolx8.bitmask(all < whole(0x80000000)) & columns) << (k * 8).to_u32()
+                }
+                vp += p.2
+                vq += q.2
+                vr += r.2
+            }
+            if pixels != 0 { d.strip(pass, m, plan, x, y, four(pixels)) }
+            y += 2
+        }
+        x += 8
+    }
+}
+
+/// How far the corners of a triangle can be apart in `fill_small`, in parts of 256 of a pixel.
+priv const SMALL: i32 = 8192
+
+/// How far inside of an edge the middle of a pixel is, as in `edge`, and what is added to the right and up. Of small triangles that is never more than these hold.
+@inline(always)
+@overflow(wrap)
+priv fn inner(a: Corner, b: Corner, x: i32, y: i32) -> (i32, i32, i32) {
+    let (dx, dy) = ((b.x - a.x).to_i64(), (b.y - a.y).to_i64())
+    let middle = dx * (128 - a.y).to_i64() - dy * (128 - a.x).to_i64() - (if dy < 0 || dy == 0 && dx < 0 { 0 } else { 1 })
+    (((middle >> 8) - dy * x.to_i64() + dx * y.to_i64()).to_i32(), (-dy).to_i32(), dx.to_i32())
 }
 
 /// Goes through the blocks of 8 by 8 pixels that three or four edges have in common.

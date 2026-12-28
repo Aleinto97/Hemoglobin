@@ -9,6 +9,8 @@ struct Plan {
     /// Who has its shapes: 0 for the pass itself, or the number of a job of `Sheet.made`. And from which to which.
     made: u32
     shapes: (u64, u64)
+    /// Behind where `Made.sorted` has these by the pieces of the image, or 0 if it doesn't.
+    sorted: u64
     /// Places in the lists of the pass: the shader, what that sees, and how its colours go in each image.
     brush: u32
     seen: u32
@@ -43,7 +45,7 @@ struct Plan {
 }
 
 const NO_PLAN: Plan = Plan {
-    made: 0, shapes: (0, 0), brush: 0, seen: 0, inks: 0, wide: 0, plane: 0, out: 0, from: (0, 0), left: 0, right: 0, low: 0, high: 0, area: 0, is_solid: false, is_early: false, needs_depth: false, has_colors: false, alpha: NONE, cost: 0, query: 0,
+    made: 0, shapes: (0, 0), sorted: 0, brush: 0, seen: 0, inks: 0, wide: 0, plane: 0, out: 0, from: (0, 0), left: 0, right: 0, low: 0, high: 0, area: 0, is_solid: false, is_early: false, needs_depth: false, has_colors: false, alpha: NONE, cost: 0, query: 0,
     tests: Tests {
         left: 0, low: 0, right: 0, high: 0, has_depth: false, writes_depth: false, depth_function: 0, depth_step: 0.0, is_depth_float: false, stencil: .None, blend: .None, mask: [true; 4], cull: 0, is_front_clockwise: false, offset: .None,
         is_smooth: false, samples: 0,
@@ -73,6 +75,8 @@ struct Pass {
     /// How to go through it, once it is with whoever does that.
     items: Vec<Item>
     rounds: Vec<Round>
+    /// How many pieces the images are in then.
+    pieces: u64
     inks: Vec<Ink>
     brushes: Vec<Brush>
     seen: Vec<Seen>
@@ -91,7 +95,7 @@ struct Pass {
 impl std.Default for Pass {
     fn default() -> Pass {
         Pass {
-            number: 1, targets: Targets.default(), strokes: [], own: Made.default(), raws: [], formers: [], stock: [], items: [], rounds: [], inks: [], brushes: [], seen: [], words: 0, reads: [], textures: [], wipes: false, work: 0,
+            number: 1, targets: Targets.default(), strokes: [], own: Made.default(), raws: [], formers: [], stock: [], items: [], rounds: [], pieces: 1, inks: [], brushes: [], seen: [], words: 0, reads: [], textures: [], wipes: false, work: 0,
             fuel: FUEL,
         }
     }
@@ -258,6 +262,7 @@ fn Gl.start(mut g: Gl) {
     let is_worth_it = pass.work > WORTH
     g.wants_help = g.wants_help || is_worth_it
     let painters = share_out(mut colors, mut depth, is_worth_it && g.easel != 0)
+    pass.pieces = painters.len()
     let a = Away { number: 0, colors: move colors, depth: move depth, reads: pass.reads.clone() }
     if is_worth_it && g.easel != 0 && (painters.len() > 1 || pass.rounds.any({ r => !r.jobs.is_empty() })) {
         a.number = hand_out(g.easel, mut pass, mut painters)
@@ -432,9 +437,18 @@ priv fn Painter.draw(mut d: Painter, pass: Pass, sheet: Sheet, x: Plan) {
     d.set = 0
     d.is_used = false
     let m: view Made = if x.made == 0 { pass.own } else { sheet.made[x.made - 1] }
-    for k in x.shapes.0..x.shapes.1 {
-        d.shape(pass, m, x, m.shapes[k])
-        if d.is_tired { break }
+    if x.sorted > 0 {
+        let at = x.sorted - 1 + d.low.to_u64() / ROWS.to_u64()
+        let first = x.sorted + pass.pieces
+        for k in m.sorted[at].to_u64()..m.sorted[at + 1].to_u64() {
+            d.shape(pass, m, x, m.shapes[m.sorted[first + k]])
+            if d.is_tired { break }
+        }
+    } else {
+        for k in x.shapes.0..x.shapes.1 {
+            d.shape(pass, m, x, m.shapes[k])
+            if d.is_tired { break }
+        }
     }
     d.shade(pass, x)
     d.kits[i].0 = std.mem.take(mut d.regs)
@@ -546,6 +560,7 @@ priv fn Pass.make(p: Pass, items: (u64, u64), move room: Made) -> Job {
         d.begin(raw)
         w.go(x.corners, x.instances)
         let _ = d.walk(raw, f, seen, p.textures, p.stock, mut kits[k].0, mut w, std.u64.MAX)
+        d.sort(p.pieces)
         out.plans.push(d.end())
         out.spent += raw.fuel - d.course.fuel
         out.is_tired = d.is_tired
