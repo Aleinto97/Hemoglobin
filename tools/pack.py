@@ -32,12 +32,13 @@ RUNTIME = f'https://github.com/AppImage/type2-runtime/releases/download/20251108
 SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d', 'aarch64': '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444'}.get(CPU)
 # The first version of glibc for it, and what the loader looks for in its place.
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
-# What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it.
-CLANG = 20
+# What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
+CLANG = 17 if MAC else 20
 PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-7/'
 PROFILES = {
     'hemo-linux-x86_64.profdata.xz': '108d37149a4993e3d3515049a70c52a765272492fe97f768df38f6ad6c8c2fb5',
     'hemo-linux-aarch64.profdata.xz': '73104b291b513a08fe4deaa33b7fb6d5e357f6c937b08c2bb9baebd48a7e3cc3',
+    'hemo-darwin-arm64.profdata.xz': 'c8301cb4b10082b650e1352e858af1fe066e3bd03ad9f81eb486b25646f9dbfe',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -75,19 +76,19 @@ def trained(folder):
 def built(folder):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
     it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
-    hemo, options = folder / ('hemo.exe' if WINDOWS else 'hemo'), {}
-    if not MAC:
-        options['BLOOD_CC'] = str(clang_for_windows(folder) if WINDOWS else clang_for_all(folder))
-    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
+    hemo = folder / ('hemo.exe' if WINDOWS else 'hemo')
+    clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
+    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
     return hemo
 
 
 def clang_for_all(folder):
     clang = folder / 'clang'
-    # Of two such options the linker follows the last.
-    clang.write_text('''#!/bin/sh
+    # Of two such options the linker follows the last. And only what the profile knows to run seldom is made small, not what it never saw, such as films.
+    more = '-Wl,-mllvm,-pgso-cold-code-only' if MAC else '-static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting'
+    clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
-exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting
+exec clang "$@" {more}
 ''')
     clang.chmod(0o755)
     return clang
