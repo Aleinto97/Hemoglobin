@@ -266,20 +266,27 @@ fn font_folders() -> Vec<str> needs { std.sys.Env } {
     ["/usr/share/fonts", "/usr/local/share/fonts", "${std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"}/fonts", "$home/.fonts"]
 }
 
-/// Finds out what is installed. Files that didn't change since the last time aren't opened, unless there was nothing in them: this version may be able to
-/// read what an older one could not. `cache`: where it was written down then.
-fn installed_fonts(folders: [str], cache: str) -> Vec<FontFile> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
-    let known = Map<str, FontFile>.new()
-    if (try unpack<FontFiles>(std.sys.Fs.read(cache) ?? [])) is .Ok(x) { for i in 0..x.list.len() { known.insert(x.list[i].path.clone(), x.list[i].clone()) } }
-    let (files, news): (Vec<FontFile>, Vec<u64>) = ([], [])
+/// Finds out what is installed. `cache`: where that was written down the last time. It still counts if this version did it and nothing came or went in any
+/// folder since then. Otherwise files that didn't change aren't opened, unless another version found nothing in them: this one may be able to read what
+/// that could not.
+fn installed_fonts(folders: [str], cache: str) -> Vec<FontFile> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    let old = unpack<FontFiles>(std.sys.Fs.read(cache) ?? []) ?? FontFiles { version: "", folders: [], list: [] }
+    let is_ours = old.version == VERSION
+    let same = is_ours && [f.0.clone() for f in old.folders].slice(0, folders.len) == folders.to_vec()
+    if same && old.folders.all({ f => f.1 != 0 && changed_at(f.0, std.i64.MAX) == f.1 }) { return old.list }
+    let known: Map<str, u64> = Map.new()
+    for i in 0..old.list.len() { known.insert(old.list[i].path.clone(), i) }
+    let before = std.sys.Clock.wall().ns - SECOND.to_i64()
+    let (seen, files, news): (Vec<(str, i64)>, Vec<FontFile>, Vec<u64>) = ([(f.clone(), changed_at(f, before)) for f in folders], [], [])
     for folder in folders {
         for e in std.fs_ops.walk_dir(folder) ?? [] {
             if std.tasks.scope_cancelled() { return files }
+            if e.is_dir { seen.push((e.path.clone(), changed_at(e.path, before))) }
             let kind = std.text.lower(std.path.extension(e.path) ?? "")
             if e.is_dir || !(kind == "ttf" || kind == "otf" || kind == "ttc" || kind == "otc") { continue }
             let s = std.sys.Fs.stat(e.path) ?? continue
-            if known.get_cloned(e.path) is .Some(old) && old.size == s.len && old.modified == s.modified.ns && !old.faces.is_empty() {
-                files.push(old)
+            if known.get_cloned(e.path) is .Some(i) && old.list[i].size == s.len && old.list[i].modified == s.modified.ns && (is_ours || !old.list[i].faces.is_empty()) {
+                files.push(old.list[i].clone())
                 continue
             }
             news.push(files.len())
@@ -290,15 +297,27 @@ fn installed_fonts(folders: [str], cache: str) -> Vec<FontFile> needs { std.sys.
     let faces = std.tasks.par_map_dynamic([files[i].path.clone() for i in news], 1, { path => if std.tasks.scope_cancelled() { [] } else { faces_of(path) } })
     if std.tasks.scope_cancelled() { return files }
     for k in 0..news.len() { files[news[k]].faces = faces[k].clone() }
-    if !news.is_empty() || files.len() != known.len() {
+    if !is_ours || !news.is_empty() || files.len() != old.list.len() || seen != old.folders {
         make_private(std.path.parent(cache) ?? "/")
-        std.sys.Fs.write_atomic(cache, pack(FontFiles { list: files.clone() })) ?? ()
+        std.sys.Fs.write_atomic(cache, pack(FontFiles { version: VERSION.clone(), folders: seen, list: files.clone() })) ?? ()
     }
     files
 }
 
 @derive(bind.Pack)
-priv struct FontFiles { list: Vec<FontFile> }
+priv struct FontFiles {
+    /// Of the program that wrote it.
+    version: str
+    /// Where it looked, and `changed_at` of that.
+    folders: Vec<(str, i64)>
+    list: Vec<FontFile>
+}
+
+/// When something came or went in a folder the last time, or -1 if there is none. 0 if that wasn't `before`: then more may come at the same time.
+priv fn changed_at(folder: str, before: i64) -> i64 needs { std.sys.Fs } {
+    let at = (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder)) catch { std.sys.IoError { .. } => return -1 }).changed.ns
+    if at < before { at } else { 0 }
+}
 
 /// The fonts in a file; none when it is broken.
 priv fn faces_of(path: str) -> Vec<InstalledFace> needs { std.os.Libc } {
