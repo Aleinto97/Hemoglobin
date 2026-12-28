@@ -1399,6 +1399,13 @@ test "what is behind a blob: address comes from the page that made it" {
             b.say(three, .Blob { id: ask, found: .Some(page.Made { type: "text/x\n", data: [7] }) })
             let got = b.sent(one)
             assert got.len() == 2 && got[0] is .Head(h) && h.id == 5 && h.headers.any({ x => x.0 == "content-type" && x.1 == "text/x " }) && got[1] is .Body { id: 5, data, done: true } && data == [7]
+            // Another page's blob, and a part of it, come as that part.
+            let ranged = page.Request { id: 10, headers: [("range", "bytes=1-2")], ..wanted.clone() }
+            b.say(one, .Fetch(ranged))
+            let part_ask = b.blob_asks[0].id
+            b.say(two, .Blob { id: part_ask, found: .Some(page.Made { type: "text/plain", data: [7, 8, 9, 10] }) })
+            let part = b.sent(one)
+            assert part.len() == 2 && part[0] is .Head(h) && h.status == 206 && h.headers.any({ x => x.0 == "content-range" && x.1 == "bytes 1-2/4" }) && h.headers.any({ x => x.0 == "content-length" && x.1 == "2" }) && part[1] is .Body { id: 10, data, done: true } && data == [8, 9]
             // One that nobody has, and one whose maker is gone.
             b.say(one, .Fetch(page.Request { id: 6, ..wanted.clone() }))
             b.say(two, .Blob { id: b.blob_asks[0].id, found: .None })
@@ -1420,6 +1427,22 @@ test "what is behind a blob: address comes from the page that made it" {
             let _ = b.sent(worker)
             b.say(nobody, .Broadcast { name: "c", data: [1] })
             assert b.sent(worker).len() == 1 && !b.sent(stranger).any({ m => m is .Broadcast { .. } })
+        }
+    } }
+}
+
+test "a file saved from a blob address is found on another page of the same origin" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (tab, one) = b.pretend_tab("https://a.example/")
+            let (_, two) = b.pretend_tab("https://a.example/x")
+            let (_, other) = b.pretend_tab("https://b.example/")
+            for n in [one, two, other] { let _ = b.sent(n) }
+            b.save_blob(tab, one, "blob:https://a.example/1")
+            assert b.sent(one).any({ m => m is .FindBlob { .. } }) && b.sent(two).any({ m => m is .FindBlob { .. } }) && b.sent(other).is_empty()
+            let ask = b.blob_asks[0].id
+            b.say(two, .Blob { id: ask, found: .Some(page.Made { type: "text/plain", data: std.bytes.of_str("theirs") }) })
+            assert b.downloads.len() == 1 && (std.sys.Fs.read_text(b.downloads[0].path) ?? "") == "theirs"
         }
     } }
 }
