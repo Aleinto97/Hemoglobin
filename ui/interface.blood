@@ -558,6 +558,8 @@ body:has(#behind:not([hidden])) :is(#plea, #visitor.theirs) { display: none; }
 #words:focus, #answer:focus, #password:focus, #sheets:focus, #copies:focus, #path:focus, #past:focus, #which:focus, #where:focus, #key-pin:focus, #key-again:focus, #called:focus { border-color: var(--ink); }
 /* It is only there to be read. */
 #message:focus { outline: 0; }
+/* One question at a time: what somebody does themselves comes before what a website wants, and that before what we offer. */
+body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not([hidden])) :is(#visitor, #offer, #plea) { display: none; }
 #words { width: min(220px, 40vw); }
 
 #dialog, #crash { width: 420px; padding: 18px; outline: 0; }
@@ -1243,7 +1245,9 @@ function reset_address() {
 }
 
 /// While a sheet or a dialog is open, a click beside it must not reach the page. An empty tab has none, nor do the settings.
-const is_modal = () => open && open !== 'logins' || ['start', 'settings', 'dialog', 'pick', 'ask'].some(id => !$(id).hidden)
+const is_modal = () => open && open !== 'logins' || ['start', 'settings', 'pick', 'ask'].some(id => !$(id).hidden) || !$('dialog').hidden && !waits()
+/// The website wants something, and the page goes on while that waits for an answer.
+const waits = () => $('dialog').matches('.wish') && $('dialog').checkVisibility()
 
 /// How high something is, to the pixel of the screen. `offsetHeight` has whole numbers, and with one and a half pixels to a point a row was left free below.
 const height_of = id => $(id).getBoundingClientRect().height
@@ -1251,7 +1255,7 @@ const height_of = id => $(id).getBoundingClientRect().height
 const page_at = () => $('bar').hidden ? [0, 0, 0] : !side ? [0, height_of('bar'), 0] : how === 'away' ? [0, lid(), 0] : [width(), lid(), MARGIN]
 
 /// Tells the window which places belong to the interface.
-let covered = ''
+let covered = '', stood = ''
 function cover() {
     if (!state.tabs.length) return
     const [left, high, edge] = page_at(), [begins, ends] = own_place(), end = innerWidth - ends
@@ -1262,7 +1266,10 @@ function cover() {
         const r = $(id).getBoundingClientRect()
         return [r.x, r.y, r.width, r.height]
     })
-    const rects = is_modal() ? [[0, 0, innerWidth, innerHeight]] : [...side && !$('bar').hidden ? around(left, high, edge) : places(['bar']), ...between, ...places(['visitor', 'offer', 'plea', 'passkey', 'logins', 'suggest', 'find', 'print', 'crash', 'notice', 'tools'])]
+    const rects = is_modal() ? [[0, 0, innerWidth, innerHeight]] : [...side && !$('bar').hidden ? around(left, high, edge) : places(['bar']), ...between, ...places(['visitor', 'offer', 'plea', 'passkey', 'logins', 'suggest', 'find', 'print', 'dialog', 'crash', 'notice', 'tools'])]
+    // Whoever clicks right after a question came or moved means what was below the mouse until then.
+    const boxes = JSON.stringify(places(['visitor', 'offer', 'plea', 'passkey', 'dialog']))
+    if (boxes !== stood) stood = boxes, asked_at = performance.now()
     const [right, below] = tools?.room() ?? [0, 0], next = { left, top: high + height_of('print'), edge, tab: state.active, right, below, rects, glass: places(['glass']) }, text = JSON.stringify(next)
     for (const [name, size] of [['--left', begins], ['--end', end], ['--edge', edge], ['--right', end + right], ['--below', edge + below], ['--first', left]]) root.style.setProperty(name, size + 'px')
     if (text !== covered) covered = text, run('ui.cover', next)
@@ -2499,14 +2506,14 @@ addEventListener('mousedown', e => { if (open && !$(open).contains(e.target) && 
 addEventListener('keydown', e => {
     if (e.key !== 'Escape') return
     if (!$('pick').hidden) give([])
-    else if (!$('dialog').hidden) answer()
+    else if (!$('dialog').hidden && (!waits() || $('dialog').contains(document.activeElement))) answer()
     else if (open) close_sheet(true)
     // From a button of the toolbar, or from the developer tools, back to the page.
     else if (document.activeElement?.matches('#bar button, #bar .tab, #shelf, #shelf .book, #pull, #tools *')) document.activeElement.blur(), to_page()
 })
 /// Tab stays in what lies over everything else.
 addEventListener('keydown', e => {
-    const id = ['pick', 'dialog'].find(id => !$(id).hidden) ?? open
+    const id = ['pick', ...waits() ? [] : ['dialog']].find(id => !$(id).hidden) ?? open
     if (e.key !== 'Tab' || !id || e.defaultPrevented) return
     const all = [...$(id).querySelectorAll('button, input, [tabindex="0"]')].filter(x => !x.disabled && x.checkVisibility() && (x.type !== 'radio' || x.checked))
     const at = all.indexOf(document.activeElement), to = e.shiftKey ? all.at(at < 0 ? -1 : at - 1) : all[(at + 1) % all.length]
@@ -2833,15 +2840,19 @@ $('capture').onclick = () => {
 
 let asked = '', asked_at = 0
 function draw_dialog(d) {
-    const key = d ? JSON.stringify([state.active, d]) : ''
+    const key = d ? JSON.stringify([tab().question, d]) : ''
     if (key === asked) return
     asked = key
     asked_at = performance.now()
-    if (d) close_sheet()
+    const is_wish = d?.kind === 'wish', had = $('dialog').contains(document.activeElement)
+    if (d && !is_wish) close_sheet()
+    $('dialog').classList.toggle('wish', is_wish)
+    $('dialog').setAttribute('role', is_wish ? 'alert' : 'dialog')
     show('dialog', d)
-    if (!d) return
+    // It can go by itself, with the page that asked.
+    if (!d) return had && to_page()
     const host = /^https?:\/\/([^/?#]*)/.exec(tab().url)?.[1]
-    const is_login = d.kind === 'login', is_wish = d.kind === 'wish'
+    const is_login = d.kind === 'login'
     $('asker').textContent = { leave: 'Leave this page?', outside: 'Open this with another program?', login: d.proxy ? `Proxy ${d.proxy} wants you to sign in` : `${host} wants to know who you are`, wish: d.who }[d.kind] ?? (host ? `${host} says` : 'This page says')
     $('message').textContent = d.kind === 'leave' ? 'What you have changed here may be lost.' : is_wish ? `May this site ${WISHES[d.message]}?` : d.message
     show('answer', d.kind === 'prompt' || is_login)
@@ -2853,13 +2864,15 @@ function draw_dialog(d) {
     show('cancel', d.kind !== 'alert')
     $('cancel').textContent = { leave: 'Stay', wish: d.final ? 'Never' : 'Not now' }[d.kind] ?? 'Cancel'
     $('ok').textContent = { leave: 'Leave', outside: 'Open', login: 'Sign in', wish: 'Allow' }[d.kind] ?? 'OK'
-    run('ui.focus', { to: 'interface' })
     // Who types on without looking up must not agree to anything.
     // Start inside the dialog. On the dialog itself Orca can miss the first Tab.
     // It can be the click of an agent that brings one up. Whoever writes an address meanwhile goes on with that.
     const is_shared = has_agent(tab()), first = is_wish || is_shared ? $('message') : $('answer').hidden ? $('ok') : $('answer')
     // When the message itself gets focus, let the reader say it just once.
     $('dialog').setAttribute('aria-describedby', first === $('message') ? '' : 'message')
+    // Screen readers say what a website wants, and the keyboard stays where it is: `onward` leads there.
+    if (is_wish) return
+    run('ui.focus', { to: 'interface' })
     if (is_shared && document.activeElement === $('address')) return
     first.focus()
     if (d.kind === 'prompt') first.select?.()
@@ -2876,7 +2889,7 @@ function answer(yes) {
     const { kind, final } = tab()?.dialog ?? {}
     if (yes !== undefined && /wish|outside/.test(kind) && is_early()) return
     const text = kind === 'wish' ? { true: 'granted', false: final ? 'denied' : null }[yes] : yes ? $('answer').value : null
-    run('ui.answer', { text: text ?? null, password: $('password').value })
+    run('ui.answer', { to: tab()?.question, text: text ?? null, password: $('password').value })
     $('password').value = ''
     to_page()
 }
@@ -3992,6 +4005,8 @@ hemo.on('onward', () => {
     close_sheet()
     if (!$('pick').hidden) give([])
     const at = document.hasFocus() ? document.activeElement : null
+    // What a website wants comes first.
+    if ((!at || at === document.body) && waits()) return run('ui.focus', { to: 'interface' }), $('message').focus()
     if (at?.matches('#bar .tab') && !tab()?.fresh) return to_page()
     if (at !== $('address') || !side && $('tabs').hidden) return focus_address()
     stop_asking()
