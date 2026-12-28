@@ -174,6 +174,54 @@ test "frames are among the files that a page asked for" {
     ]) == ""
 }
 
+test "a click in a frame brings the focus there, but not one that its page prevents or one on its scrollbar" {
+    let l = lab("<body style='margin: 0'><iframe id=f style='border: 0; display: block; width: 200px; height: 100px' srcdoc='<body style=\"margin: 0; height: 900px\"><p style=\"margin: 0; height: 50px\">x</p><p style=\"margin: 0; height: 50px\" onmousedown=\"event.preventDefault()\">y</p>'></iframe><input id=a><script>var heard = []; a.onblur = () => heard.push('blur')</script>")
+    l.is_near = true
+    l.run(1000.0)
+    let _ = l.eval("a.focus()")
+    for (x, y, want) in [(10.0f32, 70.0f32, "a,false,ab"), (198.0, 8.0, "a,false,abb"), (10.0, 20.0, "f,true,abb,blur")] {
+        let mouse = Mouse { kind: .Down, x, y, button: 0, buttons: 1, clicks: 1, mods: 0 }
+        l.p.hear(.Mouse(mouse), l.now)
+        l.p.hear(.Mouse(Mouse { kind: .Up, buttons: 0, ..mouse }), l.now)
+        l.run(100.0)
+        if want.starts_with("a") { l.p.hear(.Key(KeyPress { down: true, key: "b", code: "KeyB", text: "b", mods: 0, repeat: false }), l.now) }
+        l.run(100.0)
+        assert l.eval("[document.activeElement.id, f.contentDocument.hasFocus(), 'a' + a.value, ...heard].join()") == "\"$want\""
+    }
+}
+
+/// Drags what is at the first place to the second one, with the mouse.
+priv fn Lab.haul(mut l: Lab, from: (f32, f32), to: (f32, f32)) {
+    for (kind, (x, y), buttons) in [(MouseKind.Down, from, 1u8), (.Move, (from.0 + 5.0, from.1), 1), (.Move, to, 1), (.Move, (to.0 + 1.0, to.1), 1), (.Up, (to.0 + 1.0, to.1), 0)] {
+        l.p.hear(.Mouse(Mouse { kind, x, y, button: 0, buttons, clicks: 1, mods: 0 }), l.now)
+        l.run(30.0)
+    }
+}
+
+test "what somebody drags goes over the border of a frame, in and out, unless its page is from another website" {
+    let l = lab("<body style='margin: 0'><div id=a draggable=true style='height: 50px'>drag</div><iframe id=f style='border: 0; display: block; width: 300px; height: 200px' srcdoc='<body style=\"margin: 0\"><div id=z style=\"height: 50px\">zone</div><div id=b draggable=true style=\"height: 50px\">back</div><input id=i style=\"display: block; height: 50px; box-sizing: border-box\">'></iframe><div id=y style='height: 50px'>zone</div><iframe id=o src='https://b.example/x'></iframe><script>var heard = []</script>")
+    l.is_near = true
+    l.run(1000.0)
+    let _ = l.eval(r##"
+        const d = f.contentDocument, name = e => e.target.id || e.target.nodeName
+        for (const w of [window, f.contentWindow]) for (const type of ['dragstart', 'dragenter', 'dragover', 'dragleave', 'drop', 'dragend']) w.addEventListener(type, e => heard.push(type.slice(4) + ' ' + name(e) + (type === 'dragend' ? ' ' + e.dataTransfer.dropEffect : '') + (e instanceof w.DragEvent ? '' : '!')))
+        a.ondragstart = e => { e.dataTransfer.setData('text/plain', 'in'); e.dataTransfer.setData('x/y', 'own') }
+        d.getElementById('b').ondragstart = e => { e.dataTransfer.setData('text', 'out'); e.dataTransfer.effectAllowed = 'move' }
+        for (const e of [d.getElementById('z'), y]) { e.ondragover = e => e.preventDefault(); e.ondrop = e => { e.preventDefault(); heard.push([e.dataTransfer.getData('text'), e.dataTransfer.types, e.clientX, e.clientY].join(' ')) } }
+        0"##)
+    let told = "heard.splice(0).join(', ')"
+    l.haul((10.0, 20.0), (30.0, 70.0))
+    assert l.eval(told) == "\"start a, enter a, over a, enter z, leave a, over z, over z, in text/plain,x/y 31 20,  z, end a copy\""
+    l.haul((10.0, 120.0), (30.0, 270.0))
+    assert l.eval(told) == "\"start b, enter b, over b, enter y, leave b, over y, over y, out text/plain 31 270,  y, end b move\""
+    // A field takes the text by itself.
+    l.haul((10.0, 20.0), (30.0, 170.0))
+    assert l.eval("d.getElementById('i').value + ' ' + document.activeElement.id") == "\"in f\"" && l.eval("heard.pop()") == "\"end a copy\""
+    let _ = l.eval(told)
+    l.haul((10.0, 20.0), (30.0, 330.0))
+    assert l.eval(told) == "\"start a, enter a, over a, leave a, end a none\""
+}
+
 test "what is in sight in a frame is what the window shows of it" {
     let l = lab("<body style='margin: 0; height: 4000px'><script>var told = []</script><iframe id=f style='position: absolute; left: 100px; border: 10px solid; width: 200px; height: 100px' srcdoc='<body style=\"margin: 0; height: 400px\"><p id=p style=\"margin: 0; height: 50px\"></p>'></iframe>")
     l.is_near = true
@@ -830,6 +878,20 @@ test "a frame hears that it has another size, but not that it got its first one"
     ]) == ""
 }
 
+test "what a frame loads first goes by the size of its element" {
+    let l = lab_with([
+        ("https://a.example/", "<script>onload = () => { const f = document.createElement('iframe'); f.src = '/in.html'; document.body.append(f) }</script>"),
+        ("https://a.example/in.html", "<picture><source media='(max-width: 10px)' srcset=narrow.svg><img src=wide.svg></picture>"),
+    ])
+    l.is_near = true
+    l.run(1000.0)
+    let names = "frames[0].performance.getEntriesByType('resource').map(e => e.name.slice(18)).join()"
+    assert l.eval(names) == "\"wide.svg\""
+    let _ = l.eval("document.querySelector('iframe').style.width = '8px'")
+    l.run(1000.0)
+    assert l.eval(names) == "\"wide.svg,narrow.svg\""
+}
+
 test "nodes go from one page to another" {
     let l = played("<style>p { color: red }</style><iframe id=f></iframe><script>var heard = []</script>")
     assert l.checks([
@@ -885,6 +947,21 @@ test "who took the window of a frame before its page came goes on with the same 
         ("[blank === late.contentWindow, blank.here, late.contentDocument.URL, loads].join()", "true,one undefined,https://a.example/one.html,2"),
         ("try { far.contentWindow.document } catch (e) { e.name }", "SecurityError"),
     ]) == ""
+}
+
+test "the page caret enters and leaves a frame in both directions" {
+    let l = lab_of([("https://a.example/", "<p>a<iframe id=f src=/in></iframe>b</p>"), ("https://a.example/in", "<p>x</p>")], Opening.blank())
+    l.is_near = true
+    l.p.hear(.Resize(View { caret_browsing: true, ..l.p.view }), l.now)
+    l.run(1000.0)
+    let seen: Vec<str> = []
+    for key in ["ArrowRight", "ArrowRight", "ArrowRight", "ArrowRight", "ArrowLeft", "ArrowLeft", "ArrowLeft"] {
+        let _ = l.ask(.Press { key: key.clone() })
+        seen.push(l.eval("(document.activeElement === f ? f.contentWindow : window).getSelection().focusNode.data + (document.activeElement === f ? f.contentWindow : window).getSelection().focusOffset").replace("\"", ""))
+        // The frame can be due to blink while the parent has the heap.
+        if seen[seen.len() - 1].starts_with("x") { assert l.p.of_number(l.frames).has_caret() }
+    }
+    assert std.text.join(seen, " ") == "a1 x0 x1 b0 x1 x0 a1"
 }
 
 test "the keyboard goes into a frame and out again" {

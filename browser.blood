@@ -38,6 +38,8 @@ pub struct Options {
     pub languages: Vec<str> = []
     /// How programs get to the network, as the system is set: `Display.ways`.
     pub ways: Vec<str> = []
+    /// Certificates that count besides those of the system: `Display.trusts`.
+    pub trusts: Vec<Vec<u8>> = []
     /// Folders of plugins besides the user's own.
     pub plugins: Vec<str> = []
     /// A socket for commands from outside, or -1, and the file it has. This closes it.
@@ -74,6 +76,7 @@ pub struct Browser {
     trim_at: u64 = std.u64.MAX
     spelling: Spelling = Spelling {}
     guessed: Guesses = Guesses {}
+    placings: Vec<Placing> = []
     captures: Captures = Captures {}
     /// The desktop lets programs show a screen or a window: `getDisplayMedia`.
     pub shows_screens: bool = false
@@ -270,6 +273,8 @@ pub enum News {
     Aims { page: u32, area: page.ItemArea }
     /// `downloads` changed.
     Downloads
+    /// The user has another file, at this path.
+    Saved(str)
     /// Somebody opened an address from outside, or went to a tab in another window: the window of `front` should come to the front, by the
     /// right of this token of the desktop, if there is one.
     Raise(str)
@@ -369,6 +374,8 @@ struct Page {
     spots: Vec<(u32, u32, u32, u32)> = []
     /// How it goes on moving when the page is late: `coast.blood`.
     coast: Coasting = Coasting {}
+    /// How far it is beyond its ends right now: `pull.blood`.
+    pull: Pull = Pull {}
     /// That picture while nobody sees it, and when it is time for that: `packed.blood`.
     packed: Option<Packed> = .None
     pack_at: u64 = std.u64.MAX
@@ -391,6 +398,11 @@ struct Page {
     caret: Option<page.Caret> = .None
     /// How far the wheel turned over it, for a frame that hasn't said yet whether that did something there.
     wheels: Vec<(f32, f32, u8)> = []
+    /// The key that was pressed in a frame last, until that says that it scrolled nothing there.
+    key: Option<(str, u8)> = .None
+    /// The files that the user holds over it, and which child they are over, and where: `Out.HeldOver`.
+    held: Vec<page.Upload> = []
+    held_in: Option<(u32, f32, f32)> = .None
     /// Where the fingers on a frame are, and how far they went that the frame hasn't taken for the page around it yet.
     fingers: Vec<(u8, f32, f32)> = []
     reach: f32 = 0.0
@@ -563,7 +575,7 @@ const MAX_ICON: u64 = 256 * 1024
 /// Pictures don't get larger than this, in device pixels.
 const MAX_SIDE: u32 = 16384
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.6.0"
 
 /// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this is the string of the
 /// browser that most know, as in all others, with our own name in the first brackets: at the end WhatsApp takes none that it doesn't know.
@@ -592,6 +604,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             network.load_cookies(profile.guests) ?? ()
             for s in profile.spaces { if s.is_apart && profile.folder != "" { for name in ["cookies", GUESTS] { network.load_cookies(std.sys.Fs.read("${profile.folder_of_user(s.user())}/$name") ?? [], s.user()) ?? () } } }
             network.use_proxies(net.Proxies.here(options.ways))
+            network.trust(options.trusts)
             if std.sys.Env.var("SSL_CERT_FILE") is .Some(path) { network.trust_file(std.sys.Fs.read_text(path) ?? "") }
             if profile.folder != "" {
                 let answers = "${cache_folder()}/answers/${file_name(profile.folder)}"
@@ -1475,6 +1488,7 @@ pub fn Browser.move_tab(mut b: Browser, id: u32, to: u64) needs { Machine } {
 /// The view of a tab: the window's, with the tab's zoom.
 fn Browser.view_of(b: Browser, id: u32) -> page.View {
     let v = if b.tab(id) is .Some(t) { b.fronts[b.front_at(b.tabs[t].window)].view } else { b.view() }
+    v.caret_browsing = b.profile.caret == .Some(true)
     let zoom = if b.tab(id) is .Some(t) { b.tabs[t].zoom } else { 1.0 }
     if b.tab(id) is .Some(t) {
         if b.night_for(t) is .Some(on) { v = page.View { dark: on, night: on, ..v } }
@@ -1508,6 +1522,14 @@ pub fn Browser.resize(mut b: Browser, view: page.View, window: u32 = 0) {
 
 fn Browser.fit_all(mut b: Browser) { for i in 0..b.pages.len() { b.fit(i) } }
 
+pub fn Browser.caret_browsing(b: Browser) -> Option<bool> { b.profile.caret }
+
+pub fn Browser.set_caret_browsing(mut b: Browser, on: bool) needs { Machine } {
+    b.profile.caret = .Some(on)
+    if b.profile.folder != "" { b.keep("${b.profile.folder}/caret", std.bytes.of_str(if on { "on\n" } else { "off\n" })) }
+    b.fit_all()
+}
+
 pub fn Browser.zoom(mut b: Browser, id: u32, zoom: f32) needs { Machine } {
     let t = b.tab(id) ?? return
     b.tabs[t].zoom = zoom.clamp(0.25, 5.0)
@@ -1524,7 +1546,7 @@ fn Browser.fit(mut b: Browser, i: u64) {
 /// Copies a row of the picture of any page, from `(x, y)` on. Answers how many pixels of `to` are in it.
 pub fn Browser.row(b: Browser, number: u32, x: u32, y: u32, mut to: [u32]) -> u64 needs { Machine } {
     let i = b.page(number) ?? return 0
-    if b.pages[i].sheet.lies.across > 0 { return b.pages[i].coast.row(b.pages[i].sheet, x, y, mut to) }
+    if b.pages[i].sheet.lies.across > 0 { return b.pages[i].coast.row(b.pages[i].sheet, x, y, mut to, b.pages[i].pull.rows()) }
     let p: view paint.Bitmap = b.pages[i].picture
     if y >= p.height || x >= p.width { return 0 }
     let (at, n) = (y.to_u64() * p.width.to_u64() + x.to_u64(), std.num.min((p.width - x).to_u64(), to.len))
@@ -1584,7 +1606,12 @@ pub fn Browser.is_as_large(b: Browser, number: u32) -> bool {
 pub fn Browser.send(mut b: Browser, number: u32, message: page.In) needs { std.sys.Clock } {
     let i = b.page(number) ?? return
     if message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(_) | .Paste(_) | .Access(.Press(_)) | .Little { .. } { b.touch(i) }
-    if message is .MouseLeft { b.pages[i].has_mouse = false }
+    if message is .MouseLeft {
+        b.pages[i].has_mouse = false
+        b.pages[i].held = []
+        b.pages[i].held_in = .None
+    }
+    if message is .Files { files, dropped, .. } && !dropped { b.pages[i].held = files.clone() }
     if message is .Mouse(m) {
         // A finger is nowhere once it is gone.
         b.pages[i].has_mouse = m.finger == 0
@@ -1681,8 +1708,11 @@ fn Browser.moves_page(mut b: Browser, number: u32, n: page.Navigation) -> bool {
     true
 }
 
-/// `Options.ways` are others now.
-pub fn Browser.use_ways(b: Browser, ways: [str]) needs { Machine } { b.net.use_proxies(net.Proxies.here(ways)) }
+/// `Options.ways` and `Options.trusts` are others now.
+pub fn Browser.use_ways(b: Browser, ways: [str], trusts: Vec<Vec<u8>>) needs { Machine } {
+    b.net.use_proxies(net.Proxies.here(ways))
+    b.net.trust(trusts)
+}
 
 /// Loads a document into a tab, unless its page has a reason to stay. `from`: the page that leads there.
 fn Browser.load(mut b: Browser, id: u32, from: Option<u32>, move n: page.Navigation, how: Arrival) needs { Machine } {
