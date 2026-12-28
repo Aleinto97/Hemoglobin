@@ -287,9 +287,6 @@ fn Page.fit_frames(mut p: Page) {
             let home = p.realm
             js.turn(mut p, realm)
             p.take_view(view)
-            // It may have had this size for a while: `fit_view`. What it painted meanwhile was cut to the last one here: `child_picture`.
-            p.screen.whole = true
-            p.screen.changed = true
             js.turn(mut p, home)
         }
     }
@@ -377,23 +374,33 @@ fn Page.child_picture(mut p: Page, id: u32, x: u32, y: u32, width: u32, height: 
     let b = p.images.nodes.remove(n.i) ?? paint.Bitmap { width: 0, height: 0, pixels: [], opaque: false }
     // It has another size now, and may not have heard of that when it painted this. All of it comes soon, and until then the last one stays.
     if b.width != w || b.height != h { b = b.sized(w, h) }
-    // For paper it has more pixels than the page has on the screen, where that is again by now.
-    b.density = view.scale / if p.tree.boxes.is_empty() { 1.0 } else { p.css.style(n).zoom }
+    b.density = p.density_of(i)
     let across = std.num.min(width, w.saturating_sub(x)).to_u64()
-    // What is behind it only matters where it shows.
-    let solid = true
     for row in 0..std.num.min(height, h.saturating_sub(y)).to_u64() {
         let from = row * width.to_u64() * 4
         let to = (row + y.to_u64()) * w.to_u64() + x.to_u64()
-        for k in 0..across {
-            let c = std.bytes.load_u32_le(pixels, from + k * 4)
-            b.pixels[to + k] = c
-            solid = solid && c >= 0xFF00_0000
-        }
+        for k in 0..across { b.pixels[to + k] = std.bytes.load_u32_le(pixels, from + k * 4) }
     }
-    b.opaque = solid && (b.opaque || !b.pixels.any({ c => c < 0xFF00_0000 }))
+    // What is behind it only matters where it shows.
+    b.opaque = b.is_solid([if b.opaque { paint.Area { x0: x.to_i32(), y0: y.to_i32(), x1: (x + width).to_i32(), y1: (y + height).to_i32() } } else { b.area() }])
     p.images.nodes.insert(n.i, move b)
     p.note_patch(id, paint.Rect { x: x.to_f32(), y: y.to_f32(), w: width.to_f32(), h: height.to_f32() })
+}
+
+/// For paper a frame has more pixels than the page has on the screen, where that is again by now.
+priv fn Page.density_of(p: Page, i: u64) -> f32 { p.children.all[i].view.scale / if p.tree.boxes.is_empty() { 1.0 } else { p.css.style(p.children.all[i].node).zoom } }
+
+fn Page.has_picture_of(p: Page, id: u32, width: u32, height: u32) -> bool { p.node_of_child(id) is .Some(n) && p.images.nodes.get_view(n.i) is .Some(b) && (b.width, b.height) == (width, height) }
+
+/// The picture of a frame that lives here, for that to paint on: `Page.picture_around`.
+fn Page.lend_picture(mut p: Page, id: u32) -> Option<paint.Bitmap> { p.images.nodes.remove(p.node_of_child(id)?.i) }
+
+/// Takes it back. These parts are new.
+fn Page.keep_picture(mut p: Page, id: u32, move b: paint.Bitmap, parts: Vec<paint.Area>) {
+    let i = p.children.place_by(id) ?? return
+    b.density = p.density_of(i)
+    p.images.nodes.insert(p.children.all[i].node.i, move b)
+    for a in parts { p.note_patch(id, a.rect()) }
 }
 
 /// The picture of a frame moved, all but these parts.
