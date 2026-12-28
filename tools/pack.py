@@ -95,8 +95,9 @@ def built(folder):
 
 def clang_for_all(folder):
     clang = folder / 'clang'
-    # Of two such options the linker follows the last. And only what the profile knows to run seldom is made small, not what it never saw, such as films.
-    more = '-Wl,-mllvm,-pgso-cold-code-only' if MAC else '-static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting'
+    # Of two such options the linker follows the last. And only what the profile knows to run seldom is made small: neither what it never saw, such as films,
+    # nor all that isn't among the hottest, which LLVM makes small as well once a profile has more than 12,500 hot places.
+    more = '-Wl,-mllvm,-pgso-cold-code-only' + ('' if MAC else ' -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting')
     clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
 exec clang "$@" {more}
