@@ -234,7 +234,7 @@ test "a server that plays tricks with its hello" {
         ([hello_of(any, 0x1301, [(43u16, [3u8, 3])])], "another version"),
         ([hello_of(any, 0x1301, [newer_name(), curve_half()])], "a curve that nobody offered"),
         ([hello_of(any, 0x1301, [newer_name()])], "a curve that nobody offered"),
-        ([hello_of(any, 0xC02B, [])], "no secure renegotiation"),
+        ([hello_of(any, 0xC02B, [(0xFF01u16, [1u8, 7])])], "a renegotiation that never was"),
     ]
     for (hellos, why) in tricks {
         let s = newer_side("localhost", 2027)
@@ -244,6 +244,14 @@ test "a server that plays tricks with its hello" {
         for h in hellos { said = hear_out(mut s, tls.TrustStore.new(), h, mut tx) }
         s.wipe()
         assert said.contains(why)
+    }
+    // Nothing is wrong with one that says less.
+    let old: Vec<Vec<(u16, Vec<u8>)>> = [[], [(0xFF01, [0])]]
+    for more in old {
+        let (s, tx) = (newer_side("localhost", 2027), std.bytes.Bytes.new())
+        s.begin(mut tx) ?? ()
+        assert hear_out(mut s, tls.TrustStore.new(), hello_of(any, 0xC02B, more), mut tx) is "ready" | "no end"
+        s.wipe()
     }
     // What it may ask for: a half on another curve, or to hear some words again.
     let wishes: Vec<((u16, Vec<u8>), u64)> = [(curve_wish(P256), 65), (curve_wish(P384), 97), (curve_wish(HYBRID), KEM_PUBLIC + 32), ((44, [0, 2, 0xAB, 0xCD]), 0)]
@@ -431,14 +439,54 @@ priv fn hellos_for(net: Net, answer: [u8]) -> (Vec<u64>, str) needs { Outside, s
     (all, said)
 }
 
-test "a server that takes nothing hears the short hello and the whole one, and that is all" {
+/// A certificate of RSA for localhost, made with OpenSSL.
+priv const RSA_LEAF: [str; 8] = [
+    "MIIDITCCAgmgAwIBAgIUcBj3DPsuaWHhKfMKd+Gv7co9JTAwDQYJKoZIhvcNAQELBQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyODA4MzU0MFoYDzIxMjYxMjA0MDgzNTQwWjAUMRIwEAYD",
+    "VQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCZO5Clvy8pgc1ef3zkmL36B8eEoHPwBHMfY4aeF1rWbjBcTgAWvOQm6LgpmiRxY8TUov5Z1RaXcaTCT8bH6aSUrztV",
+    "sOkrXREWAF9El5OMfxXNBFqEPseRPmusTrgrEbQqLztfG+o9D4gBXzUtdWXEbMqAczIugmN3QBRzDwoHpltyJPHBqvyFoTiQzPDvdJUR0sizQT/66LyElsyxDli6MKtkKBfMXoEYQIBoVIVzm2KezooN",
+    "yNBXjRqNWhccoaRASa5Y0QuKegPXB6LX3enSa+JFIks8nNRD0UyX2/MlQmZhLjzSPmNI/ZdvpIJOfrzKzNqS5kWiGjaIdUERdBB1AgMBAAGjaTBnMB0GA1UdDgQWBBTjhE4wOTtb4bR1yGTzmoUKhrHP",
+    "DDAfBgNVHSMEGDAWgBTjhE4wOTtb4bR1yGTzmoUKhrHPDDAPBgNVHRMBAf8EBTADAQH/MBQGA1UdEQQNMAuCCWxvY2FsaG9zdDANBgkqhkiG9w0BAQsFAAOCAQEAVX7VFcEPxmFsBUW2gJF4qsX6WFbY",
+    "bSVNDnfHAQBnsOlIYfCl4llN3iTH/yLLfjScvJc0Uv/nHVPQmnq5L42wfz6hsUr+6a0IYHfqdzm83gIS4pj2Zkn74LgRWKc1LdBkniLbj/kkX+J4mQaTGLN57deiL2IJE/ydw0h9laCktZ+65Z0tde+7",
+    "2/QpovumH47+xwZEtp9ePBdU5y7sAUanXiKB4c1igzHzqwPyObEOFnKkS+kvODxlhVlqUA78qUEbc769msMZPTi7TGVBN4bChuKvQ9Ju/QaE/VJqLN4CNMzvQ6IRgouxV54xiFytQFy1X07fa5rkZ4Nf",
+    "l4McjmqbnA",
+]
+
+test "a server without a fresh key gets our secret under the key of its certificate, once it was offered that" {
+    let any: Vec<u8> = Vec.filled(32, 7)
+    let (one, list, all) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    put_block(mut one, 3, bytes_of(RSA_LEAF))
+    put_block(mut list, 3, one.view_of())
+    all.push_byte(CERTIFICATE)
+    put_block(mut all, 3, list.view_of())
+    all.push_bytes([14, 0, 0, 0])
+    let rest = std.bytes.Bytes.new()
+    put_record(mut rest, HANDSHAKE, all.view_of())
+    for (suite, rusty, why) in [(0x009Cu16, true, "no end"), (0x009D, true, "no end"), (0x009C, false, "a cipher that nobody offered"), (0x002F, true, "a cipher that nobody offered")] {
+        let (s, tx) = (newer_side("localhost", 2027), std.bytes.Bytes.new())
+        s.older.rusty = rusty
+        s.trust = .Any
+        s.begin(mut tx) ?? ()
+        tx.clear()
+        let hello = hello_of(any, suite, [])
+        hello.push_bytes(rest.view_of())
+        assert hear_out(mut s, tls.TrustStore.new(), hello, mut tx).contains(why)
+        s.wipe()
+        if why != "no end" { continue }
+        // What OpenSSL opened with the key: 3, 3 and our random bytes. It is in a message of kind 16.
+        let print: Vec<u8> = Vec.zeroed_u8(32)
+        tls.hash_into(.Sha256, tx.view_range(11, 267), mut print)
+        assert tx.view_range(0, 11) == [22u8, 3, 3, 1, 6, 16, 0, 1, 2, 1, 0] && print == bytes_of(["3qRUB36z5DXaJAbbgVLVG3kZvZ+8RbFl1o/MN+lHNeA"])
+    }
+}
+
+test "a server that takes nothing hears the short hello, the whole one, and that with two old ciphers behind the others, and that is all" {
     provide { std.sys.Host, std.os.Libc, hemo.Win32, std.tasks.PoolTasks } {
         assert online { net, mut _l, _site, _seen =>
             for (answer, want) in [("", "it closed the connection"), ("\u{15}\u{3}\u{3}\0\u{2}\u{2}(", NO_MATCH)] {
                 let (sizes, why) = hellos_for(net, answer)
-                assert sizes.len() == 2 && sizes[0] < sizes[1] && sizes[1] < 600 && why.ends_with(want)
+                assert sizes.len() == 3 && sizes[0] < sizes[1] && sizes[2] == sizes[1] + 4 && sizes[2] < 600 && why.ends_with(want)
             }
-            assert std.sync.Shared.with_mutex(net.state, { mut s => s.whole.len() == 0 })
+            assert std.sync.Shared.with_mutex(net.state, { mut s => s.whole.len() + s.rusty.len() == 0 })
         }
     }
 }
