@@ -55,6 +55,8 @@ struct State {
     jobs: Vec<Job>
     /// Messages that don't come from a thread.
     news: Vec<(u64, page.In)> = []
+    /// What connections made on this network have in common, without keeping any addresses in their names.
+    network: str = ""
     /// Connections that wait for another request.
     idle: Vec<Conn>
     /// Those that take many at once.
@@ -259,15 +261,41 @@ pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> 
     }
 }
 
+struct Network {
+    gap: u64 = 0
+    addresses: Option<Vec<u32>> = .None
+}
+
+/// A laptop can be on another network before the old connections time out. Only the wall clock goes on in sleep.
+fn Network.note(mut last: Network, n: Net, gap: u64, all: Option<Vec<std.sys.Ipv4Addr>>) {
+    let changed = last.gap != 0 && gap.saturating_sub(last.gap) > DOUBT
+    last.gap = gap
+    if all is .Some(found) {
+        let addresses = [a.addr for a in found]
+        addresses.sort()
+        addresses.dedup()
+        if last.addresses is .Some(old) && old != addresses { changed = true }
+        last.addresses = .Some(move addresses)
+    }
+    if changed { std.sync.Shared.with_mutex(n.state, { mut s => s.network = " on ${std.sync.next_unique_id()}" }) }
+}
+
 /// Gives every request a thread of its own, until `stop`.
 pub fn Net.run(n: Net) needs { Outside, std.tasks.Tasks } {
     scope {
         let hands: Vec<Working> = Vec.new_linear()
         let due = 0u64
+        let (network, checked) = (Network {}, 0u64)
         loop {
             match n.orders.recv() ?? .Stop {
                 .Start(key) => {
                     if std.os.target() is .Windows { n.ask_windows(mut due) }
+                    let wall = wall_now()
+                    if wall < checked || wall - checked >= SECOND {
+                        checked = wall
+                        // shortcut: IPv6-only and route-only changes need system notifications when those are available.
+                        network.note(n, wall.saturating_sub(std.sys.Clock.now()), (try std.sys.Net.local_addrs()).ok())
+                    }
                     let task: std.tasks.Task<(), std.tasks.NoError> = fork { n.work(key) }
                     hands.push_linear(Working { key, task: move task })
                 }
