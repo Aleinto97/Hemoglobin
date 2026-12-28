@@ -91,7 +91,7 @@ priv fn read_stack(mut p: page.Page, cell: Object, o: Object) -> Value fails { T
         let prepare = get(mut p, ctor, p.vm.key("prepareStackTrace"))?
         if p.vm.is_callable(prepare) {
             let frames = trace_calls(p.vm.text(p.vm.element(cell, 0).as_str()))
-            let sites = p.vm.new_array([call_site(mut p, name, url, line, column) for (name, url, line, column) in frames])
+            let sites = p.vm.new_array([call_site(mut p, frames, i) for i in 0..frames.len()])
             call(mut p, prepare, ctor.value(), [o.value(), sites.value()])?
         } else { error_stack(mut p, cell, o) }
     }
@@ -103,20 +103,30 @@ priv fn read_stack(mut p: page.Page, cell: Object, o: Object) -> Value fails { T
 }
 
 /// The callsites of the stack trace API. Keep no reference to a caller or its receiver.
-// shortcut: read the names from the ordinary trace, keep separate names if scripts need aliases with dots
-priv fn call_site(mut p: page.Page, name: str, url: str, line: u32, column: u32) -> Value {
+// shortcut: read the ordinary trace, keep separate fields if scripts need dotted names or nested eval origins
+priv fn call_site(mut p: page.Page, frames: [(str, str, u32, u32)], at: u64) -> Value {
+    let (name, url, line, column) = frames[at].clone()
     let o = p.vm.new_object()
     let place = "$url:$line:$column"
     let makes = name.starts_with("new ")
-    let title = if makes { name[4..].clone() } else { name[..name.find(" [as ") ?? name.len()].clone() }
+    let alias = if name.ends_with("]") { name.find(" [as ") ?? name.len() } else { name.len() }
+    let title = if makes { name[4..].clone() } else { name[..alias].clone() }
     let dot: Option<u64> = if makes { .None } else { (try title.rfind(".")).ok() }
     let class = if dot is .Some(i) { p.vm.new_str(title[..i].clone()).value() } else { NULL }
     let function = if dot is .Some(i) { title[i + 1..].clone() } else { title }
+    let called = if function == "" || function == "<anonymous>" { NULL } else { p.vm.new_str(function).value() }
+    let method = if dot.is_none() { NULL } else if alias < name.len() { p.vm.new_str(name[alias + 5..name.len() - 1].clone()).value() } else { called }
+    let evaluated = name == "eval" || url == "<anonymous>"
+    let script = if url == "<anonymous>" { UNDEFINED } else { p.vm.new_str(move url).value() }
+    let origin = if !evaluated { UNDEFINED } else if script.is_undefined() && at + 1 < frames.len() {
+        let (from, file, row, col) = frames[at + 1].clone()
+        p.vm.new_str("eval at ${if from == "" { "<anonymous>" } else { from }} ($file:$row:$col)").value()
+    } else { script }
     for (key, value) in [
-        ("getFileName", if url == "<anonymous>" { UNDEFINED } else { p.vm.new_str(url.clone()).value() }),
+        ("getFileName", if evaluated { UNDEFINED } else { script }), ("getScriptNameOrSourceURL", script), ("getEvalOrigin", origin),
         ("getLineNumber", Value.int(line.to_u64())), ("getColumnNumber", Value.int(column.to_u64())),
-        ("getFunctionName", if function == "" || function == "<anonymous>" { NULL } else { p.vm.new_str(function).value() }),
-        ("getTypeName", class), ("isNative", FALSE), ("isEval", Value.bool(url == "<anonymous>")),
+        ("getFunctionName", called), ("getMethodName", method), ("getTypeName", class),
+        ("isNative", FALSE), ("isEval", Value.bool(evaluated)),
         ("isConstructor", Value.bool(makes)), ("isToplevel", Value.bool(!makes && dot.is_none())),
         ("toString", p.vm.new_str(if name == "" { place } else { "$name ($place)" }).value()),
     ] {
