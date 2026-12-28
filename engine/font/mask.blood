@@ -61,8 +61,9 @@ priv fn Fonts.draw_mask(mut f: Fonts, key: MaskKey, size: f32) -> u64 {
         f.masks = Masks { strength: f.masks.strength, curves: std.mem.take(mut f.masks.curves), ..Masks.new() }
         let _ = f.masks.index.ensure(key, ())
     }
-    let whole = key.shift & STRONG != 0 && f.masks.strength.whole
-    let path = f.outline(key.face, key.glyph, size)
+    let strength = if key.shift & STRONG != 0 { f.masks.strength } else { paint.Strength {} }
+    let whole = strength.whole
+    let path = f.outline(key.face, key.glyph, size, if strength.grows { 1.0 } else { 0.0 })
     fit_box(mut path, size)
     if key.shift & FITTED != 0 { f.fit(mut path, key.face, key.glyph, size, whole) }
     let shift = (key.shift & 3).to_f32() * 0.25
@@ -122,8 +123,13 @@ priv fn Masks.strengthen(m: Masks, mut mask: Mask, ink: u64) {
 priv fn curves_of(s: paint.Strength) -> Vec<u8> { [(255.0 * stronger((k % 256).to_f32() / 255.0, (k / 256).to_f32() / 7.0, s)).round().to_u8() for k in 0..2048u32] }
 
 /// How much of its ink a pixel gets that a letter covers by the part `c`: ink and paper mix as light does, and dark ink is a little more than that. Nobody knows
-/// the paper here, so it is taken for the opposite of the ink. These are the numbers that letters in Edge show, whatever a user picks for them.
+/// the paper here, so it is taken for the opposite of the ink. These are the numbers that letters in Edge show, whatever a user picks for them. On macOS Chrome
+/// shows four steps of ink, from black, which gets what it covers, to white.
 priv fn stronger(c: f32, ink: f32, s: paint.Strength) -> f32 {
+    if s.grows {
+        let step = (ink * 3.5).floor()
+        return c + c * (1.0 - c) * (step / 3.0 + if step == 1.0 || step == 2.0 { 0.47 * (c - 0.5) } else { 0.0 })
+    }
     let paper = 1.0 - ink
     let c = c + c * (1.0 - c) * s.contrast * paper.pow(s.gamma)
     if (ink - paper).abs() < 0.01 { return c }
@@ -182,8 +188,9 @@ priv fn contours(path: paint.Path) -> Vec<paint.Path> {
     out
 }
 
-/// The outline of a glyph, for sizes and transforms where the cache doesn't help.
-pub fn Fonts.outline(mut f: Fonts, face: u32, glyph: u32, size: f32) -> paint.Path {
+/// The outline of a glyph, for sizes and transforms where the cache doesn't help. `grows`: how large a pixel of `size` is on the screen, if letters get
+/// thicker there, or 0: `paint.Strength.grows`.
+pub fn Fonts.outline(mut f: Fonts, face: u32, glyph: u32, size: f32, grows: f32 = 0.0) -> paint.Path {
     let path = paint.Path.new()
     if face >= f.faces.len() { return path }
     let looks = f.faces[face].look
@@ -200,6 +207,12 @@ pub fn Fonts.outline(mut f: Fonts, face: u32, glyph: u32, size: f32) -> paint.Pa
         path.points[i] = (path.points[i] + y * lean) * k
         path.points[i + 1] = -y * k
         i += 2
+    }
+    if grows > 0.0 {
+        // Measured in Chrome 159 on macOS 26 with bars and slopes, from 11 to 64 pixels. The letter still stands on its line.
+        let by = (size * grows * 0.0057).min(0.3) / grows
+        thicken(mut path, by)
+        for i in 0..path.points.len() / 2 { path.points[2 * i + 1] -= by }
     }
     path
 }
