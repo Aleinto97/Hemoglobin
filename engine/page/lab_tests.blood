@@ -459,6 +459,11 @@ fn Lab.hear(mut l: Lab) {
                 if m is .Some(x) { l.said.push("place ${x.at.round().to_u64()} of ${x.length.round().to_u64()} by ${x.rate} ${x.can_seek}") }
             }
             .Cover { across, pixels } => l.said.push("cover $across ${pixels.len()}")
+            .Drags(.Some(d)) => {
+                let (n, look) = (d.look.pixels.len(), d.look)
+                l.said.push("drags ${look.across}x${if n == 0 { 0 } else { n / look.across.to_u64() }} at ${d.area.x.round()} ${d.area.y.round()}${if n == 0 { "" } else { " ${look.pixels[0]} ${look.pixels[n - 1]}" }}")
+            }
+            .Notify { title, picture, stays, .. } => l.said.push("shows $title ${picture.across} ${picture.pixels.len()}${if stays { " for good" } else { "" }}")
             .Sound { id, rate, at, samples, .. } => l.said.push("sound $id $rate ${samples.len() / 4} $at")
             .Choose(c) => l.said.push("choose ${ChooseKind.name(ChooseKind.index(c.kind))} ${c.value} from ${c.min} to ${c.max}${std.text.join([", ${x.0} ${x.1}" for x in c.suggested], "")}")
             .Login { x, y, width, height, room, name } => l.said.push("login ${x.to_i32()} ${y.to_i32()} ${width.to_i32()} ${height.to_i32()}${if room == 0 { "" } else { ", new for $name: $room" }}")
@@ -1415,6 +1420,15 @@ test "a service worker shows notifications, and hears what the user does with th
     assert l.log() == "NotificationEvent no 5\nhttps://a.example/room\n\nTypeError\nnotificationclose Hi"
 }
 
+test "a notification takes its picture along, and those after it wait for that" {
+    let l = played("<script>const log = []</script>")
+    l.p.hear(.Dress(Costume { grants: [("notifications", "granted")] }), l.now)
+    let blue = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
+    let _ = l.eval("const all = [['Ann', '$blue'], ['Bob', undefined, true], ['Cat', '/none.png'], ['Dan', '$blue']].map(([t, icon, requireInteraction]) => { const n = new Notification(t, { icon, requireInteraction }); n.onclose = () => log.push(t); return n }); all[3].close()")
+    l.run(100.0)
+    assert [x.clone() for x in l.said if x.starts_with("shows")] == ["shows Ann 1 1", "shows Bob 0 0 for good", "shows Cat 0 0"] && l.eval("log.join()") == "\"Dan\""
+}
+
 test "a service worker whose script throws is none, and one that comes back has its scripts" {
     for (source, module, why) in [
         ("throw new Error('no')", false, "Error: no"), ("throw new Error('no')", true, "Error: no"), ("await 1", true, "TypeError: Top-level await"),
@@ -1869,6 +1883,26 @@ test "whether an answer waits for a timer goes by how long that takes, and not b
     // Trackers set one after the other.
     let l = lab("<script>const go = () => setTimeout(go, 200); go()</script>")
     assert l.time_of(.Wait { condition: .Settled, timeout: 5000 }) < 400.0
+}
+
+test "an empty page waits only while something can still come" {
+    let words: Command = .Wait { condition: .Readable, timeout: 5000 }
+    let l = lab("<main></main><script>setTimeout(() => document.body.append('Ready'), 1100); setInterval(() => {}, 800)</script>")
+    let _ = l.time_of(.Wait { condition: .Settled, timeout: 5000 })
+    let took = l.time_of(words.clone())
+    assert took > 800.0 && took < 1200.0 && l.ask(.Snapshot { target: "" }, 10.0).contains("Ready")
+    for body in ["", "<input><script>setInterval(() => {}, 800)</script>", "<script>setTimeout(() => {}, 60000)</script>"] {
+        let l = lab(body)
+        let _ = l.time_of(.Wait { condition: .Settled, timeout: 5000 })
+        assert l.time_of(words.clone()) < 50.0
+    }
+    let l = lab("<script>setTimeout(() => {}, 700)</script>")
+    let took = l.time_of(words.clone())
+    assert took >= 700.0 && took < 800.0
+    let l = lab("<script>fetch('/slow')</script>")
+    l.holds = true
+    let took = l.time_of(words)
+    assert l.waiting.len() == 1 && took >= 5000.0 && took < 5100.0
 }
 
 test "what an action moves step by step has ended before the answer, unless it goes on for ever" {
@@ -3770,6 +3804,28 @@ test "scripts hear of the mouse once for each picture, and of all the places whe
     l.run(5.0)
     assert l.p.inbox.is_empty()
     assert l.eval("[moves.length > 4 && moves.length < 9, moves.at(-1), all.length, clicks].join()") == "\"true,120,101,1\""
+}
+
+test "what goes along with the mouse is how something looked when the drag began, or what setDragImage says" {
+    let l = played("<style>* { margin: 0 } div { width: 60px; height: 40px; background: #0a0 }</style><div id=a draggable=true></div><div id=b draggable=true style='background: #00a; box-shadow: 10px 0 #a00'></div><div draggable=true style='width: 2000px'></div>
+        <canvas id=c width=30 height=20 style='position: absolute; left: -500px'></canvas><p id=t>Some text</p><script>
+        c.getContext('2d').fillRect(0, 0, 30, 20)
+        let image
+        ondragstart = e => { if (image) e.dataTransfer.setDragImage(image, 5, 7); setTimeout(() => e.target.style.opacity = 0) }
+        </script>")
+    let all: Vec<str> = []
+    // One, one with a shadow, one that is too large, a canvas beside the view, one that nobody sees, as pages do that want no picture, and nothing.
+    for (script, y) in [("", 10.0f32), ("", 50.0), ("", 90.0), ("a.style.opacity = 1; image = c", 10.0), ("a.style.opacity = 1; image = document.createElement('canvas'); image.width = image.height = 1", 10.0), ("a.style.opacity = 1; image = document.createElement('p')", 10.0)] {
+        if script != "" { let _ = l.eval(script) }
+        l.said.clear()
+        for (kind, x) in [(MouseKind.Down, 20.0f32), (.Move, 30.0), (.Up, 30.0)] {
+            l.p.hear(.Mouse(Mouse { kind, x, y, button: 0, buttons: if kind == .Up { 0 } else { 1 }, clicks: 1, mods: 0 }), l.now)
+            l.run(50.0)
+        }
+        for x in l.said { if x.starts_with("drags") { all.push(x[6..].clone()) } }
+    }
+    let (green, blue, red, black) = (0xFF00_AA00u32, 0xFF00_00AAu32, 0xFFAA_0000u32, 0xFF00_0000u32)
+    assert all == ["60x40 at -20.0 -10.0 $green $green", "70x40 at -20.0 -10.0 $blue $red", "798x17 at -8.0 -5.0 0 $green", "30x20 at -5.0 -7.0 $black $black", "1x1 at -5.0 -7.0 0 0", "0x0 at -20.0 -10.0"]
 }
 
 test "what moves goes from one picture of the screen to the next, however late the page hears of it" {
