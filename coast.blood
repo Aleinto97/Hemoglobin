@@ -47,7 +47,13 @@ const MOST_TURNS: u64 = 500
 /// Whether that makes sense for a picture that lies like this in the memory of the page.
 priv fn is_sound(x: page.Coast, l: Lies) -> bool {
     x.above.to_u64() + x.below.to_u64() <= l.spare.to_u64() && x.stays.len() <= MOST_STAYING && x.left.is_finite() && x.left.abs() < 1.0e6 && x.speed.is_finite() && x.speed.abs() < 1.0e4 && x.up >= 0.0 && x.down >= 0.0 && x.at.is_finite() && x.heard.is_finite()
-        && x.stays.all({ a => a.x < l.across && a.y < l.high && a.width > 0 && a.height > 0 && a.width <= l.across - a.x && a.height <= l.high - a.y })
+        && x.stays.all({ a => a.x < l.across && a.y < l.high && a.width > 0 && a.height > 0 && a.width <= l.across - a.x && a.height <= l.high - a.y }) && are_sound(x.under, l)
+}
+
+/// The same for what lies below them.
+priv fn are_sound(all: [page.Under], l: Lies) -> bool {
+    let room = l.below().1
+    all.len() <= MOST_STAYING && all.all({ u => u.width > 0 && u.height > 0 && u.x < l.across && u.width <= l.across - u.x && u.y.to_i64().abs() < 1_000_000 && u.height < 1_000_000 && u.at <= room && u.size() <= room - u.at })
 }
 
 /// So many rows are painted beyond the view now.
@@ -55,6 +61,9 @@ fn Coasting.hear_rows(mut c: Coasting, above: u32, below: u32, l: Lies) {
     let is_sound = above.to_u64() + below.to_u64() <= l.spare.to_u64()
     if c.said is .Some(x) { c.said = .Some(page.Coast { above: if is_sound { above } else { 0 }, below: if is_sound { below } else { 0 }, ..x.clone() }) }
 }
+
+/// This is painted now of what lies below what stays.
+fn Coasting.hear_under(mut c: Coasting, move all: Vec<page.Under>, l: Lies) { if c.said is .Some(x) { c.said = .Some(page.Coast { under: if are_sound(all, l) { move all } else { [] }, ..x.clone() }) } }
 
 /// The page has a new picture, which is so many rows further down than the last one. What shows stays where it is, if that was on its own way.
 fn Coasting.take(mut c: Coasting, l: Lies, now: f64, moved: i32 = 0) {
@@ -158,19 +167,29 @@ fn Coasting.place(c: Coasting, l: Lies) -> i32 {
 /// Row `y` of the view, so many rows further up in it.
 priv fn higher(y: u32, by: i32, l: Lies) -> u32 { std.num.clamp(y.to_i64() - by.to_i64(), 0, l.high.to_i64()).to_u32() }
 
-/// Whether what stays lies over all that would go along of it, once the rest is so many rows further.
-priv fn Coasting.is_covered(c: Coasting, l: Lies, by: i32) -> bool {
-    let said: view page.Coast = c.said ?? return by == 0
-    if by == 0 { return true }
+/// Where something shows that stays, in the rows that go along, once those are so many further: `page.Under` covers that. What stays lies over the rest of it.
+priv fn Coasting.traces(c: Coasting, l: Lies, by: i32) -> Vec<ui.Part> {
+    let out: Vec<ui.Part> = []
+    let said: view page.Coast = c.said ?? return out
+    if by == 0 { return out }
     let all = [ui.Part.of(a.x, a.y, a.width, a.height) for a in said.stays]
     for a in all {
         let (y0, y1) = (higher(a.y0, by, l), higher(a.y1, by, l))
         let rest: Vec<ui.Part> = if y0 < y1 { [ui.Part { x0: a.x0, y0, x1: a.x1, y1 }] } else { [] }
         for x in all { rest = x.taken_from(rest) }
-        if !rest.is_empty() { return false }
+        out.append_move(rest)
     }
-    true
+    out
 }
+
+/// What covers such a part: with which pixel of those for that it begins, and how many are from one row to the next.
+priv fn Coasting.cover(c: Coasting, p: ui.Part, by: i32) -> Option<(u64, u32)> {
+    let (said, y): (view page.Coast, i32) = (c.said?, p.y0.to_i32() + by)
+    let u = said.under.find({ u => u.holds(p.x0, y, p.x1 - p.x0, p.y1 - p.y0) })?
+    .Some((u.at + (y - u.y).to_u64() * u.width.to_u64() + (p.x0 - u.x).to_u64(), u.width))
+}
+
+priv fn Coasting.is_covered(c: Coasting, l: Lies, by: i32) -> bool { by == 0 || c.said.is_some() && c.traces(l, by).all({ p => c.cover(p, by).is_some() }) }
 
 /// Copies a part of a row of the picture as it shows: what stays is where the page has it. `pulled`: so many rows further down it begins, also where that is beyond
 /// an end of the page. There it goes on in the colour that it has at its left edge.
@@ -184,6 +203,10 @@ fn Coasting.row(c: Coasting, s: Sheet, x: u32, y: u32, mut to: [u32], pulled: i3
         let _ = s.get(0, there, mut edge, c.by)
         for k in 0..n { to[k] = edge[0] }
     }
+    for p in c.traces(s.lies, c.by) {
+        let (from, end) = (std.num.max(p.x0, x), std.num.min(p.x1, x + n.to_u32()))
+        if y >= p.y0 && y < p.y1 && from < end && c.cover(ui.Part { x0: from, y0: y, x1: end, y1: y + 1 }, c.by) is .Some((at, _)) { s.get_under(at, mut to[(from - x).to_u64()..(end - x).to_u64()]) }
+    }
     if (c.by != 0 || pulled != 0) && c.said is .Some(said) { for a in said.stays {
         let (from, end) = (std.num.max(a.x, x), std.num.min(a.x + a.width, x + n.to_u32()))
         if y >= a.y && y < a.y + a.height && from < end { let _ = s.get(from, y, mut to[(from - x).to_u64()..(end - x).to_u64()]) }
@@ -191,15 +214,16 @@ fn Coasting.row(c: Coasting, s: Sheet, x: u32, y: u32, mut to: [u32], pulled: i3
     n
 }
 
-/// Which parts of the view show other rows than the rest, and with which pixel of the memory each begins. One that goes on behind the last row is two.
-fn Coasting.staying(c: Coasting, l: Lies) -> Vec<(ui.Part, u64)> {
-    let out: Vec<(ui.Part, u64)> = []
+/// Which parts of the view show other rows than the rest, as in `SheetPicture`, those above others last. One that goes on behind the last row is two.
+fn Coasting.staying(c: Coasting, l: Lies) -> Vec<(ui.Part, u64, u32)> {
+    let out: Vec<(ui.Part, u64, u32)> = []
     if c.by == 0 { return out }
     let said: view page.Coast = c.said ?? return out
+    for p in c.traces(l, c.by) { if c.cover(p, c.by) is .Some((at, across)) { out.push((p, l.below().0 + at, across)) } }
     for a in said.stays {
         let y = a.y
         for (x0, y0, x1, y1) in l.spots(a.x, a.y, a.x + a.width, a.y + a.height) {
-            out.push((ui.Part.of(a.x, y, x1 - x0, y1 - y0), l.from + y0.to_u64() * l.across.to_u64() + x0.to_u64()))
+            out.push((ui.Part.of(a.x, y, x1 - x0, y1 - y0), l.from + y0.to_u64() * l.across.to_u64() + x0.to_u64(), l.across))
             y += y1 - y0
         }
     }
@@ -232,6 +256,7 @@ fn Coasting.seen(c: Coasting, l: Lies, move slid: Option<Slid>, move parts: Vec<
     if down == 0 { return (.None, out) }
     let n = down.abs().to_u32()
     out.push(if down > 0 { (0, l.high - n, l.across, l.high) } else { (0, 0, l.across, n) })
+    for p in c.traces(l, down) { out.push((p.x0, p.y0, p.x1, p.y1)) }
     (.Some(Slid { x: 0, y: -down, but: if c.said is .Some(x) { x.stays.clone() } else { [] } }), out)
 }
 
@@ -263,7 +288,9 @@ pub fn Browser.coast(mut b: Browser, number: u32) needs { std.sys.Clock } {
     let down = b.pages[i].coast.by - by
     let n = std.num.min(down.abs().to_u32(), l.high)
     let but = if b.pages[i].coast.said is .Some(x) { x.stays.clone() } else { [] }
-    b.news.push(.Frame { page: number, slid: .Some(Slid { x: 0, y: -down, but }), parts: [if down > 0 { (0, l.high - n, l.across, l.high) } else { (0, 0, l.across, n) }], by_itself: true })
+    let parts: Vec<(u32, u32, u32, u32)> = [if down > 0 { (0, l.high - n, l.across, l.high) } else { (0, 0, l.across, n) }]
+    for p in b.pages[i].coast.traces(l, down) { parts.push((p.x0, p.y0, p.x1, p.y1)) }
+    b.news.push(.Frame { page: number, slid: .Some(Slid { x: 0, y: -down, but }), parts, by_itself: true })
 }
 
 /// A page of many rows for the test below: 100 of them show, with a head of ten that stays and a bar at the right.
@@ -278,7 +305,11 @@ priv struct Long {
 }
 
 /// Pixel `x` of row `y` of the view when that begins `base` rows from the start.
-priv fn Long.pixel(base: i32, x: u32, y: i32) -> u32 { if y >= 0 && y < 10 { 0xAA00_0000 | (y.to_u32() * 8 + x) } else if x == 7 && y >= 0 && y < 100 { 0xBB00_0000 | y.to_u32() } else { ((base + y) * 8 + x.to_i32()).cast_unsigned() } }
+priv fn Long.pixel(base: i32, x: u32, y: i32) -> u32 { if y >= 0 && y < 10 { 0xAA00_0000 | (y.to_u32() * 8 + x) } else if x == 7 && y >= 0 && y < 100 { 0xBB00_0000 | y.to_u32() } else { Long.bare(base, x, y) } }
+
+/// Without the head and the bar, and with a button near its end.
+priv fn Long.bare(base: i32, x: u32, y: i32) -> u32 { ((base + y) * 8 + x.to_i32()).cast_unsigned() }
+priv fn Long.buttoned(base: i32, x: u32, y: i32) -> u32 { if x > 1 && x < 5 && y > 84 && y < 94 { 0xCC00_0000 | (y.to_u32() * 8 + x) } else { Long.pixel(base, x, y) } }
 
 priv fn Long.part(base: i32, y: i32, rows: u32) -> paint.Bitmap { paint.Bitmap { width: 8, height: rows, pixels: [Long.pixel(base, (k % 8).to_u32(), y + (k / 8).to_i32()) for k in 0..rows.to_u64() * 8], opaque: true } }
 
@@ -451,6 +482,50 @@ test "what a page says of how it goes on is checked, and lasts for some seconds"
     assert c.by == 0 && c.way.is_none() && c.astray == 0.0
 }
 
+test "what stays leaves no trace in the rest where the page painted what lies below it" {
+    provide { Paper, std.os.Libc, std.tasks.PoolTasks } {
+        // A head of ten rows, a button near the end, and a bar over the last column.
+        let stays = [page.Patch { x: 0, y: 0, width: 8, height: 10 }, page.Patch { x: 2, y: 85, width: 3, height: 9 }, page.Patch { x: 7, y: 0, width: 1, height: 100 }]
+        let s = Sheet.new()
+        assert s.grow(3200) && s.put(paint.Bitmap { width: 8, height: 100, pixels: [Long.buttoned(500, (k % 8).to_u32(), (k / 8).to_i32()) for k in 0..800u64], opaque: true }, 0, 0, (8, 100), 0, 0, 8, 100)
+        s.make_spare(100)
+        assert s.lies.below() == (s.lies.from + 1600, 200)
+        for (y, n) in [(-20i32, 20u32), (100, 80)] { assert s.put_beyond(Long.part(500, y, n), y) }
+        // Some more of each than it needs for now.
+        let under = [page.Under { x: 0, y: -5, width: 8, height: 15, at: 4 }, page.Under { x: 1, y: 85, width: 5, height: 11, at: 140 }]
+        for u in under { assert s.put_under(paint.Bitmap { width: u.width, height: u.height, pixels: [Long.bare(500, u.x + (k % u.width.to_u64()).to_u32(), u.y + (k / u.width.to_u64()).to_i32()) for k in 0..u.size()], opaque: true }, u.at) }
+        assert !s.put_under(paint.Bitmap { width: 8, height: 1, pixels: Vec.filled<u32>(8, 0), opaque: true }, 193)
+        let (l, said) = (s.lies, page.Coast { above: 20, below: 80, stays: stays.to_vec(), under: under.to_vec(), left: 0.0, speed: 0.0, at: 1000.0, up: 500.0, down: 500.0, heard: 0.0 })
+        let c = Coasting { coming: .Some(said.clone()) }
+        c.take(l, 1000.0)
+        let row = Vec.filled<u32>(8, 0)
+        for by in [0i32, -1, -9, -14, -20, 1, 8, 30, 80] {
+            assert c.is_covered(l, by)
+            c.by = by
+            let shown = Vec.filled<u32>(800, 0)
+            for y in 0..100u32 { for x in 0..8u64 { shown[(y * 8).to_u64() + x] = s.word(l.from + (l.moved(by).spots(0, y, 8, y + 1)[0].1 * 8).to_u64() + x) } }
+            for (p, from, across) in c.staying(l) { for y in p.y0..p.y1 { for x in p.x0..p.x1 { shown[(y * 8 + x).to_u64()] = s.word(from + (y - p.y0).to_u64() * across.to_u64() + (x - p.x0).to_u64()) } } }
+            for y in 0..100u32 {
+                assert c.row(s, 0, y, mut row) == 8 && c.row(s, 3, y, mut row[3..]) == 5
+                for x in 0..8u32 {
+                    let want = if y < 10 || x == 7 || x > 1 && x < 5 && y > 84 && y < 94 { Long.buttoned(500, x, y.to_i32()) } else { Long.bare(500 + by, x, y.to_i32()) }
+                    assert row[x.to_u64()] == want && shown[(y * 8 + x).to_u64()] == want
+                }
+            }
+        }
+        // Without it the head hinders the way up, and the button both ways.
+        c.hear_under([under[1]], l)
+        assert !c.is_covered(l, -3) && c.is_covered(l, 3)
+        c.hear_under([under[0]], l)
+        assert !c.is_covered(l, -3) && !c.is_covered(l, 3)
+        for bad in [page.Under { at: 81, ..under[0] }, page.Under { at: std.u64.MAX, ..under[0] }, page.Under { x: 1, ..under[0] }, page.Under { width: std.u32.MAX, ..under[0] }, page.Under { height: std.u32.MAX, ..under[0] }, page.Under { y: std.i32.MIN, ..under[0] }] {
+            c.hear_under([bad], l)
+            assert c.said is .Some(x) && x.under.is_empty()
+        }
+        s.close()
+    }
+}
+
 test "the hole for a film goes along with the picture, and is larger where an edge of the view cut it" {
     let film = page.Hole { left: 5.0, top: -20.0, width: 60.0, height: 100.0, seen: page.Patch { x: 5, y: 0, width: 60, height: 80 } }
     let low = page.Hole { top: 70.4, seen: page.Patch { x: 5, y: 70, width: 60, height: 30 }, ..film }
@@ -479,7 +554,8 @@ test "what is new in the window is what the page painted, further up by as many 
     let (slid, parts) = c.seen(l, went(-15), [], 30)
     assert slid is .Some(s) && s.y == -5 && s.but.len() == 1 && parts == [(0, 95, 8, 100)]
     let (slid, parts) = c.seen(l, .None, [], 24)
-    assert slid is .Some(s) && s.y == 4 && parts == [(0, 0, 8, 4)]
+    // Up again: the head went along, too.
+    assert slid is .Some(s) && s.y == 4 && parts == [(0, 0, 8, 4), (0, 10, 8, 14)]
     assert c.seen(l, went(-90), [], -40).1 == [(0, 0, 8, 100)]
 }
 

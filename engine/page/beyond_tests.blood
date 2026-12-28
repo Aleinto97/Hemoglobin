@@ -47,7 +47,8 @@ test "a page that somebody scrolls paints rows ahead as they will be, and says h
     for k in 0..9u32 { l.p.hear(.Wheel { x: 50.0, y: 50.0, dx: 0.0, dy: 100.0, mods: NOTCH, at: l.now - 600.0 + k.to_f64() * 30.0 }, l.now) }
     l.goes = .None
     while l.p.screen.at.1 < 2130 { l.run(1.0) }
-    assert l.goes is .Some(c) && (c.above, c.below) == (600, 0) && c.left.abs() < 1.0 && c.stays.len() == 2
+    // The head is in all of those that it left behind.
+    assert l.goes is .Some(c) && (c.above, c.below) == (0, 0) && c.left.abs() < 1.0 && c.stays.len() == 2
     // At the end of the page it goes no further, though more has come there since then, and shows.
     let _ = l.eval("scrollTo(0, 1e6); window.end = scrollY")
     l.run(700.0)
@@ -64,6 +65,43 @@ test "a page that somebody scrolls paints rows ahead as they will be, and says h
     assert l.p.screen.beyond.below > 0
     l.run(9000.0)
     assert l.p.screen.beyond == Beyond {} && l.p.rows_due() == std.f64.INFINITY
+}
+
+test "a page paints what lies below things that stay, and rows ahead have nothing of those in them" {
+    let l = played("""
+        <!DOCTYPE html><style>body { margin: 0; font: 16px/20px sans-serif } header, b, nav { position: fixed; background: #fc0 } header { top: 0; left: 0; right: 0; height: 30px } b { right: 40px; bottom: 25px; width: 60px; height: 40px; border-radius: 9px } nav { position: sticky; top: 50px; width: 90px; height: 300px } p { margin: 0 0 0 100px; border-bottom: 1px solid }</style>
+        <header>Top</header><b>+</b><main><nav>Side</nav></main><script>for (let k = 0; k < 200; k++) document.querySelector('main').insertAdjacentHTML('beforeend', '<p style="background: rgb(' + k + ', 200, 90)">Row ' + k + ' of some</p>')</script>
+        """)
+    for dy in [300.0f32, 25.0, -60.0] {
+        l.strips.clear()
+        l.unders.clear()
+        l.p.hear(.Wheel { x: 50.0, y: 50.0, dx: 0.0, dy, mods: NOTCH, at: l.now }, l.now)
+        // Rows that just were below the head are of no use.
+        l.run(30.0)
+        assert dy < 0.0 || l.p.screen.beyond.above == 0
+        l.run(500.0)
+        let (b, at) = (l.p.screen.beyond, l.p.screen.at.1)
+        assert b.above > 50 && b.below > 50 && b.good_above == b.above && b.good_below == b.below
+        // Once it stands still there is all of it, for both ways, and the browser knows that.
+        for k in l.p.screen.kept { assert k.height == 600 || l.p.screen.under.any({ x => x.0.holds(k.x, k.y.to_i32(), k.width, k.height) && x.1 }) }
+        assert l.p.screen.kept.len() == 4 && l.p.screen.under.len() == 3 && l.p.next_under(true).is_none()
+        // It shows what is there when nothing is above that.
+        let _ = l.eval("document.querySelectorAll('header, b, nav').forEach(e => { e.style.visibility = 'hidden' })")
+        let all: Vec<(u32, i32, paint.Bitmap)> = [(0u32, y, b.clone()) for (y, b) in l.strips]
+        for (u, was, b) in l.unders { all.push((u.x, was + u.y, b.clone())) }
+        assert l.unders.len() >= 3 && !l.strips.is_empty()
+        for (left, top, b) in all {
+            if top < 0 { continue }
+            let _ = l.eval("scrollTo(0, ${top - 100})")
+            l.run(50.0)
+            let y = top - l.p.screen.at.1
+            for row in 0..std.num.min(b.height.to_i32(), 600 - y) { for x in 0..b.width { if left + x < 780 {
+                if l.picture.pixels[((y + row).to_u32() * 800 + left + x).to_u64()] != b.pixels[(row.to_u32() * b.width + x).to_u64()] { assert "$dy: ${left + x}, $row of $top" == "" }
+            } } }
+        }
+        let _ = l.eval("document.querySelectorAll('header, b, nav').forEach(e => { e.style.visibility = '' }); scrollTo(0, $at)")
+        l.run(300.0)
+    }
 }
 
 test "a page paints rows ahead from the first step of fingers on, though they don't rest, and before its scripts go on" {
