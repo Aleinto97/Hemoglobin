@@ -743,6 +743,13 @@ priv fn given_name(p: Page, n: dom.NodeId) -> str {
     if p.dom.is_tag(n, .Optgroup) { one_line(p.dom.attr_or_empty(n, "label")) } else { "" }
 }
 
+/// A control in a label doesn't contribute its own value to that label.
+priv fn native_labels(p: Page, n: dom.NodeId) -> str {
+    let names = ""
+    for x in web.labels_of(p.dom, n) { names.push(" ${shown_without(p, x, 0, [n], true)}") }
+    one_line(names)
+}
+
 /// The text of `n` as it is shown, with the names of pictures in it.
 priv fn shown_text(p: Page, n: dom.NodeId, level: u64) -> str { shown_without(p, n, level, [], false) }
 
@@ -770,7 +777,7 @@ priv fn shown_without(p: Page, n: dom.NodeId, level: u64, without: Vec<dom.NodeI
     let hidden = p.css.style(n).visibility != .Visible
     if (level > 0 || in_label) && !hidden {
         // A field embedded in a label stands for its value, never for a password or a file name.
-        let role = p.dom.attr_or_empty(n, "role").trim()
+        let role = p.dom.attr_or_empty(n, "role").trim().ascii_lower_str()
         if p.dom.is_tag(n, .Img) && role is "none" | "presentation" && !web.can_focus(p, n) { return "" }
         if role is "slider" | "spinbutton" || p.dom.is_tag(n, .Input) && p.dom.input_type(n) is .Number | .Range {
             for attr in ["aria-valuetext", "aria-valuenow"] {
@@ -780,9 +787,18 @@ priv fn shown_without(p: Page, n: dom.NodeId, level: u64, without: Vec<dom.NodeI
         }
         if p.dom.is_tag(n, .Input) && p.dom.input_type(n) is .Text | .Search | .Email | .Url | .Tel | .Number | .Range || p.dom.is_tag(n, .Textarea) { return " ${p.dom.typed_value(n)} " }
         if p.dom.is_tag(n, .Select) { return " ${std.text.join([p.dom.option_label(x) for x in p.dom.selected_options(n)], " ")} " }
+        if role == "listbox" {
+            let selected = ""
+            for c in inside(p, n) {
+                if p.dom.is_element(c) && p.dom.attr_or_empty(c, "aria-selected") == "true" { selected.push(" ${shown_without(p, c, level + 1, without, true)} ") }
+            }
+            return selected
+        }
         // A custom text field or combo box shows its value in its contents, not in its own label.
         let name = if role is "combobox" | "textbox" | "searchbox" { "" } else if in_label { direct_name(p, n) } else { given_name(p, n) }
         if name != "" { return " $name " }
+        // A referenced checkbox or radio contributes its native label, not its submitted value.
+        if level == 0 && p.dom.is_tag(n, .Input) && p.dom.input_type(n) is .Checkbox | .Radio { return native_labels(p, n) }
         if p.dom.is_tag(n, .Img) && !p.dom.has_attr(n, "alt") { return " ${p.dom.attr_or_empty(n, "title")} " }
     }
     let out = if hidden { "" } else { web.made_text(p, n, .Before) }
@@ -801,8 +817,8 @@ priv fn name_of(p: Page, n: dom.NodeId, role: str) -> str {
     let name = given_name(p, n)
     if name != "" { return name }
     if p.dom.is_labelable(n) {
-        for x in web.labels_of(p.dom, n) { name.push(" ${shown_without(p, x, 0, [n], true)}") }
-        if one_line(name) != "" { return one_line(name) }
+        name = native_labels(p, n)
+        if name != "" { return name }
     }
     if p.dom.is_tag(n, .Area) && p.dom.has_attr(n, "alt") { return "" }
     if p.dom.is_tag(n, .Input) && role == "button" {
