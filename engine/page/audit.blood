@@ -32,7 +32,7 @@ fn Page.audit(mut p: Page) -> str {
     let front = dom.NONE
     for n in all { if is_in_front(p, n) { front = n } }
     if front.is_some() { all.retain({ n => p.dom.is_inside(n, front) }) }
-    let used = [n for n in all if is_used(role_of(p, n)) && !p.dom.is_tag(n, .Option)]
+    let used = [n for n in all if is_used(role_of(p, n)) && !p.dom.is_tag(n, .Option) && !css.is_inert(p.css, p.dom, n)]
     let a = Audit { r, all, used }
     a.covered(mut p)
     a.on_top(mut p)
@@ -278,7 +278,7 @@ priv fn Audit.cut_off(mut a: Audit, mut p: Page) {
         let s: view css.Style = p.css.style(n)
         let is_text = p.dom.is_tag(n, .Textarea)
         let text = one_line(if is_text { p.dom.value(n) } else { p.dom.text_content(n) })
-        if x > 2.0 && p.dom.nodes[n.i].tag is .Input | .Textarea && p.dom.input_type(n) != .File && web.content_width(p, n) < s.font_size * NARROW { narrow.push(n) }
+        if x > 2.0 && p.dom.is_text_field(n) && !is_tucked && !is_faint(p, n) && web.content_width(p, n) < s.font_size * NARROW { narrow.push(n) }
         if text == "" || p.dom.is_labelable(n) && !is_text || is_tucked { continue }
         let what = if by.is_some() { "cut off by ${web.describe(p, by)}: ${lost.round().to_u32()} pixels of" }
             else if x > 2.0 && has_own_text(p, n) && s.overflow_x == .Visible { "runs over: ${x.round().to_u32()} pixels of" }
@@ -346,21 +346,35 @@ priv fn Audit.unfocused(mut a: Audit, p: Page) {
     a.tell(p, "the focus isn't in it", those)
 }
 
+/// A child can't undo aria-hidden on a parent.
+priv fn aria_hidden(d: dom.Dom, n: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if d.attr_or_empty(at, "aria-hidden") == "true" { return true }
+        at = css.flat_parent(d, at)
+    }
+    false
+}
+
 /// Fields, buttons, links and pictures that nobody can call by a name.
 priv fn Audit.nameless(mut a: Audit, p: Page) {
     let (none, hints, pictures): (Vec<dom.NodeId>, Vec<dom.NodeId>, Vec<dom.NodeId>) = ([], [], [])
+    let some: Vec<(dom.NodeId, str, dom.NodeId)> = []
     for n in a.used {
         let role = role_of(p, n)
-        if role is "clickable" | "draggable" | "gridcell" { continue }
-        if name_of(p, n, role) == "" { none.push(n) }
-        else if p.dom.nodes[n.i].tag is .Input | .Textarea && role != "button" && given_name(p, n) == "" && p.dom.attr_or_empty(n, "title") == "" && web.labels_of(p.dom, n).is_empty() { hints.push(n) }
+        if role is "clickable" | "draggable" | "gridcell" || aria_hidden(p.dom, n) { continue }
+        let name = name_of(p, n, role)
+        if name == "" { none.push(n); continue }
+        if p.dom.nodes[n.i].tag is .Input | .Textarea && role != "button" && given_name(p, n) == "" && p.dom.attr_or_empty(n, "title") == "" && web.labels_of(p.dom, n).is_empty() { hints.push(n) }
+        if role == "button" { some.push((p.dom.nodes[n.i].parent, name, n)) }
+        else if role is "textbox" | "spinbutton" | "combobox" && web.row_of(p, n) is .Some(row) { some.push((row, name, n)) }
     }
-    for n in a.all { if p.dom.is_tag(n, .Img) && !p.dom.has_attr(n, "alt") && given_name(p, n) == "" && p.dom.attr_or_empty(n, "role") == "" { pictures.push(n) } }
+    for n in a.all {
+        if p.dom.is_tag(n, .Img) && !p.dom.has_attr(n, "alt") && p.dom.attr_or_empty(n, "role") == "" && !aria_hidden(p.dom, n) && !css.is_inert(p.css, p.dom, n) && p.label_of(n) == "" { pictures.push(n) }
+    }
     // Where there are just two in one place, one of them does something else: a "+" with the name of the "-".
     // In the row of a table, fields have to tell what they are for, too: "Quantity" for the price.
-    let some: Vec<(dom.NodeId, str, dom.NodeId)> = [(p.dom.nodes[n.i].parent, name_of(p, n, "button"), n) for n in a.used if role_of(p, n) == "button"]
-    for n in a.used { if role_of(p, n) is "textbox" | "spinbutton" | "combobox" && web.row_of(p, n) is .Some(row) { some.push((row, name_of(p, n, role_of(p, n)), n)) } }
-    let twins = [x.2 for x in some if x.1 != "" && some.count({ y => y.0 == x.0 && y.1 == x.1 }) == 2]
+    let twins = [x.2 for x in some if some.count({ y => y.0 == x.0 && y.1 == x.1 }) == 2]
     a.tell(p, "two side by side with the same name", twins)
     a.tell(p, "no name", none)
     a.tell(p, "no label, only a placeholder", hints)
@@ -443,7 +457,13 @@ priv fn has_own_text(p: Page, n: dom.NodeId) -> bool {
 
 /// What comes before everything else when somebody goes through the page with Tab.
 priv fn Audit.order(mut a: Audit, p: Page) {
-    let first = [n for n in a.all if web.tab_index(p.dom, n) > 0]
+    let (first, hidden): (Vec<dom.NodeId>, Vec<dom.NodeId>) = ([], [])
+    for n in a.all {
+        let order = web.tab_index(p.dom, n)
+        if order < 0 || !web.can_focus(p, n) { continue }
+        if aria_hidden(p.dom, n) { hidden.push(n) } else if order > 0 { first.push(n) }
+    }
+    a.tell(p, "Tab reaches what aria-hidden hides", hidden)
     js.sort_by(mut first, { a, b => web.tab_index(p.dom, a).cmp(web.tab_index(p.dom, b)) })
     a.tell(p, "Tab goes there first, because of tabindex", first)
 }
@@ -469,7 +489,7 @@ priv fn Audit.small(mut a: Audit, mut p: Page) {
     let size = (0.0f32, 0.0f32)
     let targets: Vec<(dom.NodeId, paint.Rect)> = []
     for n in a.used {
-        if p.dom.is_disabled(n) || p.css.style(n).pointer_events == .None || css.is_inert(p.css, p.dom, n) || is_faint(p, n) { continue }
+        if p.dom.is_disabled(n) || p.css.style(n).pointer_events == .None || is_faint(p, n) { continue }
         let r = web.bounds(mut p, n)
         if r.w > 0.0 && r.h > 0.0 { targets.push((n, r)) }
     }
