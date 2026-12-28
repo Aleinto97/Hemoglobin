@@ -973,9 +973,9 @@ test "wayland: the first picture of a window has the format of those that let a 
         let m = event(REGISTRY, 0, [99], "hyprland_surface_manager_v1")
         m.push_u32_le(2)
         m.put_u32_le(4, m.len().to_u32() << 16)
-        assert d.shows_below() && d.shows_page(w)
+        assert d.shows_below() && d.shows_page(w, hemo.ui.Part.of(0, 0, 9, 9))
         let _ = hear(mut d, [m])
-        assert !d.shows_below() && !d.shows_page(w)
+        assert !d.shows_below() && !d.shows_page(w, hemo.ui.Part.of(0, 0, 9, 9))
         d.close_window(w)
     }
 }
@@ -1081,7 +1081,7 @@ test "wayland: a page below the window shows what is in its memory however it sc
         let d = desk()
         let _ = hear(mut d, wish(d, 1, 9, 16, []))
         let (w, sheet, r) = (window_of(d), hemo.Sheet.new(), std.rand.seeded(5))
-        assert d.shows_page(w) && sheet.grow(64)
+        assert d.shows_page(w, hemo.ui.Part.of(2, 3, 3, 12)) && sheet.grow(64)
         // Twelve rows of three pixels: as the page shows them, as they lie in its memory, and what the compositor has of that for each of the two surfaces.
         let (across, high) = (3u32, 12u32)
         let l = hemo.Lies { across, high, from: 8, first: 0 }
@@ -1241,5 +1241,62 @@ test "wayland: what stays while the page below the window goes on lies over the 
         assert d.way.tops[0].through.covers.is_empty()
         sheet.close()
         d.close_window(w)
+    }
+}
+
+/// What that object was told last with this message.
+priv fn last_words_to(all: Vec<(u32, u16, Vec<u32>)>, id: u32, what: u16) -> Vec<f32> { if all.find({ s => s.0 == id && s.1 == what }) is .Some(s) { [n.to_f32() for n in s.2] } else { [] } }
+
+test "wayland: at every scale each pixel of a page is there once, on whole points of the compositor, and the window hears of those that it has to draw" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let r = std.rand.seeded(11)
+        // In 120ths, and how many pixels are a whole number of points then.
+        for (scale, n) in [(120u32, 1u32), (150, 5), (160, 4), (180, 3), (192, 8), (210, 7), (240, 2), (300, 5), (126, 21), (60, 1), (121, 0)] {
+            let (d, sheet) = (desk(), hemo.Sheet.new())
+            let _ = hear(mut d, wish(d, 1, 900, 700, []))
+            let _ = hear(mut d, [event(d.way.tops[0].scaler, 0, [scale])])
+            let (w, k) = (window_of(d), scale.to_f32() / 120.0)
+            assert grid(own_scale(d, w)) == n && d.shows_page(w, hemo.ui.Part.of(3, 5, 400, 300)) == (n > 0) && sheet.grow(200 * 200)
+            let (across, spare, shown_last) = (90u32, if scale % 7 == 0 { 0u32 } else { 40 }, 0u64)
+            for _ in 0..80 {
+                let at = hemo.ui.Part.of(r.below(30).to_u32(), r.below(60).to_u32(), 50 + r.below(40).to_u32(), 50 + r.below(50).to_u32())
+                let l = hemo.Lies { across, high: 100, spare, first: r.below(300).to_u32() }
+                let stays: Vec<hemo.Stay> = if r.below(4) == 0 { [hemo.Stay { x: 10, y: r.below(130).to_i32() - 20, width: 30, height: 11, from: 77, across }] } else { [] }
+                if !d.shows_page(w, at) { continue }
+                let own = d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new: [(0, 0, 1, 1)], stays: stays.clone(), came: 1.0 }, at) ?? []
+                // Nothing is new after that, so the window has nothing to draw.
+                assert d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new: [], stays: stays.clone(), came: 1.0 }, at).is_none()
+                show(mut d)
+                let (all, rows) = (said(mut d), l.rows().to_u32())
+                // Where each of the two is in the window, in pixels, and which part of the memory it shows.
+                let spots: Vec<(hemo.ui.Part, u32, u32)> = []
+                for h in d.way.tops[0].through.halves {
+                    let (place, from, size) = (last_words_to(all, h.place, 1), last_words_to(all, h.view, 1), last_words_to(all, h.view, 2))
+                    let ends = [place[0] * k, place[1] * k, (place[0] + size[0]) * k, (place[1] + size[1]) * k]
+                    assert ends.all({ x => (x - x.round()).abs() < 0.01 }) && ((ends[2] - ends[0]) * 256.0 - from[2]).abs() < 0.01 && ((ends[3] - ends[1]) * 256.0 - from[3]).abs() < 0.01
+                    let (x0, y0, x1, y1) = (ends[0].round().to_u32(), ends[1].round().to_u32(), ends[2].round().to_u32(), ends[3].round().to_u32())
+                    assert x0 < x1 && y0 < y1 && from[0] + from[2] <= across.to_f32() * 256.0 && from[1] + from[3] <= rows.to_f32() * 256.0
+                    spots.push((hemo.ui.Part { x0, y0, x1, y1 }, (from[0] / 256.0).to_u32(), (from[1] / 256.0).to_u32()))
+                }
+                for y in at.y0..at.y1 { for x in at.x0..at.x1 {
+                    let here = hemo.ui.Part.of(x, y, 1, 1)
+                    if own.any({ o => o.of_both(here).is_some() }) { continue }
+                    let there = spots.filter { s => s.0.of_both(here).is_some() }
+                    assert there.len() == 1
+                    let (p, left, top) = there[0]
+                    assert (left + x - p.x0, top + y - p.y0) == (x - at.x0, (l.first + y - at.y0) % rows)
+                    shown_last += 1
+                } }
+                // What stays has a surface of its own only where a point is a pixel, and otherwise the window draws it. It draws no more than a few rows and columns besides.
+                for a in stays { if hemo.ui.Part.at(10, a.y, 30, 11).on(at) is .Some(p) { assert (n == 1) != own.contains(p) } }
+                let much = 0u32
+                for o in own { much += (o.x1 - o.x0) * (o.y1 - o.y0) }
+                assert much <= 3 * n * (at.x1 - at.x0) + 2 * n * (at.y1 - at.y0) + 30 * 11
+                drawn(mut d)
+            }
+            assert (shown_last > 0) == (n > 0)
+            sheet.close()
+        }
     }
 }

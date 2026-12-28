@@ -125,6 +125,8 @@ priv struct Shell {
     /// The page that shows through the window as it was drawn last, so that nobody has to copy it, and where: `Shell.page_spot`. And one that can paint its next
     /// picture once the display has read this one.
     through: Option<(u32, Part)> = .None
+    /// What the window draws of that itself, as the display can't have it there: `Display.show_page`.
+    own: Vec<Part> = []
     read: u32 = 0
     /// Pages whose last frame isn't on the screen yet.
     ahead: Vec<u32> = []
@@ -2873,10 +2875,10 @@ priv fn Shell.film_spot(s: Shell, d: Desktop, b: hemo.Browser) -> Option<(u32, h
 
 /// The page that shows, if the display can read its picture from where that lies, and which pixels of the window it fills.
 priv fn Shell.page_spot(s: Shell, d: Desktop, b: hemo.Browser) -> Option<(u32, Part)> {
-    if s.is_empty || !s.beside.is_empty() || !d.display.shows_page(s.w) { return .None }
+    if s.is_empty || !s.beside.is_empty() { return .None }
     let ((width, height), sheet) = (b.sheet_size(s.shown)?, s.sheet(d))
     let at = Part { x1: std.num.min(sheet.x1, sheet.x0 + width), y1: std.num.min(sheet.y1, sheet.y0 + height), ..sheet }
-    if at.x0 < at.x1 && at.y0 + 1 < at.y1 { .Some((s.shown, at)) } else { .None }
+    if d.display.shows_page(s.w, at) { .Some((s.shown, at)) } else { .None }
 }
 
 /// Draws what changed, unless the display is still busy with the last time.
@@ -2914,7 +2916,16 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
         s.soil_all()
     }
     s.through = through
-    if through is .Some((page, at)) { if b.sheet_picture(page) is .Some(x) { d.display.show_page(s.w, x, at) } } else { d.display.end_page(s.w) }
+    if through is .Some((page, at)) {
+        if b.sheet_picture(page) is .Some(x) && d.display.show_page(s.w, x, at) is .Some(own) {
+            // Those of the last picture are open again.
+            for p in std.mem.replace(mut s.own, own.clone()) { s.soil(p) }
+            for p in own { s.soil(p) }
+        }
+    } else {
+        s.own = []
+        d.display.end_page(s.w)
+    }
     let (sheet, ground, columns) = (s.sheet(d), if s.look.forced is .Some(f) { 0xFF00_0000 | f.canvas } else if s.look.dark { GROUND[1] } else { GROUND[0] }, s.columns(d))
     let parts = std.mem.take(mut s.soiled)
     if is_late {
@@ -2945,6 +2956,11 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
             if below is .Some(x) && y >= x.y0 && y < x.y1 && !s.is_empty {
                 let (from, to) = ((x.x0 - p.x0).to_u64(), (x.x1 - p.x0).to_u64())
                 if hole.is_some() { for i in from..to { row[i] = 0 } }
+                for o in s.own { if o.of_both(Part.of(x.x0, y, x.x1 - x.x0, 1)) is .Some(o) {
+                    let (from, to) = ((o.x0 - p.x0).to_u64(), (o.x1 - p.x0).to_u64())
+                    let _ = b.row(page, o.x0 - sheet.x0, y - sheet.y0, mut row[from..to])
+                    close_row(mut row[from..to], o.x0, y, if film is .Some((_, spot)) { spot.seen } else { Part.of(0, 0, 0, 0) })
+                } }
                 known = (from, if hole.is_some() { to } else { from + b.row(page, x.x0 - sheet.x0, y - sheet.y0, mut row[from..to]) })
             }
             // Whatever a page says, only the film or the page below shows through.
