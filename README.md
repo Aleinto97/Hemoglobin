@@ -16,9 +16,9 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
     curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 
-This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is. To remove it, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`, and with them `~/.local/share/hemo` and `~/.cache/hemo`, where it keeps your bookmarks, cookies and passwords.
+This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is, and in the archive it is `bin/hemo`. To remove it, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`. What it kept for you, such as bookmarks, cookies and passwords, stays in `~/.local/share/hemo` and `~/.cache/hemo` until you delete those, too.
 
-On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. With Homebrew it is `brew install --cask g-man3207/tap/hemoglobin`. The window is new there. VoiceOver reads it.
+On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and the command into `~/.local/bin`. With Homebrew it is `brew install --cask g-man3207/tap/hemoglobin`. The window is new there. VoiceOver reads it.
 
 On Windows 10 and 11 it is one line in PowerShell, and again for an update:
 
@@ -26,14 +26,21 @@ On Windows 10 and 11 it is one line in PowerShell, and again for an update:
 
 This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2. The window is new there, too. Narrator and NVDA read it. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
 
+Then it opens like any other program, or in a terminal:
+
+    hemo                            # opens a window
+    hemo news.ycombinator.com       # opens a page in it
+
+If the terminal doesn't know `hemo` yet, open a new one, or use the path that the installer printed.
+
 ## Share a tab with your agent
 
-Tell Claude Code and Codex about it once:
+Tell your agent about it once. From then on it starts `hemo mcp` by itself:
 
-    claude mcp add --scope user hemo -- hemo mcp
-    codex mcp add hemo -- hemo mcp
+    claude mcp add --scope user hemo -- hemo mcp    # Claude Code
+    codex mcp add hemo -- hemo mcp                  # Codex
 
-Then open a page with `hemo`, and say something like "I'm on this page, and the total is wrong. Could you look?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
+Then open a page in Hemoglobin, and tell your agent something like "Use hemo. I'm on this page, and the total is wrong. Could you look?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
 
     The user has selected "NaN" in e6 <span id="total">
     The user has the mouse on button "Pay now" e5
@@ -41,7 +48,7 @@ Then open a page with `hemo`, and say something like "I'm on this page, and the 
 
 - What you allow is this one tab, at this one website. If it goes elsewhere, whoever led it there, the agent only hears where that is, and you are asked again. Your other tabs, your cookies for other websites and the settings of your browser are out of its reach.
 - The toolbar says what it does right now, a ring shows where it clicks and types, and `End` sends it away. So does closing the tab. Until then every program that runs as you could use your yes, as the window can't tell them apart.
-- It can do on that website what you can do there. It waits while you type or click in the page, never takes the keyboard from the address bar, and doesn't hear what forms sent, as your password may be in there.
+- It can do on that website what you can do there, so let in only an agent that you trust. It waits while you type or click in the page, never takes the keyboard from the address bar, and doesn't hear what forms sent, as your password may be in there.
 - At a terminal, `hemo --window snapshot` does the same, and so do most of the commands below.
 
 ### Or let it work behind your window
@@ -74,18 +81,15 @@ Twelve news sites in tabs of a window, each with a yes to its question about coo
 
 | For agents | `hemo mcp` | Playwright MCP |
 |---|---:|---:|
-| A first look at 17 well-known pages | 77,000 tokens | 191,000 tokens |
+| A first look at 17 well-known pages, version 0.1.0 | 77,000 tokens | 191,000 tokens |
 | How many of their words that has | 94% | 100% |
 | The description of the tools | 700 tokens | 4,700 tokens |
 
-Agents that looked for bugs hidden in three web apps found as many with `hemo mcp` as with Playwright MCP, 88 and 89 of 90, in two thirds of the time, but they read half as much again.
+Agents that looked for 90 bugs hidden in three web apps found 88 with `hemo mcp` and 89 with Playwright MCP. With `hemo mcp` they took two thirds of the time, and read half as much again.
 
 [`bench/`](bench) has the scripts, the pages one by one, how we chose them, and the hunt for bugs.
 
 ## Browse
-
-    hemo                            # opens a window
-    hemo news.ycombinator.com
 
 <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">
