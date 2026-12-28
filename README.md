@@ -70,7 +70,7 @@ Both ran without a window, driven by Puppeteer, one after the other on the same 
 
 We also visited 100 websites in turns, each with a new profile and all of its ads. The one in the middle shows its first content after 275 ms and is loaded after 1.03 seconds, and in Chrome 159 after 326 ms and 1.04 seconds.
 
-Twelve news sites in tabs of a window, each with a yes to its question about cookies, take 2.6 GB of memory and 55 seconds of processor time here, where ads are left out from the start, and 4.6 GB and 251 seconds in Chrome 159. With all their ads they take 7.5 GB and 190 seconds here, so then Chrome needs less memory.
+Twelve news sites in tabs of a window, each with a yes to its question about cookies, take 3.2 GB of memory and 59 seconds of processor time here, where ads are left out from the start, and 4.0 GB and 253 seconds in Chrome 159. With all their ads they take 9.5 GB and 194 seconds here, so then Chrome needs much less memory.
 
 | For agents | `hemo mcp` | Playwright MCP |
 |---|---:|---:|
