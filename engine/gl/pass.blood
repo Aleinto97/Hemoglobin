@@ -474,7 +474,8 @@ struct Piece { raw: u64, corners: (u32, u32), instances: (u32, u32) }
 enum Item { Stroke(u64), Piece(Piece) }
 
 /// Items from here to there. First the corners among them go through their shaders, in jobs that can be done at the same time, and then all is painted.
-struct Round { items: (u64, u64), jobs: Vec<(u64, u64)> }
+/// `size`: about as many numbers come of the corners.
+struct Round { items: (u64, u64), jobs: Vec<(u64, u64)>, size: u64 }
 
 /// Works out how to go through it.
 priv fn Pass.cut(mut p: Pass) {
@@ -507,7 +508,7 @@ priv fn Pass.cut(mut p: Pass) {
                 from = p.items.len()
                 corners = 0
                 if numbers < ROUND { continue }
-                p.rounds.push(Round { items: (first, from), jobs: std.mem.take(mut jobs) })
+                p.rounds.push(Round { items: (first, from), jobs: std.mem.take(mut jobs), size: numbers })
                 first = from
                 numbers = 0
             }
@@ -515,7 +516,7 @@ priv fn Pass.cut(mut p: Pass) {
         }
     }
     if corners > 0 { jobs.push((from, p.items.len())) }
-    if first < p.items.len() { p.rounds.push(Round { items: (first, p.items.len()), jobs: move jobs }) }
+    if first < p.items.len() { p.rounds.push(Round { items: (first, p.items.len()), jobs: move jobs, size: numbers }) }
 }
 
 /// What a job made: the shapes, and how those of each piece are painted.
@@ -554,8 +555,10 @@ priv fn Pass.make(p: Pass, items: (u64, u64), move room: Made) -> Job {
     out
 }
 
-/// So many rounds are at work at the same time: some paint one while others do the corners of those behind it. More take more memory.
-priv const OPEN: u64 = 5
+/// So many rounds are at work at the same time at most, and no more once their corners have so many numbers, which are 24 megabytes: some paint one while others do
+/// the corners of those behind it. A mesh needs many of them, since its triangles come row by row.
+priv const MOST_OPEN: u64 = 24
+priv const BUDGET: u64 = 6 << 20
 
 /// How far those are who go through a pass. Everybody takes what can be done now, and each piece of the images goes on to the next round by itself.
 struct Progress {
@@ -565,6 +568,8 @@ struct Progress {
     /// The rounds at work, and the number of the first of them.
     open: Vec<Open>
     first: u64
+    /// How many numbers their corners have, or will have.
+    size: u64
     /// Room of earlier ones.
     spare: Vec<Made>
     /// How many things there are still to do, and how many shares were given out for that.
@@ -585,6 +590,8 @@ struct Open {
     sheet: Vec<std.sync.Shared<Sheet>>
     painters: u64
     painted: u64
+    /// Its part of `Progress.size`.
+    size: u64
 }
 
 /// What is painted in one round: strokes, and what the corners among them became.
@@ -599,20 +606,25 @@ struct Outcome { painters: Vec<Painter>, spent: u64, is_tired: bool }
 /// Starts with a pass.
 priv fn Pass.begin(p: Pass, move painters: Vec<Painter>) -> Progress {
     let count = painters.len()
-    let s = Progress { painters: [], count, open: Vec.new_linear(), first: 0, spare: [], left: p.rounds.len() * count, shares: 0, spent: 0, is_tired: false }
+    let s = Progress { painters: [], count, open: Vec.new_linear(), first: 0, size: 0, spare: [], left: p.rounds.len() * count, shares: 0, spent: 0, is_tired: false }
     for r in p.rounds { s.left += r.jobs.len() }
     for d in move painters { s.painters.push((d, 0)) }
-    for _ in 0..OPEN { s.shares += p.open_round(mut s) }
+    s.shares = p.open_rounds(mut s)
     s
 }
 
-/// Puts the next round to work. Answers how many more things can be done now.
-priv fn Pass.open_round(p: Pass, mut s: Progress) -> u64 {
-    let i = s.first + s.open.len_linear()
-    let .Some(r) = p.rounds.get_view(i) else { return 0 }
-    let jobs = r.jobs.len()
-    s.open.push_linear(Open { next: 0, left: jobs, jobs: [], sheet: Vec.new_linear(), painters: s.count, painted: 0 })
-    if jobs == 0 { p.lay_out(mut s, i) } else { jobs }
+/// Puts more rounds to work, if there is room. Answers how many more things can be done now.
+priv fn Pass.open_rounds(p: Pass, mut s: Progress) -> u64 {
+    let n: u64 = 0
+    while s.open.is_empty_linear() || s.size < BUDGET && s.open.len_linear() < MOST_OPEN {
+        let i = s.first + s.open.len_linear()
+        let .Some(r) = p.rounds.get_view(i) else { break }
+        let jobs = r.jobs.len()
+        s.size += r.size
+        s.open.push_linear(Open { next: 0, left: jobs, jobs: [], sheet: Vec.new_linear(), painters: s.count, painted: 0, size: r.size })
+        n += if jobs == 0 { p.lay_out(mut s, i) } else { jobs }
+    }
+    n
 }
 
 /// All corners of a round are through, and it can be painted. Answers how many wait for that.
@@ -654,9 +666,14 @@ priv fn Pass.put_corners(p: Pass, mut s: Progress, i: u64, job: u64, move x: Job
     s.spent += x.spent
     s.is_tired = s.is_tired || x.is_tired
     let k = i - s.first
+    // Now it is known how much that is.
+    let (guess, size) = (p.rounds[i].size / p.rounds[i].jobs.len(), x.made.size())
+    s.size = s.size.saturating_sub(guess) + size
+    s.open[k].size = s.open[k].size.saturating_sub(guess) + size
     s.open[k].jobs.push((job, move x))
     s.open[k].left -= 1
-    if s.open[k].left == 0 { p.lay_out(mut s, i) } else { 0 }
+    let more = if s.open[k].left == 0 { p.lay_out(mut s, i) } else { 0 }
+    more + p.open_rounds(mut s)
 }
 
 /// Somebody painted a round. Answers how many more things can be done now.
@@ -673,9 +690,10 @@ priv fn Pass.put_rows(p: Pass, mut s: Progress, i: u64, move d: Painter) -> u64 
     if s.open[k].painters > 0 { return more }
     // All are through with it. It is the first, since each takes them one after the other.
     let through = s.open.remove(0) ?? return more
+    s.size = s.size.saturating_sub(through.size)
     through.close(mut s.spare)
     s.first += 1
-    more + p.open_round(mut s)
+    more + p.open_rounds(mut s)
 }
 
 /// Leaves the room that it had.
