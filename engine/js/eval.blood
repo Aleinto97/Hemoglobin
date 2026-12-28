@@ -25,6 +25,25 @@ priv struct Unit {
 
 /// Parses and compiles a source, or takes over what another thread has made of it. Answers the number of its first `Code`.
 priv fn compile_unit(mut p: page.Page, move source: str, move unit: Unit, move made: Option<std.Box<Vm>> = .None) -> u32 fails { Throw } {
+    let url = source_url(source) ?? unit.url.clone()
+    let terms = if unit.evaluated && p.vm.exec.running_source() is .Some(s) { p.vm.exec.sources[s].terms } else { unit.terms }
+    // A direct eval and the console compile against the particular scope around them.
+    // The instructions remember where to find global variables in their own realm.
+    let again: Repeatable = match unit.top {
+        .Script if !unit.around.is_some() && !unit.awaiting => .Script(p.vm.realm, source.len())
+        .Indirect => if unit.dynamic { .Dynamic(p.vm.realm, source.len()) } else { .Indirect(p.vm.realm, source.len()) }
+        _ => .Never
+    }
+    if again != .Never {
+        let i = p.vm.exec.sources.len()
+        while i > 0 {
+            i -= 1
+            let s: view Source = p.vm.exec.sources[i]
+            if s.again != again || s.line != unit.line || s.terms != terms || s.url != url || s.base != unit.base { continue }
+            p.vm.exec.unpack(i)
+            if p.vm.exec.sources[i].text == source { return p.vm.exec.sources[i].before.codes.to_u32() }
+        }
+    }
     let before = p.vm.exec.extent()
     let size = p.vm.exec.code_size()
     if move made is .Some(from) {
@@ -33,10 +52,10 @@ priv fn compile_unit(mut p: page.Page, move source: str, move unit: Unit, move m
         fail syntax_error_at(mut p, e.message, source, unit, e.at)
     }
     p.vm.debt += source.len() + p.vm.exec.code_size() - size
-    let url = source_url(source) ?? unit.url.clone()
-    let terms = if unit.evaluated && p.vm.exec.running_source() is .Some(s) { p.vm.exec.sources[s].terms } else { unit.terms }
+    // Each tagged template site owns a distinct array, even in two identical scripts.
+    if p.vm.exec.templates.len() != before.templates { again = .Never }
     p.vm.exec.sources.push(Source {
-        text: move source, url: move url, line: unit.line, base: unit.base.clone(), terms, module: unit.module, evaluated: unit.evaluated, before, builtin: unit.top == .Builtin, lines: [],
+        text: move source, url: move url, line: unit.line, base: unit.base.clone(), terms, module: unit.module, evaluated: unit.evaluated, before, builtin: unit.top == .Builtin, again, lines: [],
     })
     before.codes.to_u32()
 }
@@ -173,6 +192,16 @@ priv fn return_last(mut a: Ast) {
     }
 }
 
+/// What one realm has compiled is good for all, even if its text was packed in the meantime.
+priv fn Exec.builtin_code(mut x: Exec, url: str, source: str) -> Option<u32> {
+    for i in 0..x.sources.len() {
+        if !x.sources[i].builtin || x.sources[i].url != url { continue }
+        x.unpack(i)
+        if x.sources[i].text == source { return .Some(x.sources[i].before.codes.to_u32()) }
+    }
+    .None
+}
+
 /// Runs a script that is part of the engine. In it, `$.name(...)` calls the builtin that `helpers`
 /// or `core_helpers` has under that name, directly and out of reach for pages; `$.call(f, this,
 /// ...args)` calls any function. Its functions look like native code to pages.
@@ -187,10 +216,7 @@ pub fn try_builtin(mut p: page.Page, name: str, source: str, helpers: [(str, Nat
     // Most are loaded when a page first asks for what is in them, and that can be at the end of a recursion.
     let extra = std.mem.replace(mut p.vm.exec.extra, EXTRA)
     let r = try {
-        // What one realm has compiled is good for all.
-        let code = if p.vm.exec.sources.find_index({ s => s.builtin && s.url == url && s.text == source }) is .Some(i) {
-            p.vm.exec.sources[i].before.codes.to_u32()
-        } else {
+        let code = if p.vm.exec.builtin_code(url, source) is .Some(old) { old } else {
             let found: Map<u32, u32> = Map.new()
             for (word, f) in core_helpers() { p.vm.add_helper(mut found, word, f) }
             for (word, f) in helpers { p.vm.add_helper(mut found, word, f) }
