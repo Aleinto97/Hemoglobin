@@ -74,14 +74,19 @@ pub enum Pressed {
 struct Form {
     /// Where each of them shows, by its name.
     places: Map<str, Vec<u32>>
-    /// The scripts that work out what is in a field, by its name, as long as nobody else did.
-    scripts: Vec<(str, str)>
+    /// The scripts that work out what is in a field, by its name. It is empty once somebody else did.
+    scripts: Map<str, str>
     is_signed: bool
+    /// So many more bytes of names, texts and options may all of them have together.
+    room: u64
 }
 
-/// No file has more fields, and no field more options.
+/// No file has more fields, and no field more options. A small file can say the same large thing of each of them, so there is an end to that as well.
 priv const MAX_FIELDS: u64 = 50_000
 priv const MAX_OPTIONS: u64 = 5_000
+priv const MAX_ROOM: u64 = 100_000_000
+priv const MAX_SCRIPTS: u64 = 4_000_000
+priv const MAX_NAME: u64 = 1_000
 /// How deep fields are in each other, and how many parts of the structure are gone through for the order of Tab.
 priv const MAX_ABOVE: u32 = 20
 priv const MAX_PARTS: u64 = 200_000
@@ -93,7 +98,7 @@ fn Document.form_dict(mut doc: Document) -> Object { doc.file.get(doc.file.told(
 /// Goes through all fields, once.
 fn Document.know_form(mut doc: Document) {
     if doc.form.is_some() { return }
-    let form = Form { places: Map.new(), scripts: [], is_signed: false }
+    let (form, room) = (Form { places: Map.new(), scripts: Map.new(), is_signed: false, room: MAX_ROOM }, MAX_SCRIPTS)
     let work = doc.file.get(doc.form_dict(), "Fields").list()
     work.reverse()
     let seen: Set<u32> = Set.new()
@@ -110,8 +115,9 @@ fn Document.know_form(mut doc: Document) {
         let name = doc.name_of(id)
         form.places.push_entry(name.clone(), id)
         if doc.of_field(x, "FT").name() == "Sig" { form.is_signed = form.is_signed || doc.of_field(x, "V") is .Dict(_) }
-        let script = doc.script_of(id)
-        if script != "" && !form.scripts.any({ s => s.0 == name }) { form.scripts.push((name, script)) }
+        let script = if room > 0 { doc.script_of(id) } else { "" }
+        room = room.saturating_sub(script.len())
+        if script != "" && !form.scripts.contains(name) { form.scripts.insert(name, script) }
     }
     doc.form = .Some(form)
 }
@@ -133,7 +139,8 @@ priv fn Document.name_of(mut doc: Document, id: u32) -> str {
     let parts: Vec<str> = []
     let at = Object.Ref(id)
     for _ in 0..MAX_ABOVE {
-        if doc.file.get(at, "T") is .Text(name) { parts.push(words_of(name)) }
+        let name = doc.file.get(at, "T")
+        if name is .Text(_) { parts.push(short_words(name)) }
         at = doc.file.find(at, "Parent")
         if at.is_null() { break }
     }
@@ -157,6 +164,13 @@ priv fn Document.long_text(mut doc: Document, o: Object) -> str {
         .Number(x) => number_text(x)
         _ => ""
     }
+}
+
+/// The beginning of a text, which is all of any name that people read.
+priv fn short_words(o: Object) -> str {
+    let d = o.bytes()
+    d.truncate(MAX_NAME)
+    words_of(d)
 }
 
 /// What a name says, for people.
@@ -296,20 +310,28 @@ pub fn Document.fields(mut doc: Document, mut fonts: font.Fonts, sheet: u64) -> 
             f.places.push_entry(name.clone(), id)
             doc.form = .Some(f)
         }
-        let is_computed = kind is .Line | .Lines | .Menu | .Combo && doc.script_of(id) != ""
+        let is_computed = kind is .Line | .Lines | .Menu | .Combo && doc.form is .Some(f) && f.scripts.contains(name)
         let (own, twin) = (doc.on_name(id), 0u64)
-        if kind == .Radio && has_flag(flags, 26) { for x in places { if x == id { break } else if doc.on_name(x) == own { twin += 1 } } }
+        if kind == .Radio && has_flag(flags, 26) && places.len() < 1000 { for x in places { if x == id { break } else if doc.on_name(x) == own { twin += 1 } } }
         // Barcodes are no text that anybody could write.
         let is_fixed = has_flag(flags, 1) && !is_computed || !doc.file.get(note, "PMD").is_null()
         let (hand, look) = doc.hand_of(mut fonts, note, kind)
-        out.push(Field {
+        let x = Field {
             id, kind, label: doc.label_of(id, kind, own, places.len()), area: place.bounds(r), order,
             turns: (turned + 4 - doc.own_turns(note)) % 4,
             twin, name, now: doc.entry(id), options: [x.1.clone() for x in options], is_many: kind == .List && has_flag(flags, 22),
             most: (doc.of_field(note, "MaxLen").number() ?? 0.0).max(0.0).to_u64(), has_cells: kind == .Line && has_flag(flags, 25),
             is_fixed, is_needed: has_flag(flags, 2), turns_off: kind == .Radio && !has_flag(flags, 15), is_computed, is_spelled: !has_flag(flags, 23),
             size: hand.size.to_f32(), color: doc.rgb(hand.color), align: hand.align, look,
-        })
+        }
+        let much = x.name.len() + x.label.len() + (if x.now is .Text(text) { text.len() } else { 0 })
+        for o in x.options { much += o.len() + 100 }
+        let .Some(f) = std.mem.replace(mut doc.form, .None) else { break }
+        f.room = f.room.saturating_sub(much)
+        let is_full = f.room == 0
+        doc.form = .Some(f)
+        if is_full { break }
+        out.push(x)
     }
     out
 }
@@ -317,9 +339,9 @@ pub fn Document.fields(mut doc: Document, mut fonts: font.Fonts, sheet: u64) -> 
 /// What a field is called: what the file says for people, or else its name. Of several that belong together each also says what it stands for.
 priv fn Document.label_of(mut doc: Document, id: u32, kind: FieldKind, own: str, count: u64) -> str {
     let (note, owner) = (Object.Ref(id), Object.Ref(doc.owner(id)))
-    let said = words_of(doc.of_field(note, "TU").bytes()).trim()
-    if said == "" && kind == .Button { said = words_of(doc.file.get(doc.file.get(note, "MK"), "CA").bytes()).trim() }
-    if said == "" { said = words_of(doc.file.get(owner, "T").bytes()).trim() }
+    let said = short_words(doc.of_field(note, "TU")).trim()
+    if said == "" && kind == .Button { said = short_words(doc.file.get(doc.file.get(note, "MK"), "CA")).trim() }
+    if said == "" { said = short_words(doc.file.get(owner, "T")).trim() }
     if !(kind is .Check | .Radio) || count < 2 { return said }
     // The names of looks can be numbers in a list with the real ones.
     let n: Option<u64> = try std.num.parse_u64(own)
@@ -402,14 +424,16 @@ pub fn Document.fill(mut doc: Document, mut fonts: font.Fonts, id: u32, now: Ent
     let out = doc.set(mut fonts, id, now)
     let .Some(form) = std.mem.replace(mut doc.form, .None) else { return out }
     // From here on nobody but the user fills that in.
-    form.scripts.retain { s => s.0 != news[0] }
+    if form.scripts.contains(news[0]) { form.scripts.insert(news[0].clone(), "") }
     // What a script worked out from it isn't right any more, and an empty field says nothing wrong.
     let old: Vec<u32> = []
     while news.try_pop() is .Some(name) {
-        while form.scripts.find_index({ s => leans_on(s.1, name) }) is .Some(i) {
-            let .Some((other, _)) = form.scripts.try_remove(i) else { break }
+        let others: Vec<str> = []
+        form.scripts.for_each { other, script => if leans_on(script, name) { others.push(other.clone()) } }
+        for other in others {
+            form.scripts.insert(other.clone(), "")
             if form.places.get_view(other) is .Some(all) { old.push(all[0]) }
-            news.push(other)
+            news.push(other.clone())
         }
     }
     doc.form = .Some(form)
