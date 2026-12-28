@@ -372,7 +372,10 @@ priv fn between_eight(x: [simd<i16, 16>; 8], f: [simd<i16, 16>; 8]) -> simd<i16,
 /// Puts 16 samples into a picture. With `joins` it is the mean of them and those that are there.
 @inline(always)
 @overflow(wrap)
-priv fn lay(mut to: [u8], at: u64, v: simd<i16, 16>, joins: bool) { bytes_of(if joins { mean(v, row(to, at)) } else { v }).store(mut to, at) }
+priv fn lay(mut to: [u8], at: u64, v: simd<i16, 16>, joins: bool) {
+    // Packing on each side keeps the mean in bytes and saves another widening and packing.
+    if joins { bytes_of(mean(v, row(to, at))).store(mut to, at) } else { bytes_of(v).store(mut to, at) }
+}
 
 /// Takes a part from another picture, `fx` and `fy` sixteenths of a sample from the one at `at`: clause 8.5.2.4. Samples
 /// come by 16, so that some to the right of the part are written, too: they are for blocks that are still to come.
@@ -381,17 +384,16 @@ priv fn moved(p: [u8], stride: u64, at: u64, fx: u64, fy: u64, kind: u64, wide: 
     if fx == 0 && fy == 0 {
         for y in 0..tall {
             let (from, here) = (at + y * stride, start + y * stride)
-            let x: u64 = 0
             if joins {
+                let x: u64 = 0
                 while x < wide {
                     lay(mut to, here + x, row(p, from + x), true)
                     x += 16
                 }
+            } else if wide > 32 {
+                std.simd.u8x64.load(p, from).store(mut to, here)
             } else if wide > 16 {
-                while x < wide {
-                    std.simd.u8x32.load(p, from + x).store(mut to, here + x)
-                    x += 32
-                }
+                std.simd.u8x32.load(p, from).store(mut to, here)
             } else { std.simd.u8x16.load(p, from).store(mut to, here) }
         }
     } else if fy == 0 {
@@ -415,7 +417,18 @@ priv fn factors_of(f: [i16; 8]) -> [simd<i16, 16>; 8] {
 @overflow(wrap)
 priv fn eight_across(p: [u8], stride: u64, at: u64, by: [i16; 8], wide: u64, tall: u64, mut to: [u8], to_stride: u64, start: u64, joins: bool) {
     let f = factors_of(by)
-    for y in 0..tall {
+    // Two short rows fit into the same sixteen lanes.
+    let pairs = if wide <= 8 && !joins { tall / 2 } else { 0 }
+    for y in 0..pairs {
+        let i = at + y * 2 * stride - 3
+        let (a, b) = (p[i..i + 23], p[i + stride..i + stride + 23])
+        let v = [many(0); 8]
+        for k in 0..8 { v[k] = wide16(std.simd.u8x16.select(before(8), std.simd.u8x16.load(a, k), end(std.simd.u8x16.load(b, k)))) }
+        let both = bytes_of(between_eight(v, f))
+        both.store(mut to, start + y * 2 * to_stride)
+        end(both).store(mut to, start + (y * 2 + 1) * to_stride)
+    }
+    for y in pairs * 2..tall {
         let x: u64 = 0
         while x < wide {
             let i = at + y * stride + x - 3
@@ -1060,19 +1073,19 @@ priv fn smooth_square(x: Vp9Plan, p: u64, row: u64, col: u64, only_left: bool, m
             let (r, c) = (row + (i << s), col + (k << s))
             let b: view Vp9Block = x.blocks[x.grid[r * cols + c].to_u64()]
             if b.level == 0 { continue }
-            let size = b.size.to_u64()
-            let squares = if s == 0 { b.squares.to_u64() } else { colour_squares(size, b.squares.to_u64()) }
-            let block = if s == 0 { size } else { std.num.max(size, 6) }
             // Within blocks that only took others along there are no edges.
             let inner = b.refs[0] == 0 || !b.skip
+            if !inner && c != b.col.to_u64() && r != b.row.to_u64() { continue }
+            let size = b.size.to_u64()
+            let squares = if s == 0 { b.squares.to_u64() } else { colour_squares(size, b.squares.to_u64()) }
             let reach = if squares == 0 { 1u8 } else if squares == 1 { 2 } else { 3 }
             let mask = (1u64 << squares) - 1
             down.level[k][i] = b.level
             across.level[i][k] = b.level
-            if c > 0 && (c & (across8(block) - 1) == 0 || k * 2 & mask == 0 && inner) {
+            if c > 0 && (c == b.col.to_u64() || k * 2 & mask == 0 && inner) {
                 down.reach[k * 2][i] = if squares == 0 && k * 2 & 7 == 0 { 2 } else if s == 1 && reach == 3 && c + 1 == cols { 2 } else { reach }
             }
-            if r > 0 && (r & (down8(block) - 1) == 0 || i * 2 & mask == 0 && inner) {
+            if r > 0 && (r == b.row.to_u64() || i * 2 & mask == 0 && inner) {
                 across.reach[i * 2][k] = if squares == 0 && i * 2 & 7 == 0 { 2 } else if s == 1 && reach == 3 && r + 1 == rows { 2 } else { reach }
             }
             if squares == 0 && inner && (s == 0 || c + 1 < cols) {
@@ -1150,8 +1163,8 @@ priv fn smooth_vp9(mut p: [u8], at: u64, stride: u64, down: bool, reach: u32, le
                     back[i] = std.simd.u8x32.select(deep, joined(first[i + 7], second[i + 7]), back[i])
                 }
                 if down {
-                    put_columns(mut p, at - 8, stride, front)
-                    put_columns(mut p, at, stride, back)
+                    put_columns(mut p[at - 8..], stride, front)
+                    put_columns(mut p[at..], stride, back)
                 } else {
                     for i in 1..8 { front[i].store(mut p, at - (8 - i) * stride) }
                     for i in 0..7 { back[i].store(mut p, at + i * stride) }
@@ -1160,7 +1173,7 @@ priv fn smooth_vp9(mut p: [u8], at: u64, stride: u64, down: bool, reach: u32, le
             }
         }
     }
-    if down { put_columns(mut p, at - 4, stride, out) } else { for i in 1..7 { out[i].store(mut p, at + i * stride - 4 * stride) } }
+    if down { put_columns(mut p[at - 4..], stride, out) } else { for i in 1..7 { out[i].store(mut p, at + i * stride - 4 * stride) } }
 }
 
 /// One byte of four for each eight lanes.
@@ -1263,17 +1276,18 @@ priv fn rows(p: [u8], at: u64, stride: u64) -> [simd<u8, 32>; 8] {
 @overflow(wrap)
 priv fn columns(p: [u8], at: u64, stride: u64) -> [simd<u8, 32>; 8] {
     let x = [all32(0); 8]
-    for i in 0..8 { x[i] = woven32(two_rows(p, at + i * stride, at + (i + 16) * stride), two_rows(p, at + (i + 8) * stride, at + (i + 24) * stride)) }
+    let rows = p[at..at + 31 * stride + 16]
+    for i in 0..8 { x[i] = woven32(two_rows(rows, i * stride, (i + 16) * stride), two_rows(rows, (i + 8) * stride, (i + 24) * stride)) }
     weave32(weave32(weave32(x)))
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn put_columns(mut p: [u8], at: u64, stride: u64, x: [simd<u8, 32>; 8]) {
+priv fn put_columns(mut p: [u8], stride: u64, x: [simd<u8, 32>; 8]) {
     let x = weave32(weave32(weave32(x)))
     for i in 0..8 {
         let all = x[i].to_array()
-        for k in 0..4u64 { std.bytes.store_u64_le_slice(mut p, at + (i * 2 + (k & 1) + (k >> 1) * 16) * stride, std.bytes.load_u64_le(all, k * 8)) }
+        for k in 0..4u64 { std.bytes.store_u64_le_slice(mut p, (i * 2 + (k & 1) + (k >> 1) * 16) * stride, std.bytes.load_u64_le(all, k * 8)) }
     }
 }
 
