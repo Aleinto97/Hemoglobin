@@ -355,7 +355,9 @@ priv fn link_target(mut p: page.Page, n: dom.NodeId, e: js.Object) -> js.Value {
     let to = full_url(p, href.trim())
     // Another site may not have its pages saved under a name that this one chose.
     let is_own = to.starts_with("blob:") || to.starts_with("data:") || resolve(p, to) is .Some(u) && u.origin() == page_origin(p)
-    let name = if is_own && p.dom.has_attr(n, "download") { text_value(mut p, p.dom.attr_or_empty(n, "download")) } else { js.UNDEFINED }
+    // Who holds Alt, which is Option on a Mac, wants the file and not the page, as in Chrome and Safari.
+    let wants_file = !behind && !shift && event_member(mut p, e, "altKey") == js.TRUE && to.starts_with("http")
+    let name = if is_own && p.dom.has_attr(n, "download") { text_value(mut p, p.dom.attr_or_empty(n, "download")) } else if wants_file { text_value(mut p, "") } else { js.UNDEFINED }
     // It leads only to another place in this document or in the one that is there, or to a script.
     let there = if target != "" && window_named(mut p, target) is .Some(id) && p.near_child(id) is .Some(realm) { p.of_realm(realm).opening.url.clone() } else { "" }
     let bare = to.split("#")[0].clone()
@@ -414,10 +416,10 @@ priv fn follow(mut p: page.Page, to: str, how: js.Object) -> js.Value fails { js
     }
     if stays && method.is_undefined() && moves_within(mut p, u, replace) { return js.UNDEFINED }
     let body = part_of_record(mut p, how, "body")
-    let bytes: Vec<u8> = if body.is_str() { std.bytes.of_str(p.vm.text(body.as_str())) } else { bytes_in(p, body) ?? [] }
+    let (bytes, lent): (Vec<u8>, Vec<page.LentPart>) = if body.is_str() { (std.bytes.of_str(p.vm.text(body.as_str())), []) } else { load_in(mut p, body) }
     let type = part_of_record(mut p, how, "type")
     p.leave(page.Navigation {
-        url: u.text(), method: if method.is_str() { p.vm.text(method.as_str()) } else { "GET" }, body: move bytes,
+        url: u.text(), method: if method.is_str() { p.vm.text(method.as_str()) } else { "GET" }, body: move bytes, lent: move lent,
         content_type: if type.is_str() { p.vm.text(type.as_str()) } else { "" }, replace, adds: is_form, new_tab: goal.new_tab, reload: false,
         behind: part_of_record(mut p, how, "behind") == js.TRUE, by_user: user_is_active(p), referrer, policy, target: goal.target.clone(), window: goal.window, rules: if is_form { p.rules_for(ask) } else { [] },
     })
@@ -429,16 +431,17 @@ priv fn follow(mut p: page.Page, to: str, how: js.Object) -> js.Value fails { js
 priv fn save(mut p: page.Page, u: url.Url, name: str) {
     let address = u.text()
     if !may_go(mut p, "push", address, false, .None, .Some(name.clone())) { return }
-    if u.scheme != "blob" && u.scheme != "data" {
+    let made: Option<page.Made> = if u.scheme is "blob" | "data" { p.own_made(u) } else { .None }
+    if !(u.scheme is "blob" | "data") || made is .Some(m) && !m.lent.is_empty() {
         p.leave(page.Navigation {
             url: address, method: "GET", body: [], content_type: "", replace: false, new_tab: false, reload: false,
-            by_user: user_is_active(p), referrer: own_referrer(p), download: .Some(name.clone()),
+            by_user: user_is_active(p), referrer: own_referrer(p), download: .Some(if made is .Some(m) { url.download_name(name, m.type) } else { name.clone() }),
         })
         return
     }
-    let found: Option<(str, Vec<u8>)> = if u.scheme == "blob" { blob_at(mut p, address) } else { try { .Some(url.data(u)?) } catch { url.BadUrl { .. } => .None } }
-    let .Some((kind, data)) = move found else { return }
-    p.out.push(.Save { name: url.download_name(name, kind), data: move data, printed: false, url: if is_followed(p) { address.clone() } else { "" } })
+    let .Some(m) = move made else { return }
+    let page.Made { type, data, .. } = move m
+    p.out.push(.Save { name: url.download_name(name, type), data: move data, printed: false, url: if is_followed(p) { address.clone() } else { "" } })
 }
 
 /// Tells listeners that the page is at a place behind a #, and whether that is another one.
