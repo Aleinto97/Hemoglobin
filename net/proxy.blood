@@ -1,6 +1,6 @@
 /// The way out where nobody gets out but through a proxy, as in many companies and in sandboxes for agents. The environment names it, as for curl, or the
-/// settings of the system do: macOS tells a window, and we ask Windows or the Linux desktop.
-// shortcut: no TLS to the proxy itself, and no scripts on a Mac until the system runs them for us
+/// settings of the system do: macOS tells a window, and we ask Windows or the Linux desktop. A script that chooses one (PAC) runs at the system, never in here.
+// shortcut: none that is spoken to over TLS, until somebody has only such a one
 namespace hemo.net
 
 /// A computer that passes on what we send.
@@ -20,7 +20,7 @@ pub struct Proxies {
     priv near: Vec<str> = []
     /// Windows says so. There a name in `near` stands for that server alone, and not for all below it, too.
     priv by_windows: bool = false
-    /// Where a script is that chooses one, or `BY_NETWORK`, and what it chose, by `place_of`.
+    /// Where a script is that chooses one, or that script itself, or `BY_NETWORK`, and what it chose, by `place_of`.
     priv script: str = ""
     priv chosen: Map<str, Choice> = Map.new()
     priv desktop: Option<LinuxDesktop> = .None
@@ -199,22 +199,62 @@ priv fn Asked.seek(mut a: Asked) needs { Outside } {
     }
 }
 
+/// Whether there is a script that chooses one.
+pub fn Proxies.by_script(p: Proxies) -> bool { p.script != "" }
+
 /// Has the script that chooses the proxy say which way leads there, if there is one, and as it may think of something else later, once in five minutes.
 fn Net.ask_script(n: Net, u: url.Url) needs { Outside } {
     if std.os.target() is .Linux { return n.ask_portal(u) }
-    if !(std.os.target() is .Windows) || is_here(bare_host(u.host ?? "")) { return }
+    if is_here(bare_host(u.host ?? "")) { return }
     let (place, now) = (place_of(u), std.sys.Clock.now())
     let script = std.sync.Shared.with_mutex(n.state, { mut s =>
         if s.proxies.chosen.get_cloned(place) is .Some(c) && c.until > now { "" } else { s.proxies.script.clone() }
     })
     if script == "" { return }
-    let said = hemo.way_by_script(if script == BY_NETWORK { "" } else { script }, "$place/")
+    let said = if std.os.target() is .MacOs { n.ask_guide(script, "$place/") } else { hemo.way_by_script(if script == BY_NETWORK { "" } else { script }, "$place/") }
     let c = Choice { way: first_usable(said ?? ""), is_known: said.is_some(), until: std.sys.Clock.now() + if said.is_some() { 300 * SECOND } else { 30 * SECOND } }
     std.sync.Shared.with_mutex(n.state, { mut s => if s.proxies.script == script {
         if s.proxies.chosen.len() > 1000 { s.proxies.chosen = Map.new() }
         s.proxies.chosen.insert(place.clone(), c.clone())
     } })
 }
+
+/// Who has macOS run such scripts from now on: the process behind this descriptor, `cocoa.find_ways`, which hears no more once that closes.
+pub fn Net.use_guide(n: Net, fd: i32) needs { std.os.Libc } {
+    let unused = std.sync.Shared.with_mutex(n.state, { mut s => std.mem.replace(mut s.guide, fd) })
+    if unused >= 0 { std.sys.close_raw(unused) }
+}
+
+/// Asks it, one question after the other. Where it is gone and another one is there, that one.
+fn Net.ask_guide(n: Net, script: str, place: str) -> Option<str> needs { Outside } {
+    std.sync.Shared.with_mutex(n.guide, { mut fd =>
+        loop {
+            let newer = std.sync.Shared.with_mutex(n.state, { mut s => std.mem.replace(mut s.guide, -1) })
+            if newer >= 0 { std.sys.close_raw(std.mem.replace(mut fd, newer)) }
+            if fd < 0 { return .None }
+            if guided(fd, script, place) is .Some(said) { return said }
+            std.sys.close_raw(std.mem.replace(mut fd, -1))
+        }
+    })
+}
+
+/// What it says, or nothing if it hung up or takes longer than it ever should.
+priv fn guided(fd: i32, script: str, place: str) -> Option<Option<str>> needs { Outside } {
+    let (question, heard, end) = (std.buf.new<u8>(), std.bytes.Bytes.new(), std.os.from_raw(fd))
+    hemo.add_letter(mut question, (script.clone(), place.clone()))
+    let went = try std.os.send_all(end, question.view_of())
+    let _ = std.os.into_raw(move end)
+    if went.is_err() { return .None }
+    loop {
+        if (hemo.next_letter<Option<str>>(mut heard) catch { std.Malformed { .. } => return .None }) is .Some(said) { return .Some(said) }
+        let batch = std.os.poll_batch(fd, std.os.POLLIN)
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), GUIDE_TIME) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if ready == 0 || (hemo.read_more(fd, mut heard) catch { std.os.Errno { .. } => 0 }) == 0 { return .None }
+    }
+}
+
+/// In milliseconds. It gives up a script earlier than that.
+priv const GUIDE_TIME: i32 = 15_000
 
 /// Where a script is that knows the way to this address, if nobody could run it and nothing else is named: other browsers get there, so the user has to hear why this one doesn't.
 pub fn Net.script_for(n: Net, address: str) -> str {

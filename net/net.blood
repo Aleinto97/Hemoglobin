@@ -38,6 +38,8 @@ pub struct Net {
     /// For the disk: `Net.file`. It has a lock of its own, so nobody waits for it who needs nothing from there.
     priv filings: std.sync.Channel<Stored>
     priv boxes: std.sync.Shared<std.sync.Mutex<Boxes>>
+    /// The descriptor of `Net.ask_guide`, or -1. Whoever has it asks.
+    priv guide: std.sync.Shared<std.sync.Mutex<i32>>
     priv waker: std.sys.Waker
     priv agent: str
     /// `en-US,en;q=0.9`
@@ -95,6 +97,8 @@ struct State {
     /// Origins that turned us away once, and whether they serve us by our own name: `Net.agent_at`.
     by_own_name: Map<str, bool>
     proxies: Proxies = Proxies {}
+    /// Another one that nobody asked yet, or -1.
+    guide: i32 = -1
     hurdles: Vec<Hurdle> = []
     watch: Watch = Watch {}
     /// `Entry.turn`
@@ -271,7 +275,7 @@ pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> 
     }
     Net {
         state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear(), trunks: Vec.new_linear(), whole: Set.new(), rusty: Set.new(), single: Set.new(), doubted: Map.new(), let_in: Map.new(), by_own_name: Map.new(), lent: Map.new() }),
-        orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), filings: std.sync.Channel.new(0), boxes: std.sync.Shared.new_mutex(Boxes {}), waker: move waker,
+        orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), filings: std.sync.Channel.new(0), boxes: std.sync.Shared.new_mutex(Boxes {}), guide: std.sync.Shared.new_mutex(-1), waker: move waker,
         agent: user_agent.clone(), languages: move accept,
     }
 }
@@ -355,9 +359,12 @@ priv fn Working.join(move w: Working) needs { std.tasks.Tasks } {
 pub fn Net.stop(n: Net) { let _ = n.orders.try_send(.Stop) }
 
 pub fn Net.close(move n: Net) needs { Outside } {
-    let Net { state, orders, answers, filings, boxes, waker, .. } = move n
+    n.use_guide(-1)
+    let Net { state, orders, answers, filings, boxes, guide, waker, .. } = move n
     std.sync.Shared.with_mutex(boxes, { mut b => b.close() })
     std.sync.Shared.release_mutex(move boxes)
+    std.sync.Shared.with_mutex(guide, { mut fd => std.sys.close_raw(fd) })
+    std.sync.Shared.release_mutex(move guide)
     std.sync.Shared.release_mutex_with(move state, { move s =>
         let State { jobs, idle, trunks, roots, .. } = move s
         for j in move jobs { j.release() }
