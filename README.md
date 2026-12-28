@@ -59,14 +59,14 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 34 MB | 481 MB |
-| Start, read a page, end | 67 ms | 322 ms |
-| Memory with one page open | 39 MB | 333 MB |
-| Read a website of 597 pages in 4 tabs | 10.5 s | 26.3 s |
-| Most memory for that | 749 MB | 1,653 MB |
-| Speedometer 3.1, more is better | 17.1 | 26.3 |
+| The program on the disk | 36 MB | 481 MB |
+| Start, read a page, end | 74 ms | 405 ms |
+| Memory with one page open | 39 MB | 336 MB |
+| Read a website of 597 pages in 4 tabs | 15.8 s | 38.0 s |
+| Most memory for that | 745 MB | 1,655 MB |
+| Speedometer 3.1, more is better | 11.8 | 17.6 |
 
-Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.2, the middle of three runs for each number. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.3, the middle of three runs for each number. Those machines differ, two of these three were slower ones, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 We also visited 100 websites in turns, each with a new profile and all of its ads. The one in the middle shows its first content after 275 ms and is loaded after 1.03 seconds, and in Chrome 159 after 326 ms and 1.04 seconds.
 
@@ -132,7 +132,7 @@ Screen readers such as Orca read the pages and the window itself, over AT-SPI. N
 
 `F7` puts a caret in the page. Move it with the arrows, `Home`, `End`, `Page Up` and `Page Down`. Hold `Shift` as you go to select text. `Enter` opens the link at the caret. `F7` again turns it off. The first time it asks, and your profile remembers the choice.
 
-`F6` leads from the page to its address, on to the tabs, and back. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
+`F6` leads from the page to its address, on to the tabs, and back. While a website waits for an answer, such as whether it may know where you are, it leads there first; the page goes on meanwhile. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
 
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` a bar of them, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data, `Ctrl+,` settings, `F12` developer tools.
 
