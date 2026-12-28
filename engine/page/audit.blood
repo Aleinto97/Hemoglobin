@@ -38,7 +38,7 @@ fn Page.audit(mut p: Page) -> str {
     a.on_top(mut p)
     a.under_bars(mut p)
     a.see_through(mut p)
-    a.cut_off(mut p)
+    a.cut_off(mut p, front.is_none())
     a.stretched(mut p)
     a.nameless(p)
     a.dead(p)
@@ -87,6 +87,7 @@ priv fn Audit.covered(mut a: Audit, mut p: Page) {
     let ((left, top), seen) = (web.view_place(p), p.shows())
     for i in 0..std.num.min(a.used.len(), 500) {
         let n = a.used[i]
+        if is_tucked_away(p, n) { continue }
         let by = web.covered_by(mut p, n) ?? continue
         if by.is_some() && is_open(p, by, n) { continue }
         if by.is_none() {
@@ -119,7 +120,7 @@ priv fn Audit.under_bars(mut a: Audit, mut p: Page) {
         let view = paint.Rect { x: at.0, y: at.1, w: seen.w, h: seen.h }
         let scrolls = web.user_scrolls(p, web.page_scroller(p.dom), false)
         for n in a.all.clone() {
-            if !has_own_text(p, n) || is_faint(p, n) { continue }
+            if !has_own_text(p, n) { continue }
             for c in p.dom.children(n) {
                 if p.dom.kind(c) != .Text { continue }
                 let bar = dom.NONE
@@ -152,7 +153,7 @@ priv fn Audit.under_bars(mut a: Audit, mut p: Page) {
 priv fn Audit.on_top(mut a: Audit, mut p: Page) {
     let texts: Vec<(dom.NodeId, paint.Rect)> = []
     for n in a.all {
-        if texts.len() >= MAX_TEXTS || !has_own_text(p, n) || is_faint(p, n) { continue }
+        if texts.len() >= MAX_TEXTS || !has_own_text(p, n) { continue }
         for c in p.dom.children(n) {
             if p.dom.kind(c) != .Text { continue }
             for r in p.tree.text_rects(p.dom, p.css, c, 0, p.dom.nodes[c.i].text.len().to_u32()) { if r.w > 3.0 && r.h > 5.0 && r.x + r.w > 0.0 { texts.push((n, r)) } }
@@ -189,11 +190,21 @@ priv fn Audit.quoted(a: Audit, p: Page, n: dom.NodeId) -> str {
     "\"${web.escaped(cut(one_line(std.text.join(own, " ")), 40))}\" in ${web.describe(p, n)}"
 }
 
-/// Whether nobody sees `n`, although it is there.
-priv fn is_faint(p: Page, n: dom.NodeId) -> bool {
+/// A skip link may have a box but show nothing until it has the focus.
+priv fn is_tucked_away(p: Page, n: dom.NodeId) -> bool {
     let at = n
     while at.is_some() {
-        if p.dom.is_element(at) && p.css.style(at).opacity < 0.1 { return true }
+        if p.dom.is_element(at) {
+            let s: view css.Style = p.css.style(at)
+            if s.opacity < 0.1 { return true }
+            let clips = s.overflow_x is .Hidden | .Clip
+            let clip = if s.clip_path != 0 { s.clip_path } else if s.position is .Absolute | .Fixed { s.clip } else { 0u32 }
+            if clips || clip != 0 {
+                let boxes = p.tree.rects(p.dom, p.css, at)
+                if clips && boxes.all({ r => r.w < 3.0 || r.h < 3.0 }) { return true }
+                if clip != 0 && boxes.all({ r => paint.box_clip(p.css, p.css.clips[clip], r, paint.SQUARE) is .Some(cut) && cut.0.is_empty() }) { return true }
+            }
+        }
         at = css.flat_parent(p.dom, at)
     }
     false
@@ -261,8 +272,8 @@ priv fn kind_of(p: Page, n: dom.NodeId) -> str { "${p.dom.tag_name(n)} ${p.dom.a
 priv fn Audit.more(mut a: Audit, many: u64, what: str) { if many > MAX_ALIKE { a.lines.push("and ${many - MAX_ALIKE} more that $what") } }
 
 /// Text that runs out of its box or ends at its edge, and pages that are wider than the view.
-priv fn Audit.cut_off(mut a: Audit, mut p: Page) {
-    let wide = p.too_wide(false)
+priv fn Audit.cut_off(mut a: Audit, mut p: Page, whole: bool) {
+    let wide = if whole { p.too_wide(false) } else { "" }
     if wide != "" {
         let at = wide.find(" ") ?? 0
         let how = if web.page_scrolls_across(p) { "so it scrolls sideways" } else { "and nobody can scroll there" }
@@ -272,17 +283,20 @@ priv fn Audit.cut_off(mut a: Audit, mut p: Page) {
     let found: Vec<(str, str, Vec<dom.NodeId>)> = []
     let narrow: Vec<dom.NodeId> = []
     for n in a.all.clone() {
-        let (x, y) = web.overflow_of(p, n)
-        let is_tucked = is_tucked_away(p, n)
-        let (by, lost) = if is_tucked { (dom.NONE, 0.0f32) } else { cut_by(mut p, n) }
-        let s: view css.Style = p.css.style(n)
         let is_text = p.dom.is_tag(n, .Textarea)
+        let field = p.dom.is_text_field(n)
+        if !is_text && !field && (p.dom.is_labelable(n) || !has_own_text(p, n)) { continue }
+        if field && is_tucked_away(p, n) { continue }
+        let (x, y) = web.overflow_of(p, n)
+        if x > 2.0 && field && web.content_width(p, n) < p.css.style(n).font_size * NARROW { narrow.push(n) }
+        if field && !is_text { continue }
+        let (by, lost) = if is_text { (dom.NONE, 0.0f32) } else { cut_by(mut p, n) }
+        let s: view css.Style = p.css.style(n)
         let text = one_line(if is_text { p.dom.value(n) } else { p.dom.text_content(n) })
-        if x > 2.0 && p.dom.is_text_field(n) && !is_tucked && !is_faint(p, n) && web.content_width(p, n) < s.font_size * NARROW { narrow.push(n) }
-        if text == "" || p.dom.is_labelable(n) && !is_text || is_tucked { continue }
+        if text == "" { continue }
         let what = if by.is_some() { "cut off by ${web.describe(p, by)}: ${lost.round().to_u32()} pixels of" }
-            else if x > 2.0 && has_own_text(p, n) && s.overflow_x == .Visible { "runs over: ${x.round().to_u32()} pixels of" }
-            else if x > 2.0 && has_own_text(p, n) && s.overflow_x is .Hidden | .Clip && s.text_overflow == .Clip { "cut off: ${x.round().to_u32()} pixels of" }
+            else if x > 2.0 && !is_text && s.overflow_x == .Visible { "runs over: ${x.round().to_u32()} pixels of" }
+            else if x > 2.0 && !is_text && s.overflow_x is .Hidden | .Clip && s.text_overflow == .Clip { "cut off: ${x.round().to_u32()} pixels of" }
             else if y > 10.0 && s.overflow_y is .Hidden | .Clip && s.clamp() == 0 && web.rects(mut p, n).any({ r => r.h > 5.0 && r.w > 5.0 }) { "cut off at the bottom: ${y.round().to_u32()} pixels of" }
             else { continue }
         let kind = "${what.split(":")[0]} ${kind_of(p, n)}"
@@ -292,20 +306,9 @@ priv fn Audit.cut_off(mut a: Audit, mut p: Page) {
     a.tell(p, "too narrow to read what is in it", narrow)
 }
 
-/// Whether something around `n` is so small that nobody sees what is in it: text for screen readers.
-priv fn is_tucked_away(p: Page, n: dom.NodeId) -> bool {
-    let at = n
-    while at.is_some() {
-        if p.dom.is_element(at) && p.css.style(at).overflow_x is .Hidden | .Clip && p.tree.rects(p.dom, p.css, at).all({ r => r.w < 3.0 || r.h < 3.0 }) { return true }
-        at = css.flat_parent(p.dom, at)
-    }
-    false
-}
-
 /// The box further out that cuts a part of the text of `n` off at its side, and how many pixels of it, or `NONE`. What nobody sees any of
 /// waits there on purpose, such as the next slide.
 priv fn cut_by(mut p: Page, n: dom.NodeId) -> (dom.NodeId, f32) {
-    if !has_own_text(p, n) { return (dom.NONE, 0.0) }
     let rects: Vec<paint.Rect> = []
     for c in p.dom.children(n) { if p.dom.kind(c) == .Text { rects.append_move(p.tree.text_rects(p.dom, p.css, c, 0, p.dom.nodes[c.i].text.len().to_u32())) } }
     let at = p.dom.parent_element(n)
@@ -316,7 +319,7 @@ priv fn cut_by(mut p: Page, n: dom.NodeId) -> (dom.NodeId, f32) {
             let b = web.bounds(mut p, at)
             for r in rects {
                 let lost = (b.x - r.x).max(r.x + r.w - b.x - b.w)
-                if lost < 3.0 || r.intersect(b).w < 3.0 { continue }
+                if lost < 3.0 || r.intersect(b).w < 3.0 || r.intersect(b).h < 1.0 { continue }
                 // What is placed by something around the box isn't cut by it.
                 let x = if b.x - r.x == lost { b.x - lost / 2.0 } else { b.x + b.w + lost / 2.0 }
                 if !p.tree.hits(p.dom, p.css, x, r.y + r.h / 2.0, true).any({ h => h.node == n }) { return (at, lost) }
@@ -452,7 +455,7 @@ priv fn ground_of(p: Page, n: dom.NodeId) -> Option<css.Color> {
 priv fn has_own_text(p: Page, n: dom.NodeId) -> bool {
     if p.dom.nodes[n.i].tag is .Script | .Style | .Option | .Select | .Textarea { return false }
     if !p.dom.children(n).any({ c => p.dom.kind(c) == .Text && one_line(p.dom.nodes[c.i].text) != "" }) { return false }
-    p.tree.rects(p.dom, p.css, n).any({ r => r.w > 1.0 && r.h > 1.0 && r.x + r.w > 0.0 })
+    p.tree.rects(p.dom, p.css, n).any({ r => r.w > 1.0 && r.h > 1.0 && r.x + r.w > 0.0 && r.y + r.h > 0.0 }) && !is_tucked_away(p, n)
 }
 
 /// What comes before everything else when somebody goes through the page with Tab.
@@ -489,7 +492,7 @@ priv fn Audit.small(mut a: Audit, mut p: Page) {
     let size = (0.0f32, 0.0f32)
     let targets: Vec<(dom.NodeId, paint.Rect)> = []
     for n in a.used {
-        if p.dom.is_disabled(n) || p.css.style(n).pointer_events == .None || is_faint(p, n) { continue }
+        if p.dom.is_disabled(n) || p.css.style(n).pointer_events == .None || is_tucked_away(p, n) { continue }
         let r = web.bounds(mut p, n)
         if r.w > 0.0 && r.h > 0.0 { targets.push((n, r)) }
     }
