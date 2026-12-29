@@ -497,8 +497,10 @@ class Animation extends EventTarget {
   // Its number in the engine, and what calls when it is over.
   #id = 0
   #timer = 0
-  // What the engine knows: when it started, how fast it goes, and where it stands still.
-  #sent = [0, 1, null]
+  // Whether a script had it go or stand still by itself. Until one does that is up to the style, whatever else scripts change.
+  #ruled = false
+  // What the engine knows: when it started, how fast it goes, where it stands still, and whether that is up to scripts.
+  #sent = []
   // The end was told, or will be in a moment, and the event for it.
   #told = false
   #asked = false
@@ -554,7 +556,7 @@ class Animation extends EventTarget {
       }
       a.#range = [from, to]
       a.#id = id
-      a.#sent = waits ? [] : [hold === null ? start : 0, a.#rate, hold]
+      a.#sent = waits ? [] : [hold === null ? start : 0, a.#rate, hold, a.#ruled]
       a.#start = hold === null && !waits ? start - originOf(a.#timeline) : null
       // Where one stands still at its end that goes by scrolling is known only here.
       a.#hold = hold ?? (waits ? 0 : !turns && a.#isLine() && a.#timeline === before ? a.#hold : null)
@@ -713,6 +715,7 @@ class Animation extends EventTarget {
   set startTime(value) {
     this.#sync()
     const start = value === null ? null : this.#number(value)
+    if ((this.#phase() === 'paused') === (start !== null)) this.#ruled = true
     if (start !== null && this.#now() === null) this.#hold = null
     const t = this.#at()
     this.#apply()
@@ -840,7 +843,7 @@ class Animation extends EventTarget {
     if (this.#unseen) {
       this.#unseen = false
       if (this.#task === 'play') [this.#start, this.#hold] = [now, null]
-      this.#sent = [this.#start === null ? 0 : now + originOf(this.#timeline), this.#rate, this.#hold]
+      this.#sent = [this.#start === null ? 0 : now + originOf(this.#timeline), this.#rate, this.#hold, this.#ruled]
     }
     if (this.#task === 'pause') {
       if (this.#start !== null && this.#hold === null) this.#hold = this.#at()
@@ -953,9 +956,9 @@ class Animation extends EventTarget {
         // that could move.
         const goes = this.#start !== null && (isLine || this.#born && this.#rate), was = this.#sent
         const start = this.#start === null ? 0 : this.#start + originOf(this.#timeline), rate = this.#rate, hold = goes ? null : this.#hold
-        this.#sent = [start, rate, hold]
+        this.#sent = [start, rate, hold, this.#ruled]
         if (this.#id && !this.#sent.every((x, i) => Object.is(x, was[i]))) {
-          if (!$.steer(this.#id, this.#how(), start, rate, hold)) {
+          if (!$.steer(this.#id, this.#how(), start, rate, hold, this.#ruled)) {
             // The style is done with it, so from here on it is like any other.
             styled.delete(this.#id)
             this.#born = this.#usual = null
@@ -991,10 +994,17 @@ class Animation extends EventTarget {
     this.#update()
   }
 
-  play() {
+  play() { this.#go(true) }
+  #go(rules) {
     this.#sync()
+    const was = this.#ruled
+    this.#ruled ||= rules || this.#phase() === 'paused'
     if (this.#born) styled.set(this.#id, this)
-    this.#play(true)
+    try { this.#play(true) } catch (e) {
+      this.#ruled = was
+      throw e
+    }
+    this.#send()
     // Pages that don't move have it at its end at once, unless it is stopped before. One that shows nothing is a clock, and
     // carousels go by such, and so is one that lasts: `CLOCK` in css/moving.blood.
     if ($.isStill() && !this.#isLine() && this.#effect?.target && this.#effect.getKeyframes().length && this.#end() < 2000)
@@ -1023,13 +1033,15 @@ class Animation extends EventTarget {
   }
   pause() {
     this.#sync()
-    if (this.#phase() === 'paused') return
-    if (this.#at() === null) {
+    const stands = this.#phase() === 'paused'
+    if (!stands && this.#at() === null) {
       const end = this.#end()
       if (this.#rate < 0 && end === Infinity) $.fail('InvalidStateError', 'Failed to execute \'pause\' on \'Animation\': Cannot pause a reversed Animation with infinite target effect end.')
       this.#hold = this.#isLine() ? NaN : this.#rate < 0 ? end : 0
       this.#start = null
     }
+    this.#ruled = true
+    if (stands) return void this.#send()
     this.#await('pause')
     this.#update()
   }
@@ -1052,7 +1064,7 @@ class Animation extends EventTarget {
     if (this.#now() === null) $.fail('InvalidStateError', 'Failed to execute \'reverse\' on \'Animation\': Cannot reverse an animation with no active timeline')
     const was = this.#next
     this.#next = -(was ?? this.#rate) || 0
-    try { this.play() } catch (e) {
+    try { this.#go(false) } catch (e) {
       this.#next = was
       throw e
     }
