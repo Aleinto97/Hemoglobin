@@ -139,15 +139,19 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
     // Recordings have one, too: what pages tell them, and what they hand out.
     let (tape, handed): (std.sync.Channel<(u32, page.Taped)>, std.sync.Channel<page.Handed>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
     let events: Vec<std.sys.PollEvent> = []
-    let (ticks, goes_first, has_places) = (Ticks {}, false, !is_first)
+    let (ticks, goes_first, has_places) = (Ticks {}, (false, false), !is_first)
     scope {
         let (hands, painters, others, wakers, readers): (Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear())
         let (has_calls, has_tapes, is_read) = (false, false, !is_first)
         let is_heard = true
         while is_heard {
-            if std.os.target() is .Windows && is_first && p.is_wanted() != goes_first {
-                goes_first = !goes_first
-                let _ = pace.try_send(.First(goes_first))
+            if std.os.target() is .Windows && is_first {
+                let (wanted, has_film) = (p.is_wanted(), hands.len_linear() > 0)
+                if (wanted, has_film) != goes_first {
+                    goes_first = (wanted, has_film)
+                    let _ = pace.try_send(.First(wanted && !has_film))
+                    go_ahead(wanted && has_film)
+                }
             }
             let timeout: Option<u64> = if crew.wanted.len_linear() > 0 { .Some(0) } else { match status {
                 .Busy => .Some(0)
@@ -357,7 +361,7 @@ priv enum Pace {
     /// Its clock ticks so often as long as somebody wants that: each says it before, and that it no longer does.
     Ticks(bool)
     /// While other programs use all of the processor, it has threads take turns of 30 to 180 ms. Those of this process go before them then, as in other browsers, as long as somebody sees
-    /// or hears the page.
+    /// or hears the page, and it plays no film: `go_ahead`.
     First(bool)
 }
 
@@ -382,6 +386,13 @@ priv fn Ticks.suit(mut t: Ticks, timeout: Option<u64>, pace: std.sync.Channel<Pa
     if !(std.os.target() is .Windows) || is_short == t.are_fine || timeout == .Some(0) { return }
     t.are_fine = is_short
     let _ = pace.try_send(.Ticks(is_short))
+}
+
+/// While the page plays a film only its own thread goes before other programs, and the one that reads: all others can take all of the processor for that, and nobody else on the
+/// computer would get a turn.
+priv fn go_ahead(on: bool) needs { Win32 } {
+    let (this_thread, two_steps) = (std.u64.MAX - 1, 2i32)
+    if std.os.target() is .Windows { let _ = Win32.SetThreadPriority(this_thread, if on { two_steps } else { 0 }) }
 }
 
 /// With no deadline, even a long timed wait would wake the thread repeatedly on Linux.
@@ -418,7 +429,9 @@ priv fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut t
 
 /// Reads what the browser says until it is gone, in a thread of its own. What is for connections with other browsers goes to their thread, and what is for a Worker with a
 /// thread of its own to that.
-priv fn read_browser(door: std.sync.Channel<Vec<u8>>, deeds: std.sync.Channel<page.CallIn>, glimpses: std.sync.Channel<web.Glimpse>, seats: std.sync.Channel<Seat>, bell: Option<std.sys.Waker>, hearing: u32) needs { std.os.Libc, std.sys.Stdio } {
+priv fn read_browser(door: std.sync.Channel<Vec<u8>>, deeds: std.sync.Channel<page.CallIn>, glimpses: std.sync.Channel<web.Glimpse>, seats: std.sync.Channel<Seat>, bell: Option<std.sys.Waker>, hearing: u32) needs { std.os.Libc, std.sys.Stdio, Win32 } {
+    // The page waits for what this one brings, also while it plays a film.
+    go_ahead(true)
     // How messages of these kinds begin. The first three are for the pages, too.
     let kinds = [page.In.For(0).packed(), page.In.Heard { id: 0, samples: [] }.packed(), page.In.Beside.packed(), page.In.Call { id: 0, news: .Sockets([]) }.packed(), page.In.Seen { id: 0, kind: 0, width: 0, height: 0, data: [] }.packed()]
     let (kind, number) = (page.In.Drop.packed().len(), hearing)
