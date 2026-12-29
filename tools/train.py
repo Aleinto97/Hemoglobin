@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Makes the profile that tools/pack.py builds releases with: how often each part of the program runs while it goes through Speedometer and some
 websites. With that, clang keeps what runs all the time close together and in registers, which takes a tenth or more off the work. On Linux it also
-makes a list of all functions that ran, there and when a window starts.
+makes a list of the functions that a start with a window runs and, below an empty line, of all others that ran.
 
     tools/train.py [FOLDER]
 
@@ -85,7 +85,7 @@ def main():
             sys.exit(f'What Speedometer did is not in the profile: {said}')
         out.write_bytes(lzma.compress(pathlib.Path(folder, 'profile').read_bytes(), preset=9))
         if platform.system() == 'Linux':
-            order = ''.join(f'{name}\n' for name in sorted({*names, *ran(merge, f'{folder}/profile')}))
+            order = '\n'.join([*sorted({*names}), '', *sorted({*ran(merge, f'{folder}/profile')} - {*names}), ''])
             out.with_name(out.name.replace('.profdata.', '.order.')).write_bytes(lzma.compress(order.encode(), preset=9))
     print(f'{out}: {out.stat().st_size / 1e6:.1f} MB')
 
