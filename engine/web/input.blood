@@ -161,6 +161,8 @@ pub enum InputHelper {
     // The mouse.
     /// `(x, y)`: the element at a point of the view.
     Hit
+    /// `(x, y)`: the point that a finger there is meant for, if that is another one, or null.
+    MeantAt
     Hovered
     SetHover
     SetActive
@@ -340,6 +342,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             p.web.input.tapped = p.vm.now
             js.UNDEFINED
         }
+        .MeantAt => { return if meant_at(mut p, number_arg(p, a, 0), number_arg(p, a, 1)) is .Some((x, y)) { p.vm.new_array([js.Value.num(x.to_f64()), js.Value.num(y.to_f64())]).value() } else { js.NULL } }
         .Hit => {
             p.web.input.x = number_arg(p, a, 0)
             p.web.input.y = number_arg(p, a, 1)
@@ -1171,6 +1174,35 @@ priv fn hit_at(mut p: page.Page, x: f32, y: f32) -> layout.Hit {
     let found = hit_page(mut p, x + left, y + top)
     let n = if found.node.is_some() { found.node } else { p.dom.html() }
     layout.Hit { node: n, ..found }
+}
+
+/// So far around the point where it is said to be a finger covers the page, on the glass.
+priv const FINGER: f32 = 10.0
+
+/// Where a finger in the view is meant to be that came down beside something small: if it hits nothing to click there, or only what is around others, that is the nearest of
+/// what it covers, in the middle of what it covers of that. As in Chrome, which was asked with 1,200 taps, but for which of two counts.
+pub fn meant_at(mut p: page.Page, x: f32, y: f32) -> Option<(f32, f32)> {
+    let reach = FINGER / p.phone.near
+    let own = to_tap(mut p, x, y)
+    let (seen, best): (Vec<dom.NodeId>, (f32, f32, f32, dom.NodeId)) = ([], (std.f32.INFINITY, x, y, dom.NONE))
+    for i in 0..25 {
+        let n = to_tap(mut p, x + reach * ((i % 5).to_f32() * 0.5 - 1.0), y + reach * ((i / 5).to_f32() * 0.5 - 1.0))
+        if n.is_none() || n == own || own.is_some() && !p.dom.is_around(own, n) || p.dom.is_frame(n) || seen.contains(n) { continue }
+        seen.push(n)
+        for r in client_rects(mut p, n) {
+            let (left, right, top, bottom) = (r.x.max(x - reach), (r.x + r.w).min(x + reach), r.y.max(y - reach), (r.y + r.h).min(y + reach))
+            let far = (left - x).max(x - right).max(0.0) + (top - y).max(y - bottom).max(0.0)
+            if left < right && top < bottom && far < best.0 { best = (far, (left + right) / 2.0, (top + bottom) / 2.0, n) }
+        }
+    }
+    // Something else may lie over it right there.
+    if best.3.is_some() && to_tap(mut p, best.1, best.2) == best.3 { .Some((best.1, best.2)) } else { .None }
+}
+
+/// The innermost thing at a point of the view that does something when it is clicked, or a frame, which looks for itself.
+priv fn to_tap(mut p: page.Page, x: f32, y: f32) -> dom.NodeId {
+    let n = hit_at(mut p, x, y).node
+    chain(p.dom, n).find({ el => takes_focus(p, el) || p.dom.is_tag(el, .Label) || p.dom.is_frame(el) || hears_clicks(p, el) }) ?? dom.NONE
 }
 
 /// Whether something in `around` is there to be clicked at a point of the view, or a frame, which looks for itself.
