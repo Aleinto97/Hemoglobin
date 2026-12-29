@@ -6,7 +6,7 @@ const THEIRS: str = "Zq7 of the other website"
 
 /// What its pages want: mostly something that leads frames and tabs elsewhere, or takes them away.
 priv fn restless(mut r: std.rand.Rng) -> page.Out {
-    let (id, address) = (1 + r.below(4).to_u32(), ["https://a.example/1", "https://a.example/2", "https://b.example/3", "about:blank"][r.below(4)].clone())
+    let (id, address) = (1 + r.below(2).to_u32(), ["https://a.example/1", "https://a.example/2", "https://b.example/3", "about:blank"][r.below(4)].clone())
     let trip = page.Navigation {
         reload: r.below(2) == 0, replace: r.below(4) == 0, new_tab: r.below(8) == 0, target: ["", "", "", "box", "_top"][r.below(5)].clone(),
         window: [0u32, id, id, THEIR_FRAMES, page.TOP, page.OPENER][r.below(6)], source: if r.below(6) == 0 { .Some(page.Made.html("own")) } else { .None }, ..typed(address)
@@ -40,17 +40,26 @@ test "whatever a website does with its frames and tabs, nothing of another one g
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(seed % 2 == 0) { mut b =>
             let r = std.rand.seeded(seed)
-            let (_, own) = b.pretend_tab("https://a.example/")
-            assert b.net.place(own, "https://a.example/", .Public, .None, b.who_at(own))
             let others: Vec<u32> = []
             let tabs: Vec<(u32, u32)> = []
-            for step in 0..200u64 {
-                if step % 8 == 0 {
+            for step in 0..400u64 {
+                let own = b.pages.find_index({ p => p.is_open && p.role is .Tab(_) && p.origin == "https://a.example" })
+                let own = if own is .Some(i) { b.pages[i].number } else {
+                    let (_, new) = b.pretend_tab("https://a.example/")
+                    assert b.net.place(new, "https://a.example/", .Public, .None, b.who_at(new))
+                    new
+                }
+                // The other one comes anew all the time, in another place of the list, and the user closes its oldest tab.
+                if step % 5 == 0 {
+                    if tabs.len() > 5 && tabs.try_remove(0) is .Some((id, _)) { b.close_tab(id) }
                     let (id, top) = b.pretend_tab("https://b.example/$THEIRS")
                     tabs.push((id, top))
                     others.push(top)
-                    if b.page(own).is_some() { others.push(b.pretend(.Child(own), THEIR_FRAMES, "https://b.example/$THEIRS")) }
-                    for n in others {
+                    b.say(own, .ChildGone(THEIR_FRAMES))
+                    others.push(b.pretend(.Child(own), THEIR_FRAMES, "https://b.example/$THEIRS"))
+                    // It says all that it keeps, and nothing after that.
+                    for n in others.view_of()[others.len() - std.num.min(others.len(), 2)..].to_vec() {
+                        for m in [page.Out.Title(THEIRS), .SetCookie("k=$THEIRS"), .Store { session: true, key: .Some("k"), value: .Some(THEIRS) }, .Store { session: false, key: .Some("k"), value: .Some(THEIRS) }] { b.say(n, m) }
                         let i = b.page(n) ?? continue
                         let said = std.bytes.of_str(THEIRS)
                         b.pages[i].state = .Some(said.clone())
@@ -66,7 +75,6 @@ test "whatever a website does with its frames and tabs, nothing of another one g
                     if others.contains(p.number) || !(p.role is .Tab(_) | .Child(_)) { continue }
                     if p.is_open && p.origin == "https://a.example" { here.push(p.number) } else if !p.is_open && !p.is_loaded { coming.push(p.number) }
                 }
-                if here.is_empty() { break }
                 if !coming.is_empty() && r.below(3) == 0 {
                     let n = coming[r.below(coming.len())]
                     let i = b.page(n) ?? continue
@@ -74,12 +82,11 @@ test "whatever a website does with its frames and tabs, nothing of another one g
                     let _ = b.net.place(n, address, .Public, if b.pages[i].role is .Child(around) { .Some(around) } else { .None }, b.who_at(n))
                     b.hear_for(n, .Head(page.Head { status: [200u16, 200, 204][r.below(3)], headers: if r.below(4) == 0 { [("content-disposition", "attachment")] } else { [] }, ..text_head(address, "text/html") }))
                 } else { b.say(here[r.below(here.len())], restless(mut r)) }
+                // What they are told, before it leaves the browser.
+                for p in b.pages { if !others.contains(p.number) && p.origin != "https://b.example" { for m in p.queue { assert !has_theirs(.Some(pack(m))) } } }
+                for n in here { for m in b.sent(n) { assert !has_theirs(.Some(pack(m))) } }
                 b.tick()
                 for p in b.pages { if !others.contains(p.number) && p.origin != "https://b.example" { assert "$step ${marks_in(p)}" == "$step " } }
-                for n in here { for m in b.sent(n) {
-                    let text = std.text.from_utf8_lossy(pack(m))
-                    if text.contains(THEIRS) { assert text == "step $step, page $n of $own" }
-                } }
                 // Nor did anything happen to it.
                 for (id, top) in tabs {
                     let t = b.tab(id) ?? b.tabs.len()
