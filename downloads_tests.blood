@@ -96,7 +96,10 @@ test "a file grows beside its name, and can be stopped and asked for again" {
 test "a file that broke off goes on where it was" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>
-            let (id, top) = b.pretend_tab("https://a.example/")
+            let work = b.new_space("Work", "sky", true)
+            let user = b.user_in(work)
+            let (id, top) = b.pretend_tab("https://a.example/", user)
+            assert user != 0 && b.who_at(top).user == user
             // The rest comes, or all of a file that is another one now.
             for (status, range, data, want) in [(206u16, "bytes 3-5/6", "def", "abcdef"), (200, "", "xyz", "xyz")] {
                 b.fetch_file(id, .Some(top), "", typed("https://a.example/files/sea.zip"))
@@ -107,6 +110,7 @@ test "a file that broke off goes on where it was" {
                 // It goes on by itself, unless nothing more came the last time.
                 b.hear_download(number, .Failed { id: 0, message: "The connection broke off" })
                 assert b.downloads[k].is_running() && b.downloads[k].number != number && b.downloads[k].got == 3
+                assert b.net.who_of(b.downloads[k].number).user == user
                 b.hear_download(b.downloads[k].number, .Failed { id: 0, message: "The connection broke off" })
                 let path = b.downloads[k].path.clone()
                 b.let_write()
@@ -114,6 +118,7 @@ test "a file that broke off goes on where it was" {
                 b.retry_download(b.downloads[k].id)
                 let number = b.downloads[k].number
                 assert b.downloads[k].is_running() && b.downloads[k].got == 3 && b.downloads[k].path == path
+                assert b.net.who_of(number).user == user
                 assert !b.downloading()
                 b.hear_download(number, head(status, [("content-range", range.clone()), ("content-length", "3")]))
                 b.hear_download(number, .Body { id: 0, data: std.bytes.of_str(data), done: true })
@@ -143,6 +148,7 @@ test "a file that broke off goes on where it was" {
                 b.hear_download(number, .Failed { id: 0, message: "The connection broke off" })
                 assert b.downloads[k].is_running() && b.downloads[k].number != number
                 let next = b.downloads[k].number
+                assert b.net.who_of(next).user == user
                 b.hear_download(next, head(200, [("content-length", "4")]))
                 b.hear_download(next, .Body { id: 0, data: [1, 2, 3], done: false })
                 if finish { b.hear_download(next, .Body { id: 0, data: [4], done: true }) }
@@ -151,7 +157,16 @@ test "a file that broke off goes on where it was" {
                 let d = b.downloads[k]
                 assert !d.is_running() && d.done == finish
                 if finish { assert (std.sys.Fs.read(d.path) ?? []) == [1, 2, 3, 4] }
-                else { assert d.can_retry() && !is_there(d.path) }
+                else {
+                    assert d.can_retry() && !is_there(d.path)
+                    let retry = d.id
+                    b.close_tab(id)
+                    b.retry_download(retry)
+                    assert b.tab(id).is_none() && b.net.who_of(b.downloads[k].number).user == user
+                    b.hear_download(b.downloads[k].number, .Failed { id: 0, message: "No answer" })
+                    b.retry_download(b.downloads[k].id)
+                    assert b.net.who_of(b.downloads[k].number).user == user
+                }
             }
         }
     } }
