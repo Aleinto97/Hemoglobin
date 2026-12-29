@@ -59,6 +59,21 @@ test "an array that only wraps a few values is as if it were there" {
     assert eval_text(mut p, "var one = [1, 2]; one[0]") == "1" && eval_text(mut p, "one.length + eval('let two; two = [3, 4]').length") == "4"
 }
 
+test "an array that only wraps a few values is as if it were there at the top of a module, too" {
+    let p = page.Page.new()
+    for (module, want) in [
+        ("var t = ['top', 'left'], gt = ['start', 'end'], all = t.reduce((e, t) => e.concat(t, t + '-' + gt[0], t + '-' + gt[1]), []); out = all", "top,top-start,top-end,left,left-start,left-end"),
+        ("const b = [2]; const f = () => b[0]++; f(); out = f()", "3"),
+        ("let x = [1, 2]; function f() { return typeof x } await null; const g = () => x[1] += x[0]; g(); out = [g(), f()]", "4,object"),
+        ("let x = [1, 2]; await null; const g = () => x[1] += x[0]; g(); out = g()", "4"),
+        ("const g = () => x[0]; try { g() } catch (e) { out = e.name } var x = [1]; out += g()", "TypeError1"),
+        ("const g = () => x[0]; try { g() } catch (e) { out = e.name } const x = [1]; out += g()", "ReferenceError1"),
+    ] {
+        eval_modules(mut p, ["globalThis.out = 'nothing'; $module"])?
+        assert "$module: ${eval_text(mut p, "String(out)")}" == "$module: $want"
+    }
+}
+
 test "nobody makes an array that only wraps a few values" {
     let p = page.Page.new()
     let from = p.vm.exec.code.len()
@@ -99,5 +114,15 @@ test "a program does the same whether its arrays come apart or not" (seed: u64) 
         let script = "(id => { const log = [], saved = [], see = f => { try { log.push(String(f())) } catch (e) { log.push(e.name) } }; const run = (leave, n) => { var x0, x1, x2 = «[8, 9]»; $body }; for (const leave of [false, true]) { see(() => run(leave, 1)); saved.forEach(see) } return log.join() })(x => x)"
         let apart = eval_text(mut p, script.replace("«", "").replace("»", ""))
         assert "$body\n$apart" == "$body\n${eval_text(mut p, script.replace("«", "id(").replace("»", ")"))}"
+        // The same at the top of a module, which can't return.
+        for leave in ["false", "true"] {
+            let module = "globalThis.log = []; globalThis.saved = []; const id = x => x, leave = $leave; let n = 1; var x0, x1, x2 = «[8, 9]»; ${body.replace("leave) return ", "leave) throw ")}"
+            let said: Vec<str> = []
+            for (open, close) in [("", ""), ("id(", ")")] {
+                eval_modules(mut p, [module.replace("«", open).replace("»", close)])?
+                said.push(eval_text(mut p, "(() => { for (const f of saved) { try { log.push(String(f())) } catch (e) { log.push(e.name) } } return log.join() })()"))
+            }
+            assert "$module\n${said[0]}" == "$module\n${said[1]}"
+        }
     }
 }
