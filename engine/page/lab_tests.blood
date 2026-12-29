@@ -129,10 +129,11 @@ fn Lab.answer(mut l: Lab, r: Request) {
     if name.contains("dated") { headers.push(("last-modified", "Thu, 01 Jan 1970 01:23:45 GMT")) }
     if name.contains("leads") { headers.push(("refresh", "2; url=/there?a")) }
     if r.purpose == .Document && name.contains("strict") { headers.push(("content-security-policy", "script-src 'nonce-n1' 'strict-dynamic'; style-src 'none'")) }
+    // `b.example` lets those read its pictures who ask for that. To others the browser says nothing about them.
+    let visibility: Visibility = if r.purpose != .Image && r.mode != .NoCors || !r.url.starts_with("https://b.example/") { .Basic } else if r.mode == .Cors { .Cors } else { .Opaque }
+    if visibility == .Opaque { headers = [] }
     l.p.hear(.Head(Head {
-        id: r.id, url: r.url.clone(), redirected: false, status: if name.contains("lost") { 404 } else { 200 }, status_text: "OK", headers,
-        // `b.example` lets those read its pictures who ask for that.
-        visibility: if r.purpose != .Image && r.mode != .NoCors || !r.url.starts_with("https://b.example/") { .Basic } else if r.mode == .Cors { .Cors } else { .Opaque },
+        id: r.id, url: r.url.clone(), redirected: false, status: if name.contains("lost") { 404 } else { 200 }, status_text: "OK", headers, visibility,
         timed: if r.url.starts_with("https://a.example/") { .Some(Timed { protocol: "h2", from_cache: name.contains("kept"), server: if name.contains("timed") { "db;dur=5.5;desc=\"a \\\"b\\\"\", miss, ;x, c;DUR=no;dur=1" } else { "" } }) } else { .None },
     }), l.now)
     // Those with `gbk` in their address are in that encoding, and the server doesn't say so.
@@ -1788,6 +1789,17 @@ test "a canvas draws the lines of a drawing anew" {
     ] { assert l.eval("lines(`$size`, '$path', (g, x) => g.drawImage(x, $how))") == "\"$says\"" }
 }
 
+test "a drawing of another website shows, however much stands above its first tag" {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>"
+    let l = lab_with([
+        ("https://a.example/", "<img src=https://b.example/x.svg><img src=https://b.example/y.svg><img src=https://b.example/z.svg>"),
+        ("https://b.example/x.svg", "\u{FEFF}<?xml version='1.0'?>\n<!DOCTYPE svg [ <!ENTITY a '${"a".repeat(600)}'> ]>\n<!-- ${"b".repeat(600)} -->$svg"), ("https://b.example/y.svg", "\n $svg"),
+        ("https://b.example/z.svg", "GIF8 no picture, though it has $svg"),
+    ])
+    l.run(1000.0)
+    assert l.eval("[...document.images].map(i => i.naturalWidth).join()") == "\"9,9,0\""
+}
+
 test "pictures of other websites mask only where they can be read" {
     let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='9' height='9'/></svg>"
     let l = lab_with([
@@ -2296,6 +2308,36 @@ test "the first frame with an empty body doesn't use up the turn for its words" 
     }
 }
 
+/// The colours of four boxes below each other.
+priv fn Lab.four(l: Lab) -> Vec<u32> { [l.picture.pixels[y * 800 + 5] & 0xFF_FFFF for y in [5u64, 25, 45, 65]] }
+
+test "what stands above a stylesheet in the body shows while that is on its way, and what follows waits for it, but not forever" {
+    let look = "<style>body { margin: 0 } i, b { display: block; height: 20px } i { background: red }</style>"
+    let l = lab_with([
+        ("https://a.example/", "$look<i></i><div><link rel=stylesheet href=a.css><script async src=a.js></script><b></b><link rel=stylesheet href=b.css><b></b><b></b></div><img src=c.svg><script>var b = document.querySelectorAll('b')</script>"),
+        ("https://a.example/a.css", "b { background: blue }"), ("https://a.example/b.css", "b { background: green }"), ("https://a.example/a.js", ""),
+    ])
+    l.holds = true
+    l.run(1000.0)
+    assert [r.url[18..].clone() for r in l.waiting] == ["a.css", "a.js", "b.css", "c.svg"] && l.four() == [0xFF_0000, 0xFF_FFFF, 0xFF_FFFF, 0xFF_FFFF] && l.eval("document.querySelectorAll('b').length", 10.0) == "0"
+    l.answer(l.waiting.remove(0)?)
+    l.run(100.0)
+    assert l.four() == [0xFF_0000, 0x00_00FF, 0xFF_FFFF, 0xFF_FFFF] && l.eval("document.readyState + document.querySelectorAll('b').length", 10.0) == "\"loading1\""
+    l.holds = false
+    for r in move std.mem.take(mut l.waiting) { l.answer(r) }
+    l.run(100.0)
+    assert l.four() == [0xFF_0000, 0x00_8000, 0x00_8000, 0x00_8000] && l.eval("document.readyState + b.length") == "\"complete3\""
+    // Where nothing stands above it, the page before is the better picture. And for those that never come nobody waits longer than before.
+    for (above, is_seen) in [("", false), ("<i></i>", true)] {
+        let l = lab("$look$above<link rel=stylesheet href=a.css><b></b><link rel=stylesheet href=b.css><b></b>")
+        l.holds = true
+        l.run(1000.0)
+        assert (l.p.screen.seen.dom != std.u64.MAX) == is_seen && l.eval("document.querySelectorAll('b').length", 10.0) == if is_seen { "0" } else { "1" }
+        l.run(3000.0)
+        assert l.p.screen.seen.dom != std.u64.MAX && l.eval("document.readyState + document.querySelectorAll('b').length", 10.0) == "\"interactive2\""
+    }
+}
+
 test "twenty long scripts in a row don't each get a frame for the same words" {
     let scripts = "<script>${long("void 0")}</script>".repeat(20)
     for hide in ["", "style='visibility:hidden'"] {
@@ -2496,6 +2538,15 @@ test "while a page waits for fonts, its frames hear their size, and what is disa
     assert l.eval("had") == "\"bBODY\""
 }
 
+test "a Worker can close its own world, as ChatGPT's do, and a page can't" {
+    let close = "(() => { const t = f => { try { return String(f()) } catch (e) { return e.name } }, g = globalThis; return [t(() => Object.isFrozen(Object.freeze(g))), t(() => { 'use strict'; g.x1 = 1 }), t(() => (0, eval)('var x2 = 1')), t(() => (0, eval)('x3 = 1; typeof x3')), t(() => [2, 1].sort())].join(' ') })()"
+    let w = lab_of([("https://a.example/w.js", "onmessage = () => {}")], Opening { kind: .Worker, ..Opening.blank() })
+    w.run(50.0)
+    assert w.eval(close, 10.0) == "\"true TypeError TypeError undefined 1,2\""
+    let l = lab("x")
+    assert l.eval(close, 10.0) == "\"TypeError undefined undefined number 1,2\""
+}
+
 test "a script stands still until the system has looked for every font it measures with" {
     let l = played(r##"<p id=p style="font: 20px One, Two, Three">text</p><svg><text id=t style="font: 10px Six">text</text></svg><script>
         console.log(p.offsetWidth > 0)
@@ -2563,8 +2614,10 @@ test "locks go around in order" {
         setTimeout(() => {
           hold('y', {}, 100, 'f ').catch(e => console.log(e.name)); hold('y', { steal: true }, 0, 'g '); locks.request('-x', () => {}).catch(e => console.log(e.name))
           locks.request('z', () => { throw new RangeError }).catch(e => console.log(e.name))
-        }, 50)</script>"##)
-    assert l.log() == "a exclusive\ne none\ndone a \nb shared\nc shared\nxshared 1\nd exclusive\nNotSupportedError\nf exclusive\nAbortError\ng exclusive\nRangeError"
+        }, 50)
+        // One that had to be there at once can be taken away later, too.
+        setTimeout(() => { hold('w', { ifAvailable: true }, 100, 'h ').catch(e => console.log('h ' + e.name)); hold('w', { steal: true }, 0, 'i ') }, 200)</script>"##)
+    assert l.log() == "a exclusive\ne none\ndone a \nb shared\nc shared\nxshared 1\nd exclusive\nNotSupportedError\nf exclusive\nAbortError\ng exclusive\nRangeError\nh exclusive\nh AbortError\ni exclusive"
 }
 
 test "declaring what `window` has already takes nothing away" {
@@ -2827,7 +2880,8 @@ test "the important pictures and a sheet go first in a batch, in order" {
         <link rel=stylesheet href=/d><img fetchpriority=HIGH src=/e>
         <meta name=referrer content=no-referrer><img src=/f fetchpriority=high>"##)
     l.holds = true
-    l.run(1000.0)
+    // The last one is behind something that can change what is asked for, and the parser waits for that sheet.
+    l.run(4000.0)
     assert [r.url[18..].clone() for r in l.waiting] == ["c", "d", "e", "a", "b", "f"]
 }
 
@@ -3274,6 +3328,15 @@ test "dialogs hold the page" {
     l.p.hear(.Answer(.None), l.now)
     l.run(100.0)
     assert l.log() == "Ada\nfalse"
+}
+
+test "what `eval` runs by another name can wait for the user, too, and has the window as `this`" {
+    let l = lab("<script>console.log((0, eval)('confirm(\"Sure?\")'), window['eval'].call({}, 'this === window'), ['1 + 1'].map(eval)[0])</script>")
+    l.run(100.0)
+    assert l.log() == ""
+    l.p.hear(.Answer(.Some("")), l.now)
+    l.run(100.0)
+    assert l.log() == "true true 2"
 }
 
 test "while a script waits, a frame that it made leaves its promises alone" {
@@ -4208,9 +4271,11 @@ test "what moves without a new layout is painted, and little else" {
 }
 
 test "a menu is where a script puts it, also when it was hidden meanwhile and nobody asked where it is" {
-    for how in ["s.opacity = .5", "m.animate({ opacity: [0, 1] }, 1000)"] {
-        let l = played("<style>#m { position: absolute; opacity: 0; transition: opacity 1s } #page { height: 300px }</style><body style='margin: 0'><div id=page></div><div id=m>x</div>")
-        assert "$how ${l.eval("const s = m.style, ask = () => getComputedStyle(m).opacity, y = () => m.getBoundingClientRect().y, out = [y()]; s.opacity = 1; $how; out.push(y()); s.display = 'none'; ask(); s.display = 'block'; ask(); $how; s.top = '40px'; ask(); out.push(y()); out.join()")}" == "$how \"300,300,40\""
+    let page = "<style>#m { position: absolute; opacity: 0; transition: opacity 1s } #page { height: 300px }</style><body style='margin: 0'><div id=page></div><div id=m>x</div>"
+    for (first, then) in [("s.opacity = 1", "s.opacity = .5"), ("m.animate({ opacity: [0, 1] }, 1000)", "0")] {
+        let l = played(page)
+        let steps = "const s = m.style, ask = () => getComputedStyle(m).opacity, y = () => m.getBoundingClientRect().y; ask(); $first; const a = y(); s.display = 'none'; ask(); s.display = 'block'; ask(); $then; s.top = '40px'; ask(); a + ' ' + y()"
+        assert "$first ${l.eval(steps)}" == "$first \"300 40\""
     }
 }
 
@@ -4265,12 +4330,18 @@ test "what a script moves little by little goes between pixels, too, until it re
     }
 }
 
-test "letters keep their coloured edges where they are only clipped, or in a filter that changes nothing" {
-    let l = played("<!doctype html><style>body { margin: 0; font: 20px sans-serif } p { margin: 0; height: 30px; background: #fff }</style><p>wave</p><p style='clip-path: inset(0)'>wave</p><p style='clip-path: circle(90%)'>wave</p><p style='filter: grayscale(0)'>wave</p><p style='opacity: 0.99'>wave</p>")
-    l.p.hear(.Resize(View { sharp: true, stripes: .Rgb, ..l.p.view }), l.now)
+test "letters keep their coloured edges where they are only clipped or fade, or in a filter that changes nothing" {
+    // Chrome on Linux says the same about each, but for the seventh: there it has none.
+    let cases = [("", true), ("clip-path: inset(0)", true), ("clip-path: circle(90%)", true), ("filter: grayscale(0)", true), ("opacity: 0.99", true), ("opacity: 0.5; background: none", true),
+        ("opacity: 0.5; isolation: isolate", true), ("clip-path: inset(0); isolation: isolate; background: none", false), ("mix-blend-mode: multiply", false), ("filter: grayscale(0.1)", false),
+        ("mask: linear-gradient(#000, #000)", false)]
+    let html = std.text.join(["<p style='${x.0}'>wave<i></i></p>" for x in cases], "")
+    let l = played("<!doctype html><style>body { margin: 0; font: 20px sans-serif; background: #fff } p { margin: 0; height: 30px; background: #fff } p[style*=isolate] i { display: inline-block; width: 9px; height: 9px; background: #ccc; mix-blend-mode: multiply }</style>$html")
+    l.put_on_screen()
     l.run(500.0)
-    let colored = [l.picture.pixels.view_of()[y * 800..(y + 30) * 800].any({ x => x >> 16 & 255 != x & 255 }) for y in [0u64, 30, 60, 90, 120]]
-    assert colored == [true, true, true, true, false]
+    let colored = [l.picture.pixels.view_of()[i * 30 * 800..(i + 1) * 30 * 800].any({ x => x >> 16 & 255 != x & 255 }) for i in 0..cases.len()]
+    assert std.text.join([if x { "1" } else { "0" } for x in colored], "") == std.text.join([if x.1 { "1" } else { "0" } for x in cases], "")
+    assert l.wrong_pixels() == 0
 }
 
 test "letters behind a picture with HTML in it look like those before" {
@@ -5506,7 +5577,7 @@ test "a page that a script loads again comes from itself" {
 test "whoever leads another page somewhere is the one that the next page hears of, by its own rules" {
     for (script, from, policy) in [
         ("f.contentWindow.location.href = '/x'", "https://a.example/", "origin"), ("f.contentWindow.location = '/x'", "https://a.example/", "origin"), ("f.contentWindow.location.replace('/x')", "https://a.example/", "origin"),
-        ("f.contentWindow.own()", "https://a.example/in.html", ""), ("f.contentWindow.eval('parent.lead()')", "https://a.example/", "origin"), ("open('/x', 'n')", "https://a.example/", "origin"),
+        ("f.contentWindow.own()", "https://a.example/in.html", ""), ("f.contentWindow.eval('parent.lead()')", "https://a.example/", "origin"), ("open('/x', 'n')", "https://a.example/", ""),
         ("f.contentWindow.eval('parent.location = \"/x\"')", "https://a.example/in.html", "strict-origin-when-cross-origin"), ("location = '/x'", "https://a.example/", ""),
     ] {
         let l = lab_with([
@@ -5524,6 +5595,32 @@ test "whoever leads another page somewhere is the one that the next page hears o
             if sent != "nothing" { break }
         }
         assert "$script: $sent" == "$script: $from $policy"
+    }
+}
+
+test "an address that `open` gets counts from the page whose script began it, whatever window it is called on" {
+    for (script, window, title) in [
+        ("f.contentWindow.setTimeout('parent.open(\"x.html\", \"w\")')", "window", "sub"),
+        ("f.contentWindow.open('x.html', 'w')", "f.contentWindow", "above"), ("open('x.html', 'w')", "window", "above"),
+    ] {
+        let l = lab_of([
+            ("https://a.example/", "<iframe id=f src=/sub/in.html></iframe>"), ("https://a.example/sub/in.html", "<p>"),
+            ("https://a.example/sub/x.html", "<title>sub</title>"), ("https://a.example/x.html", "<title>above</title>"),
+        ], Opening { may_open: true, ..Opening.blank() })
+        l.is_near = true
+        l.run(1000.0)
+        // Frames open tabs after a click only.
+        let _ = l.click("body", 100.0)
+        let _ = l.eval("$script; 0")
+        assert "$script ${l.eval("$window.open('', 'w').document.title")}" == "$script \"$title\""
+    }
+}
+
+test "only a page without an address takes the base of the page that made it" {
+    for (address, base) in [("about:srcdoc", "https://a.example/x?secret"), ("data:text/html,x", "data:text/html,x"), ("blob:https://a.example/1", "blob:https://a.example/1")] {
+        let l = lab_of([(address.clone(), "<p>")], Opening { base: "https://a.example/x?secret", ..Opening.blank() })
+        l.run(100.0)
+        assert l.eval("document.baseURI") == "\"$base\""
     }
 }
 
