@@ -133,7 +133,13 @@ pub struct Stack {
     priv scrollers: Vec<BoxId>
     /// Boxes that aren't painted here, since a view transition shows a picture of them.
     priv away: Set<u32> = Set.new()
+    /// `note_grounds`
+    priv grounds: Vec<Under> = []
 }
+
+/// A box that is opaque, casts no shadow and covers `part` of its pane, for letters in the same picture: `Stack.has_ground`.
+@derive(Copy)
+priv struct Under { b: BoxId, last: BoxId, pane: u32, part: Area }
 
 /// What a `Stack` knows about all boxes, whatever part of the view it is for. This holds until a box changes, or gets a style that
 /// `css.same_order` doesn't take for the old one. The `Tree` keeps it for that long.
@@ -2239,28 +2245,39 @@ fn Stack.has_ground(s: Stack, step: Step, clear: bool) -> bool {
         if at == last { break }
         at = x.parent
     }
-    s.steps.any({ o => o.does == .Frame && s.covers(o.b, from, last, needs) })
+    s.grounds.any({ g => g.last == last && s.covers(g, from, needs) })
 }
 
-/// Whether the ground of `b` does for the letters in `from` what `has_ground` needs.
+/// Finds all grounds in view that `has_ground` may need. Otherwise each run would look through all steps for one.
+fn Stack.note_grounds(mut s: Stack, clear: bool) {
+    let out: Vec<Under> = []
+    for o in s.steps {
+        let x: view Box = s.t.boxes[o.b.i]
+        let (seat, style): (Seat, view css.Style) = (s.seats[o.b.i], s.c.styles[x.style])
+        if o.does != .Frame || !has_opaque_ground(s.c, style) || !shows_frame(s.t, s.d, x, style) || !s.c.shadows[style.box_shadow].all({ o => o.inset }) { continue }
+        let last = s.picture_of(o.b)
+        if last == PAGE && !clear { continue }
+        // How much round corners take away at each side: in Chrome between .2985 and .325 of their size.
+        let r = radii_of(s.c, style, x, x.width, x.height)
+        let lost = css.Edges { top: r.y[0].max(r.y[1]) * 0.3, right: r.x[1].max(r.x[2]) * 0.3, bottom: r.y[2].max(r.y[3]) * 0.3, left: r.x[0].max(r.x[3]) * 0.3 }
+        out.push(Under { b: o.b, last, pane: seat.pane, part: inset(Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }, lost) })
+    }
+    s.grounds = move out
+}
+
+/// Whether a ground does for the letters in `from` what `has_ground` needs.
 // shortcut: one ground has to cover all of it, join those beside each other once letters over two of them turn out grey
-priv fn Stack.covers(s: Stack, b: BoxId, from: BoxId, last: BoxId, needs: Vec<(u32, Area)>) -> bool {
-    let x: view Box = s.t.boxes[b.i]
-    let (seat, style): (Seat, view css.Style) = (s.seats[b.i], s.c.styles[x.style])
-    if !has_opaque_ground(s.c, style) || !shows_frame(s.t, s.d, x, style) || !s.c.shadows[style.box_shadow].all({ o => o.inset }) { return false }
-    // How much round corners take away at each side: in Chrome between .2985 and .325 of their size.
-    let r = radii_of(s.c, style, x, x.width, x.height)
-    let lost = css.Edges { top: r.y[0].max(r.y[1]) * 0.3, right: r.x[1].max(r.x[2]) * 0.3, bottom: r.y[2].max(r.y[3]) * 0.3, left: r.x[0].max(r.x[3]) * 0.3 }
+priv fn Stack.covers(s: Stack, g: Under, from: BoxId, needs: Vec<(u32, Area)>) -> bool {
     // The first pane of them that it is in.
     let (pane, all) = needs.find({ n =>
-        let at = seat.pane
+        let at = g.pane
         while at > n.0 { at = s.panes[at].up }
         at == n.0
     }) ?? return false
-    let part = seen_from(s.panes, inset(Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }, lost), seat.pane, pane)
-    if part.left > all.left || part.top > all.top || part.right < all.right || part.bottom < all.bottom || s.picture_of(b) != last { return false }
+    let part = seen_from(s.panes, g.part, g.pane, pane)
+    if part.left > all.left || part.top > all.top || part.right < all.right || part.bottom < all.bottom { return false }
     // What is paler, or looks otherwise than it is drawn, is no ground for what isn't in there, too.
-    let at = b
+    let at = g.b
     while !is_box_in(s.t, from, at) {
         if lies_apart(s.c, s.c.styles[s.t.boxes[at.i].style]) { return false }
         at = s.t.boxes[at.i].parent
