@@ -63,9 +63,9 @@ const ALLOWED: [(u32, u32); 30] = [
     (441, 441), // epoll_pwait2
 ]
 
-/// What a helper adds to `ALLOWED` on Linux: its own pipes, the sockets and files of the desktop, and the memory that PipeWire and D-Bus need.
-const HELPER_CALLS: [(u32, u32); 18] = [
-    (1, 64), (3, 57), (9, 222), (10, 226), (20, 66), (42, 203), (44, 206), (46, 211), (47, 212), (56, 220),
+/// What a helper adds to `ALLOWED` on Linux: its own pipes, the sockets and files of the desktop, and what PipeWire and D-Bus need beside memory.
+const HELPER_CALLS: [(u32, u32); 16] = [
+    (1, 64), (3, 57), (20, 66), (42, 203), (44, 206), (46, 211), (47, 212), (56, 220),
     (72, 25), (77, 46), (107, 175), (157, 167), (233, 21), (291, 20), (319, 279), (435, 435),
 ]
 
@@ -245,19 +245,26 @@ fn lock_in(trays: bool = false) needs { Jail, Seatbelt, std.Unsafe } fails { std
     seal(filter(trays))?
 }
 
-/// Locks a helper process in on Linux: no new privileges, no core files, no file opens, and only sockets of the system. Unlike `lock_in`, it may write and read its sockets freely and only AF_UNIX is allowed.
+/// Locks a helper process in on Linux: no new privileges, no core files, no file opens, only sockets of the system, and never memory that can run as code.
 pub fn lock_helper() needs { Jail, std.Unsafe } fails { std.os.Errno } {
     if std.os.target() is .Linux { seal(helper_filter())? }
 }
 
-/// The filter of a helper: the calls of `ALLOWED`, those in `HELPER_CALLS`, and `socket` only for AF_UNIX.
+/// The filter of a helper: the calls of `ALLOWED`, those in `HELPER_CALLS`, `socket` only for AF_UNIX, and memory only without `PROT_EXEC`.
 priv fn helper_filter() -> Vec<u64> {
-    let (load, equals, answer, allow, refuse, kill) = (0x20u64, 0x15u64, 0x06u64, 0x7FFF_0000u32, 0x0005_0001u32, 0x8000_0000u32)
+    let (load, equals, has_bits, answer, allow, refuse, kill) = (0x20u64, 0x15u64, 0x45u64, 0x06u64, 0x7FFF_0000u32, 0x0005_0001u32, 0x8000_0000u32)
     let machine = here((0xC000_003E, 0xC000_00B7))
     let rules: Vec<u64> = [
         bpf(load, 0, 0, 4), bpf(equals, 1, 0, machine), bpf(answer, 0, 0, kill), bpf(load, 0, 0, 0),
         bpf(equals, 0, 4, here((41, 198))), bpf(load, 0, 0, 16), bpf(equals, 1, 0, 1), bpf(answer, 0, 0, refuse), bpf(answer, 0, 0, allow),
     ]
+    for call in [MMAP, MPROTECT] {
+        rules.push(bpf(equals, 0, 4, here(call)))
+        rules.push(bpf(load, 0, 0, 32))
+        rules.push(bpf(has_bits, 1, 0, 4))
+        rules.push(bpf(answer, 0, 0, allow))
+        rules.push(bpf(answer, 0, 0, kill))
+    }
     for call in ALLOWED { rules.push(bpf(equals, 0, 1, here(call))); rules.push(bpf(answer, 0, 0, allow)) }
     for call in HELPER_CALLS { rules.push(bpf(equals, 0, 1, here(call))); rules.push(bpf(answer, 0, 0, allow)) }
     rules.push(bpf(answer, 0, 0, refuse))
