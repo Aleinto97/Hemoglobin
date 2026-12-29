@@ -2182,6 +2182,18 @@ test "until a page is loaded it goes to what its address names again when that g
         l.run(100.0)
         assert l.eval("document.readyState + Math.round(scrollY - was)") == "\"complete$moved\""
     }
+    // Behind another tab there are no frames, and after a while no boxes.
+    let l = lab_with([("https://a.example/#goal", "<!doctype html><style>h2 { margin: 0 }</style><body style='margin: 0'><div id=a style='height: 800px'></div><h2 id=goal>Goal</h2><div style='height: 9000px'></div><img src=late.png>")])
+    l.holds = true
+    l.run(100.0)
+    l.p.hear(.Shown(false), l.now)
+    let _ = l.eval("setTimeout(() => { a.style.height = '300px' }, 200); 0")
+    l.run(500.0)
+    l.answer(l.waiting.remove(0)?)
+    l.run(20_000.0)
+    l.p.hear(.Shown(true), l.now)
+    l.run(300.0)
+    assert l.eval("document.readyState + scrollY") == "\"complete300\""
 }
 
 test "a link keeps its stylesheet until the next one is there, and only its last address counts" {
@@ -3403,6 +3415,27 @@ test "scripts that another one puts into the document can wait for the user, too
     l.p.hear(.Answer(.Some("Ada")), l.now)
     l.run(100.0)
     assert l.log() == "Ada\ntrue"
+}
+
+test "what a script takes out of the document right after another one put them all in stays known until that one goes on" {
+    let l = lab("""
+        <div id=box></div><script>
+        const say = (...x) => console.log(x.join(' ')), make = text => Object.assign(document.createElement('script'), { text }), all = new DocumentFragment
+        const fill = first => { all.append(make(first), make("say('b')"), make("say('c')")) }, clear = () => { while (box.children[1]) box.children[1].remove() }
+        </script>
+        """)
+    l.run(100.0)
+    let _ = l.eval("fill('clear(); say(confirm())'); setTimeout(() => { box.append(all); say('end') }); 0")
+    l.run(100.0)
+    js.collect(mut l.p)
+    assert l.p.loader.inserted[0].news.len() == 2 && l.p.loader.inserted[0].news.all({ n => l.p.dom.kind(n) != .Free })
+    l.p.hear(.Answer(.Some("")), l.now)
+    l.run(100.0)
+    assert l.log() == "true\nend"
+    // One that writes the document anew leaves nothing of the old one to come.
+    let _ = l.eval("fill('document.open(); document.write(\"<p>new\"); document.close()'); box.append(all); 0")
+    l.run(100.0)
+    assert l.eval("document.body.innerHTML") == "\"<p>new</p>\"" && l.p.loader.inserted.is_empty() && l.log() == ""
 }
 
 test "while a script waits, a frame that it made leaves its promises alone" {
@@ -6968,6 +7001,23 @@ test "a frame says where the focus goes" {
     l.p.hear(.Focused(true), l.now)
     let _ = l.ask(.Press { key: "Tab" })
     assert l.eval("document.activeElement.id") == "\"a\""
+    // Tab goes on where there is nothing for it, and the page doesn't hear of that.
+    let l = lab_of([("https://b.example/", "<p>text</p><script>var heard = 0; onfocus = () => heard++</script>")], Opening { kind: .Frame, ..Opening.blank() })
+    l.run(200.0)
+    l.said.clear()
+    for back in [false, true] { l.p.hear(.TabEdge(back), l.now) }
+    l.run(100.0)
+    assert std.text.join([x.clone() for x in l.said if x.starts_with("focus")], ", ") == "focus next, focus back" && l.eval("heard") == "0"
+    // A script put it into the only field while the user was elsewhere.
+    let l = lab_of([("https://b.example/", "<input id=a><script>a.focus()</script>")], Opening { kind: .Frame, ..Opening.blank() })
+    l.run(200.0)
+    for back in [false, true] {
+        l.said.clear()
+        l.p.hear(.TabEdge(back), l.now)
+        l.run(100.0)
+        assert l.eval("document.activeElement.id + document.hasFocus()") == "\"atrue\"" && !l.said.any({ x => x.starts_with("focus") })
+        l.p.hear(.Focused(false), l.now)
+    }
     // The page around a frame hears of it.
     let l = played("<input id=a><iframe id=f src='https://b.example/x'></iframe><input id=b>")
     let id = l.p.children.all[0].id
