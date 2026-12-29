@@ -4750,6 +4750,31 @@ test "each page of a text begins with the line of the caret" {
     assert l.eval("Math.abs(getSelection().getRangeAt(0).getBoundingClientRect().y) < 1 && scrollY > 500") == "true"
 }
 
+test "an app that draws its old view a moment after the user went back is at the old place, too, as in Chrome" {
+    // In a microtask, as React and Vue do, in a timer, or with the next frame. One that scrolls by itself stays there, but not if it does so with each view
+    // in a microtask.
+    for (later, want) in [
+        ("draw()", "3000"), ("Promise.resolve().then(draw)", "3000"), ("setTimeout(draw)", "3000"), ("requestAnimationFrame(draw)", "3000"), ("setTimeout(draw, 700)", "3000"), ("setTimeout(draw, 1300)", "300"),
+        ("Promise.resolve().then(() => { draw(); scrollTo(0, 40) })", "3000"), ("setTimeout(() => { draw(); scrollTo(0, 40) })", "40"),
+    ] {
+        let source = "<!doctype html><body style='margin: 0'><div id=v style='height: 5000px'></div><script>const draw = () => { v.style.height = '5000px' }; onpopstate = () => { $later }</script>"
+        let l = lab_of([("https://a.example/", source)], Opening { entries: [Entry { key: "k0", id: "i0", url: "https://a.example/" }], ..Opening.blank() })
+        l.run(100.0)
+        let _ = l.eval("scrollTo(0, 3000); history.pushState(1, '', '/entry'); v.style.height = '900px'; scrollTo(0, 100)")
+        l.run(100.0)
+        l.p.hear(.Traverse { url: "https://a.example/", state: .None, scroll_y: 3000.0, key: "k0" }, l.now)
+        l.run(2000.0)
+        assert l.eval("scrollY") == want
+    }
+    // The same where it was loaded anew, and shows something short at first.
+    for (ms, want) in [("300", "3000"), ("1300", "300")] {
+        let source = "<!doctype html><body style='margin: 0'><div id=v></div><script>onload = () => { v.style.height = '900px'; setTimeout(() => { v.style.height = '5000px' }, $ms) }</script>"
+        let l = lab_of([("https://a.example/", source)], Opening { scroll_y: 3000.0, ..Opening.blank() })
+        l.run(2000.0)
+        assert l.eval("scrollY") == want
+    }
+}
+
 test "a movement begins with the first frame that shows it, however long that takes to come" {
     let l = played("<style>#a { height: 30px } .move { transition: transform 100ms linear }</style><body style='margin: 0'><div id=a></div>")
     let place = "a.getBoundingClientRect().y"
@@ -5449,8 +5474,9 @@ test "a field hearing blur can tell when another window took the focus" {
 
 test "what gets hidden loses the focus and says so, also when a script looked at it before the next frame" {
     let l = played("<button id=b>b</button><div id=m tabindex=0>m</div><script>for (const type of ['blur', 'focusout']) m.addEventListener(type, e => console.log(type + ' ' + e.relatedTarget))</script>")
-    for then in ["", "m.focus()", "b.offsetWidth"] {
-        let _ = l.eval("m.hidden = false; m.focus(); m.hidden = true; $then")
+    // Most menus only become invisible, which moves nothing.
+    for (how, then) in [("m.hidden = true", ""), ("m.hidden = true", "m.focus()"), ("m.hidden = true", "b.offsetWidth"), ("m.style.visibility = 'hidden'", "")] {
+        let _ = l.eval("m.hidden = false; m.focus(); $how; $then")
         l.run(300.0)
         assert l.eval("document.activeElement.nodeName") == "\"BODY\"" && l.log() == "blur null\nfocusout null"
     }
@@ -7569,6 +7595,16 @@ test "a table is measured with its captions, and the border of a table is inside
     // These numbers are from Chrome.
     assert l.eval("[a, b, c].map(e => [e.offsetTop, e.offsetWidth, e.offsetHeight, e.clientHeight, e.getBoundingClientRect().height, getComputedStyle(e).height].join(' ')).join()")
         == "\"0 80 68 68 68 68px,68 10 30 30 30 30px,40 70 20 20 20 20px\""
+}
+
+test "what a legend takes of its fieldset is inside of that for scripts, and the block size of a box whose lines run down is its width" {
+    let style = "<!doctype html><style>* { margin: 0; padding: 0 } body { width: 300px } fieldset { border: 2px solid; padding: 5px } legend, p { height: 20px; width: 30px }</style>"
+    let l = played("$style<fieldset id=a><legend></legend><p></p></fieldset><fieldset id=b style='height: 100px'><legend></legend></fieldset><fieldset id=c><p></p></fieldset><fieldset id=d style='writing-mode: vertical-rl; width: 90px'><legend></legend><p></p></fieldset>")
+    // These numbers are from Chrome.
+    assert l.eval("[a, b, c, d].map(e => [e.offsetWidth, e.offsetHeight, e.clientLeft, e.clientTop, e.clientWidth, e.clientHeight, e.scrollHeight, getComputedStyle(e).width, getComputedStyle(e).height].join(' ')).join()")
+        == "\"300 52 2 2 296 48 30 286px 38px,300 114 2 2 296 110 92 286px 100px,300 34 2 2 296 30 30 286px 20px,104 34 2 2 100 30 30 90px 20px\""
+    assert l.eval("await new Promise(r => { const o = new ResizeObserver(l => r(l.map(x => [x.contentRect.width, x.contentRect.height, x.contentBoxSize[0].blockSize, x.borderBoxSize[0].blockSize].join(' ')).join())); for (const e of [a, b, c, d]) o.observe(e) })")
+        == "\"286 38 38 52,286 100 100 114,286 20 20 34,90 20 90 104\""
 }
 
 test "a box that goes on in further columns is where its first piece is" {
