@@ -180,6 +180,8 @@ priv struct Shell {
     /// that question, and what the user typed meanwhile.
     hope: Option<(str, u32, u64)> = .None
     hopes: u32 = 0
+    /// Who has it now: that page, or one in a frame of it.
+    hoped: u32 = 0
     /// The key that was taken last, as the system has it. Others may wait behind it: `later`.
     raw: hemo.window.RawKey = hemo.window.RawKey { symbol: 0, code: 0, state: 0, down: false }
     /// Saving a file has to wait for the page's answer, not the next key. The question and the page that heard it.
@@ -715,8 +717,8 @@ priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
         s.is_hinting = true
         s.tell(mut b, "hint", "{\"text\":${quote(s.hint)},\"x\":${s.mouse_at.0},\"y\":${s.mouse_at.1}}")
     }
-    if s.hope is .Some((_, asked, at)) && (now >= at || !can_answer(b, asked)) {
-        b.send(asked, .KeyOver(s.hopes))
+    if s.hope is .Some((_, asked, at)) && (now >= at || !can_answer(b, asked, s.hoped)) {
+        b.send(s.hoped, .KeyOver(s.hopes))
         s.end_hope(mut d, mut b, false)
     }
     if !s.offered.is_empty() && now >= s.offered_at + THINKING { s.lose_method(mut d, mut b) }
@@ -945,7 +947,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
         }
         .Took { page, ask, used } => {
             let .Some(used) = used else {
-                if ask == s.hopes && s.hope is .Some((what, asked, _)) { s.hope = .Some((what.clone(), asked, std.sys.Clock.now() + hemo.STUCK)) }
+                if s.is_hope(b, page, ask) { s.hope_on(page, hemo.STUCK) }
                 return
             }
             let tab = b.active_in(s.id)
@@ -957,6 +959,8 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             let paths = left_files(mut s.dropped, page, ask, used)
             if !paths.is_empty() { s.open_dropped(mut b, paths) }
         }
+        // That one gets as long to say that it is at it as any other.
+        .Handed { page, ask } => if s.is_hope(b, page, ask) { s.hope_on(page, PATIENCE) }
         .Zooms { by, .. } if by == 0.0 => {
             let (far, on) = (std.mem.replace(mut s.pinched, 0.0), on_page(s.fingers, s.face))
             if on.len() > 1 { s.pinch(mut b, (on[0].0 + on[1].0) / 2.0, (on[0].1 + on[1].1) / 2.0, far) }
@@ -2654,8 +2658,19 @@ priv fn wants_save(mut pending: Option<(u32, u32)>, ask: u32, used: bool, shown:
     std.mem.replace(mut pending, .None) == .Some((ask, shown)) && !used
 }
 
-/// Whether a page can still say something to a shortcut. Once the next document is there it can't, though its picture shows until that has one.
-priv fn can_answer(b: hemo.Browser, page: u32) -> bool { b.tabs.any({ t => t.live == page }) }
+/// Whether a page can still say something to a shortcut, or the one in it that has that by now. Once the next document is there it can't, though its picture shows until
+/// that has one.
+priv fn can_answer(b: hemo.Browser, page: u32, hoped: u32) -> bool { b.tabs.any({ t => t.live == page }) && b.top_of(hoped) is .Some((top, _)) && top == page }
+
+/// Whether a page means the shortcut that waits.
+priv fn Shell.is_hope(s: Shell, b: hemo.Browser, page: u32, ask: u32) -> bool { ask == s.hopes && s.hope is .Some((_, asked, _)) && b.top_of(page) is .Some((top, _)) && top == asked }
+
+/// A page is at the shortcut now, and has so long from here on.
+priv fn Shell.hope_on(mut s: Shell, page: u32, long: u64) needs { Desk } {
+    let .Some((what, asked, _)) = std.mem.replace(mut s.hope, .None) else { return }
+    s.hope = .Some((what, asked, std.sys.Clock.now() + long))
+    s.hoped = page
+}
 
 /// Whether the keyboard is still where it was when that page heard of a shortcut, or at the page that came in its place.
 priv fn is_still_there(asked: u32, typed_into: u32, is_typing: bool, answers: bool) -> bool { asked == typed_into || !is_typing && !answers }
@@ -2663,7 +2678,7 @@ priv fn is_still_there(asked: u32, typed_into: u32, is_typing: bool, answers: bo
 /// The page did something with a shortcut or not, or takes too long: then we do.
 priv fn Shell.end_hope(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, used: bool) needs { Desk } {
     let .Some((what, asked, _)) = std.mem.replace(mut s.hope, .None) else { return }
-    if !used && is_still_there(asked, s.typed_into(), s.is_typing, can_answer(b, asked)) { s.act(mut d, mut b, what) }
+    if !used && is_still_there(asked, s.typed_into(), s.is_typing, b.tabs.any({ t => t.live == asked })) { s.act(mut d, mut b, what) }
     for (k, raw) in std.mem.take(mut s.later) { s.take_key(mut d, mut b, k, raw) }
 }
 
@@ -2682,7 +2697,7 @@ priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, k: pag
         s.swallowed.push(k.code.clone())
         return b.answer(tab, .None)
     }
-    if s.hope is .Some((_, asked, _)) && !can_answer(b, asked) { s.end_hope(mut d, mut b, false) }
+    if s.hope is .Some((_, asked, _)) && !can_answer(b, asked, s.hoped) { s.end_hope(mut d, mut b, false) }
     if s.hope is .Some((_, asked, _)) {
         let what = if k.down { shortcut(k) } else { "" }
         if asked == s.typed_into() && (what == "" || is_shared(what, k.key, s.full_screen || s.page_full)) { return s.later.push((k.clone(), raw)) }
@@ -2705,7 +2720,10 @@ priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, k: pag
                 if !goes { return b.send(s.shown, .Key(k.clone())) }
                 s.hopes = s.next_ask()
                 if what == "save" { s.save_key = .Some((s.hopes, s.shown)) }
-                else { s.hope = .Some((what, s.shown, std.sys.Clock.now() + PATIENCE)) }
+                else {
+                    s.hope = .Some((what, s.shown, std.sys.Clock.now() + PATIENCE))
+                    s.hoped = s.shown
+                }
                 return b.send(s.shown, .Key(page.KeyPress { ask: s.hopes, ..k.clone() }))
             }
             if !s.swallowed.contains(k.code) { s.swallowed.push(k.code.clone()) }
