@@ -1888,6 +1888,16 @@ test "a policy in a header hides nonces, and trusts what trusted scripts load" {
     assert l.eval("getComputedStyle(document.querySelector('pre')).overflowWrap") == "\"anywhere\""
 }
 
+test "what there is of the document comes before a module that needs others, also when all of them are there already" {
+    let l = lab_with([
+        ("https://a.example/", r##"<link rel=modulepreload href=/needs.js><link rel=modulepreload href=/part.js><link rel=modulepreload href=/alone.js><link rel=stylesheet href=/s.css>
+            <script>const said = []; document.addEventListener('DOMContentLoaded', () => said.push('over')); import('/needs.js').then(() => said.push('then')); import('/alone.js'); said.push('script')</script><p id=rest>"##),
+        ("https://a.example/needs.js", "import '/part.js'; said.push('needs ' + !!document.getElementById('rest'))"), ("https://a.example/part.js", "said.push('part')"), ("https://a.example/alone.js", "said.push('alone')"), ("https://a.example/s.css", ""),
+    ])
+    l.run(500.0)
+    assert l.eval("said.join()") == "\"script,alone,over,part,needs true,then\""
+}
+
 test "what a script imports goes by the nonce of that script" {
     let l = lab_with([
         ("https://a.example/", r##"<meta http-equiv=Content-Security-Policy content="script-src 'nonce-n1' 'unsafe-eval' https://a.example/"><script nonce=n1>var said = []</script>
@@ -4617,12 +4627,52 @@ test "what a style sets in motion is over for scripts when it is for the eye" {
     assert l.eval("seen + ' ' + (first === document.getAnimations()[0])") == "\"0 0 true\""
 }
 
-test "an anchor doesn't take a page away from where its script went" {
-    for (script, y) in [("", 2000u32), ("scrollTo(0, 100)", 100)] {
+test "a page goes to what its address names whatever its scripts scrolled before that" {
+    for script in ["", "scrollTo(0, 100)", "addEventListener('DOMContentLoaded', () => scrollTo(0, 100))", "addEventListener('DOMContentLoaded', () => Promise.resolve().then(() => scrollTo(0, 100)))"] {
         let address = "https://a.example/#b"
         let l = lab_of([(address.clone(), "<!doctype html><body style='margin: 0'><div style='height: 2000px'></div><div id=b style='height: 5000px'></div><script>$script</script>")], Opening { url: address.clone(), ..Opening.blank() })
         l.run(500.0)
-        assert l.eval("scrollY + ' ' + document.querySelector(':target').id") == "\"$y b\""
+        assert l.eval("scrollY + ' ' + document.querySelector(':target').id") == "\"2000 b\""
+    }
+}
+
+test "whoever scrolls after `DOMContentLoaded` keeps the page from what its address names" {
+    let later = "addEventListener('DOMContentLoaded', () => { const c = new MessageChannel; c.port1.onmessage = () => scrollTo(0, 100); c.port2.postMessage(0) })"
+    // As apps begin whose modules are there already: they run once the rest of the document is.
+    let app = "import('/app.js')"
+    for script in [later, "addEventListener('DOMContentLoaded', () => setTimeout(() => scrollTo(0, 100)))", app] {
+        let address = "https://a.example/#b"
+        let source = "<!doctype html><link rel=modulepreload href=/app.js><link rel=modulepreload href=/part.js><link rel=stylesheet href=/s.css><body style='margin: 0'><script>$script</script><div style='height: 2000px'></div><div id=b style='height: 5000px'></div>"
+        let l = lab_of([(address.clone(), source), ("https://a.example/app.js", "import '/part.js'; scrollTo(0, 100)"), ("https://a.example/part.js", ""), ("https://a.example/s.css", "")], Opening { url: address.clone(), ..Opening.blank() })
+        l.run(500.0)
+        assert l.eval("scrollY") == "100"
+    }
+}
+
+test "what the address names is `:target` again after Back, also in a page that is loaded anew, which stays where it was, be it its start" {
+    let source = "<style>div { height: 3000px }</style><p id=a>a</p><div></div><p id=b>b</p><div></div><script>const said = [], t = () => document.querySelector(':target')?.id; onpopstate = onhashchange = () => said.push(t())</script>"
+    for (came, y) in [(Came.Back, 500u32), (.Again, 0)] {
+        let l = lab_of([("https://a.example/#b", source.clone())], Opening { url: "https://a.example/#b", came, scroll_y: y.to_f32(), entries: [Entry { key: "k0", id: "i0", url: "https://a.example/#b" }], ..Opening.blank() })
+        l.run(300.0)
+        assert l.eval("[scrollY, t()].join()") == "\"$y,b\""
+        let _ = l.eval("location.hash = 'a'; 0")
+        l.run(100.0)
+        l.p.hear(.Traverse { url: "https://a.example/#b", state: .None, scroll_y: 700.0, key: "k0" }, l.now)
+        l.run(100.0)
+        // The listeners of `popstate` see what was.
+        assert l.eval("[...said, scrollY, t()].join()") == "\"b,a,a,b,700,b\""
+    }
+}
+
+test "whoever leaves right after scrolling comes back to where the page was" {
+    let l = lab_of([("https://a.example/", "<body style='height: 5000px'>")], Opening { entries: [Entry { key: "k0", id: "i0", url: "https://a.example/" }], ..Opening.blank() })
+    l.run(100.0)
+    for lead in ["location.href = '/next'", "location.reload()", "Object.assign(document.createElement('a'), { href: '/next' }).click()"] {
+        l.p.out.clear()
+        l.p.hear(.Do { id: 7, command: .Eval { script: "scrollTo(0, 700); $lead; 0" } }, l.now)
+        for _ in 0..20 { let _ = l.p.work(l.now) }
+        let (told, led) = (l.p.out.find_index({ m => m is .Scrolled { y, .. } && y == 700.0 }), l.p.out.find_index({ m => m is .Navigate(_) }))
+        assert told is .Some(i) && led is .Some(k) && i < k
     }
 }
 
