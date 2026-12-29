@@ -80,10 +80,10 @@ def main():
         said = train(SPEEDOMETER, 'then', 'wait', 'script=benchmarkClient._hasResults', '1750000', 'then', 'eval', "'It went ' + benchmarkClient._measuredValuesList.length + ' rounds'", seconds=1800)
         if 'It went 4 rounds' not in said:
             sys.exit(f'Speedometer has no result, and a profile without it is worse than the last one: {said[-600:]}')
-        # Once its page ended without writing down what it had counted, and releases with that profile were 5 % slower. The websites run as much again, so
-        # they would hide that.
+        # Once its page ended without writing down what it had counted, and releases with that profile were 5 % slower. The websites run three times as much, so
+        # they would hide that. On 29 December 2026 the page counted 859 million of one function, and each time that the interpreter gets quicker it is less.
         said = subprocess.run([merge, 'show', merged()], stdout=subprocess.PIPE, check=True).stdout.decode()
-        if int(re.search(r'Maximum function count: (\d+)', said)[1]) < 700_000_000:
+        if int(re.search(r'Maximum function count: (\d+)', said)[1]) < 300_000_000:
             sys.exit(f'What Speedometer did is not in the profile: {said}')
         for site in WEBSITES:
             train(f'https://{site}', *'then wait 4000 then scroll down then scroll down then screenshot'.split(), f'{folder}/page.png', seconds=60)
