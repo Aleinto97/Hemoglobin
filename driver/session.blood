@@ -434,10 +434,11 @@ priv fn Driver.start(mut d: Driver, mut b: hemo.Browser, mut j: Job) -> Next nee
         _ => {}
     }
     // Whatever is left needs the window, and most of it the frame, too.
-    let t = d.tab_at(b)?
     let is_of_window = j.verb is .Print | .GetTitle | .Back | .Forward | .Refresh | .CloseWindow | .NewWindow | .GetRect | .SetRect | .Maximize | .Minimize | .FullScreen
     if !is_of_window && !(j.verb is .SwitchToFrame && (j.params.get_view("id") ?? std.json.Value.Null).is_null()) && !(j.verb is .SwitchToParent) { let _ = d.page_now(b)? }
     d.clear_dialog(mut b)?
+    // Answering a beforeunload dialog may have closed the tab.
+    let t = d.tab_at(b)?
     let own = if j.path.len() > 3 { ",\"ref\":${hemo.quoted(j.path[3])}" } else { "" }
     let named = if j.path.len() > 5 { ",\"name\":${hemo.quoted(j.path[5])}" } else { "" }
     match j.verb {
@@ -785,3 +786,23 @@ priv fn made_cookie(j: Job, u: url.Url) -> hemo.net.Cookie fails { Failure } {
 }
 
 priv fn is_on(v: std.json.Value, name: str) -> bool { if v.get_view(name) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+test "a command after a dialog that closed the tab has no window, not another tab" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, hemo.Sockets, hemo.Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        hemo.with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/", 0, 1)
+            let _ = b.pretend_tab("https://b.example/", 0, 1)
+            b.say(top, .Minds { before: true })
+            b.ask_to_close(id)
+            b.say(top, .Left { may: false })
+            let t = b.tab(id) ?? 0
+            assert b.tabs[t].dialog is .Some(d) && d.kind is .Leave
+            let d = Driver { orders: std.VecDeque.new(), wants: Wants {}, greeting: "", devices: Map.new(), lost: Map.new(), normal: (Wants {}).view, talk: Talk {} }
+            d.tab = id
+            let j = Job { id: 1, verb: .GetUrl, path: ["session", "s", "url"], params: std.json.Value.Null, begun: 0 }
+            let r = try d.start(mut b, mut j)
+            assert r is .Err(e) && e.code == "no such window"
+            assert b.tabs.len() == 1
+        }
+    } }
+}
