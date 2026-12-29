@@ -3,6 +3,7 @@ namespace hemo
 
 fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
     let i = b.page(number) ?? return
+    if b.pages[i].in_parts.size != 0 && !(x.message is .SavePart { at, .. } && at != 0) { b.pages[i].in_parts = InParts {} }
     if x.message is .WantsSheet { return b.stand(number) }
     if b.pages[i].role is .Interface(_) | .Plugin { return b.serve_trusted(number, move x) }
     if b.pages[i].role is .Service(worker) { return b.obey_service(number, worker, move x) }
@@ -199,6 +200,18 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         }
         .Save { name, data, printed, url } => if (!printed || b.may_print(id, number)) && b.may_save(id, number) {
             if printed && b.has_window(t) && !b.is_driven { let _ = b.preview(Print { from: id, title: cut(name.replace(".pdf", ""), 200), is_fixed: true }, data) } else { b.save_file(id, number, name, move data, url) }
+        }
+        .SavePart { at, size, data, last } => {
+            let file = std.mem.replace(mut b.pages[i].in_parts, InParts {})
+            if size > page.MOST_SAVED || at >= size || data.len() != std.num.min(page.SAVE_PIECE, size - at) || last.is_some() != (data.len() == size - at) { return }
+            if at == 0 {
+                if !b.has_room(number, size, true) { return b.warn(id, "Not enough memory to save the file that the page made") }
+                file = InParts { size, data: Vec.with_capacity_u8(size) }
+            } else if size != file.size || at != file.data.len() { return }
+            file.data.push_bytes(data)
+            if move last is .Some((name, address)) {
+                if b.may_save(id, number) { b.save_file(id, number, name, move file.data, address) }
+            } else { b.pages[i].in_parts = move file }
         }
         .Child(c) => b.open_child(number, c)
         .ChildView { id: child, view } => b.fit_child(number, child, view)
@@ -448,7 +461,7 @@ test "what a page says stays what a page says" {
 
 /// About how many bytes a page has us keep for itself.
 priv fn Page.weight(p: Page) -> u64 {
-    let size = p.url.len() + p.base.len() + p.mail_size
+    let size = p.url.len() + p.base.len() + p.mail_size + p.in_parts.size
     if p.source is .Some(m) { size += m.data.len() }
     for x in p.policies { size += x.text.len() }
     for x in p.frames { size += x.1.len() }
@@ -456,8 +469,10 @@ priv fn Page.weight(p: Page) -> u64 {
 }
 
 /// Whether a page may leave `more` with us. Whatever pages leave here counts, or one of them could fill our memory.
-fn Browser.has_room(b: Browser, number: u32, more: u64) -> bool {
+fn Browser.has_room(b: Browser, number: u32, more: u64, saving: bool = false) -> bool {
     let sizes: Vec<(u32, u64)> = [(p.number, p.weight()) for p in b.pages]
+    // Charge a new save for bytes still on their way to disk, not a change of policy or a message to another window.
+    if saving { for d in b.downloads { if d.waits != 0 { sizes.push((d.by, d.waits)) } } }
     for s in b.servings { sizes.push((s.page, net.size_of(s.request))) }
     for a in b.blob_asks { sizes.push((a.page, a.url.len())) }
     for l in b.locks { sizes.push((l.page, l.name.len())) }
