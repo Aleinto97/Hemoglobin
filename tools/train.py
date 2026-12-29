@@ -26,10 +26,10 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 # builds, in a copy of the source that goes away again, do none of that, and a page ends because its socket is closed. Nothing in the program itself
 # can turn that off.
 CHANGES = [
-    ('child.blood', '(try lock_in(has_trays)) is .Err(e)', 'Result<(), std.os.Errno>.Ok(()) is .Err(e)'),
-    ('process.blood', '    let _ = std.sys.ProcSys.kill(c.pid, 9)\n', ''),
-    ('process.blood', '    let _ = c.end()\n    std.sys.close_raw(c.fd)\n', '    std.sys.close_raw(c.fd)\n    let _ = c.end()\n'),
-    ('browser.blood', '                if ends_all { std.sys.ProcSys._exit(0) }\n', ''),
+    ('processes/child.blood', '(try lock_in(has_trays)) is .Err(e)', 'Result<(), std.os.Errno>.Ok(()) is .Err(e)'),
+    ('processes/process.blood', '    let _ = std.sys.ProcSys.kill(c.pid, 9)\n', ''),
+    ('processes/process.blood', '    let _ = c.end()\n    std.sys.close_raw(c.fd)\n', '    std.sys.close_raw(c.fd)\n    let _ = c.end()\n'),
+    ('browser/browser.blood', '                if ends_all { std.sys.ProcSys._exit(0) }\n', ''),
 ]
 SPEEDOMETER = 'https://browserbench.org/Speedometer3.1/?iterationCount=4&startAutomatically'
 WEBSITES = '''en.wikipedia.org/wiki/Blood github.com/nodejs/node www.bbc.com www.theguardian.com www.youtube.com
