@@ -70,19 +70,24 @@ def main():
                 print(f'{url} took too long', file=sys.stderr)
                 return ''
 
+        def merged():
+            """All that was counted so far, as one profile"""
+            subprocess.run([merge, 'merge', '-sparse', '-o', f'{folder}/profile', *counts.glob('*.profraw')], check=True)
+            return pathlib.Path(folder, 'profile')
+
         # Most of what is learnt comes from here. On a machine with too much to do it can take longer, and half of it makes a bad profile. So it has to say itself
         # that it is through.
         said = train(SPEEDOMETER, 'then', 'wait', 'script=benchmarkClient._hasResults', '1750000', 'then', 'eval', "'It went ' + benchmarkClient._measuredValuesList.length + ' rounds'", seconds=1800)
         if 'It went 4 rounds' not in said:
             sys.exit(f'Speedometer has no result, and a profile without it is worse than the last one: {said[-600:]}')
+        # Once its page ended without writing down what it had counted, and releases with that profile were 5 % slower. The websites run as much again, so
+        # they would hide that.
+        said = subprocess.run([merge, 'show', merged()], stdout=subprocess.PIPE, check=True).stdout.decode()
+        if int(re.search(r'Maximum function count: (\d+)', said)[1]) < 700_000_000:
+            sys.exit(f'What Speedometer did is not in the profile: {said}')
         for site in WEBSITES:
             train(f'https://{site}', *'then wait 4000 then scroll down then scroll down then screenshot'.split(), f'{folder}/page.png', seconds=60)
-        subprocess.run([merge, 'merge', '-sparse', '-o', f'{folder}/profile', *counts.glob('*.profraw')], check=True)
-        thin(merge, pathlib.Path(folder, 'profile'))
-        # Once the page of Speedometer ended without writing down what it had counted, and releases with that profile were 5 % slower.
-        said = subprocess.run([merge, 'show', f'{folder}/profile'], stdout=subprocess.PIPE, check=True).stdout.decode()
-        if int(re.search(r'Maximum internal block count: (\d+)', said)[1]) < 700_000_000:
-            sys.exit(f'What Speedometer did is not in the profile: {said}')
+        thin(merge, merged())
         out.write_bytes(lzma.compress(pathlib.Path(folder, 'profile').read_bytes(), preset=9))
         if platform.system() == 'Linux':
             order = '\n'.join([*sorted({*names}), '', *sorted({*ran(merge, f'{folder}/profile')} - {*names}), ''])
