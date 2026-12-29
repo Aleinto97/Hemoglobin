@@ -137,17 +137,20 @@ priv fn open_window(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw }
     let text = if p.vm.arg(a, 0).is_undefined() { "" } else { text_arg(mut p, a, 0)? }
     let target = if p.vm.arg(a, 1).is_undefined() { "" } else { text_arg(mut p, a, 1)? }
     let features = window_features(if p.vm.arg(a, 2).is_nullish() { "" } else { text_arg(mut p, a, 2)? })
-    let .Some(u) = (if text == "" { parse_url("about:blank") } else { resolve(p, text) }) else {
+    // The address counts from the page whose script began this, and that is who led there: `parent.open` in a frame, or `opener.open`.
+    let by = p.vm.entry_realm()
+    let .Some(u) = (if text == "" { parse_url("about:blank") } else { resolve(p.of_realm(by), text) }) else {
         fail dom_error(mut p, "SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '$text'.")
     }
     let silent = has_feature(features, "noreferrer")
     let known = !silent && !has_feature(features, "noopener")
+    let (referrer, policy) = (if silent { "" } else { own_referrer(p.of_realm(by)) }, if by == p.realm { "" } else { p.of_realm(by).referrer_policy() })
     let goal = goal_of(mut p, if target == "" { "_blank" } else { target }, known)
     // A script runs in the empty page of the new tab.
     let script: Option<url.Url> = if goal.new_tab && u.scheme == "javascript" { .Some(u.clone()) } else { .None }
     if script.is_some() { u = parse_url("about:blank") ?? return js.NULL }
     if !goal.new_tab && goal.window == 0 && goal.target == "" {
-        if text != "" { let _ = navigate(mut p, u, false) }
+        if text != "" { let _ = go_there(mut p, u, false, referrer, policy) }
         return p.vm.global.value()
     }
     let active = user_is_active(p) || p.opening.may_open
@@ -167,7 +170,7 @@ priv fn open_window(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw }
         }
         p.leave(page.Navigation {
             url: u.text(), method: "GET", body: [], content_type: "", replace: false, new_tab: goal.new_tab, reload: false, by_user: active,
-            referrer: if silent { "" } else { own_referrer(p) }, target: goal.target.clone(), window: goal.window, near,
+            referrer, policy, target: goal.target.clone(), window: goal.window, near,
             // Where there are no windows, only a size makes a difference.
             size: if is_apart && (view != p.view || !p.opening.may_open) { .Some((view.width, view.height)) } else { .None },
         })
