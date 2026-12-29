@@ -30,8 +30,9 @@ namespace cocoa
     clip: u64
     /// The kinds of notifications that there are: `notify`.
     kinds: u64
-    /// What macOS gave for `Order.Awake`.
+    /// What macOS gave for `Order.Awake` or `Order.Downloading`, and which of the two it is for: what stays on, as in `NSActivityOptions`.
     awake: u64
+    stays: u64
     /// `Order.Plays`: whether anybody ever said so, whether something is there now, whose, and whether it plays.
     knows_media: bool
     has_media: bool
@@ -79,8 +80,9 @@ struct Line {
     /// Where the memory for its pictures is, from which this process only reads.
     sheet: u64
     source: u64
-    /// `Order.Awake`, `Order.Locate` and `Order.Pads`
+    /// `Order.Awake`, `Order.Downloading`, `Order.Locate` and `Order.Pads`
     awake: bool
+    loads: bool
     locates: bool
     pads: bool
 }
@@ -110,7 +112,7 @@ priv fn add_line(fd: i32, memory: i32) -> bool needs { Kit, Pointer, std.Unsafe 
     // What the browser says counts also while a menu is open or somebody pulls a window larger: AppKit has a loop of its own then, and that serves
     // the queue, too.
     let source = sure(Kit.source(Kit.readable(), fd.to_u64(), 0, Kit.main_queue()))
-    std.ffi.MutPtr.from_raw<Line>(h.lines).add(free ?? 0).write(Line { is_open: true, number: h.last, fd, sheet, source: source.raw, awake: false, locates: false, pads: false })
+    std.ffi.MutPtr.from_raw<Line>(h.lines).add(free ?? 0).write(Line { is_open: true, number: h.last, fd, sheet, source: source.raw, awake: false, loads: false, locates: false, pads: false })
     Kit.with(source, h.last.to_u64())
     Kit.on_source(source, Kit.on_orders())
     Kit.on_cancel(source, Kit.on_lost())
@@ -160,7 +162,7 @@ pub fn run(room: u64) -> u8 needs { Kit, Pointer, std.Unsafe } {
     let _ = Kit.flag_number(app, Kit.sel(c"setActivationPolicy:"), regular)
     set(app, c"setDelegate:", .Some(head))
     let lines = Kit.calloc(MOST_LINES, std.mem.size_of<Line>())
-    keep_head(Head { block: block(0, Kit.on_chosen()), passing: block(1, Kit.on_passing()), cover: block(2, Kit.on_cover()), pad: block(3, Kit.on_pad_moved()), panel: 0, asks: 0, asker: 0, lines, last: 0, app: 0, room, holds: false, plain: 0, html: 0, rtf: 0, image: 0, files: 0, clip: 0, kinds: 0, awake: 0, knows_media: false, has_media: false, media_of: 0, plays: false, asked: 0, answers: 0, services: 0, voice: 0, is_secret: false, finder: 0, pads: 0, pads_moved: false, sleeps: false, rubs: false })
+    keep_head(Head { block: block(0, Kit.on_chosen()), passing: block(1, Kit.on_passing()), cover: block(2, Kit.on_cover()), pad: block(3, Kit.on_pad_moved()), panel: 0, asks: 0, asker: 0, lines, last: 0, app: 0, room, holds: false, plain: 0, html: 0, rtf: 0, image: 0, files: 0, clip: 0, kinds: 0, awake: 0, stays: 0, knows_media: false, has_media: false, media_of: 0, plays: false, asked: 0, answers: 0, services: 0, voice: 0, is_secret: false, finder: 0, pads: 0, pads_moved: false, sleeps: false, rubs: false })
     let (drag, up, pen) = (1u64 << 6, 1u64 << 2, 1u64 << PEN_COMES)
     let _ = Kit.get_block(class(c"NSEvent"), Kit.sel(c"addLocalMonitorForEventsMatchingMask:handler:"), drag | up | pen, place_of_block(1))
     make_menus(head)
@@ -345,7 +347,10 @@ priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
             return watch_pads()
         }
         .Says { ask, .. } | .Entries { ask, .. } => return note_answer(ask, bytes)
-        .Downloading(_) => return
+        .Downloading(on) => {
+            keep_line(Line { loads: on, ..l })
+            return stay_awake()
+        }
         .Awake(on) => {
             keep_line(Line { awake: on, ..l })
             return stay_awake()
@@ -454,12 +459,14 @@ priv fn keep_secret(view: Obj, on: bool) needs { Kit, Pointer, std.Unsafe } {
     keep_head(Head { is_secret: on, ..h })
 }
 
-/// `Order.Awake`, of any browser: as long as this activity goes on, macOS keeps the screen on.
+/// `Order.Awake` and `Order.Downloading`, of any browser: as long as this activity goes on, macOS keeps the screen on, or only the computer.
 priv fn stay_awake() needs { Kit, std.Unsafe } {
-    let (process, h, screen_stays_on, on) = (sure(get(class(c"NSProcessInfo"), c"processInfo")), head(), 1u64 << 40, all_lines().any({ l => l.is_open && l.awake }))
-    if on == (h.awake != 0) { return }
+    let (process, h, all, screen, computer) = (sure(get(class(c"NSProcessInfo"), c"processInfo")), head(), all_lines(), 1u64 << 40, 1u64 << 20)
+    let stays = if all.any({ l => l.is_open && l.awake }) { screen } else if all.any({ l => l.is_open && l.loads }) { computer } else { 0 }
+    if stays == h.stays { return }
     if object(h.awake) is .Some(old) { set(process, c"endActivity:", .Some(old)) }
-    swap(mut h.awake, if on { Kit.get_at_with(process, Kit.sel(c"beginActivityWithOptions:reason:"), screen_stays_on, .Some(text("A page plays a film"))) } else { .None })
+    swap(mut h.awake, if stays != 0 { Kit.get_at_with(process, Kit.sel(c"beginActivityWithOptions:reason:"), stays, .Some(text(if stays == screen { "A page plays a film" } else { "A file is on its way" }))) } else { .None })
+    h.stays = stays
     keep_head(h)
 }
 
