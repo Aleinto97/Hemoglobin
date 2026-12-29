@@ -114,6 +114,8 @@ pub struct Loader {
     pub scroll: Option<f32>
     /// Where the page came to with that so far.
     came_to: Option<f64>
+    /// Until when it goes on towards that place, once it is loaded and still too short, or 0.
+    returns: f64
     /// What the browser knows of the title and the icon.
     title: str
     /// `dom.version` when a hidden page looked for another one.
@@ -223,7 +225,7 @@ fn Loader.new() -> Loader {
         arrived: std.VecDeque.new(), scout: htm.Scout.new(), ahead: [], fonts: Set.new(), sources: Map.new(), waiting: dom.NONE, late: [], in_order: [],
         any_order: [], modules: Map.new(), needs: Map.new(), roots: [], gone: Map.new(), terms: [Terms {}], map: ImportMap { names: [], scopes: [], hashes: Map.new(), settled: Map.new() },
         links: Map.new(), blocking: [], imports: [], shown: Map.new(), pictures: Map.new(), lazy: [], shows_all: false, refresh: .None,
-        scroll: .None, came_to: .None, title: "", icon: "", stage: .Parsing, patience: 1000, began: 0.0, leaving: .None, first_room: (0.0, 0.0),
+        scroll: .None, came_to: .None, returns: 0.0, title: "", icon: "", stage: .Parsing, patience: 1000, began: 0.0, leaving: .None, first_room: (0.0, 0.0),
     }
 }
 
@@ -1285,21 +1287,33 @@ fn Page.look_around(mut p: Page) {
     p.rest_pictures(10_000.0)
 }
 
-/// Scrolls to where the user was, once the page is that long. Pictures above that place can still come, so it goes there again until
-/// everything is loaded, unless somebody scrolls meanwhile.
-priv fn Page.scroll_back(mut p: Page) {
+/// Scrolls to where the user was, once the page is that long. Pictures above that place can still come, so it goes there again until everything is
+/// loaded, and for `RETURNS` after that if it is still too short, unless somebody scrolls meanwhile.
+fn Page.scroll_back(mut p: Page) {
     let .Some(y) = p.loader.scroll else { return }
     let is_elsewhere = p.loader.came_to is .Some(at) && at != web.page_scroll(p).1
-    if !is_elsewhere {
+    if !is_elsewhere && p.goes_back() {
         if p.tree.height - p.view.height < y && p.loader.stage < .Parsed { return }
         let top = web.page_scroller(p.dom)
         web.scroll_to(mut p, top, 0.0, y, .Now)
         p.loader.came_to = .Some(web.page_scroll(p).1)
         if p.loader.stage != .Loaded { return }
+        if web.page_scroll(p).1 < y.to_f64() - 1.0 {
+            if p.loader.returns == 0.0 { p.loader.returns = p.now + RETURNS }
+            return
+        }
     }
     p.loader.scroll = .None
     p.loader.came_to = .None
+    p.loader.returns = 0.0
 }
+
+/// How many milliseconds an app has to draw what was there, when the user went back within it or it was loaded anew. Many do so in a microtask, a timer or
+/// the next frame, and Chrome waits no longer than for that one. Others ask their server first.
+priv const RETURNS: f64 = 1000.0
+
+/// Whether it still goes to where the user was.
+pub fn Page.goes_back(p: Page) -> bool { p.loader.scroll.is_some() && (p.loader.returns == 0.0 || p.now < p.loader.returns) }
 
 pub fn Page.tell_title(mut p: Page) {
     p.tell_icon()
@@ -1311,10 +1325,13 @@ pub fn Page.tell_title(mut p: Page) {
 
 // --- What `web` asks of the loader --------------------------------------------------------------
 
-/// Scrolls the page to where it was, right away if it is that long. Below 0 scripts do that: `Out.Scrolled`.
+/// Scrolls the page to where it was, as far as it is long enough, and further once it is, unless somebody scrolled meanwhile. Below 0 scripts do that:
+/// `Out.Scrolled`.
 pub fn Page.restore_scroll(mut p: Page, y: f32) {
     if !(y >= 0.0) { return }
     p.loader.scroll = .Some(y)
+    p.loader.came_to = .None
+    p.loader.returns = 0.0
     p.update_layout()
     p.scroll_back()
 }
