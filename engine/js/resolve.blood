@@ -45,6 +45,10 @@ pub struct Variable {
     /// The function that it is for good, plus 1, once the pass is over. Nothing else ever gives it a value. `late`: it is `undefined` until then.
     pub made: u32 = 0
     pub late: bool = false
+    /// For a `const`: the number that it is for good, or NaN. `first`: it is that before any function around can have run. `early`: one that may run before uses it.
+    pub number: f64 = std.f64.NAN
+    pub first: bool = false
+    pub early: bool = false
 }
 
 @derive(Copy, Eq)
@@ -125,6 +129,8 @@ pub struct Task {
     pub inner: u32 = 0
     /// For a constructor, the number of its class, plus 1.
     pub class: u32
+    /// A declaration makes it, at the start of the scope around it.
+    pub hoisted: bool = false
     /// It begins with `Op.OwnThis`. What it gives is a promise.
     pub minds_this: bool = false
     pub promises: bool = false
@@ -225,8 +231,22 @@ pub fn Compiler.touch(mut c: Compiler, v: u32) {
     c.variables[v].used = true
     if c.scopes[c.variables[v].scope].task != c.task {
         c.variables[v].captured = true
+        if c.variables[v].kind == .Const && !c.variables[v].early && !c.comes_after(v) { c.variables[v].early = true }
     } else if !c.variables[v].ready {
         c.variables[v].checked = true
+    }
+}
+
+/// Whether the function at hand can't run before the declaration of a variable around it has: it is made behind that, and not at the start of the very scope.
+priv fn Compiler.comes_after(c: Compiler, v: u32) -> bool {
+    let (x, t) = (c.variables[v], c.task)
+    if !x.ready { return false }
+    loop {
+        let s = c.tasks[t].around
+        if c.scopes[s].task == c.scopes[x.scope].task { return !(c.tasks[t].hoisted && s == x.scope) }
+        // What is around an `eval` is no function of this tree.
+        if c.scopes[s].task >= t { return false }
+        t = c.scopes[s].task
     }
 }
 
@@ -299,7 +319,8 @@ pub fn resolve_top(mut c: Compiler, a: Ast) {
     if c.top == .Script || c.top == .Module { c.share_top(a, body) }
     let shares = c.shares
     c.shares = false
-    for i in 0..body.len.to_u64() { resolve(mut c, a, a.items(body)[i]) }
+    // Other modules may call functions of this one before it runs.
+    resolve_body(mut c, a, body, c.top != .Module, !shares)
     c.shares = shares
     if c.top == .Module {
         c.setup = c.add_task(.Setup, f, NO_KEY)
@@ -569,7 +590,7 @@ priv fn Compiler.go_back(mut c: Compiler, x: Around) {
 }
 
 /// Resolves a function. `expression`: its own name is a variable inside it.
-priv fn resolve_function(mut c: Compiler, a: Ast, f: u32, expression: bool) -> u32 {
+priv fn resolve_function(mut c: Compiler, a: Ast, f: u32, expression: bool, hoisted: bool = false) -> u32 {
     let kind = a.funcs[f].kind
     let name = a.funcs[f].name
     let params = a.funcs[f].params
@@ -582,6 +603,7 @@ priv fn resolve_function(mut c: Compiler, a: Ast, f: u32, expression: bool) -> u
     c.strict = a.funcs[f].strict
     c.shares = false
     c.tasks[t].strict = c.strict
+    c.tasks[t].hoisted = hoisted
     c.tasks[t].in_fields = kind == .Arrow && c.tasks[around.task].in_fields
     let s = c.open(.Function)
     c.tasks[t].scope = s
@@ -619,13 +641,36 @@ priv fn resolve_function(mut c: Compiler, a: Ast, f: u32, expression: bool) -> u
     c.tasks[t].body = if shared { s } else { c.open(.Body) }
     declare_body(mut c, a, body)
     c.parameters.truncate(parameters)
-    for i in 0..body.len.to_u64() { resolve(mut c, a, a.items(body)[i]) }
+    resolve_body(mut c, a, body, true, true)
     if simple && !c.strict && c.tasks[t].arguments != 0 { c.link_arguments(a, t, params, evals) }
     if c.scope != s { c.close() }
     c.close()
     c.go_back(around)
     t
 }
+
+/// Resolves the statements of a function. `calm`: until one of them does something none of its own functions can have run. `owns`: a `var` is no property of `window`, which may
+/// have a setter.
+priv fn resolve_body(mut c: Compiler, a: Ast, body: List, calm: bool, owns: bool) {
+    let calm = calm
+    for i in 0..body.len.to_u64() {
+        let id = a.items(body)[i]
+        c.calm = if calm { id } else { NO_NODE }
+        resolve(mut c, a, id)
+        if calm {
+            calm = match a.node(id) {
+                .FunctionDeclaration(_) | .Empty => true
+                .Expression(value) => a.node(value) is .String(_)
+                .Declare { kind, list } => (owns || kind != .Var) && a.items(list).all({ x => a.node(x) is .Declarator { target, value } && a.node(target) is .Ident(_) && c.is_calm(a, value) })
+                _ => false
+            }
+        }
+    }
+    c.calm = NO_NODE
+}
+
+/// Whether to work out a value runs nothing that a script wrote.
+priv fn Compiler.is_calm(c: Compiler, a: Ast, value: NodeId) -> bool { a.node(value) is .None | .Number(_) | .String(_) | .True | .False | .Null | .Function(_) || c.known(a, value).is_some() }
 
 /// Keeps the parameters where `arguments` finds them, if it matters.
 priv fn Compiler.link_arguments(mut c: Compiler, a: Ast, t: u32, params: List, evals: bool) {
@@ -1015,9 +1060,16 @@ priv fn resolve_node(mut c: Compiler, a: Ast, at: NodeId) {
                 resolve(mut c, a, options)
             }
             .Declare { kind, list } => {
+                let calm = c.calm == id
                 for i in 0..list.len.to_u64() {
                     let .Declarator { target, value } = a.node(a.items(list)[i]) else { continue }
                     resolve(mut c, a, value)
+                    if kind == .Const && a.node(target) is .Ident(name) && c.known(a, value) is .Some(x) {
+                        let v = c.current[name.bits]
+                        c.variables[v].number = x
+                        c.variables[v].first = calm
+                    }
+                    calm = calm && a.node(target) is .Ident(_) && c.is_calm(a, value)
                     let writes = c.writes
                     let first = a.node(target) is .Ident(name) && !c.variables[c.current[name.bits]].written
                     if kind == .Var { resolve_target(mut c, a, target) } else { resolve_binding(mut c, a, target) }
@@ -1032,7 +1084,7 @@ priv fn resolve_node(mut c: Compiler, a: Ast, at: NodeId) {
                 }
             }
             .FunctionDeclaration(f) => {
-                let t = resolve_function(mut c, a, f, false)
+                let t = resolve_function(mut c, a, f, false, true)
                 // `export default function () {}`
                 if a.funcs[f].name == NO_KEY { c.tasks[t].name = Name.Default.key() }
                 let v = c.current[function_key(a, f).bits]
