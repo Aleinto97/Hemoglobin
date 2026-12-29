@@ -2295,6 +2295,36 @@ test "the first frame with an empty body doesn't use up the turn for its words" 
     }
 }
 
+/// The colours of four boxes below each other.
+priv fn Lab.four(l: Lab) -> Vec<u32> { [l.picture.pixels[y * 800 + 5] & 0xFF_FFFF for y in [5u64, 25, 45, 65]] }
+
+test "what stands above a stylesheet in the body shows while that is on its way, and what follows waits for it, but not forever" {
+    let look = "<style>body { margin: 0 } i, b { display: block; height: 20px } i { background: red }</style>"
+    let l = lab_with([
+        ("https://a.example/", "$look<i></i><div><link rel=stylesheet href=a.css><script async src=a.js></script><b></b><link rel=stylesheet href=b.css><b></b><b></b></div><img src=c.svg><script>var b = document.querySelectorAll('b')</script>"),
+        ("https://a.example/a.css", "b { background: blue }"), ("https://a.example/b.css", "b { background: green }"), ("https://a.example/a.js", ""),
+    ])
+    l.holds = true
+    l.run(1000.0)
+    assert [r.url[18..].clone() for r in l.waiting] == ["a.css", "a.js", "b.css", "c.svg"] && l.four() == [0xFF_0000, 0xFF_FFFF, 0xFF_FFFF, 0xFF_FFFF] && l.eval("document.querySelectorAll('b').length", 10.0) == "0"
+    l.answer(l.waiting.remove(0)?)
+    l.run(100.0)
+    assert l.four() == [0xFF_0000, 0x00_00FF, 0xFF_FFFF, 0xFF_FFFF] && l.eval("document.readyState + document.querySelectorAll('b').length", 10.0) == "\"loading1\""
+    l.holds = false
+    for r in move std.mem.take(mut l.waiting) { l.answer(r) }
+    l.run(100.0)
+    assert l.four() == [0xFF_0000, 0x00_8000, 0x00_8000, 0x00_8000] && l.eval("document.readyState + b.length") == "\"complete3\""
+    // Where nothing stands above it, the page before is the better picture. And for those that never come nobody waits longer than before.
+    for (above, is_seen) in [("", false), ("<i></i>", true)] {
+        let l = lab("$look$above<link rel=stylesheet href=a.css><b></b><link rel=stylesheet href=b.css><b></b>")
+        l.holds = true
+        l.run(1000.0)
+        assert (l.p.screen.seen.dom != std.u64.MAX) == is_seen && l.eval("document.querySelectorAll('b').length", 10.0) == if is_seen { "0" } else { "1" }
+        l.run(3000.0)
+        assert l.p.screen.seen.dom != std.u64.MAX && l.eval("document.readyState + document.querySelectorAll('b').length", 10.0) == "\"interactive2\""
+    }
+}
+
 test "twenty long scripts in a row don't each get a frame for the same words" {
     let scripts = "<script>${long("void 0")}</script>".repeat(20)
     for hide in ["", "style='visibility:hidden'"] {
@@ -2826,7 +2856,8 @@ test "the important pictures and a sheet go first in a batch, in order" {
         <link rel=stylesheet href=/d><img fetchpriority=HIGH src=/e>
         <meta name=referrer content=no-referrer><img src=/f fetchpriority=high>"##)
     l.holds = true
-    l.run(1000.0)
+    // The last one is behind something that can change what is asked for, and the parser waits for that sheet.
+    l.run(4000.0)
     assert [r.url[18..].clone() for r in l.waiting] == ["c", "d", "e", "a", "b", "f"]
 }
 
