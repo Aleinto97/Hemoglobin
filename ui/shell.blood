@@ -176,9 +176,9 @@ priv struct Shell {
     pinched: f32 = 0.0
     /// The questions to the page, about shortcuts and file drops, have separate answers.
     asked: u32 = 0
-    /// A shortcut of which the page heard first, as it may have its own for that, and when we do ours whatever it does. The number of
+    /// A shortcut of which that page heard first, as it may have its own for that, and when we do ours whatever it does. The number of
     /// that question, and what the user typed meanwhile.
-    hope: Option<(str, u64)> = .None
+    hope: Option<(str, u32, u64)> = .None
     hopes: u32 = 0
     /// The key that was taken last, as the system has it. Others may wait behind it: `later`.
     raw: hemo.window.RawKey = hemo.window.RawKey { symbol: 0, code: 0, state: 0, down: false }
@@ -289,7 +289,7 @@ const WARNING: u64 = 8_000_000_000
 const HINT_AFTER: u64 = 500_000_000
 /// How long an input method may think about a key.
 const THINKING: u64 = 1_000_000_000
-/// How long a page may think about a shortcut.
+/// How long a page may be busy with something else before it hears of a shortcut. Once its scripts are at it they have as long as for a click.
 const PATIENCE: u64 = 200_000_000
 /// With more parts than that all of the window may as well be drawn.
 const MANY_PARTS: u64 = 100
@@ -693,7 +693,7 @@ priv fn Shell.due(s: Shell, d: Desktop, b: hemo.Browser) -> u64 needs { Desk } {
     let answer_due = if s.offered.is_empty() { std.u64.MAX } else { s.offered_at + THINKING }
     let beat_due = if s.asked_at == 0 { std.u64.MAX } else { s.asked_at + NO_BEAT }
     let whole_due = if s.lacks_page(d, b) { s.page_by } else if s.waits_for_rest(d, b) { s.whole_by } else { std.u64.MAX }
-    let hope_due = if s.hope is .Some((_, at)) { at } else { std.u64.MAX }
+    let hope_due = if s.hope is .Some((_, _, at)) { at } else { std.u64.MAX }
     let due = s.access.due()
     for at in [s.hint_at, answer_due, beat_due, whole_due, hope_due] { due = std.num.min(due, at) }
     due
@@ -708,7 +708,10 @@ priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { De
         s.is_hinting = true
         s.tell(mut b, "hint", "{\"text\":${quote(s.hint)},\"x\":${s.mouse_at.0},\"y\":${s.mouse_at.1}}")
     }
-    if s.hope is .Some((_, at)) && now >= at { s.end_hope(mut d, mut b, false) }
+    if s.hope is .Some((_, asked, at)) && now >= at {
+        b.send(asked, .KeyOver(s.hopes))
+        s.end_hope(mut d, mut b, false)
+    }
     if !s.offered.is_empty() && now >= s.offered_at + THINKING { s.lose_method(mut d, mut b) }
     if s.asked_at != 0 && now >= s.asked_at + NO_BEAT { s.beat(mut b, 0) }
     s.access.work(mut b, if s.access.is_on() { s.sight(d, b) } else { hemo.access.Sight {} })
@@ -934,6 +937,10 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             d.display.paste(s.w, .Primary)
         }
         .Took { page, ask, used } => {
+            let .Some(used) = used else {
+                if ask == s.hopes && s.hope is .Some((what, asked, _)) { s.hope = .Some((what.clone(), asked, std.sys.Clock.now() + hemo.STUCK)) }
+                return
+            }
             let tab = b.active_in(s.id)
             // A frame of the page hears the key, too.
             let top_page = if b.top_of(page) is .Some((top, _)) { top } else { page }
@@ -2640,13 +2647,12 @@ priv fn wants_save(mut pending: Option<(u32, u32)>, ask: u32, used: bool, shown:
 
 /// The page did something with a shortcut or not, or takes too long: then we do.
 priv fn Shell.end_hope(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, used: bool) needs { Desk } {
-    let .Some((what, _)) = std.mem.replace(mut s.hope, .None) else { return }
-    if !used { s.act(mut d, mut b, what) }
+    let .Some((what, asked, _)) = std.mem.replace(mut s.hope, .None) else { return }
+    if !used && asked == s.typed_into() { s.act(mut d, mut b, what) }
     for (k, raw) in std.mem.take(mut s.later) { s.take_key(mut d, mut b, k, raw) }
 }
 
 priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, k: page.KeyPress, raw: hemo.window.RawKey) needs { Desk } {
-    if s.hope.is_some() { return s.later.push((k.clone(), raw)) }
     if k.down && k.key == "Escape" && (s.page_full || s.locked != 0) {
         // Whatever the page says to that.
         s.swallowed.push(k.code.clone())
@@ -2660,6 +2666,13 @@ priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, k: pag
     if k.down && k.key == "Escape" && k.mods == 0 && !s.is_typing && b.tabs.any({ t => t.id == tab && t.question().starts_with("$tab wish ") }) {
         s.swallowed.push(k.code.clone())
         return b.answer(tab, .None)
+    }
+    if s.hope is .Some((_, asked, _)) {
+        let what = if k.down { shortcut(k) } else { "" }
+        if asked == s.typed_into() && (what == "" || is_shared(what, k.key, s.full_screen || s.page_full)) { return s.later.push((k.clone(), raw)) }
+        // What is for tabs and windows alone doesn't wait for a page, nor does what has the keyboard by now.
+        s.hope = .None
+        for (x, _) in move std.mem.take(mut s.later) { b.send(asked, .Key(move x)) }
     }
     if k.down {
         s.raw = raw
@@ -2676,7 +2689,7 @@ priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, k: pag
                 if !goes { return b.send(s.shown, .Key(k.clone())) }
                 s.hopes = s.next_ask()
                 if what == "save" { s.save_key = .Some((s.hopes, s.shown)) }
-                else { s.hope = .Some((what, std.sys.Clock.now() + PATIENCE)) }
+                else { s.hope = .Some((what, s.shown, std.sys.Clock.now() + PATIENCE)) }
                 return b.send(s.shown, .Key(page.KeyPress { ask: s.hopes, ..k.clone() }))
             }
             if !s.swallowed.contains(k.code) { s.swallowed.push(k.code.clone()) }
