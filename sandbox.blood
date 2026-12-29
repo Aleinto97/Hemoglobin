@@ -242,12 +242,19 @@ fn grow_stack() -> bool needs { Jail } {
 /// Locks this process in, for good. Call it before reading anything a page can influence. `trays`: as for `filter`.
 fn lock_in(trays: bool = false) needs { Jail, Seatbelt, std.Unsafe } fails { std.os.Errno } {
     if std.os.target() is .MacOs { return fasten(MAX_MEMORY)? }
+    leave_no_dump()?
     seal(filter(trays))?
 }
 
 /// Locks a helper process in on Linux: no new privileges, no core files, no file opens, only sockets of the system, and never memory that can run as code.
 pub fn lock_helper() needs { Jail, std.Unsafe } fails { std.os.Errno } {
-    if std.os.target() is .Linux { seal(helper_filter())? }
+    if std.os.target() is .Linux {
+        // A process that is not dumpable belongs to root in /proc/PID/root, which the portal reads: only the core limit stays.
+        // A limit of 0 still dumps where core_pattern is a pipe (apport, systemd-coredump); 1 byte stops it, and --share holds screen pictures.
+        let core_size = 4i32
+        let _ = Jail.setrlimit(core_size, Limit { soft: 1, hard: 1 })?
+        seal(helper_filter())?
+    }
 }
 
 /// The filter of a helper: the calls of `ALLOWED`, those in `HELPER_CALLS`, `socket` only for AF_UNIX, and memory only without `PROT_EXEC`.
@@ -275,7 +282,6 @@ priv fn helper_filter() -> Vec<u64> {
 priv fn seal(rules: Vec<u64>) needs { Jail, std.Unsafe } fails { std.os.Errno } {
     let (die_with_parent, no_new_privileges, set_filter, address_space, sigkill) = (1i32, 38i32, 22i32, 9i32, 9u64)
     let _ = Jail.prctl(die_with_parent, sigkill, 0, 0, 0)?
-    leave_no_dump()?
     let _ = Jail.setrlimit(address_space, Limit { soft: MAX_MEMORY, hard: MAX_MEMORY })?
     let _ = Jail.prctl(no_new_privileges, 1, 0, 0, 0)?
     // The kernel reads a length and a pointer to the rules, so both have to be in C memory.
