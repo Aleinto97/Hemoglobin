@@ -34,6 +34,8 @@ struct Desk {
     /// The screen stays on.
     is_awake: bool = false
     priv is_downloading: bool = false
+    /// `Display.show_files`: each with how many hundredths of it are there.
+    priv arriving: Vec<(str, u64)> = []
     /// `Display.show_media`
     priv plays: Option<page.Media> = .None
     priv plays_in: u32 = 0
@@ -106,11 +108,20 @@ pub fn Display.start_guest(mut d: Display, words: Vec<str>) needs { std.sys.Env,
     want_with(mut d, .Guest, theirs, sheet.fd)
 }
 
-/// Has Windows start the browser of this profile again, with all tabs, when it restarts the computer for an update.
-pub fn Display.returns(mut d: Display, profile: str) { if std.os.target() is .Windows { want(mut d, .Returns(std.sys.win_build_command_line("--again", ["--profile", profile.clone()]))) } }
+/// Whether the display went away because the process of the windows broke.
+pub fn Display.broke(d: Display) -> bool needs { std.sys.ProcSys, hemo.Sockets } { d.desk.process is .Some(p) && p.broke() }
+
+/// Has Windows start the browser of this profile again, with all tabs, when it restarts the computer for an update. A Mac only hears that this one comes back when the
+/// process of the windows breaks: `Display.broke`.
+pub fn Display.returns(mut d: Display, profile: str) {
+    if std.os.target() is .Windows | .MacOs { want(mut d, .Returns(if std.os.windows() { std.sys.win_build_command_line("--again", ["--profile", profile.clone()]) } else { "" })) }
+}
 
 /// The user wants this of the browser whose guest we are: `Display.start_guest`.
 pub fn Display.pass_on_pick(mut d: Display, what: str) { want(mut d, .Pick(what.clone())) }
+
+/// A key goes to the menu bar of a Mac.
+pub fn Display.press_menu(mut d: Display, k: RawKey) { want(mut d, .Unused { code: (k.symbol & 0xFFFF).to_u16(), flags: k.state }) }
 
 /// Sends the length of the order that is next, and that takes its descriptors along. Answers whether it did.
 priv fn send_two(mut d: Display) -> bool needs { std.os.Libc, Memory } {
@@ -349,6 +360,17 @@ pub fn Display.show_media(mut d: Display, w: Window, move m: Option<page.Media>,
 /// `desk.Order.Downloading` is for the browser, not for each window.
 pub fn Display.downloading(mut d: Display, on: bool) { if std.mem.replace(mut d.desk.is_downloading, on) != on { want(mut d, .Downloading(on)) } }
 
+/// `desk.Order.Arrives` for each file on its way: where it grows, how much of it is there, and how large it will be. What is less than a hundredth nobody sees.
+pub fn Display.show_files(mut d: Display, all: Vec<(str, u64, u64)>) {
+    let were = std.mem.take(mut d.desk.arriving)
+    for (path, _) in were { if !all.any({ x => x.0 == path }) { want(mut d, .Arrives { path: path.clone(), got: 0, of: 0 }) } }
+    for (path, got, of) in all {
+        let part = (got.to_f64() * 100.0 / std.num.max(of, 1).to_f64()).to_u64()
+        if !were.any({ x => x.0 == path && x.1 == part }) { want(mut d, .Arrives { path: path.clone(), got, of }) }
+        d.desk.arriving.push((path.clone(), part))
+    }
+}
+
 /// How far the downloads are: `desk.Order.Loads`.
 // shortcut: not on Linux, where Plasma and Ubuntu have the same by `com.canonical.Unity.LauncherEntry`, once somebody misses it there
 pub fn Display.show_loads(mut d: Display, w: Window, got: u64, of: u64) { if !(std.os.target() is .Linux) { want(mut d, .Loads { id: w.id, got, of }) } }
@@ -534,7 +556,7 @@ priv fn know_pane(mut d: Display, mut events: Vec<Event>, id: u32, a: desk.About
     if is_other { add(d, mut events, id, .Rescaled) }
     if (old.full, old.large, old.bar, old.buttons) != (a.full, a.large, a.bar, a.buttons) { add(d, mut events, id, .Framed) }
     if old.full != a.full { add(d, mut events, id, .Filled(a.full)) }
-    if (old.dark, old.still, old.contrast, old.bars_rest) != (a.dark, a.still, a.contrast, a.bars_rest) || old.colours != a.colours || (old.accent, old.stripes, old.letter_contrast, old.letter_gamma) != (a.accent, a.stripes, a.letter_contrast, a.letter_gamma) || (old.letters_grow, old.bars_jump) != (a.letters_grow, a.bars_jump) || old.picked != a.picked { add(d, mut events, id, .Looks) }
+    if (old.dark, old.still, old.contrast, old.bars_rest) != (a.dark, a.still, a.contrast, a.bars_rest) || old.colours != a.colours || (old.accent, old.stripes, old.letter_contrast, old.letter_gamma) != (a.accent, a.stripes, a.letter_contrast, a.letter_gamma) || (old.letters_grow, old.bars_jump) != (a.letters_grow, a.bars_jump) || old.picked != a.picked || old.zones != a.zones { add(d, mut events, id, .Looks) }
     if old.seen != a.seen { add(d, mut events, id, .Seen(a.seen)) }
     if old.focused != a.focused { add(d, mut events, id, .Focused(a.focused)) }
 }

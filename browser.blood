@@ -205,6 +205,8 @@ pub enum News {
     Ready(i32)
     /// `Browser.guess`: what the search engine offers for this.
     Guessed { text: str, words: Vec<str> }
+    /// The process of this window's interface is gone, by a mistake of ours, and why. `open_interface` brings another one.
+    FaceGone { window: u32, why: str }
     /// Something in `tabs` changed.
     Tabs
     /// The picture of a page may have moved. Then these parts of it changed: from x and y, up to x and y. `painted` says that all that is on
@@ -433,6 +435,8 @@ struct Page {
     seen: Option<page.Glimpse> = .None
     /// It got something that the user did, from the page around it: `take_handed`.
     is_handed: bool = false
+    /// Tab brought the focus into this frame, and nothing came after it: its page may pass that on.
+    is_tabbed: bool = false
     /// What its server lets it use, and what the page around a frame does: `allows.blood`.
     permits: str = ""
     allow: Allowance = Allowance {}
@@ -518,6 +522,8 @@ struct Page {
     stays_put: bool = false
     /// It comes in the place of others, and waits for their last words: `leaving.blood`.
     leavers: Vec<u32> = []
+    /// Of a page that is `Leaving`: who opened its tab, and may hear these words.
+    opener: u32 = 0
     waits_until: u64 = 0
     /// What came meanwhile, or once open, the head of an error waiting for its first byte.
     heard: Vec<page.In> = []
@@ -601,7 +607,7 @@ const MAX_ICON: u64 = 256 * 1024
 /// Pictures don't get larger than this, in device pixels.
 const MAX_SIDE: u32 = 16384
 
-pub const VERSION: str = "0.6.6"
+pub const VERSION: str = "0.6.7"
 
 /// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this is the string of the
 /// browser that most know, as in all others, with our own name in the first brackets: at the end WhatsApp takes none that it doesn't know.
@@ -628,12 +634,14 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             let network = net.Net.new(move waker, USER_AGENT, languages)
             let profile = Profile.open(options.profile, options.private_of)
             network.load_strict(profile.strict_hosts())
-            network.load_cookies(profile.cookies) ?? ()
-            network.load_cookies(profile.guests) ?? ()
-            if profile.folder != "" { network.load_lookers(unpack<Vec<net.Looker>>(std.sys.Fs.read("${profile.folder}/lookers") ?? []) ?? []) }
-            for s in profile.spaces { if s.is_apart && profile.folder != "" { for name in ["cookies", GUESTS] { network.load_cookies(std.sys.Fs.read("${profile.folder_of_user(s.user())}/$name") ?? [], s.user()) ?? () } } }
             if std.sys.Env.var("SSL_CERT_FILE") is .Some(path) { network.trust_file(std.sys.Fs.read_text(path) ?? "") }
             if profile.folder != "" {
+                network.load_lookers(profile.read_from("lookers", { data => (try unpack<Vec<net.Looker>>(data)).ok() }) ?? [])
+                for (id, user) in [(s.id, s.user()) for s in profile.spaces if s.id == 0 || s.is_apart] {
+                    for name in ["cookies", GUESTS] {
+                        let _ = profile.read_from(if id == 0 { name.clone() } else { "space-$id/$name" }, { data => (try network.load_cookies(data, user)).ok() })
+                    }
+                }
                 let answers = "${cache_folder()}/answers/${file_name(profile.folder)}"
                 make_private(answers)
                 clean_leftovers(answers)
@@ -1263,7 +1271,7 @@ priv fn Browser.lose_one(mut b: Browser, number: u32, why: str) needs { Machine 
     let role = b.pages[i].role
     b.asks.retain({ a => a.1 != number })
     if role is .Spare { b.spares_fail = true }
-    if role is .Interface(_) { b.news.push(.Notice("The interface crashed: $why")) }
+    if role is .Interface(window) { b.news.push(.FaceGone { window, why: why.clone() }) }
     if role is .Plugin { b.lose_plugin(number, why) }
     b.fail_runs(number, "The page crashed: $why")
     if role is .Child(_) {
@@ -1480,6 +1488,7 @@ pub fn Browser.close_tab(mut b: Browser, id: u32) needs { Machine } {
     b.end_plea(t)
     b.forget_words(id)
     if b.agents[0].run != 0 && b.agents[0].tab == id && b.options.only_opens { b.refuse_step(0, CLOSED) }
+    let by: u32 = if !b.tabs[t].is_cut && b.tabs[t].opener is .Some((number, _)) { number } else { 0 }
     let opener = b.forget_opener(id)
     if opener is .Some(o) {
         b.runs_move(id, o)
@@ -1487,7 +1496,10 @@ pub fn Browser.close_tab(mut b: Browser, id: u32) needs { Machine } {
         if b.tab(o) is .Some(k) && b.tabs[t].offer.is_some() { b.tabs[k].offer = std.mem.replace(mut b.tabs[t].offer, .None) }
     }
     let gone = [p.number for p in b.pages if p.role == .Tab(id)]
-    for number in gone { b.let_leave(number) }
+    for number in gone {
+        if b.page(number) is .Some(i) { b.pages[i].opener = by }
+        b.let_leave(number)
+    }
     for number in [p.number for p in b.pages if p.role == .Resting(id)] { b.drop_page(number) }
     let k = b.front_at(b.tabs[t].window)
     if b.fronts[k].active == id {
@@ -1559,7 +1571,7 @@ fn Browser.view_of(b: Browser, id: u32) -> page.View {
     if b.tab(id) is .Some(t) {
         if b.night_for(t) is .Some(on) { v = page.View { dark: on, night: on, ..v } }
         let g = b.guise(t)
-        if g.size is .Some((width, height)) { v = page.View { width, height, ..v } }
+        if g.size is .Some((width, height)) { v = page.View { width, height, outer: g.size, ..v } }
         v.is_little = b.little(b.tabs[t].window).is_some()
         v.scale = g.ratio ?? v.scale
         if g.screen is .Some((width, height)) { v = page.View { screen_width: width, screen_height: height, ..v } }
@@ -1568,6 +1580,7 @@ fn Browser.view_of(b: Browser, id: u32) -> page.View {
             if name == "prefers-reduced-motion" { v.reduced_motion = x == "reduce" }
         }
     }
+    if v.outer.is_none() { v.outer = .Some((v.width, v.height)) }
     if b.tab(id) is .Some(t) && b.tabs[t].full == 0 {
         if b.tabs[t].row != 0 {
             let row = b.places_in_row(t, v.width)
@@ -1630,8 +1643,8 @@ fn Browser.sheet_size(b: Browser, number: u32) -> Option<(u32, u32)> {
 /// That picture, for `Display.show_page`.
 fn Browser.sheet_picture(mut b: Browser, number: u32) -> Option<SheetPicture> {
     let (_, i) = (b.sheet_size(number)?, b.page(number)?)
-    let l = b.pages[i].shows
-    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, lies: l.moved(b.pages[i].coast.by), new: std.mem.take(mut b.pages[i].spots), stays: b.pages[i].coast.staying(l), came: b.pages[i].coast.came })
+    let (l, is_lent) = (b.pages[i].shows, b.pages[i].coast.stands && !b.pages[i].coast.is_read)
+    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, lies: l.moved(b.pages[i].coast.by), new: std.mem.take(mut b.pages[i].spots), stays: b.pages[i].coast.staying(l), came: b.pages[i].coast.came, is_lent })
 }
 
 /// Whether there is a page with this number.
@@ -2063,7 +2076,10 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
                     b.tabs[t].login = .Some(one_line(cut(ask.realm, 200)))
                 }
             }
+            // Pictures and PDFs have no use for the scripts of the website.
+            let is_html = h.headers.any({ x => x.0 == "content-type" && std.text.lower(x.1).contains("html") })
             b.begin_page(number, move h)
+            if is_html { b.net.foresee(number) }
         }
         .Failed { message, .. } => {
             let t = b.tab(id) ?? return
@@ -2303,11 +2319,12 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
         history_length: b.tabs[t].visits.len().to_u32(), state: if v is .Some(x) { x.state.clone() } else { .None },
         scroll_y: if v is .Some(x) { x.scroll_y } else { 0.0 }, typed: move typed, user_agent: costume.user_agent.clone(), languages: costume.languages.clone(),
         zone_offset: zone_minutes(), zone_name: costume.zone_name.clone(), costume, scripts: b.scripts_for(address), trusted: false,
-        waited: b.pages[i].waited(), came, acted: b.pages[i].acted, place: b.place_in(t), name: b.pages[i].name.clone(), has_opener: b.tabs[t].opener.is_some(), shows_screens: b.shows_screens && b.has_window(t), has_little: b.has_window(t),
+        waited: b.pages[i].waited(), came, acted: b.pages[i].acted, place: b.place_in(t), name: b.pages[i].name.clone(), has_opener: b.tabs[t].opener.is_some() && !b.tabs[t].is_cut, shows_screens: b.shows_screens && b.has_window(t), has_little: b.has_window(t),
         may_open: b.lets_pages_open(), has_keys: b.has_keys(), driven: driver.words_for(b, number), controller: b.controller_state(b.pages[i].controller),
         seen: if b.options.window && !b.is_driven && b.profile.folder != "" && is_ours(b.tabs[t].user) { .Some(b.profile.seen_from(origin)) } else { .None },
         top: number, sandbox: b.pages[i].sandbox.clone(), policies: b.pages[i].policies.clone(), isolated: b.pages[i].is_isolated,
     }))
+    b.pass_windows(old, number)
     b.pass_cast(number, old)
     b.tell_opener(id)
     b.pages[i].send(.Shown(b.is_shown(id)))

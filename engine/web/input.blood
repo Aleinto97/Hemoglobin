@@ -38,6 +38,8 @@ pub struct Input {
     priv start_text: dom.NodeId = dom.NONE
     /// The field in which a script selected text last, until `MarkedIn` asks.
     priv marked: dom.NodeId = dom.NONE
+    /// What draws the text that a person typed into a field which nobody sees, and that field: `find_stages`.
+    priv stages: Vec<(dom.NodeId, dom.NodeId)> = []
     /// The canvas under the picture menu. Only if the user asks does it become a PNG.
     priv canvas: dom.NodeId = dom.NONE
     /// The list in which something was chosen last, with the options where that began and where it ended.
@@ -75,6 +77,12 @@ pub struct Input {
     priv dragged: dom.NodeId
     /// What the wheel scrolls, and how long it stays with that.
     priv rolling: (dom.NodeId, f64)
+    /// When the mouse came here or moved last. Where it rested when the page last looked what the wheel would do there, and over what. And when it was last that this scrolls the
+    /// page, and whether it does there: `look_at_rest`.
+    priv moved: f64 = std.f64.NEG_INFINITY
+    priv rested: (f32, f32, dom.NodeId)
+    priv awaits: f64 = std.f64.NEG_INFINITY
+    priv leads: bool = false
     /// `In.Wheel.at` of the last turn.
     priv wheeled: f64 = 0.0
     /// `styleWithCSS` and `defaultParagraphSeparator`: whether commands write styles instead of elements such as `<b>`, and
@@ -99,7 +107,7 @@ pub fn Input.new() -> Input {
     Input {
         cursor: 0, link: .Some(""), x: 0.0, y: 0.0, inside: false, by_key: true, autofocused: false, pressed: std.f64.NEG_INFINITY,
         picking: Picking {}, goal: .None, picked: (dom.NONE, 0, 0), menu: Menu {}, typed: "", typed_at: 0.0,
-        backs: Map.new(), closers: [], chosen: js.NO_KEY, undo: Map.new(), typing: .None, draft: .None, is_drafting: false, caret: .None, child_caret: .None, dragged: dom.NONE, rolling: (dom.NONE, 0.0), with_css: false, separator: "div", copied: "", uploads: [], asks: dom.NONE, note: "",
+        backs: Map.new(), closers: [], chosen: js.NO_KEY, undo: Map.new(), typing: .None, draft: .None, is_drafting: false, caret: .None, child_caret: .None, dragged: dom.NONE, rolling: (dom.NONE, 0.0), rested: (-1.0, -1.0, dom.NONE), with_css: false, separator: "div", copied: "", uploads: [], asks: dom.NONE, note: "",
         places: ((0.0, 0.0), []),
     }
 }
@@ -201,8 +209,8 @@ pub enum InputHelper {
     Focused
     /// What `autofocus` gives the focus to, once.
     TakeAutofocus
-    /// `(element, visible, next)`: whether `:focus-visible` matches. Without a word on that, it does when the
-    /// user is at the keyboard, and for whatever takes text. `next`: what gets the focus next, if nothing has it now.
+    /// `(element, visible, next, byPress)`: whether `:focus-visible` matches. Without a word on that, it does when the
+    /// user is at the keyboard, and for whatever `takes_keys`. `next`: what gets the focus next, if nothing has it now.
     SetFocus
     /// `(page.FocusMove)`: `focus_around`.
     FocusFrame
@@ -473,7 +481,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .SetFocus => {
             let v = p.vm.arg(a, 1)
             p.dom.focus_next = if n.is_none() { node_of(p, p.vm.arg(a, 2)) } else { dom.NONE }
-            set_focus(mut p, n, if v.is_undefined() { p.web.input.by_key || p.dom.is_text_field(n) || is_moment(p.dom, n) || is_editable(p, n) } else { p.vm.to_bool(v) })
+            set_focus(mut p, n, if v.is_undefined() { p.web.input.by_key || takes_keys(p, n) } else { p.vm.to_bool(v) }, p.vm.to_bool(p.vm.arg(a, 3)))
             js.UNDEFINED
         }
         .FocusFrame => {
@@ -527,7 +535,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         }
         .NextFocus => {
             p.update_layout()
-            let to = next_focus(p, p.vm.to_bool(p.vm.arg(a, 0)))
+            let to = next_focus(p, p.vm.to_bool(p.vm.arg(a, 0)), p.vm.to_bool(p.vm.arg(a, 1)))
             p.web.leads.wish = to.lead
             wrap(mut p, to.node)
         }
@@ -833,6 +841,7 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             // From what is behind the glass to the screen.
             let (far_x, far_y) = if p.opening.kind == .Frame { (e.far_x, e.far_y) } else { (p.view.left - p.phone.at.0, p.view.top - p.phone.at.1) }
             p.web.input.by_finger = e.finger != 0
+            if e.finger == 0 { p.web.input.moved = p.vm.now }
             p.web.input.pen = e.pen
             let is_click = e.kind == .Up && e.button == 0
             if is_click { note_fields(mut p) }
@@ -852,6 +861,7 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             p.web.input.x = x
             p.web.input.y = y
             p.web.input.inside = !p.view.touch
+            p.web.input.moved = p.vm.now
             p.screen.moved = true
             p.screen.changed = true
             return .Some(.Done(js.UNDEFINED))
@@ -1312,7 +1322,9 @@ priv fn show_menu(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
     let canvas = can_share_canvas(p, picture)
     p.web.input.canvas = if canvas { picture } else { dom.NONE }
     // Its buttons lie over it.
-    let film = p.films.address(chain(p.dom, n).find({ x => p.dom.is_tag(x, .Video) || p.dom.is_tag(x, .Audio) }) ?? dom.NONE)
+    let player = chain(p.dom, n).find({ x => p.dom.is_tag(x, .Video) || p.dom.is_tag(x, .Audio) }) ?? dom.NONE
+    let film = p.films.address(player)
+    let is_sound = film != "" && p.dom.is_tag(player, .Audio)
     let editable = p.dom.is_text_field(n) || is_editable(p, n)
     let wrong = if editable { take_wrong(mut p, x, y) } else { "" }
     if !editable && link.is_none() { take_word(mut p, n, x, y) }
@@ -1322,7 +1334,7 @@ priv fn show_menu(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
     p.out.push(.Menu(page.Menu {
         x: at.x, y: at.y, link: if link.is_some() { full_url(p, p.dom.href_or_empty(link)) } else { "" }, image, film,
         little: p.films.picked.is_some(), selected: selected_text(mut p),
-        canvas, editable, wrong,
+        canvas, editable, wrong, is_sound,
     }))
 }
 
@@ -1405,6 +1417,11 @@ priv fn show_focus(mut p: page.Page, on: bool) {
     p.dom.version += 1
 }
 
+/// What goes on with the keyboard after a click: it shows that it has the focus. A list does, too, unless its look is up to the page, as in Chrome.
+priv fn takes_keys(p: page.Page, n: dom.NodeId) -> bool {
+    p.dom.is_text_field(n) || is_moment(p.dom, n) || is_editable(p, n) || n.is_some() && p.dom.is_tag(n, .Select) && p.dom.picker_of(n).is_none()
+}
+
 /// Tells the page around this one that the focus is in its frame, leaves that or stays where it was. Answers `true` when that page is elsewhere and
 /// takes a while.
 pub fn focus_around(mut p: page.Page, to: page.FocusMove) -> bool {
@@ -1425,7 +1442,8 @@ pub fn focus_around(mut p: page.Page, to: page.FocusMove) -> bool {
     false
 }
 
-priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool) {
+/// `by_press`: with the mouse, which puts the caret of an editor where it is, right after this, or nowhere on a handle.
+priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool, by_press: bool = false) {
     if n.is_some() && p.dom.is_tag(n, .Input) && p.dom.input_type(n) == .Password { p.web.logins.typed = n }
     if n.is_some() && contact_kind(p.dom, n).is_some() { p.web.cards.typed = n }
     let old = std.mem.replace(mut p.dom.focus, n)
@@ -1451,12 +1469,9 @@ priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool) {
         if p.dom.is_text_field(n) {
             select_into(mut p, n)
             send_soon(mut p, n, "selectionchange")
-        } else if (is_editable(p, n) || p.view.caret_browsing && is_live_link(p, n)) && !has_selection_in(p, n) {
-            // Pressing a handle that can't be selected gives the editor focus, not a new caret.
-            if !p.dom.is_inside(p.dom.active, n) || is_selectable(p, p.dom.active) {
-                let at = first_place(p, n)
-                select_span(mut p, at, at)
-            }
+        } else if (editing_host(p, n) == n || p.view.caret_browsing && is_live_link(p, n)) && !by_press && !has_selection_in(p, n) {
+            let at = first_place(p, n)
+            select_span(mut p, at, at)
         }
     }
     state_changed(mut p, old, n)
@@ -1581,8 +1596,8 @@ priv fn first_focus(p: page.Page, root: dom.NodeId) -> dom.NodeId {
     dom.NONE
 }
 
-/// Where Tab leads from the element with the focus, or from where the user clicked last.
-priv fn next_focus(p: page.Page, back: bool) -> TabStop {
+/// Where Tab leads from the element with the focus, or from where the user clicked last. `anew`: from outside of the page instead.
+priv fn next_focus(p: page.Page, back: bool, anew: bool = false) -> TabStop {
     let found: Vec<dom.NodeId> = []
     collect_stops(p, [p.dom.html()], dom.NONE, back, 0, mut found)
     // A box that only scrolls is a stop when nothing in it is.
@@ -1593,6 +1608,7 @@ priv fn next_focus(p: page.Page, back: bool) -> TabStop {
     let none = TabStop { node: dom.NONE }
     if stops.is_empty() { return none }
     let last = stops.len() - 1
+    if anew { return stops[if back { last } else { 0 }] }
     let (from, lead) = if p.dom.focus.is_some() { (p.dom.focus, p.web.leads.focus) } else { (p.dom.start, Lead {}) }
     // At its end a frame gives the focus back to the page around it.
     let (first, final) = if p.opening.kind is .Frame { (none, none) } else { (stops[0], stops[last]) }
@@ -1708,9 +1724,9 @@ pub fn user_scrolls(p: page.Page, n: dom.NodeId, across: bool) -> bool {
     let s: view css.Style = p.css.style(n)
     let how = if across { s.overflow_x } else { s.overflow_y }
     if is_page_scroller(p.dom, n) {
-        // What `<body>` says counts for the page unless `<html>` says something.
+        // What `<body>` says counts for the page unless `<html>` says something, whichever way.
         let body = layout.page_leader(p.dom, p.css)
-        if how == .Visible && body.is_some() { how = if across { p.css.style(body).overflow_x } else { p.css.style(body).overflow_y } }
+        if body.is_some() && layout.speaks_for_page(p.dom, p.css, body) { how = if across { p.css.style(body).overflow_x } else { p.css.style(body).overflow_y } }
         return !p.view.still && !(how is .Hidden | .Clip)
     }
     how is .Auto | .Scroll && !layout.speaks_for_page(p.dom, p.css, n) || p.dom.is_tag(n, .Textarea)
