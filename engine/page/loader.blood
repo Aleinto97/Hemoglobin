@@ -15,6 +15,8 @@ pub struct Loader {
     pub modified: str = ""
     /// `Origin-Agent-Cluster: ?1`
     pub is_alone: bool = false
+    /// What it says itself about the referrer, by its place in `REFERRER_POLICIES`.
+    pub policy: u8 = 0
     /// The server had no document: `Out.Missing`.
     pub is_missing: bool = false
     loads: Vec<Load>
@@ -1001,6 +1003,8 @@ priv fn Page.begin_document(mut p: Page, h: Head) {
     if h.headers.find({ x => x.0 == "last-modified" }) is .Some(x) { p.loader.modified = x.1.clone() }
     if h.headers.find({ x => x.0 == "refresh" }) is .Some(x) && p.opening.kind != .Worker { p.plan_refresh(x.1.trim()) }
     p.loader.is_alone = web.is_secure(p) && h.headers.any({ x => x.0 == "origin-agent-cluster" && x.1.split(";")[0].trim() == "?1" })
+    // Of several the last one counts.
+    for x in h.headers { if x.0 == "referrer-policy" && referrer_policy_in(x.1) != 0 { p.loader.policy = referrer_policy_in(x.1) } }
     if h.headers.find({ x => x.0 == "content-language" }) is .Some(x) { p.dom.speak(x.1.split(",")[0].trim()) }
     if p.opening.url == "about:srcdoc" || p.loader.shape is .Text | .Picture | .Film { p.loader.parser.be_modern() }
     match p.loader.shape {
@@ -1319,6 +1323,9 @@ pub fn Page.restore_scroll(mut p: Page, y: f32) {
     p.scroll_back()
 }
 
+/// How much of the address of this page others may hear when a page of this process goes somewhere for it. The browser would take that one's rules.
+pub fn Page.referrer_policy(p: Page) -> str { if p.loader.policy == 0 { "strict-origin-when-cross-origin" } else { REFERRER_POLICIES[p.loader.policy].clone() } }
+
 /// The realm of the other window that a navigation is for, if that lives here, shows a page of its own, and has something to do with it.
 priv fn Page.led_here(p: Page, n: Navigation) -> Option<u8> {
     let realm = p.realm
@@ -1333,6 +1340,16 @@ priv fn Page.led_here(p: Page, n: Navigation) -> Option<u8> {
     if realm == p.realm || p.near.seats[realm].waits || !p.near.seats[realm].held || !web.minds_going(p.of_realm(realm), n.url) { .None } else { .Some(realm) }
 }
 
+/// `opener = null`. Of a page that the browser doesn't know yet it hears that from the one that made it.
+pub fn Page.cut_opener(mut p: Page) {
+    let own = p.realm
+    let by: Option<(u8, u32)> = if p.is_stopgap() { p.opener } else { .None }
+    let .Some((home, id)) = by else { return p.out.push(.CutOpener(0)) }
+    js.turn(mut p, home)
+    p.out.push(.CutOpener(id))
+    js.turn(mut p, own)
+}
+
 /// Asks the browser for another document, here or in another window.
 pub fn Page.leave(mut p: Page, move n: Navigation) {
     // What is in a sandbox asks the browser.
@@ -1340,7 +1357,7 @@ pub fn Page.leave(mut p: Page, move n: Navigation) {
         let (home, cause) = (p.realm, std.mem.replace(mut p.web.api.cause, web.Cause {}))
         js.turn(mut p, realm)
         p.web.api.cause = cause
-        web.led(mut p, Navigation { window: 0, target: "", ..n }, home)
+        web.led(mut p, Navigation { window: 0, target: "", policy: if n.policy == "" { p.of_realm(home).referrer_policy() } else { n.policy.clone() }, ..n }, home)
         p.web.api.cause = web.Cause {}
         return js.turn(mut p, home)
     }
@@ -1572,7 +1589,7 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
             }
             .Video | .Audio => {
                 if p.dom.is_tag(n, .Video) { p.took_picture(n, false) }
-                web.film_changed(mut p, n)?
+                web.film_changed(mut p, n, again.contains(n))?
             }
             .Other if p.dom.tag_name(n) is "image" | "use" | "feImage" => p.took_picture(n, false)
             .Other if p.dom.tag_name(n) == "script" => { if on && !by_parser && !web.is_streamed(p, n) { p.prepare(n, false) } }
