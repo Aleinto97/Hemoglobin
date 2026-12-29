@@ -15,6 +15,8 @@ struct PastTab {
     /// `Tab.home`, `Tab.space`, `Tab.row` and `Tab.part`
     home: str = ""
     space: u32 = 0
+    /// Who led to each of `visits`, in the same order. An empty address is none.
+    from: Vec<net.Initiator> = []
     row: u32 = 0
     part: u32 = PART
 }
@@ -23,7 +25,14 @@ struct PastTab {
 priv struct PastTabs { format: u32, list: Vec<PastTab> }
 
 /// Another one when that changes. Then `past_in` also has to read what the version before wrote, or whoever updates loses their tabs.
-priv const PAST_FORMAT: u32 = 3
+priv const PAST_FORMAT: u32 = 4
+
+/// As 0.7.1 wrote it.
+@derive(bind.Pack)
+priv struct ThirdTab { visits: Vec<(str, str, f32)>, at: u64, was_open: bool = false, was_shown: bool = false, home: str = "", space: u32 = 0, row: u32 = 0, part: u32 = PART }
+
+@derive(bind.Pack)
+priv struct ThirdTabs { format: u32, list: Vec<ThirdTab> }
 
 /// As 0.4.0 wrote it. 0.4.1 had the same number for what is above.
 @derive(bind.Pack)
@@ -40,7 +49,8 @@ priv struct FirstTab { visits: Vec<(str, str, f32)>, at: u64, was_open: bool, wa
 priv struct FirstTabs { format: u32, list: Vec<FirstTab> }
 
 priv fn past_in(data: [u8]) -> Option<Vec<PastTab>> {
-    if (try unpack<PastTabs>(data)) is .Ok(x) && (x.format == PAST_FORMAT || x.format == 2) { return .Some(x.list.clone()) }
+    if (try unpack<PastTabs>(data)) is .Ok(x) && x.format == PAST_FORMAT { return .Some(x.list.clone()) }
+    if (try unpack<ThirdTabs>(data)) is .Ok(x) && (x.format == 3 || x.format == 2) { return .Some([PastTab { visits: t.visits.clone(), at: t.at, was_open: t.was_open, was_shown: t.was_shown, home: t.home.clone(), space: t.space, row: t.row, part: t.part } for t in x.list]) }
     if (try unpack<SecondTabs>(data)) is .Ok(x) && x.format == 2 { return .Some([PastTab { visits: t.visits.clone(), at: t.at, was_open: t.was_open, was_shown: t.was_shown, home: t.home.clone(), space: t.space } for t in x.list]) }
     if (try unpack<FirstTabs>(data)) is .Ok(x) && x.format == 1 { return .Some([PastTab { visits: t.visits.clone(), at: t.at, was_open: t.was_open, was_shown: t.was_shown } for t in x.list]) }
     .None
@@ -56,7 +66,10 @@ fn Tab.past(t: Tab) -> Option<PastTab> {
     let out = PastTab { visits: [], at: 0, home: t.home.clone(), space: t.saved_space(), row: t.row, part: t.part }
     for i in 0..t.visits.len() {
         let v = t.visits[i]
-        if v.source.is_none() && v.step.is_none() && (v.url.starts_with("http") || v.url.starts_with("file:")) { out.visits.push((v.url.clone(), v.title.clone(), v.scroll_y)) }
+        if v.source.is_none() && v.step.is_none() && (v.url.starts_with("http") || v.url.starts_with("file:")) {
+            out.visits.push((v.url.clone(), v.title.clone(), v.scroll_y))
+            out.from.push(v.from.clone() ?? net.Initiator {})
+        }
         if i <= t.at { out.at = out.visits.len().saturating_sub(1) }
     }
     if out.visits.is_empty() { .None } else { .Some(out) }
@@ -200,9 +213,12 @@ fn Browser.open_past(mut b: Browser, p: PastTab, select: bool, from: u32 = 0, wi
     let space: Option<u32> = if b.profile.spaces.any({ s => s.id == p.space }) { .Some(p.space) } else { .None }
     let id = b.add_tab(select, if b.tab(from) is .Some(i) { b.tabs[i].user } else { 0 }, from, window, space)
     let t = b.tab(id) ?? return 0
-    for (address, title, scroll_y) in p.visits {
+    for i in 0..p.visits.len() {
+        let (address, title, scroll_y) = p.visits[i]
+        let init = p.from.get_cloned(i) ?? net.Initiator {}
+        let had: Option<net.Initiator> = if init.url == "" { .None } else { .Some(init) }
         b.tabs[t].made += 1
-        let v = Visit { key: b.tabs[t].made, url: address.clone(), title: title.clone(), scroll_y, document: b.take_number(), mark: Mark.new(.None) }
+        let v = Visit { key: b.tabs[t].made, url: address.clone(), title: title.clone(), scroll_y, document: b.take_number(), mark: Mark.new(.None), from: had }
         b.tabs[t].visits.push(move v)
     }
     b.tabs[t].at = p.at

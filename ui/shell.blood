@@ -1005,11 +1005,11 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             s.tell(mut b, "swipe", "{\"far\":${s.swiped},\"enough\":${s.swiped.abs() >= SWIPE_FAR}}")
         }
         // It may have been somewhere beside the window, too.
-        .DroppedAbove { text, .. } => if s.covers(s.mouse_at.0, s.mouse_at.1) {
+        .DroppedAbove { page, text, .. } => if s.covers(s.mouse_at.0, s.mouse_at.1) {
             let (address, _) = lead(text, b.search())
             // A page made this link, so it can't lead to files of this computer. The interface knows whether that is its bar of bookmarks.
             let name = if s.drags is .Some(x) { x.name.clone() } else { "" }
-            if hemo.scheme_of(address) is "http" | "https" { s.tell(mut b, "dropped", "{\"url\":${quote(address)},\"name\":${quote(name)},\"x\":${s.mouse_at.0},\"y\":${s.mouse_at.1}}") }
+            if hemo.scheme_of(address) is "http" | "https" { s.tell(mut b, "dropped", "{\"url\":${quote(address)},\"name\":${quote(name)},\"x\":${s.mouse_at.0},\"y\":${s.mouse_at.1},\"page\":${page}}") }
         }
         .Drags { page, what } => if b.window_of(page) == s.id {
             s.drop_held()
@@ -1040,7 +1040,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
         .Notice(text) => s.tell(mut b, "notice", quote(text))
         .Guessed { text, words } => s.tell(mut b, "guessed", "{\"text\":${quote(text)},\"words\":[${std.text.join([quote(x) for x in words], ",")}]}")
         .Start(x) => s.start(mut d, x)
-        .Popup { page: number, address } => s.tell(mut b, "popup", "{\"url\":${quote(address)},\"tab\":${b.tab_with(number)}}")
+        .Popup { page: number, address } => s.tell(mut b, "popup", "{\"url\":${quote(address)},\"tab\":${b.tab_with(number)},\"page\":${number}}")
         .Refuses(w) => s.tell(mut b, "refused", "{\"who\":${quote(w.who())},\"what\":${quote(w.what)},\"system\":${quote(if !w.by_system { "" } else if std.os.windows() { "Windows" } else if std.os.macos() { "macOS" } else { "This computer" })}}")
         .Locate(on) => d.display.locate(on)
         .Pads(on) => d.display.watch_pads(on)
@@ -1486,6 +1486,9 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         "ui.open" => {
             let (guest, from) = (is_on(p, "private"), number(p.get_view("kin")).to_u32())
             let apart = guest || is_on(p, "new_window")
+            let page = number(p.get_view("page")).to_u32()
+            let lead_page = if page != 0 { page } else if from != 0 && b.tab_with(s.menu_by) == from { s.menu_by } else if from != 0 && b.tab(from) is .Some(i) { b.tabs[i].live } else { 0 }
+            let via: Option<hemo.net.Initiator> = if lead_page != 0 { b.initiator_of(lead_page) } else { .None }
             let address = word(p, "url")
             if from == 0 && !apart { address = lead(address, b.search()).0 }
             // What a page leads to has the cookies of that page. `kin`: its tab.
@@ -1493,6 +1496,8 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             if from != 0 || apart {
                 let i = b.tab(from) ?? return "{}"
                 user = b.tabs[i].user
+            } else if lead_page != 0 { user = b.who_at(lead_page).user }
+            if from != 0 || apart || page != 0 {
                 // A link may become a program argument. Only pass a parsed address, never a search or a path from the page.
                 let to = (try url.parse(address, .None)).ok() ?? return "{}"
                 if apart {
@@ -1501,19 +1506,20 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
                     to.password = ""
                 }
                 address = to.text()
-                let source = (try url.parse(if apart { b.url_of_page(s.menu_by) } else { b.tabs[i].url.clone() }, .None)).ok() ?? return "{}"
+                let base = if lead_page != 0 && b.url_of_page(lead_page) != "" { b.url_of_page(lead_page) } else if from != 0 && b.tab(from) is .Some(i) { b.tabs[i].url.clone() } else { b.url_of_page(s.menu_by) }
+                let source = (try url.parse(base, .None)).ok() ?? return "{}"
                 if hemo.net.keeps_out(source, to) is .Some(why) { s.tell(mut b, "notice", quote(why)); return "{}" }
             }
             let beside = number(p.get_view("beside")).to_u32()
             if guest { open_private(mut d, b, [address.clone()]) }
-            else if apart { b.open_window(address, user, from) }
+            else if apart { b.open_window(address, user, from, via) }
             else if beside != 0 {
-                let id = b.open_tab(address, false, user, beside)
+                let id = b.open_tab(address, false, user, beside, 0, via)
                 if !b.put_beside(id, beside, is_on(p, "left")) { b.select(id) }
             }
-            else if is_on(p, "last") { let _ = b.open_tab(address, true, 0, 0, s.id) }
-            else if is_on(p, "new_tab") { let _ = b.open_tab(address, !is_on(p, "behind"), user, if from != 0 { from } else { b.active_in(s.id) }) }
-            else { b.visit(b.active_in(s.id), address) }
+            else if is_on(p, "last") { let _ = b.open_tab(address, true, 0, 0, s.id, via) }
+            else if is_on(p, "new_tab") { let _ = b.open_tab(address, !is_on(p, "behind"), user, if from != 0 { from } else { b.active_in(s.id) }, 0, via) }
+            else { b.visit(b.active_in(s.id), address, via) }
             return "{\"result\":${quote(address)}}"
         }
         "ui.suggest" => {
