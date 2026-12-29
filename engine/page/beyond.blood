@@ -218,14 +218,22 @@ fn Page.drop_rows(mut p: Page) {
     p.screen.gone = []
 }
 
-/// The picture moved so far down, or up below 0, and all that is painted ahead goes along. What stayed at the edge over which rows left the view is still in those.
-fn Page.move_rows(mut p: Page, down: i32) {
+/// Whether the page is wider than its view, so that there is a bar at the lower edge.
+priv fn Page.has_low_bar(p: Page) -> bool { p.screen.parts.page.0 > p.shows().w }
+
+/// Whether something that stayed in the last picture, or its bar, is in the rows that leave the view when that moves so far down, or up below 0.
+fn Page.leaves_trace(p: Page, down: i32) -> bool {
+    let (n, high, k) = (down.abs(), p.screen.prints.height.to_i32(), p.view.scale)
+    let (from, end) = if down < 0 { (0i32, n) } else { (high - n, high) }
+    down > 0 && p.has_low_bar() || p.screen.parts.loose.any({ o => (o.area.top * k).max(-1.0e6).to_i32() < end && (o.area.bottom * k).min(1.0e6).to_i32() > from })
+}
+
+/// The picture moved so far, and all that is painted ahead goes along. With a `trace` the rows that left the view are of no use.
+fn Page.move_rows(mut p: Page, down: i32, trace: bool) {
     p.screen.beyond.go(down, p.spare())
     if !p.screen.is_answered { p.screen.beyond.held = 0 }
     for x in mut p.screen.under { x.0.y += down }
-    let (n, high, k) = (down.abs(), p.screen.prints.height.to_i32(), p.view.scale)
-    let (from, end) = if down < 0 { (0i32, n) } else { (high - n, high) }
-    if !p.screen.parts.loose.any({ o => (o.area.top * k).max(-1.0e6).to_i32() < end && (o.area.bottom * k).min(1.0e6).to_i32() > from }) { return }
+    if !trace { return }
     if down < 0 {
         p.screen.beyond.above = 0
         p.screen.beyond.good_above = 0
@@ -368,7 +376,8 @@ priv fn Page.plan_under(p: Page, a: paint.Area, over: bool) -> Option<(Vec<(Unde
 priv fn Page.paint_under(mut p: Page, a: paint.Area, over: bool) -> bool {
     let (all, gone, at) = p.plan_under(a, over) ?? return false
     let ((left, top), k, stays) = (p.corner(), p.view.scale, p.screen.stays.clone() ?? [])
-    let without = [o.b for o in p.screen.parts.loose if stays.contains(o.who)]
+    let without = p.tree.staying(p.dom, p.css)
+    for o in p.screen.parts.loose { if stays.contains(o.who) && !without.contains(o.b) { without.push(o.b) } }
     let strip = paint.Canvas.new(a.width().to_u32(), a.height().to_u32())
     p.draw(mut strip, left + a.x0.to_f32() / k, top + a.y0.to_f32() / k, k, false, false, without)
     p.near.strips.push(std.mem.replace(mut strip.bitmap, paint.Bitmap { width: 0, height: 0, pixels: [], opaque: true }))
@@ -387,7 +396,7 @@ priv fn Page.next_rows(p: Page, is_calm: bool, at_once: u32 = 0) -> Option<(i32,
     let (least, most) = if at_once > 0 { (1u32, at_once) } else if p.web.glides.move_on() { (STRIP, STRIP) } else { (1u32, STRIP) }
     // What stays would be in those that just left the view (`move_rows`), and with every step again. Until then those that are there are for somebody who turns back.
     let (near, back) = (p.spare() / 8, if p.screen.beyond.is_down { p.screen.beyond.above } else { p.screen.beyond.below })
-    if !(p.screen.parts.loose.is_empty() || p.is_still()) { near = std.num.min(near, back) }
+    if !(p.screen.parts.loose.is_empty() && !p.has_low_bar() || p.is_still()) { near = std.num.min(near, back) }
     p.screen.beyond.next(high, below, above, p.spare(), near, least, is_calm, most)
 }
 
@@ -443,12 +452,13 @@ fn Page.make_up(mut p: Page) {
     if lacks > 0 { let _ = p.paint_rows(false, lacks) }
 }
 
-/// Paints the next of them, if there are any: `STRIP` at a time, or so many at once.
+/// Paints the next of them, if there are any: `STRIP` at a time, or so many at once. A head that went out of the view waits right above it, but is in no row of the page.
 fn Page.paint_rows(mut p: Page, is_calm: bool, at_once: u32 = 0) -> bool {
     let (y, n) = p.next_rows(is_calm, at_once) ?? return false
     let ((left, top), k) = (p.corner(), p.view.scale)
     let strip = paint.Canvas.new(p.screen.prints.width, n)
-    p.draw(mut strip, left, top + y.to_f32() / k, k, false, false)
+    let without = p.tree.staying(p.dom, p.css)
+    p.draw(mut strip, left, top + y.to_f32() / k, k, false, false, without)
     p.near.strips.push(std.mem.replace(mut strip.bitmap, paint.Bitmap { width: 0, height: 0, pixels: [], opaque: true }))
     p.screen.beyond.take(y, n, p.screen.prints.height, p.spare())
     p.out.push(.Beyond { y, rows: n, above: p.screen.beyond.above, below: p.screen.beyond.below })
