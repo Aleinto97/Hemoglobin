@@ -16,8 +16,9 @@ struct Newer {
     /// It carries many requests: HTTP/2.
     many: bool = false
     /// A group the package lacks. Offer it first next time to save a round trip.
-    /// A group the package lacks. Offer it first next time to save a round trip.
     whole_group: Option<u16> = .None
+    /// Our answer to a KeyUpdate is still on its way to the server.
+    answered: bool = false
     has_asked: bool = false
 }
 
@@ -46,6 +47,7 @@ priv const GROUPS: [u16; 4] = [HYBRID, X25519, P256, P384]
 priv const MAX_IDLE: u32 = 1000
 /// A handshake message split at one byte per record needs one record per byte of `MAX_HANDSHAKE`.
 priv const MAX_SHAKE_RECORDS: u32 = 262144
+
 // --- The handshake ------------------------------------------------------------------------------
 
 /// How many random bytes that takes.
@@ -570,6 +572,7 @@ fn Newer.borrow(o: Newer) -> std.os.BorrowedFd from { o } { o.wire.borrow() }
 /// Sends some of `bytes`, and answers how many it took.
 fn Newer.write(mut o: Newer, bytes: [u8]) -> u64 {
     if o.over || o.wire.wants_write() { return 0 }
+    o.answered = false
     let tx = std.bytes.Bytes.new()
     let at: u64 = 0
     while at < bytes.len {
@@ -669,7 +672,7 @@ priv fn Newer.hear(mut o: Newer, text: [u8]) needs { std.sys.Net } fails { Fault
         if !o.inbox.is_empty() { fail fault(A_UNEXPECTED, "message ${message[0]} after the handshake") }
         o.read.turn(o.suite, derived(o.suite.hash(), o.read.secret, "traffic upd", []))
         o.has_asked = false
-        if message[4] == 1 {
+        if message[4] == 1 && !(o.answered && o.wire.wants_write()) {
             let tx = std.bytes.Bytes.new()
             o.renew(false, mut tx)
             o.wire.queue_write(tx.view_of())
@@ -682,6 +685,7 @@ priv fn Newer.hear(mut o: Newer, text: [u8]) needs { std.sys.Net } fails { Fault
 fn Newer.renew(mut o: Newer, ask: bool, mut tx: std.bytes.Bytes) {
     o.write.keys.seal(.Handshake, [KEY_UPDATE, 0, 0, 1, if ask { 1 } else { 0 }], mut tx)
     o.write.turn(o.suite, derived(o.suite.hash(), o.write.secret, "traffic upd", []))
+    o.answered = true
 }
 
 fn Newer.close(move o: Newer) needs { Outside } {

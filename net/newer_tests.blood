@@ -536,6 +536,18 @@ priv fn newer_ends() -> Option<(Newer, Newer)> needs { Outside } {
     .Some((newer_end(move one), newer_end(move other)))
 }
 
+/// The server sends 64 bytes of data, each followed by a KeyUpdate(1), and never reads our answers.
+priv fn key_storm(mut ours: Newer, mut theirs: Newer, mut out: std.bytes.Bytes) needs { Outside } {
+    let tx = std.bytes.Bytes.new()
+    for _ in 0..64 {
+        theirs.write.keys.seal(.ApplicationData, "x", mut tx)
+        theirs.write.keys.seal(.Handshake, [24, 0, 0, 1, 1], mut tx)
+        theirs.write.turn(.Aes128GcmSha256, derived(.Sha256, theirs.write.secret, "traffic upd", []))
+    }
+    ours.rx.push_bytes(tx.view_of())
+    let _ = try ours.read(mut out)
+}
+
 test "TLS 1.3 alerts, record limits, close_notify and KeyUpdate" {
     provide { std.sys.Host, std.os.Libc, hemo.Win32, std.tasks.PoolTasks } {
         let out = std.bytes.Bytes.new()
@@ -605,6 +617,32 @@ test "TLS 1.3 alerts, record limits, close_notify and KeyUpdate" {
         assert r is .Err(.Failed { .. })
         let (kind, text) = next_newer_record(mut ours, mut theirs)
         assert kind is .Alert && text == [2u8, tls.Alert.IllegalParameter.code()]
+        ours.close()
+        theirs.close()
+    }
+}
+
+test "KeyUpdate answers wait while the wire takes nothing" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, std.tasks.PoolTasks } {
+        let .Some((ours, theirs)) = newer_ends() else { assert false }
+        let out = std.bytes.Bytes.new()
+        // The wire fills first: a server that never reads cannot make one answer per KeyUpdate pile up.
+        let rounds: u64 = 0
+        while !ours.wire.wants_write() && rounds < 10000 {
+            key_storm(mut ours, mut theirs, mut out)
+            rounds += 1
+        }
+        assert ours.wire.wants_write()
+        let (pending, secret) = (ours.wire.pending_write(), ours.write.secret.clone())
+        key_storm(mut ours, mut theirs, mut out)
+        key_storm(mut ours, mut theirs, mut out)
+        assert ours.wire.pending_write() == pending && std.bytes.eq(ours.write.secret[..], secret[..])
+        // Each KeyUpdate still turned the read keys, those whose answer waited included.
+        let tx = std.bytes.Bytes.new()
+        theirs.write.keys.seal(.ApplicationData, "still", mut tx)
+        ours.rx.push_bytes(tx.view_of())
+        let r: Result<tls.io.Flow, Error> = try ours.read(mut out)
+        assert r is .Ok(.Moved { .. })
         ours.close()
         theirs.close()
     }
