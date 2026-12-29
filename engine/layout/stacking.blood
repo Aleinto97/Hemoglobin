@@ -2169,6 +2169,49 @@ fn Stack.is_bare(s: Stack, b: BoxId) -> bool {
     x.kind == .Replaced && x.pseudo == .None && kind_of(s.d, x.node) is .Image | .Canvas && x.first.is_none() && !is_framed(s.c, s.c.styles[x.style])
 }
 
+/// Whether the letters of a run have a ground that goes along with them. Whatever stays in the window while the page scrolls, or may be moved by itself, is a picture of its own in
+/// Chrome, and letters in there have colours at their edges only where a box of that picture is opaque behind them, casts no shadow, and cuts them with no round corner. The
+/// page has a ground for all others, but if it is `clear`.
+fn Stack.has_ground(s: Stack, step: Step, clear: bool) -> bool {
+    let from = s.t.runs[step.run].parent
+    let last = s.picture_of(from)
+    if last == PAGE && !clear { return true }
+    if last != PAGE && s.c.styles[s.t.boxes[last.i].style].will & css.WILL_HOLD_ALL != 0 { return false }
+    let text = seen_from(s.panes, run_area(s.t, s.seats[step.b.i], step.line, step.run), s.seats[step.b.i].inner, 0, false)
+    let at = from
+    while at.is_some() {
+        let x: view Box = s.t.boxes[at.i]
+        let (seat, style): (Seat, view css.Style) = (s.seats[at.i], s.c.styles[x.style])
+        let is_opaque = shows_frame(s.t, s.d, x, style) && has_opaque_ground(s.c, style)
+        // What scrolls takes its ground along, as large as all that is in it.
+        if is_opaque && has_slide(s.t, s.c, at) { return true }
+        if seat.inner != seat.pane && !s.panes[seat.inner].radii.is_square() { return false }
+        let box = Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }
+        let around = seen_from(s.panes, box, seat.pane, 0, false)
+        if is_opaque && s.c.shadows[style.box_shadow].all({ o => o.inset }) && around.left <= text.left && around.top <= text.top && around.right >= text.right && around.bottom >= text.bottom
+            && !corners_of(box, radii_of(s.c, style, x, x.width, x.height)).any({ c => seen_from(s.panes, c, seat.pane, 0, false).touches(text) }) { return true }
+        if at == last || style.transform != 0 { return false }
+        at = x.parent
+    }
+    false
+}
+
+// shortcut: a picture may be opaque, too, ask `Images` once letters on one turn out grey in a head that stays
+priv fn has_opaque_ground(c: css.Css, s: css.Style) -> bool {
+    s.background_color.rgba & 255 == 255 || c.backgrounds[s.background].any({ x => x.image is .Gradient(i) && x.size == .Auto && c.gradients[i].stops.all({ g => g.hint || g.color.rgba & 255 == 255 }) })
+}
+
+/// The box whose picture `b` is in, as `has_ground` has it, or the page.
+priv fn Stack.picture_of(s: Stack, b: BoxId) -> BoxId {
+    let at = s.marks[b.i].context
+    while at != PAGE && at.is_some() {
+        let style: view css.Style = s.c.styles[s.t.boxes[at.i].style]
+        if is_loose(style) || style.will & (css.WILL_HOLD_ALL | css.WILL_GROUP) != 0 || style.hides_back || s.c.names_space(style) { return at }
+        at = s.marks[s.t.boxes[at.i].parent.i].context
+    }
+    PAGE
+}
+
 /// Whether a box in this one shows what is below it through a filter, and sees no farther than this one, since that does the same,
 /// or is clipped, or has a filter if one that changes nothing, or will soon be drawn aside.
 priv fn Stack.is_glass_around(s: Stack, b: BoxId) -> bool {
