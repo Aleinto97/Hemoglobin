@@ -490,10 +490,10 @@ priv fn editor_around(p: page.Page, n: dom.NodeId) -> dom.NodeId {
 }
 
 /// The field or editor whose text somebody changes who types at `n`, or `NONE`.
-priv fn written_at(p: page.Page, n: dom.NodeId) -> dom.NodeId { if n.is_some() && p.dom.is_text_field(n) { n } else { editor_around(p, n) } }
+priv fn written_at(p: page.Page, n: dom.NodeId) -> dom.NodeId { if n.is_some() && (p.dom.is_text_field(n) || is_moment(p.dom, n)) { n } else { editor_around(p, n) } }
 
-/// A person types at `n`. All that is in an editor counts as theirs from now on, since nobody knows what its scripts make of a key. Answers whether
-/// there is anything to type into.
+/// A person types at `n`. All that is in there counts as theirs from now on, since nobody knows what scripts make of a key: they put spaces into the
+/// number of a card, and look up the rest of an address. Answers whether there is anything to type into.
 pub fn claim(mut p: page.Page, n: dom.NodeId) -> bool {
     let at = written_at(p, n)
     if at.is_none() { return false }
@@ -509,9 +509,13 @@ priv fn note_written(mut p: page.Page, n: dom.NodeId, text: str, is_more: bool) 
     let at = written_at(p, n)
     let c = if at.is_some() { p.dom.nodes[at.i].control } else { 0 }
     if c == 0 || !p.dom.controls[c].claimed { return }
+    let is_field = p.dom.nodes[at.i].tag is .Input | .Textarea
+    let is_drawn = is_field && stage_of(mut p, at).is_some()
     // Chats empty their editor by themselves once something is sent.
-    let own: Option<str> = if is_more && !p.dom.is_text_field(at) && lines_shown(p, at).is_empty() { .Some("") } else { p.dom.controls[c].wrote.clone() }
-    p.dom.controls[c].wrote = if !is_more { .Some(text.clone()) } else if own is .Some(before) { .Some("$before$text") } else { .None }
+    let is_new = !is_more || !is_drawn && (if is_field { p.dom.value(at) == "" } else { lines_shown(p, at).is_empty() })
+    if is_field && !is_drawn { p.dom.controls[c].claimed = !is_new; return }
+    let before: Option<str> = if is_new { .Some("") } else { p.dom.controls[c].wrote.clone() }
+    p.dom.controls[c].wrote = if before is .Some(x) { .Some("$x$text") } else { .None }
 }
 
 /// The lines in an editor, without their spaces.
@@ -528,11 +532,18 @@ priv fn squeezed(text: str) -> str {
     out
 }
 
-/// Whether each of these lines is from what an agent wrote there last: of `- one` an editor makes the first item of a list.
+/// Whether each of these lines is one that an agent wrote there last, or a longer piece of one, as where lines are wrapped. Of `- one` an editor makes the
+/// first item of a list.
 priv fn is_from(lines: Vec<str>, own: Option<str>) -> bool {
     let .Some(own) = own else { return false }
-    let own = squeezed(own)
-    lines.all({ x => own.contains(x) })
+    let (all, known): (str, Vec<str>) = (squeezed(own), [])
+    for x in own.split("\n") {
+        known.push(squeezed(x))
+        let text = ""
+        for c in known[known.len() - 1].chars() { if text != "" || std.text.is_alphabetic(c) { text.push_scalar(c) } }
+        known.push(text)
+    }
+    lines.all({ x => known.contains(x) || x.len() >= 8 && all.contains(x) })
 }
 
 /// Whether a person typed what is in this field or editor, and nobody else is to hear of it: `In.Hides`.
@@ -541,10 +552,12 @@ pub fn is_withheld(p: page.Page, n: dom.NodeId) -> bool {
     if p.web.input.stages.any({ x => x.0 == n || x.1 == n }) { return true }
     if p.dom.nodes[n.i].control == 0 { return false }
     let c: view dom.Control = p.dom.controls[p.dom.nodes[n.i].control]
-    if p.dom.nodes[n.i].tag is .Input | .Textarea { return c.by_person && p.dom.value(n) != "" }
     if !c.claimed { return false }
+    if p.dom.nodes[n.i].tag is .Input | .Textarea { return p.dom.value(n) != "" }
     let lines = lines_shown(p, n)
-    if lines.is_empty() { shown_elements(p.dom, n).any({ x => p.dom.is_picture(x) }) } else { !is_from(lines, c.wrote) }
+    if !lines.is_empty() { return !is_from(lines, c.wrote) }
+    // It may be out of sight now.
+    squeezed(p.dom.text_content(n)) != "" || shown_elements(p.dom, n).any({ x => p.dom.is_picture(x) })
 }
 
 // Editors for code draw their text themselves, and so do rows of boxes for the digits of a code. What people type goes into a field that nobody sees.
@@ -569,10 +582,12 @@ pub fn find_stages(mut p: page.Page) {
 /// a size. `NONE` for all others, and where that is more than one editor.
 priv fn stage_of(mut p: page.Page, n: dom.NodeId) -> dom.NodeId {
     if n.is_none() || !p.dom.is_text_field(n) || is_seen_in(mut p, n) { return dom.NONE }
-    let (all, inner) = (chain(p.dom, n), n)
+    let (all, inner, is_away) = (chain(p.dom, n), n, p.tree.rects(p.dom, p.css, n).is_empty())
     for x in all[1..] {
         let r = bounds(mut p, x)
-        if r.w >= LEAST_STAGE && r.h >= LEAST_STAGE && css.flat_children(p.dom, x).any({ c => c != inner && p.dom.is_element(c) && is_visible(p, c) }) {
+        let beside = [c for c in css.flat_children(p.dom, x) if c != inner && p.dom.is_element(c)]
+        // Of an editor that is out of sight as a whole only the text is left to go by.
+        if if is_away { beside.any({ c => squeezed(p.dom.text_content(c)) != "" }) } else { r.w >= LEAST_STAGE && r.h >= LEAST_STAGE && beside.any({ c => is_visible(p, c) }) } {
             let others = shown_elements(p.dom, x).any({ c => c != n && (p.dom.nodes[c.i].tag is .Button | .Select | .H1 | .H2 | .H3 || is_link(p.dom, c) || p.dom.is_text_field(c)) && is_visible(p, c) })
             return if others { dom.NONE } else { x }
         }
@@ -609,6 +624,16 @@ pub fn withheld_around(p: page.Page, n: dom.NodeId) -> dom.NodeId {
 
 /// Those in `n`, and `n` itself.
 pub fn withheld_in(p: page.Page, n: dom.NodeId) -> Vec<dom.NodeId> { if p.agent.hides { shown_elements(p.dom, n).filter({ x => is_withheld(p, x) }) } else { [] } }
+
+/// The fields in `n` in whose attribute `value` there is something of that.
+pub fn values_withheld(p: page.Page, n: dom.NodeId) -> Vec<dom.NodeId> {
+    let lines: Vec<str> = []
+    for x in withheld_in(p, dom.DOCUMENT) { lines.append_move(if p.dom.nodes[x.i].tag is .Input | .Textarea { [squeezed(p.dom.value(x))] } else { lines_shown(p, x) }) }
+    if lines.is_empty() { return [] }
+    // In some long value there is any letter.
+    lines.retain({ x => x.len() > 2 })
+    shown_elements(p.dom, n).filter({ x => p.dom.is_tag(x, .Input) && p.dom.attr(x, "value") is .Some(v) && (is_withheld(p, x) || lines.any({ l => squeezed(v).contains(l) })) })
+}
 
 /// Whether some of what is in `n` is withheld.
 pub fn holds_withheld(p: page.Page, n: dom.NodeId) -> bool { withheld_around(p, n).is_some() || !withheld_in(p, n).is_empty() }
