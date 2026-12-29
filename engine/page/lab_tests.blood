@@ -2538,6 +2538,15 @@ test "while a page waits for fonts, its frames hear their size, and what is disa
     assert l.eval("had") == "\"bBODY\""
 }
 
+test "a Worker can close its own world, as ChatGPT's do, and a page can't" {
+    let close = "(() => { const t = f => { try { return String(f()) } catch (e) { return e.name } }, g = globalThis; return [t(() => Object.isFrozen(Object.freeze(g))), t(() => { 'use strict'; g.x1 = 1 }), t(() => (0, eval)('var x2 = 1')), t(() => (0, eval)('x3 = 1; typeof x3')), t(() => [2, 1].sort())].join(' ') })()"
+    let w = lab_of([("https://a.example/w.js", "onmessage = () => {}")], Opening { kind: .Worker, ..Opening.blank() })
+    w.run(50.0)
+    assert w.eval(close, 10.0) == "\"true TypeError TypeError undefined 1,2\""
+    let l = lab("x")
+    assert l.eval(close, 10.0) == "\"TypeError undefined undefined number 1,2\""
+}
+
 test "a script stands still until the system has looked for every font it measures with" {
     let l = played(r##"<p id=p style="font: 20px One, Two, Three">text</p><svg><text id=t style="font: 10px Six">text</text></svg><script>
         console.log(p.offsetWidth > 0)
@@ -3319,6 +3328,15 @@ test "dialogs hold the page" {
     l.p.hear(.Answer(.None), l.now)
     l.run(100.0)
     assert l.log() == "Ada\nfalse"
+}
+
+test "what `eval` runs by another name can wait for the user, too, and has the window as `this`" {
+    let l = lab("<script>console.log((0, eval)('confirm(\"Sure?\")'), window['eval'].call({}, 'this === window'), ['1 + 1'].map(eval)[0])</script>")
+    l.run(100.0)
+    assert l.log() == ""
+    l.p.hear(.Answer(.Some("")), l.now)
+    l.run(100.0)
+    assert l.log() == "true true 2"
 }
 
 test "while a script waits, a frame that it made leaves its promises alone" {
@@ -4253,9 +4271,11 @@ test "what moves without a new layout is painted, and little else" {
 }
 
 test "a menu is where a script puts it, also when it was hidden meanwhile and nobody asked where it is" {
-    for how in ["s.opacity = .5", "m.animate({ opacity: [0, 1] }, 1000)"] {
-        let l = played("<style>#m { position: absolute; opacity: 0; transition: opacity 1s } #page { height: 300px }</style><body style='margin: 0'><div id=page></div><div id=m>x</div>")
-        assert "$how ${l.eval("const s = m.style, ask = () => getComputedStyle(m).opacity, y = () => m.getBoundingClientRect().y, out = [y()]; s.opacity = 1; $how; out.push(y()); s.display = 'none'; ask(); s.display = 'block'; ask(); $how; s.top = '40px'; ask(); out.push(y()); out.join()")}" == "$how \"300,300,40\""
+    let page = "<style>#m { position: absolute; opacity: 0; transition: opacity 1s } #page { height: 300px }</style><body style='margin: 0'><div id=page></div><div id=m>x</div>"
+    for (first, then) in [("s.opacity = 1", "s.opacity = .5"), ("m.animate({ opacity: [0, 1] }, 1000)", "0")] {
+        let l = played(page)
+        let steps = "const s = m.style, ask = () => getComputedStyle(m).opacity, y = () => m.getBoundingClientRect().y; ask(); $first; const a = y(); s.display = 'none'; ask(); s.display = 'block'; ask(); $then; s.top = '40px'; ask(); a + ' ' + y()"
+        assert "$first ${l.eval(steps)}" == "$first \"300 40\""
     }
 }
 
@@ -4960,6 +4980,11 @@ test "a snapshot finds what takes clicks without saying so" {
     }
     assert lines == ["clickable #s", "clickable \"One\"", "Two", "link \"x\" -> /x", "item: draggable \"Card\" | button \"Open\"", "textbox \"Name\"", "checkbox \"Yes\"",
         "link \"y\" -> /y", "item: clickable \"More z\" | link \"z\" -> /z"]
+}
+
+test "a snapshot tells what is in a button around a field" {
+    let l = played("<div role=button tabindex=0 aria-label=Search><input aria-label='Search docs'><p>Hooks</p><a href=/use>useState</a></div>")
+    assert [without_numbers(x) for x in l.ask(.Snapshot { target: "" }).split("\n")] == ["button e", "  textbox \"Search docs\" e", "  Hooks", "  link \"useState\" e -> /use"]
 }
 
 test "a page can tell what its time went for" {
@@ -7490,11 +7515,14 @@ test "what they typed into an editor is told like that, however its script takes
         let _ = l.eval("document.body.append(x.cloneNode(true))")
         assert !l.ask(.Snapshot { target: "" }).contains("4711") && !l.ask(.Html { target: "" }).contains("4711")
         let _ = l.eval("document.body.lastChild.remove()")
-        let _ = l.eval("x.style.display = 'none'")
+        let _ = l.eval("document.body.insertAdjacentHTML('beforeend', '<input type=hidden id=m>'); m.setAttribute('value', x.innerHTML); x.style.display = 'none'")
         assert !l.ask(.Html { target: "" }).contains("4711") && l.ask(.Text { target: "#x" }) == WITHHELD
-        let _ = l.eval("x.style.display = ''")
+        let _ = l.eval("x.style.display = ''; m.remove()")
         // All of it anew is its own, until they write there again.
         assert l.ask(.Fill { target: "#x", text: "- Hello\n- there" }).contains("Hello") && !l.ask(.Snapshot { target: "" }).contains(WITHHELD)
+        let _ = l.eval("x.style.display = 'none'")
+        assert l.ask(.Html { target: "" }).contains("Hello")
+        let _ = l.eval("x.style.display = ''; x.focus(); getSelection().selectAllChildren(x); getSelection().collapseToEnd()")
         l.p.hear(.Paste(Clip { text: "y" }), l.now)
         l.run(100.0)
         assert l.ask(.Snapshot { target: "" }).contains(WITHHELD) && !l.ask(.Snapshot { target: "" }).contains("Hello")
@@ -7563,6 +7591,22 @@ test "an editor gets all lines in one piece, and one that puts its old text back
     let own = lab("<div id=x contenteditable>old</div><script>let text = 'old'; x.oninput = () => x.textContent = text; x.onpaste = e => { e.preventDefault(); x.textContent = text = e.clipboardData.getData('text/plain') }</script>")
     own.run(300.0)
     assert own.ask(.Fill { target: "#x", text: "new" }).contains("= \"new\"") && own.eval("text") == "\"new\""
+}
+
+test "a choice that the page takes back only until its answer is there is made" {
+    let l = lab("<select id=s aria-label=Order><option>New<option>Old</select><script>s.onchange = () => { s.value = 'New'; setTimeout(() => s.value = 'Old', 300) }</script>")
+    l.run(300.0)
+    let said = l.ask(.Select { target: "#s", values: ["Old"] })
+    assert said.contains("= \"Old\"") && !said.contains("took that back")
+}
+
+test "a field of glass over the words that it draws is filled anew as well, whatever a quote does there" {
+    let l = lab("<div style='position: relative; width: 300px; height: 30px'><div id=v>is:open</div><input id=a aria-label=Search value='is:open' style='position: absolute; inset: 0; width: 100%; color: transparent'></div><script>
+        a.oninput = () => v.textContent = a.value
+        a.onkeydown = e => { if (e.key === '\"') { e.preventDefault(); a.setRangeText('\"' + a.value.slice(a.selectionStart, a.selectionEnd) + '\"', a.selectionStart, a.selectionEnd, 'start'); a.oninput() } }</script>")
+    l.run(300.0)
+    let _ = l.ask(.Fill { target: "Search", text: "label:\"good\"" })
+    assert l.eval("[a.value, v.textContent].join()") == "\"label:\\\"good\\\",label:\\\"good\\\"\""
 }
 
 test "a field that is only scrolled away hides nothing else, and no page says by itself that somebody filled something in" {
