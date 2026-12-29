@@ -14,8 +14,9 @@ struct Through {
     hole: Option<hemo.ui.Part> = .None
     scale: f32 = 1.0
     halves: Vec<Half> = []
-    /// The one with the upper rows.
+    /// The one with the upper rows. And whether that or the other one has another height than otherwise: `rows_of`.
     upper: u64 = 0
+    others: [bool; 2] = [false; 2]
     /// Something changed since the window was shown the last time.
     waits: bool = false
     /// Our number for the callback that comes once the compositor has drawn the last picture, as long as it hasn't.
@@ -82,7 +83,9 @@ fn Display.show_page(mut d: Display, w: Window, x: hemo.SheetPicture, at: hemo.u
     // While another tab still loads, the window goes on showing what was there, and the page can have a smaller picture by now. Whoever asks for more than that
     // has is thrown out by the compositor, with the window.
     if at.x1 - at.x0 > l.across || at.y1 - at.y0 > l.high { return .None }
-    let (is_still, seen) = (was == .Some((x.page, l, at)) && x.stays == d.way.tops[t].through.stays && hole == d.way.tops[t].through.hole && scale == d.way.tops[t].through.scale, l.spots(0, 0, l.across, at.y1 - at.y0))
+    let is_same = was is .Some((page, m, _)) && page == x.page && hemo.Lies { first: l.first, ..m } == l
+    let is_there = is_same && was is .Some((_, _, a)) && a == at && hole == d.way.tops[t].through.hole && scale == d.way.tops[t].through.scale
+    let (is_still, seen) = (is_there && was == .Some((x.page, l, at)) && x.stays == d.way.tops[t].through.stays, l.spots(0, 0, l.across, at.y1 - at.y0))
     // What is new beyond the view shows later. The window doesn't read what is in it once more for that, as the page may be painting its next picture there.
     if is_still && !x.new.any({ p => seen.any({ s => s.1 < p.3 && p.1 < s.3 }) }) {
         for (x0, y0, x1, y1) in x.new { for h in mut d.way.tops[t].through.halves { h.note(hemo.ui.Part { x0, y0, x1, y1 }) } }
@@ -92,7 +95,6 @@ fn Display.show_page(mut d: Display, w: Window, x: hemo.SheetPicture, at: hemo.u
         let (surface, place, view) = surface_below(mut d, t)?
         d.way.tops[t].through.halves.push(Half { surface, place, view })
     }
-    let is_same = was is .Some((page, m, _)) && page == x.page && hemo.Lies { first: l.first, ..m } == l
     for k in 0..2 {
         if is_same {
             for (x0, y0, x1, y1) in x.new { d.way.tops[t].through.halves[k].note(hemo.ui.Part { x0, y0, x1, y1 }) }
@@ -108,14 +110,29 @@ fn Display.show_page(mut d: Display, w: Window, x: hemo.SheetPicture, at: hemo.u
         d.way.tops[t].through.halves[k].stale = [hemo.ui.Part.of(0, 0, l.across, l.rows().to_u32())]
         d.way.tops[t].through.halves[k].open = .None
     }
-    let ((upper, above), (lower, below), bare) = rows_of(l, at, bed, n, (false, false))
+    // As long as nothing goes on each keeps its height.
+    let stands = was == .Some((x.page, l, at)) && scale == d.way.tops[t].through.scale
+    let others = if stands { d.way.tops[t].through.others } else { [false; 2] }
+    let ((upper, above), (lower, below), bare) = rows_of(l, at, bed, n, others)
     // Which of them has the upper rows changes where the memory begins again: each keeps what it has that way.
     let u = d.way.tops[t].through.upper
     let (as_is, turned) = (d.way.tops[t].through.halves[u].lacks(upper) + d.way.tops[t].through.halves[1 - u].lacks(lower), d.way.tops[t].through.halves[1 - u].lacks(upper) + d.way.tops[t].through.halves[u].lacks(lower))
     if turned < as_is { u = 1 - u }
+    let hide = [d.way.tops[t].through.halves[u].hides(upper, above), d.way.tops[t].through.halves[1 - u].hides(lower, below)]
+    if !stands && hide != [false; 2] {
+        let ((upper_, above_), (lower_, below_), bare_) = rows_of(l, at, bed, n, hide)
+        // One that has a single point at the end can't have another height. Then they change their places.
+        if d.way.tops[t].through.halves[u].hides(upper_, above_) || d.way.tops[t].through.halves[1 - u].hides(lower_, below_) { u = 1 - u } else {
+            others = hide
+            upper = upper_
+            above = above_
+            lower = lower_
+            below = below_
+            bare = bare_
+        }
+    }
     d.way.tops[t].through.upper = u
-    let others = (d.way.tops[t].through.halves[u].hides(upper, above), d.way.tops[t].through.halves[1 - u].hides(lower, below))
-    let ((upper, above), (lower, below), bare) = if others == (false, false) { ((upper, above), (lower, below), bare) } else { rows_of(l, at, bed, n, others) }
+    d.way.tops[t].through.others = others
     for (k, rows, y) in [(u, upper, above), (1 - u, lower, below)] {
         let (surface, place, view, buffer) = (d.way.tops[t].through.halves[k].surface, d.way.tops[t].through.halves[k].place, d.way.tops[t].through.halves[k].view, d.way.tops[t].through.halves[k].buffer)
         let stale = std.mem.take(mut d.way.tops[t].through.halves[k].stale)
@@ -191,13 +208,13 @@ priv fn show_covers(mut d: Display, t: u64, x: hemo.SheetPicture, stays: [hemo.S
 /// that. Where the memory begins again between two points neither can have the rows around that: the window draws those. Each shows something, though it be below
 /// them, or the compositor would forget what it has of it. It takes a row from one end to the other: what lies beside the page would be new for ever, and once that
 /// is too much to remember, all of it, while the page may paint its next picture there. `others`: the upper one, or the lower one, shall have another height than otherwise.
-priv fn rows_of(l: hemo.Lies, at: hemo.ui.Part, bed: hemo.ui.Part, n: u32, others: (bool, bool)) -> ((hemo.ui.Part, u32), (hemo.ui.Part, u32), Option<hemo.ui.Part>) {
+priv fn rows_of(l: hemo.Lies, at: hemo.ui.Part, bed: hemo.ui.Part, n: u32, others: [bool; 2]) -> ((hemo.ui.Part, u32), (hemo.ui.Part, u32), Option<hemo.ui.Part>) {
     let rows = l.rows().to_u32()
     let (width, seen, first) = (l.across, bed.y1 - bed.y0, (l.first + bed.y0 - at.y0) % rows)
     let rest = rows - first
     let (above, below) = if rest >= seen { (seen - n, seen - n) } else { (rest / n * n, (rest + n - 1) / n * n) }
-    if others.0 { above = above.saturating_sub(n) }
-    if others.1 { below = if rest >= seen { below - n } else { std.num.min(below + n, seen) } }
+    if others[0] { above = above.saturating_sub(n) }
+    if others[1] { below = if rest >= seen { below - n } else { std.num.min(below + n, seen) } }
     let upper = (if above > 0 { hemo.ui.Part.of(0, first, width, above) } else { hemo.ui.Part.of(0, rows - n, width, n) }, bed.y0)
     let lower = if below < seen { (hemo.ui.Part.of(0, (first + below) % rows, width, seen - below), bed.y0 + below) } else { (hemo.ui.Part.of(0, 0, width, n), bed.y1 - n) }
     (upper, lower, if above < below { .Some(hemo.ui.Part { y0: bed.y0 + above, y1: bed.y0 + below, ..bed }) } else { .None })
