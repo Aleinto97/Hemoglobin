@@ -1,0 +1,80 @@
+namespace paint
+
+/// Six rows of stripes, each 16 pixels high, with some noise, so that a file of them has as much for each.
+@overflow(wrap)
+priv fn striped() -> image.Image {
+    let (pixels, x): (Vec<u8>, u32) = ([], 7)
+    for i in 0..48 * 96u64 {
+        for _ in 0..3 {
+            x = x * 1_103_515_245 + 12345
+            pixels.push((if i / 48 / 16 % 2 == 0 { 20 } else { 200 }) + (x >> 16 & 31).to_u8())
+        }
+        pixels.push(255)
+    }
+    image.Image { w: 48, h: 96, pixels }
+}
+
+/// Which stripes are there in the middle: dark, light, or nothing yet.
+priv fn stripes_in(file: [u8]) -> str {
+    let .Some(x) = Bitmap.begun(file) else { return "none" }
+    std.text.join([if x.pixels[(row * 16 + 8) * 48 + 24] >> 24 == 0 { "-" } else if x.pixels[(row * 16 + 8) * 48 + 24] & 255 < 100 { "d" } else { "l" } for row in 0..6u64], "")
+}
+
+test "of a file that is still coming the size is known, and then more and more of its rows" {
+    let few = striped()
+    for i in 0..few.pixels.len() { if i % 4 != 3 { few.pixels[i] = few.pixels[i] & 0xF8 } }
+    for i in 0..few.pixels.len() / 4 { for k in 1..3u64 { few.pixels[i * 4 + k] = few.pixels[i * 4] } }
+    // What a camera writes, and what others do. The last one has a loss.
+    let lossy = "UklGRnwBAABXRUJQVlA4IHABAACQBwCdASowAGAAPu1qplAppqOivHgIATAdiWNdXPVXr8a/tyy7l3eV09uAGcCbAfoAW+gspa7jPSymcdRNz63dpeesLYAA/vCF00JSDT0Y9yr2oU1BKWJpbMNHB/bLWr0G5TVn/43PiiLXaZuxJnbNSzD1aE7dUpfPSGA/8cnyCPzIS+fa02FMFB7kpHf1OVuIbPStsOmi33MyABjNpsL9ai7OUcLiCIyCLZA2VD4p15CJMAADB+/VqIfL6VsphI4HQCmo5fAAA2GcAyNTkz0aaI2USuTmNOkY88Gj+9Ap9+WpahLicIuPDOYgp+uBQPxIeI00+C/yS/GkcYgm0KKYR/REVpzhzxkhzgdRLO29LsT69kOB7fQyacpfezsisTZ5Yo49hZtgFlT4+DXa9oXxJkphMuZqp1wtXbFVV/3aQEnClN7aqHpplavHiIEU6TBSw6d8E7lXsEfKgcu3HJjFtbEhFkgRNggksMw0MCAAAA=="
+    for (name, file) in [("jpeg", image.jpeg_encode(striped(), 90)?), ("jpeg of fewer colours", image.jpeg_encode_420(striped(), 90)?), ("png", image.png_encode(striped())?), ("gif", image.gif_encode(few)?), ("webp", image.webp_encode(striped())?), ("webp with a loss", url.base64(lossy) ?? [])] {
+        assert "$name ${stripes_in(file)}" == "$name dldldl"
+        let (known, seen): (u64, Vec<str>) = (0, ["none"])
+        for n in 0..file.len() {
+            if Bitmap.announced(file.view_of()[..n]) is .Some(b) {
+                assert (b.width, b.height, b.pixels.len()) == (48, 96, 0)
+                if known == 0 { known = n }
+            }
+            if n % 16 != 0 { continue }
+            let now = stripes_in(file.view_of()[..n])
+            if now != seen[seen.len() - 1] { seen.push(now) }
+        }
+        // Colours come before the first rows in a GIF, and numbers for all of the picture in a JPEG.
+        assert (if known < 900 { "" } else { "$name $known of ${file.len()}" }) == ""
+        // Never fewer than before, nor others.
+        let steps = seen.len()
+        for x in seen {
+            let there = x.replace("-", "")
+            assert (if x == "none" || x.starts_with(there) && "dldldl".starts_with(there) { "" } else { "$name $x" }) == ""
+        }
+        assert (if steps >= 6 { "" } else { "$name only ${std.text.join(seen, " ")}" }) == ""
+    }
+    assert Bitmap.decode((image.webp_encode(striped())?).view_of()[..2000]).is_none()
+    assert Bitmap.announced([]).is_none() && Bitmap.announced(Vec.filled<u8>(99, 0)).is_none()
+}
+
+test "the first rounds of a picture stand for all of it" {
+    let few = striped()
+    for i in 0..few.pixels.len() { few.pixels[i] = if i % 4 == 3 { 255 } else { few.pixels[i / 4 * 4] & 0xF8 } }
+    let file = image.gif_encode(few)?
+    // Its rows come in rounds if this says so.
+    let at: u64 = 13 + colours_in(file[10]) * 3
+    while file[at] != ',' { at = after_blocks(file, at + 2) }
+    file[at + 9] |= 0x40
+    let there: fn(Vec<u8>, u64) -> u64 = { file, n => if Bitmap.begun(file.view_of()[..n]) is .Some(x) { [y for y in 0..96u64 if x.pixels[y * 48 + 24] >> 24 == 255].len() } else { 0 } }
+    assert "${there(file, file.len())} ${there(file, file.len() / 4)}" == "96 96"
+    // Of the first round there are only some.
+    let some = there(file, file.len() / 12)
+    assert some > 0 && some < 96
+}
+
+test "whatever else is wrong with a file that is cut off, there is no harm in it" {
+    let r = std.rand.seeded(5)
+    for file in [image.jpeg_encode_420(striped(), 40)?, image.png_encode(striped())?, image.webp_encode(striped())?] {
+        for _ in 0..150 {
+            let b = file.slice(0, 1 + r.below(file.len()))
+            for _ in 0..r.below(4) { b[r.below(std.num.min(b.len(), if r.below(2) == 0 { 700 } else { b.len() }))] = r.below(256).to_u8() }
+            let _ = Bitmap.announced(b)
+            let _ = Bitmap.begun(b)
+        }
+    }
+}
