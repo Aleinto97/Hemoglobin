@@ -127,6 +127,13 @@ const pans = (kind, x, y, held) => {
   return true
 }
 
+// What the left button held stays as it is now.
+const finish = () => {
+  if (doing?.slide || doing?.spin) commit(doing.slide ?? doing.spin)
+  list?.end()
+  if (doing?.text) $.offerSelected()
+}
+
 // All buttons are up.
 const letGo = () => {
   $.setActive(null)
@@ -138,7 +145,7 @@ const letGo = () => {
 // Nothing happened to the mouse, but the page looks different.
 const lookAgain = (x, y) => {
   // What went down in a frame is up to the page in there until all buttons are up.
-  if (pan || captor || doing || $.menuOwner() || inFrame && at.buttons) return
+  if (pan || captor || doing || $.menuOwner() || inFrame?.holds && at.buttons) return
   const hit = $.hit(x, y)
   cross(hit)
   // Over a frame the pointer is up to the page in it.
@@ -161,6 +168,12 @@ const mouse = (kind, x, y, button, held, clicks, mods, about, left = farX, top =
   at = {
     view: window, clientX: x, clientY: y, screenX, screenY, button, buttons: held, pressure: held ? 0.5 : 0,
     movementX: moved ? screenX - at.screenX : 0, movementY: moved ? screenY - at.screenY : 0, ...keysHeld(mods), ...about,
+  }
+  // Its button came up where nobody here saw that, such as over another program after Alt+Tab. What it held is over then, and nothing is clicked.
+  if (isMove && !held && (doing || captor || pressed)) {
+    doing?.drag?.(GONE, x, y)
+    finish()
+    letGo()
   }
   if (pans(kind, x, y, held)) return
   if (doing?.drag) {
@@ -292,22 +305,27 @@ const hand = (kind, x, y, button, held, clicks, mods, about, left, top, finger, 
   if (kind !== STILL) $.use('touch').asMouse(kind, x, y, held, mods, left, top, clicks, finger, time)
 }
 
-// What happens over a frame is for the page in it. As long as a button is down, that page hears of the mouse
-// wherever it goes.
+// What happens over a frame is for the page in it. If a button went down there, that page hears of the mouse wherever it goes, until all are up: `holds`.
 let inFrame = null
 const toFrame = (hit, kind, x, y, button, held, clicks, mods) => {
   // Not one that goes down now.
-  const wasHeld = kind === UP || (kind === DOWN ? held & held - 1 : held)
-  const frame = inFrame && wasHeld ? inFrame.el : hit && $.childOf(hit) ? hit : null
+  const wasHeld = kind === UP || (kind === DOWN ? held & held - 1 : held), holds = inFrame?.holds && wasHeld
+  const frame = holds ? inFrame.el : hit && $.childOf(hit) ? hit : null
   if (inFrame && inFrame.el !== frame) $.mouseToFrame(inFrame.el, GONE)
-  inFrame = frame && { el: frame }
+  inFrame = frame && { el: frame, holds: holds || kind === DOWN && !wasHeld }
   if (!frame) return false
+  if (doing?.corner) $.pullCorner(x, y)
   if (kind === DOWN) {
     $.pressed(false)
     if ($.topmost()) $.use('layers').dismiss(true, hit)
     askFrame(frame)
   }
   $.mouseToFrame(frame, kind, x, y, button, held, clicks, mods, at.screenX, at.screenY)
+  // What went down here came up over it. Nobody here hears of that, as in Chrome, but it is over.
+  if (kind === UP && !holds) {
+    finish()
+    letGo()
+  }
   return true
 }
 
@@ -323,7 +341,7 @@ const move = (hit, x, y) => {
     } else return drags($.use('drag').startText(doing.text, tell, doing), hit, x, y)
   }
   if (doing?.text) {
-    if (!doing.stays) $.pickTo(x, y), doing.follows || follow(doing)
+    if (!doing.stays) $.pickTo(x, y, captor), doing.follows || follow(doing)
   }
   else if (doing?.slide) slide(doing.slide, x, y)
   else if (doing?.corner) $.pullCorner(x, y)
@@ -339,7 +357,7 @@ const follow = (mine, before = $.now() - FRAME) => {
   const now = $.now(), late = (now - before) / FRAME, frames = late > 6 ? 6 : late
   mine.follows = doing === mine && $.isConnected(mine.hit) && $.pullAlong(mine.hit, at.clientX, at.clientY, 2, frames)
   if (!mine.follows) return
-  $.pickTo(at.clientX, at.clientY)
+  $.pickTo(at.clientX, at.clientY, captor)
   $.timer(() => follow(mine, now), FRAME)
 }
 
@@ -394,8 +412,9 @@ const press = (hit, x, y, clicks, mods) => {
     const isThere = $.isConnected(hit)
     if (!isThere) hit = $.hovered() ?? $.hit(x, y)
     if (button === LEFT && $.takeCorner(x, y)) return void (doing = { corner: true })
-    // After a click that gives nothing the focus, one that a script gives still shows.
-    if ($.focusTarget(hit, !isThere)) $.pressed(false)
+    // After a click that gives nothing the focus, or what has it, one that a script gives still shows.
+    const next = $.focusTarget(hit, !isThere)
+    if (next && next !== $.focused()) $.pressed(false)
     takeWindow(true)
     // The options get the focus.
     if (button === LEFT && !isDeaf && $.fieldKind(hit) === 'select' && $.pickerOf(hit)) {
@@ -452,6 +471,7 @@ const grab = (hit, x, y, clicks, mods, isElsewhere, isNew) => {
   if (part === 'sign' && kind !== 'moment') return void (suggested === hit || $.openMenu(hit))
   if (kind === 'range') {
     doing = { slide: hit }
+    if (!isTap) nextCaptor = hit
     slide(hit, x, y)
   } else if (kind === 'select') $.use('menu').open(hit)
   else if (kind === 'moment') {
@@ -476,6 +496,7 @@ const step = (el, name) => {
 // The arrows go on for as long as the button is down.
 const spin = (el, name) => {
   const mine = doing = { spin: el }
+  if (!isTap) nextCaptor = el
   const go = wait => { if (doing === mine && $.isConnected(el) && step(el, name)) $.timer(() => go(50), wait) }
   go(500)
 }
@@ -513,9 +534,7 @@ const lift = (hit, x, y, clicks) => {
   const selects = !!(doing?.text && !doing.stays && $.selectedText())
   if (button === LEFT) {
     $.tapped()
-    if (doing?.slide || doing?.spin) commit(doing.slide ?? doing.spin)
-    list?.end()
-    if (doing?.text) $.offerSelected()
+    finish()
     doing = list = null
   }
   if (isLast) {
@@ -701,7 +720,8 @@ const act = (el, kind, name, text, mods, repeat, isSame) => {
     return
   }
   if (kind === 'moment' && (isPlain || mods & CONTROL && /^(Backspace|Delete)$/.test(name)) && $.use('edit').turn(el, name, text, !!(mods & SHIFT))) return
-  if (name === 'Tab' && !(mods & (CONTROL | ALT | META))) return tab(!!(mods & SHIFT))
+  // Option goes with it on a Mac: in Safari only that reaches the links.
+  if (name === 'Tab' && !(mods & ($.isMac() ? CONTROL | META : CONTROL | ALT | META))) return tab(!!(mods & SHIFT))
   if (mods & ALT && (!$.isMac() || mods & CONTROL) && name.length === 1) {
     const to = $.accessKey(name)
     if (to) {
@@ -726,8 +746,7 @@ const act = (el, kind, name, text, mods, repeat, isSame) => {
       if (kind === 'radio' && $.isArrow(name)) {
         const to = $.nextRadio(el, name)
         if (to) {
-          moveFocus(to, true)
-          $.revealFocus(to)
+          moveFocus(to, true, undefined, undefined, undefined, el => $.revealFocus(el))
           clickOn(to)
         }
         return

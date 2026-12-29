@@ -155,8 +155,10 @@ pub struct Control {
     pub value_set: bool
     /// The user typed it last, so it may not be valid, and limits to its length count.
     pub typed: bool
-    /// A person did, and no agent in their place: `Dom.by_person`.
-    pub by_person: bool = false
+    /// A person typed into this field or editor, and no agent in their place, whatever scripts made of that; and what an agent wrote in the place of
+    /// all of it since then. `web.claim`
+    pub claimed: bool = false
+    pub wrote: Option<str> = .None
     /// What was there before the user changed it, until `change` says so. What scripts write meanwhile makes no difference.
     pub edited: Option<str> = .None
     /// Whether a checkbox, a radio button or an option is on. Counts once `checked_set`.
@@ -236,6 +238,8 @@ pub struct Dom {
     priv ids: Map<u32, Vec<NodeId>>
     /// Documents without a proper doctype use old rules for sizes and unitless lengths.
     pub quirks: bool
+    /// There `<body>` stands for the page where it scrolls, unless it scrolls by itself: `web.scrolls_itself`.
+    pub body_scrolls: bool = false
     /// Those with a doctype from the time in between use them for the height of lines only: "limited quirks".
     pub limited_quirks: bool
     /// Whether the user writes `1,5`, as in most languages. Fields for numbers show that then.
@@ -248,7 +252,7 @@ pub struct Dom {
     pub tree_version: u64
     /// Goes up only when something changes by which lists such as `getElementsByClassName` find elements, besides the tree.
     pub named_version: u64 = 0
-    /// Goes up only when a control may belong to another form, or may be off or on now.
+    /// Goes up only when a custom element may belong to another form, or may be off or on now.
     pub ties: u64 = 0
     /// Goes up only when something changes that layout reads by itself: text, what is in controls, and
     /// attributes that aren't just for selectors.
@@ -277,6 +281,8 @@ pub struct Dom {
     pub filled: bool
     /// Which controls those were, for whoever wants to know.
     pub noted: Option<Vec<NodeId>>
+    /// What was taken out of the document since the last layout, and maybe put elsewhere, while something is scrolled: `web.find_anchors`.
+    pub parted: Option<Set<NodeId>> = .None
     /// Elements that got an `autofocus` attribute, in order. The first one that can have the focus gets it
     /// when the page first shows.
     pub autofocus: Vec<NodeId>
@@ -365,6 +371,8 @@ pub struct Dom {
     /// The film that shows in the small window.
     pub floating: NodeId = NONE
     pub focus: NodeId
+    /// An attribute of that changed without which it may not have it: `web.keeps_focus`.
+    pub focus_shaken: bool = false
     /// What happens right now comes from the keyboard or the mouse of a person.
     pub by_person: bool = false
     /// What gets it next, while nothing has it. Elements around that keep `:focus-within`.
@@ -1208,7 +1216,7 @@ priv fn Dom.link(mut d: Dom, parent: NodeId, n: NodeId, next: NodeId) {
     if next.is_some() { d.nodes[next.i].prev = n } else { d.nodes[parent.i].last = n }
     d.nodes[n.i].dirty = if d.moving { std.num.max(d.nodes[n.i].dirty, Dirty.Moved) } else { .All }
     d.tree_version += 1
-    if d.is_element(n) { d.ties += 1 }
+    if d.brings_ties(n) { d.ties += 1 }
     if d.nodes[parent.i].flags & CONNECTED != 0 { d.mark_connected(n, true) } else {
         d.settle_radio(n)
         // Films play outside of the page, too.
@@ -1287,8 +1295,12 @@ priv fn Dom.unlink(mut d: Dom, n: NodeId) {
     if d.active.is_some() && d.is_around(n, d.active) { d.active = NONE }
     if d.pressed.is_some() && d.is_around(n, d.pressed) { d.pressed = NONE }
     d.tree_version += 1
-    if d.is_element(n) { d.ties += 1 }
+    if d.brings_ties(n) { d.ties += 1 }
     if d.nodes[parent.i].flags & CONNECTED != 0 {
+        if std.mem.replace(mut d.parted, .None) is .Some(all) {
+            let _ = all.insert(n)
+            d.parted = .Some(all)
+        }
         d.mark_connected(n, false)
         if !d.top.is_empty() { d.drop_gone() }
     } else if d.is_tag(n, .Track) && d.nodes[n.i].doc == DOCUMENT { d.news.push(n) }
@@ -1344,7 +1356,15 @@ pub fn Dom.mark_connected(mut d: Dom, n: NodeId, on: bool) {
             at = d.following_deep(at, n)
             continue
         }
-        if on { d.nodes[at.i].flags |= CONNECTED } else { d.nodes[at.i].flags &= ~CONNECTED }
+        if on { d.nodes[at.i].flags |= CONNECTED } else {
+            d.nodes[at.i].flags &= ~CONNECTED
+            // Whoever puts it back finds it at its start, however soon that is.
+            let c = d.nodes[at.i].control
+            if c != 0 {
+                d.controls[c].scroll_x = 0.0
+                d.controls[c].scroll_y = 0.0
+            }
+        }
         d.note_animator(at, on)
         // Copies of what is in a template have it, too, though nobody ever set it there.
         if on && d.has_attr(at, "autofocus") && !d.autofocus.contains(at) { d.autofocus.push(at) }
@@ -1432,8 +1452,8 @@ pub fn Dom.set_attr_in(mut d: Dom, n: NodeId, space: Word, name: str, move value
             d.note_attr(n, name, space, .Some(move value))
             d.note_size(n, name, space)
             if !d.turned_out.is_empty() && d.is_source(n, name) { let _ = d.turned_out.remove(n.i) }
-            // Frames and pictures load again all the same.
-            if space == NO_WORD && d.nodes[n.i].doc == DOCUMENT && (d.is_frame(n) && d.is_source(n, name) || d.is_tag(n, .Img) && name is "src" | "srcset" | "sizes") {
+            // Frames, pictures and films load again all the same.
+            if space == NO_WORD && d.nodes[n.i].doc == DOCUMENT && (d.is_frame(n) && d.is_source(n, name) || d.is_tag(n, .Img) && name is "src" | "srcset" | "sizes" || (d.is_tag(n, .Audio) || d.is_tag(n, .Video)) && name == "src") {
                 d.again.push(n)
                 d.news.push(n)
             }
@@ -1549,6 +1569,7 @@ priv fn Dom.attr_changed(mut d: Dom, n: NodeId, name: str, space: Word, move old
     let is_content = d.is_content(n, name)
     if is_content { d.content_version += 1 }
     if name == "autofocus" { d.autofocus.push(n) }
+    if n == d.focus && space == NO_WORD && name is "tabindex" | "contenteditable" | "hidden" { d.focus_shaken = true }
     if !d.animators.is_empty() { d.note_animator(n, false) }
     if name == "pattern" && !d.patterns.contains(n) { d.patterns.push(n) }
     d.note_size(n, name, space)

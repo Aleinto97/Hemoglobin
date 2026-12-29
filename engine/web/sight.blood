@@ -95,7 +95,7 @@ pub fn forget_sizes(mut p: page.Page) {
 }
 
 /// Whether the page should come by for a frame although nothing changed.
-pub fn wants_frame(p: page.Page) -> bool { p.web.api.wakes || p.web.away.lags || !p.web.api.frames.is_empty() }
+pub fn wants_frame(p: page.Page) -> bool { p.web.api.wakes || p.web.away.lags || !p.web.api.frames.is_empty() && !p.holds_calls() }
 
 priv fn sight_help(mut p: page.Page, f: SightHelper, a: js.Args) -> js.Value fails { js.Throw } {
     let n = node_of(p, p.vm.arg(a, 0))
@@ -119,8 +119,10 @@ priv fn sight_help(mut p: page.Page, f: SightHelper, a: js.Args) -> js.Value fai
             // What nobody sees stays as it was.
             if b.is_none() && is_skipped(p, n) { return js.NULL }
             let is_box = b.is_some() && p.tree.boxes[b.i].kind != .Inline
-            let (width, height) = if is_box { content_size(p, n) } else { (0.0f32, 0.0f32) }
-            let (outer_width, outer_height) = if is_box { border_size(p, n) } else { (0.0f32, 0.0f32) }
+            // A shape in a drawing has no box, and is as large as what it draws.
+            let shape = if b.is_none() && svg_part_of(p, n) is .Some((part, _)) && !part.gone { part.extent(p.dom, p.css, mut p.fonts, p.images.nodes) } else { paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+            let (width, height) = if is_box { content_size(p, n) } else { (shape.w, shape.h) }
+            let (outer_width, outer_height) = if is_box { border_size(p, n) } else { (shape.w, shape.h) }
             let (left, top) = if is_box { (p.tree.boxes[b.i].padding.left, p.tree.boxes[b.i].padding.top) } else { (0.0f32, 0.0f32) }
             let depth: u64 = 0
             let at = css.flat_parent(p.dom, n)
@@ -135,6 +137,7 @@ priv fn sight_help(mut p: page.Page, f: SightHelper, a: js.Args) -> js.Value fai
             if size == (js.to_number(mut p, p.vm.arg(a, 2))?, js.to_number(mut p, p.vm.arg(a, 3))?) { return js.NULL }
             let out = [js.Value.num(x) for x in v]
             out.push(js.Value.int(depth))
+            out.push(js.Value.bool(p.css.style(n).writing_mode.is_vertical()))
             p.vm.new_array(move out).value()
         }
         .RootArea => {
@@ -286,6 +289,7 @@ priv fn seen_of(p: page.Page, realm: u8, slack: Slack = NO_SLACK, beyond: bool =
     let own = paint.Rect { x: 0.0, y: 0.0, w: x.view.width, h: x.view.height }
     let .Some((home, id)) = x.around else {
         if x.opening.kind != .Frame { return (if beyond { EVERYWHERE } else { own }, .Some(own)) }
+        if x.out_of_view { return (paint.Rect { x: 0.0, y: 0.0, w: -1.0, h: -1.0 }, .None) }
         return (if x.seen is .Some(g) { overlap(own, paint.Rect { x: g.x, y: g.y, w: g.width, h: g.height }) } else { own }, .None)
     }
     let y = p.of_realm(home)
