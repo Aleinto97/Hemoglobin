@@ -11,6 +11,9 @@ priv const MOST_PACKET: u64 = 32 << 20
 priv const MOST_SETUP: u64 = 1 << 16
 /// With more than that on its way there the process stands still.
 priv const MOST_ON_ITS_WAY: u64 = 128 << 20
+/// So long it may say nothing before it is asked whether it is still there, and so long that may take then.
+priv const SILENT: u64 = 2 * SECOND
+priv const STILL_SILENT: u64 = 8 * SECOND
 
 /// `Out.Chip`
 fn Browser.ask_chip(mut b: Browser, number: u32, move x: page.ToChip) needs { Machine } {
@@ -18,10 +21,14 @@ fn Browser.ask_chip(mut b: Browser, number: u32, move x: page.ToChip) needs { Ma
     let i = b.page(b.host_of(number)) ?? return
     if b.pages[i].chip.process.is_none() {
         if !(x is .Which) { return }
-        let env = [("${x.0}=${x.1}") for x in std.sys.Env.vars()]
-        let made: Result<Process, std.sys.IoError> = if std.os.macos() && b.pages[i].trays.room > 0 { try Process.start(first_program(), FILMS, env, -1, b.pages[i].trays.fd) } else { .Err(std.sys.io_of(std.os.EINVAL, "")) }
+        // Nothing of the environment: what the user keeps there is none of its business.
+        let made: Result<Process, std.sys.IoError> = if std.os.macos() && b.pages[i].trays.room > 0 { try Process.start(first_program(), FILMS, [], -1, b.pages[i].trays.fd) } else { .Err(std.sys.io_of(std.os.EINVAL, "")) }
         // It says by itself what it can do.
-        if move made is .Ok(p) { b.pages[i].chip = Sense { process: .Some(p) } } else { b.pages[i].send(.Chip(.Can([]))) }
+        if move made is .Ok(p) {
+            b.pages[i].chip = Sense { process: .Some(p) }
+            b.pages[i].chip_due = std.sys.Clock.now() + STILL_SILENT
+            b.pages[i].chip_asked = true
+        } else { b.pages[i].send(.Chip(.Can([]))) }
         return
     }
     if x is .Took(serial) { return b.pages[i].took(serial) }
@@ -33,30 +40,48 @@ fn Browser.ask_chip(mut b: Browser, number: u32, move x: page.ToChip) needs { Ma
     }
 }
 
-/// The processes with a film, to hear from them. One that takes nothing any more ends.
+/// The processes with a film, to hear from them. One that takes nothing any more ends, and one that doesn't answer: a packet may have broken what is behind it, and the page would
+/// wait for ever. A film whose pictures nobody takes stands still, too, but then the process still says that it is there.
 fn Browser.chip_watches(mut b: Browser) -> Vec<Watch> needs { Machine } {
-    let out: Vec<Watch> = []
+    let (out, now): (Vec<Watch>, u64) = ([], std.sys.Clock.now())
     for i in 0..b.pages.len() {
         let .Some(p) = move std.mem.replace(mut b.pages[i].chip.process, .None) else { continue }
+        let (due, is_asked, is_late) = (b.pages[i].chip_due, b.pages[i].chip_asked, b.pages[i].chip_due <= now)
+        if due == 0 && p.waiting() > 0 { b.pages[i].chip_due = now + SILENT } else if due != 0 && is_late && !is_asked {
+            p.send(page.ToChip.Which)
+            b.pages[i].chip_due = now + STILL_SILENT
+            b.pages[i].chip_asked = true
+        }
         let write = p.flush()
-        out.push(Watch { fd: p.fd, write })
-        let is_stuck = p.waiting() > MOST_ON_ITS_WAY
+        let (fd, goes_on) = (p.fd, p.waiting() <= MOST_ON_ITS_WAY && !(due != 0 && is_late && is_asked))
         b.pages[i].chip.process = .Some(p)
-        if is_stuck { b.end_chip(i) }
+        if goes_on { out.push(Watch { fd, write }) } else { b.end_chip(i) }
     }
     out
+}
+
+/// When one of them has said nothing for too long.
+fn Browser.next_chip(b: Browser) -> u64 {
+    let due = std.u64.MAX
+    for p in b.pages { if p.chip_due != 0 { due = std.num.min(due, p.chip_due) } }
+    due
 }
 
 /// Something new from one of them. `false` if this is none.
 fn Browser.hear_chip(mut b: Browser, fd: i32) -> bool needs { Machine } {
     let i = b.pages.find_index({ p => fd >= 0 && p.chip.fd() == fd }) ?? return false
     let .Some(p) = move std.mem.replace(mut b.pages[i].chip.process, .None) else { return false }
-    let goes_on = p.read() is .Open
+    let (goes_on, due) = (p.read() is .Open, std.sys.Clock.now() + SILENT)
     loop {
         match try p.take<page.OfChip>() {
-            .Ok(.Some(x)) => b.pages[i].send(.Chip(x))
+            .Ok(.Some(x)) if says_sense(x) => {
+                // Who says what it can do is through with all that it had, or waits for a tray.
+                b.pages[i].chip_due = if x is .Can(_) { 0 } else { due }
+                b.pages[i].chip_asked = false
+                b.pages[i].send(.Chip(x))
+            }
             .Ok(.None) => break
-            .Err(_) => {
+            _ => {
                 goes_on = false
                 break
             }
@@ -67,10 +92,20 @@ fn Browser.hear_chip(mut b: Browser, fd: i32) -> bool needs { Machine } {
     true
 }
 
+/// Films have broken more than one such process of others. So nobody believes what it says either.
+priv fn says_sense(x: page.OfChip) -> bool {
+    match x {
+        .Can(all) => all.len() <= CODECS.len
+        .Made { time, tray, .. } => time.is_finite() && !(tray is .Some(t) && std.num.max(t.width, t.height) > MAX_SIDE)
+        _ => true
+    }
+}
+
 /// It is gone, and the page goes on by itself.
 priv fn Browser.end_chip(mut b: Browser, i: u64) needs { Machine } {
     b.unwatch(b.pages[i].chip.fd())
     b.pages[i].chip.stop()
+    b.pages[i].chip_due = 0
     b.pages[i].send(.Chip(.Can([])))
 }
 
@@ -80,6 +115,7 @@ fn Browser.rest_chip(mut b: Browser, number: u32) needs { Machine } {
     if b.pages[i].chip.process.is_none() { return }
     b.unwatch(b.pages[i].chip.fd())
     b.pages[i].chip.stop()
+    b.pages[i].chip_due = 0
     b.pages[i].send(.Chip(.Gone))
 }
 
@@ -88,48 +124,62 @@ fn Browser.rest_chip(mut b: Browser, number: u32) needs { Machine } {
 /// What we ask the chip about: H.264, VP9, AV1 and HEVC.
 priv const CODECS: [u32; 4] = [0x6176_6331, 0x7670_3039, 0x6176_3031, 0x6876_6331]
 
+/// So many films it unpacks at once, and so much memory it may take for that.
+priv const MOST_FILMS: u64 = 16
+priv const MOST_FOR_FILMS: u64 = 2 << 30
+
 /// Unpacks what the browser hands on, until that is gone. Its standard input is the socket, and `TRAYS` the memory with the trays.
-fn unpack_alone() -> u8 needs { std.os.Libc, Paper, cocoa.Kit, cocoa.Pointer, std.Unsafe } {
+fn unpack_alone() -> u8 needs { std.os.Libc, Paper, Seatbelt, Jail, cocoa.Kit, cocoa.Pointer, std.Unsafe } {
     if !(std.os.target() is .MacOs) { return 1 }
     let (can, sheet, inbox) = (cocoa.film_chips(CODECS[..]), Sheet { fd: TRAYS }, std.bytes.Bytes.new())
-    if !sheet.map(TRAYS_ROOM, page.TRAYS_AT) || !cocoa.lock_chip() { return 1 }
+    if !sheet.map(TRAYS_ROOM, page.TRAYS_AT) || (try fasten(MOST_FOR_FILMS, true)).is_err() { return 1 }
+    // The table is copied and looked at once, here. From then on this process knows by itself what lies where, and whatever the page writes there moves nothing.
     let trays = page.Trays.of_chip(TRAYS_ROOM, sheet.words(0, page.DONE_AT))
-    cocoa.write_letter(0, page.OfChip.Can(can))
+    cocoa.write_letter(0, page.OfChip.Can(can.clone()))
     // Films by their numbers, and what the browser wants next.
     let (films, wants): (Vec<(u32, cocoa.Chip)>, Vec<page.ToChip>) = ([], [])
     loop {
         if !hear_all(mut inbox, mut wants, wants.is_empty()) { return 0 }
         let .Some(x) = move wants.try_remove(0) else { continue }
         match move x {
-            .Which | .Took(_) => {}
+            .Which => cocoa.write_letter(0, page.OfChip.Can(can.clone()))
+            .Took(_) => {}
             .Begin { round, codec, width, height, setup } => {
                 drop_film(mut films, round)
-                if cocoa.Chip.new(codec, width, height, setup) is .Some(r) { films.push((round, r)) } else { cocoa.write_letter(0, page.OfChip.Fails(round)) }
+                let made: Option<cocoa.Chip> = if films.len() < MOST_FILMS { cocoa.Chip.new(codec, width, height, setup) } else { .None }
+                if made is .Some(r) { films.push((round, r)) } else { cocoa.write_letter(0, page.OfChip.Fails(round)) }
             }
             .End(round) => drop_film(mut films, round)
             .Packet { round, time, shows, data } => {
                 let k = films.find_index({ f => f.0 == round }) ?? continue
-                if !films[k].1.unpack(data) {
-                    drop_film(mut films, round)
-                    cocoa.write_letter(0, page.OfChip.Fails(round))
-                    continue
-                }
-                let (width, height) = films[k].1.size()
-                let tray: Option<page.Tray> = .None
-                while shows && width | height != 0 && (width | height) & 1 == 0 {
-                    if trays.take(page.Tray { round, time, width, height, planes: true }, sheet.words(page.DONE_AT, page.TRAYS)) is .Some((n, t)) {
-                        // While it changes nothing is in there.
+                let is_made = films[k].1.unpack(data)
+                let (width, height) = if is_made { films[k].1.size() } else { (0u32, 0u32) }
+                let (wanted, tray) = (page.Tray { round, time, width, height, planes: true }, Option<page.Tray>.None)
+                // Of the colours there are half as many across and down. What no tray can ever take ends the film here, or it would wait for one.
+                let goes_on = is_made && (!shows || (width | height) & 1 == 0 && trays.fits(wanted))
+                while goes_on && shows {
+                    if trays.take(wanted, sheet.words(page.DONE_AT, page.TRAYS)) is .Some((n, t)) {
+                        // While it changes nothing is in there, nor if the picture doesn't come whole.
                         let _ = Paper.put(sheet.address + n * page.TRAY_WORDS * 4, [0u32], 4)
-                        films[k].1.put(sheet.address + t.from * 4)
-                        let _ = Paper.put(sheet.address + n * page.TRAY_WORDS * 4, t.words(), page.TRAY_WORDS * 4)
-                        tray = .Some(t)
+                        goes_on = sheet.place(t.from, t.size()) is .Some(to) && films[k].1.put(to, t.width, t.height)
+                        if goes_on {
+                            let _ = Paper.put(sheet.address + n * page.TRAY_WORDS * 4, t.words(), page.TRAY_WORDS * 4)
+                            tray = .Some(t)
+                        }
                         break
                     }
                     // Until the browser gives one back. Nobody has to see it any more if the film jumped meanwhile.
                     if !hear_all(mut inbox, mut wants, true) { return 0 }
                     if wants.any({ w => w is .End(over) && over == round }) { break }
+                    while wants.find_index({ w => w is .Which }) is .Some(j) {
+                        let _ = wants.try_remove(j)
+                        cocoa.write_letter(0, page.OfChip.Can(can.clone()))
+                    }
                 }
-                cocoa.write_letter(0, page.OfChip.Made { round, time, tray })
+                if goes_on { cocoa.write_letter(0, page.OfChip.Made { round, time, tray }) } else {
+                    drop_film(mut films, round)
+                    cocoa.write_letter(0, page.OfChip.Fails(round))
+                }
             }
         }
     }
