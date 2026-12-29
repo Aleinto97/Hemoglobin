@@ -6,7 +6,8 @@ priv fn next(net: Net, host: str, now: u64, whole: bool = false) -> str {
         .Go(all, is_all) => "${std.text.join(all, " ")}${if is_all { "" } else { " and more" }}"
         .Stop(why) => match why { .Failed(text) => text.clone(), .Aborted => "aborted" }
         .Ask(_, alone) => if alone { "ask for IPv4" } else { "ask" }
-        .Wait(t) => if t == FOREVER { "wait" } else { "wait ${(t - now) / 1_000_000} ms" }
+        .Hear(_, alone) => if alone { "wait for IPv4" } else { "wait" }
+        .Wait(t) => "wait ${(t - now) / 1_000_000} ms"
     } })
 }
 
@@ -20,14 +21,15 @@ test "whoever has the addresses for IPv4 goes on when the others take long, and 
             let (t, ms) = (1000 * SECOND, 1_000_000u64)
             let both = ["2001:db8::7", "192.0.2.7"]
             assert next(net, "a.example", t) == "ask" && next(net, "a.example", t + 20 * ms) == "wait 30 ms"
-            assert next(net, "a.example", t + 50 * ms) == "ask for IPv4" && next(net, "a.example", t + 60 * ms) == "wait"
+            assert next(net, "a.example", t + 50 * ms) == "ask for IPv4" && next(net, "a.example", t + 60 * ms) == "wait for IPv4"
             // For an older question.
             learns(net, "a.example", t - 1, ["192.0.2.99"], .None, t)
-            assert next(net, "a.example", t + 60 * ms) == "wait"
+            assert next(net, "a.example", t + 60 * ms) == "wait for IPv4"
             learns(net, "a.example", t, ["192.0.2.7"], .None, t + 80 * ms)
             assert next(net, "a.example", t + 80 * ms) == "192.0.2.7 and more" && next(net, "a.example", t + 80 * ms, true) == "wait"
-            // None of these answered: the others may.
+            // None of these answered: the others may, and the next one asks for new ones.
             assert net.forget_host("a.example", false, t) && next(net, "a.example", t + 90 * ms, true) == "wait"
+            assert next(net, "a.example", t + 90 * ms) == "ask for IPv4"
             learns(net, "a.example", t, [], .Some(.Ok(both.to_vec())), t + SECOND)
             for now in [t + SECOND, t + 60 * SECOND] { assert next(net, "a.example", now) == "2001:db8::7 192.0.2.7" }
             assert next(net, "a.example", t + 61 * SECOND) == "ask"
@@ -51,6 +53,10 @@ test "whoever has the addresses for IPv4 goes on when the others take long, and 
             learns(net, "c.example", t, ["192.0.2.8"], .None, t + 60 * ms)
             learns(net, "c.example", t, [], .Some(.Err(.Failed("no"))), t + 70 * ms)
             assert next(net, "c.example", t + 80 * ms) == "192.0.2.8"
+            // It has none for IPv4.
+            let _ = (next(net, "d.example", t), next(net, "d.example", t + 50 * ms))
+            learns(net, "d.example", t, [], .None, t + 60 * ms)
+            assert next(net, "d.example", t + 80 * ms) == "wait"
             for i in 0..MOST_NAMES + 100 { let _ = next(net, "h$i.example", t) }
             assert std.sync.Shared.with_mutex(net.state, { mut s => s.names.len() }) <= MOST_NAMES
         }
@@ -65,7 +71,18 @@ test "only so many questions are with the system at once, and those for IPv4 alo
                 (s.choose(), s.choose())
             })
             assert first.len() == 2 * MOST_ASKED && first.count({ k => k % 3 == 1 }) == MOST_ASKED && second.is_empty()
-            std.sync.Shared.with_mutex(net.state, { mut s => for i in 0..60u64 { s.end(1_000_000_000 + i) } })
+            // Whoever waited for long asks on the thread that they have. The system knows this one without a name server.
+            let (key, begun) = (std.sync.next_unique_id(), std.sys.Clock.now())
+            std.sync.Shared.with_mutex(net.state, { mut s => s.jobs.push_linear(Job { key, tab: 1, id: 0, work: .None, host: "", lasting: false, started: true, size: 0 }) })
+            let h = Hand { key, tab: 1, id: 0, poll: std.sys.Poll.open() ?? std.sys.test_poller() }
+            let found = try net.find_host(mut h, "127.1", begun + 20 * SECOND)
+            assert found is .Ok(x) && x.0 == ["127.0.0.1"] && std.sys.Clock.now() - begun < 10 * SECOND
+            assert (try net.find_host(mut h, "a".repeat(256), begun + 20 * SECOND)).is_err()
+            std.sys.Poll.close(mut h.poll) ?? ()
+            std.sync.Shared.with_mutex(net.state, { mut s =>
+                s.end(key)
+                for i in 0..60u64 { s.end(1_000_000_000 + i) }
+            })
         }
     }
 }
