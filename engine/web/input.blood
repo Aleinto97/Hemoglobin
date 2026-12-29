@@ -36,6 +36,8 @@ pub struct Input {
     priv beside: dom.Point = dom.Point { node: dom.NONE, at: 0 }
     /// The text in `Dom.start` that was pressed. Tab goes on from there, past what comes before it.
     priv start_text: dom.NodeId = dom.NONE
+    /// Of each group of radio buttons the one that had the focus last.
+    priv radios: Vec<dom.NodeId> = []
     /// The field in which a script selected text last, until `MarkedIn` asks.
     priv marked: dom.NodeId = dom.NONE
     /// What draws the text that a person typed into a field which nobody sees, and that field: `find_stages`.
@@ -137,6 +139,7 @@ priv fn forget_nodes(mut p: page.Page) {
     if p.web.input.corner is .Some(c) && is_gone(d, c.0.node) { p.web.input.corner = .None }
     if is_gone(d, p.web.input.picking.from.node) || is_gone(d, p.web.input.picking.to.node) { p.web.input.picking = Picking {} }
     p.web.input.closers = [n for n in p.web.input.closers if !is_gone(d, n)]
+    p.web.input.radios.retain { n => !is_gone(d, n) }
     if is_gone(d, p.web.input.rolling.0) { p.web.input.rolling.0 = dom.NONE }
     if is_gone(d, p.web.logins.typed) { p.web.logins.typed = dom.NONE }
     if is_gone(d, p.web.logins.name) { p.web.logins.name = dom.NONE }
@@ -161,6 +164,8 @@ pub enum InputHelper {
     // The mouse.
     /// `(x, y)`: the element at a point of the view.
     Hit
+    /// `(x, y)`: the point that a finger there is meant for, if that is another one, or null.
+    MeantAt
     Hovered
     SetHover
     SetActive
@@ -340,6 +345,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             p.web.input.tapped = p.vm.now
             js.UNDEFINED
         }
+        .MeantAt => { return if meant_at(mut p, number_arg(p, a, 0), number_arg(p, a, 1)) is .Some((x, y)) { p.vm.new_array([js.Value.num(x.to_f64()), js.Value.num(y.to_f64())]).value() } else { js.NULL } }
         .Hit => {
             p.web.input.x = number_arg(p, a, 0)
             p.web.input.y = number_arg(p, a, 1)
@@ -1173,6 +1179,35 @@ priv fn hit_at(mut p: page.Page, x: f32, y: f32) -> layout.Hit {
     layout.Hit { node: n, ..found }
 }
 
+/// So far around the point where it is said to be a finger covers the page, on the glass.
+priv const FINGER: f32 = 10.0
+
+/// Where a finger in the view is meant to be that came down beside something small: if it hits nothing to click there, or only what is around others, that is the nearest of
+/// what it covers, in the middle of what it covers of that. As in Chrome, which was asked with 1,200 taps, but for which of two counts.
+pub fn meant_at(mut p: page.Page, x: f32, y: f32) -> Option<(f32, f32)> {
+    let reach = FINGER / p.phone.near
+    let own = to_tap(mut p, x, y)
+    let (seen, best): (Vec<dom.NodeId>, (f32, f32, f32, dom.NodeId)) = ([], (std.f32.INFINITY, x, y, dom.NONE))
+    for i in 0..25 {
+        let n = to_tap(mut p, x + reach * ((i % 5).to_f32() * 0.5 - 1.0), y + reach * ((i / 5).to_f32() * 0.5 - 1.0))
+        if n.is_none() || n == own || own.is_some() && !p.dom.is_around(own, n) || p.dom.is_frame(n) || seen.contains(n) { continue }
+        seen.push(n)
+        for r in client_rects(mut p, n) {
+            let (left, right, top, bottom) = (r.x.max(x - reach), (r.x + r.w).min(x + reach), r.y.max(y - reach), (r.y + r.h).min(y + reach))
+            let far = (left - x).max(x - right).max(0.0) + (top - y).max(y - bottom).max(0.0)
+            if left < right && top < bottom && far < best.0 { best = (far, (left + right) / 2.0, (top + bottom) / 2.0, n) }
+        }
+    }
+    // Something else may lie over it right there.
+    if best.3.is_some() && to_tap(mut p, best.1, best.2) == best.3 { .Some((best.1, best.2)) } else { .None }
+}
+
+/// The innermost thing at a point of the view that does something when it is clicked, or a frame, which looks for itself.
+priv fn to_tap(mut p: page.Page, x: f32, y: f32) -> dom.NodeId {
+    let n = hit_at(mut p, x, y).node
+    chain(p.dom, n).find({ el => takes_focus(p, el) || p.dom.is_tag(el, .Label) || p.dom.is_frame(el) || hears_clicks(p, el) }) ?? dom.NONE
+}
+
 /// Whether something in `around` is there to be clicked at a point of the view, or a frame, which looks for itself.
 pub fn is_clickable(mut p: page.Page, around: dom.NodeId, x: f32, y: f32) -> bool {
     let n = hit_at(mut p, x, y).node
@@ -1511,6 +1546,11 @@ priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool, by_press: bool
     note_caret(mut p)
     // The text of a field shows from its start again once the user is done with it.
     if old.is_some() && p.dom.is_tag(old, .Input) && scroll_of(p.dom, old) != (0.0, 0.0) { scroll_to(mut p, old, 0.0, 0.0, .Now) }
+    if n.is_some() && is_radio(p.dom, n) {
+        let group = p.dom.radio_group(n)
+        p.web.input.radios.retain({ r => !group.contains(r) })
+        p.web.input.radios.push(n)
+    }
     if n.is_some() {
         p.dom.start = n
         p.dom.start_gone = false
@@ -1655,7 +1695,11 @@ priv fn next_focus(p: page.Page, back: bool, anew: bool = false) -> TabStop {
     for i in 0..all.len() { places.insert(all[i].i, i) }
     let stops = with_leads(p, places, [TabStop { node: n, at: (places.get_cloned(n.i) ?? 0) * 8 + 2 } for n in found if takes_focus(p, n) || !found.any({ x => x != n && chain(p.dom, x).contains(n) })])
     let none = TabStop { node: dom.NONE }
-    if stops.is_empty() { return none }
+    if stops.is_empty() {
+        // Nothing in a frame of the same website, but with a long text: there the arrows scroll that.
+        let page = page_scroller(p.dom)
+        return if anew && p.around.is_some() && user_scrolls(p, page, false) && held_scroll(p, page, std.f32.INFINITY, false) > 0.0 { TabStop { node: page } } else { none }
+    }
     let last = stops.len() - 1
     if anew { return stops[if back { last } else { 0 }] }
     let (from, lead) = if p.dom.focus.is_some() { (p.dom.focus, p.web.leads.focus) } else { (p.dom.start, Lead {}) }
@@ -1715,7 +1759,7 @@ priv fn collect_stops(p: page.Page, starts: Vec<dom.NodeId>, popover: dom.NodeId
         let hands_on = shadow.is_some() && p.dom.nodes[shadow.i].flags & dom.DELEGATES_FOCUS != 0
         // An open dialog can have the focus, but by itself Tab doesn't stop there.
         let is_quiet = p.dom.is_tag(n, .Dialog) && !p.dom.has_attr(n, "tabindex") && !is_editing_host(p, n)
-        if !hands_on && !is_quiet && tab_order(p.dom, n) >= 0 && can_focus(p, n) && is_group_stop(p.dom, n) && is_list_stop(p, n) { out.push(n) }
+        if !hands_on && !is_quiet && tab_order(p.dom, n) >= 0 && can_focus(p, n) && is_group_stop(p, n, back) && is_list_stop(p, n) { out.push(n) }
         if shadow.is_some() { collect_stops(p, p.dom.children(shadow), dom.NONE, back, depth + 1, mut out) }
         if p.dom.is_tag(n, .Slot) { collect_stops(p, p.dom.assigned(n), dom.NONE, back, depth + 1, mut out) }
         for t in p.dom.top { if t.source == n && t.kind is .Auto | .Hint | .Manual { collect_stops(p, [t.node], t.node, back, depth + 1, mut out) } }
@@ -1724,10 +1768,10 @@ priv fn collect_stops(p: page.Page, starts: Vec<dom.NodeId>, popover: dom.NodeId
 
 priv fn tab_order(d: dom.Dom, n: dom.NodeId) -> i64 { parse_int(d.attr_or_empty(n, "tabindex")) ?? 0 }
 
-/// Whether Tab passes a host with all that is in it, but goes on in there now, since it begins there.
+/// Whether Tab passes a host with all that is in it, but goes on in there now, since it begins there or at the host itself.
 priv fn passes_host(d: dom.Dom, n: dom.NodeId) -> bool {
     let at = if d.focus.is_some() { d.focus } else { d.start }
-    d.nodes[n.i].shadow.is_some() && at.is_some() && at != n && d.is_around(n, at)
+    d.nodes[n.i].shadow.is_some() && at.is_some() && d.is_around(n, at)
 }
 
 /// Tab stops once in a list of options that is always open: at the one with the focus, the first that is chosen, or the first.
@@ -1738,11 +1782,12 @@ priv fn is_list_stop(p: page.Page, n: dom.NodeId) -> bool {
     n == (all.find({ o => o == p.dom.focus }) ?? all.find({ o => p.dom.is_selected(o) }) ?? all[0])
 }
 
-/// Tab stops once in a group of radio buttons: at the one that is on, or else at the first.
-priv fn is_group_stop(d: dom.Dom, n: dom.NodeId) -> bool {
-    if !is_radio(d, n) || n == d.focus { return true }
-    let group = d.radio_group(n).filter { r => !d.is_disabled(r) }
-    group.is_empty() || n == group[group.find_index({ r => d.is_checked(r) }) ?? 0]
+/// Tab stops once in a group of radio buttons: at the one that is on, or else at the one that had the focus last, or at the first, and on its way back
+/// at the last.
+priv fn is_group_stop(p: page.Page, n: dom.NodeId, back: bool) -> bool {
+    if !is_radio(p.dom, n) || n == p.dom.focus { return true }
+    let group = p.dom.radio_group(n).filter { r => !p.dom.is_disabled(r) }
+    group.is_empty() || n == group[group.find_index({ r => p.dom.is_checked(r) }) ?? group.find_index({ r => p.web.input.radios.contains(r) }) ?? if back { group.len() - 1 } else { 0 }]
 }
 
 priv fn next_radio(d: dom.Dom, n: dom.NodeId, forward: bool) -> dom.NodeId {
@@ -1770,9 +1815,10 @@ priv fn access_key(d: dom.Dom, key: str) -> dom.NodeId {
 
 /// Whether the user can scroll what is inside `n`, along one axis.
 pub fn user_scrolls(p: page.Page, n: dom.NodeId, across: bool) -> bool {
-    let s: view css.Style = p.css.style(n)
+    let is_page = is_page_scroller(p.dom, n)
+    let s: view css.Style = p.css.style(if is_page { p.dom.html() } else { n })
     let how = if across { s.overflow_x } else { s.overflow_y }
-    if is_page_scroller(p.dom, n) {
+    if is_page {
         // What `<body>` says counts for the page unless `<html>` says something, whichever way.
         let body = layout.page_leader(p.dom, p.css)
         if body.is_some() && layout.speaks_for_page(p.dom, p.css, body) { how = if across { p.css.style(body).overflow_x } else { p.css.style(body).overflow_y } }
@@ -1782,7 +1828,7 @@ pub fn user_scrolls(p: page.Page, n: dom.NodeId, across: bool) -> bool {
 }
 
 /// Whether the user can scroll the page sideways if there is something.
-pub fn page_scrolls_across(p: page.Page) -> bool { user_scrolls(p, p.dom.html(), true) }
+pub fn page_scrolls_across(p: page.Page) -> bool { user_scrolls(p, page_scroller(p.dom), true) }
 
 /// Whether the wheel is still with something around `n` that it scrolls. Then it stays there, also at the end of that and when
 /// something else comes under the mouse.
