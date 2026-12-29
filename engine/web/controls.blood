@@ -19,7 +19,7 @@ priv fn control_get(mut p: page.Page, x: Extra, n: dom.NodeId) -> js.Value fails
         .Labels => if p.dom.is_labelable(n) { live_list(mut p, .Labels, n) } else { js.NULL }
         .Control => wrap(mut p, p.dom.labeled(n))
         .Elements => live_list(mut p, .Controls, n)
-        .Length => js.Value.int(if tag == .Select { p.dom.options(n).len() } else { form_controls(p.dom, n).len() })
+        .Length => js.Value.int(if tag == .Select { let id = known_options(mut p, n)?; p.web.lists.cells[id].nodes.len() } else { form_controls(p.dom, n).len() })
         .Action | .FormAction => {
             let to = p.dom.attr_or_empty(n, if x is .Action { "action" } else { "formaction" })
             text_value(mut p, if to == "" { page_address(p) } else { full_url(p, to) })
@@ -66,7 +66,12 @@ priv fn control_get(mut p: page.Page, x: Extra, n: dom.NodeId) -> js.Value fails
             }
         }
         .TextLength => js.Value.int(dom.units(p.dom.value(n)).to_u64())
-        .SelectedIndex => js.Value.num(selected_index(p.dom, n))
+        .SelectedIndex => {
+            let id = known_options(mut p, n)?
+            let all: view Vec<dom.NodeId> = p.web.lists.cells[id].nodes
+            let chosen = p.dom.selected_of(n, all)
+            if chosen.is_none() { js.Value.int(-1) } else { js.Value.int(all.index_of(chosen) ?? 0) }
+        }
         .SelectedOptions => live_list(mut p, .Selected, n)
         .Options => live_list(mut p, .Options, n)
         .Label => text_value(mut p, if p.dom.has_attr(n, "label") { p.dom.attr_or_empty(n, "label") } else { p.dom.option_text(n) })
@@ -380,10 +385,11 @@ priv fn file_list(mut p: page.Page, n: dom.NodeId) -> js.Value fails { js.Throw 
 /// The controls of a form, in order.
 pub fn form_controls(d: dom.Dom, form: dom.NodeId) -> Vec<dom.NodeId> { collect(d, .Controls, form, []) }
 
-priv fn selected_index(d: dom.Dom, select: dom.NodeId) -> f64 {
-    let option = d.selected_option(select)
-    if option.is_none() { return -1.0 }
-    (d.options(select).index_of(option) ?? return -1.0).to_f64()
+/// Which of `Web.lists` has the options of a select: that of its `options`, which counts them once as long as the document stays the same. Loops ask for one
+/// after the other, and each time for how many there are.
+priv fn known_options(mut p: page.Page, select: dom.NodeId) -> u32 fails { js.Throw } {
+    let list = live_list(mut p, .Options, select)
+    this_list(mut p, list)?
 }
 
 /// `select.add(option, before)`
@@ -407,8 +413,7 @@ priv fn add_option(mut p: page.Page, select: dom.NodeId, a: js.Args) fails { js.
 /// `select.remove(index)`
 priv fn remove_option(mut p: page.Page, select: dom.NodeId, a: js.Args) fails { js.Throw } {
     let i = js.to_int32(mut p, p.vm.arg(a, 0))?
-    let all = p.dom.options(select)
-    if i >= 0 && i.to_u64() < all.len() { p.dom.remove(all[i.to_u64()]) }
+    if i >= 0 && p.dom.first_options(select, i.to_u64() + 1).get_cloned(i.to_u64()) is .Some(option) { p.dom.remove(option) }
 }
 
 /// `select.length = count`
@@ -448,7 +453,7 @@ priv fn this_options(mut p: page.Page, this: js.Value) -> dom.NodeId fails { js.
 
 priv fn options_get(mut p: page.Page, x: OptionsProp, this: js.Value) -> js.Value fails { js.Throw } {
     let select = this_options(mut p, this)?
-    if x is .SelectedIndex { js.Value.num(selected_index(p.dom, select)) } else { js.Value.int(p.dom.options(select).len()) }
+    control_get(mut p, if x is .SelectedIndex { .SelectedIndex } else { .Length }, select)?
 }
 
 priv fn options_set(mut p: page.Page, x: OptionsProp, this: js.Value, v: js.Value) fails { js.Throw } {
@@ -472,8 +477,9 @@ priv fn options_do(mut p: page.Page, x: OptionsDo, this: js.Value, a: js.Args) -
 priv fn element_prop(mut p: page.Page, n: dom.NodeId, k: js.Key) -> Option<js.Desc> {
     let is_form = p.dom.is_tag(n, .Form)
     if k.is_index() {
-        let all = if is_form { form_controls(p.dom, n) } else { p.dom.options(n) }
-        let found = all.get_cloned(k.index().to_u64()) ?? return .None
+        let i = k.index().to_u64()
+        let found = if is_form { form_controls(p.dom, n).get_cloned(i) } else if (try known_options(mut p, n)) is .Ok(id) { p.web.lists.cells[id].nodes.get_cloned(i) } else { .None }
+        let found = found ?? return .None
         return .Some(js.Desc.data(wrap(mut p, found), js.ENUMERABLE | js.CONFIGURABLE))
     }
     if !is_form || p.vm.is_symbol_key(k) || p.vm.is_private_key(k) { return .None }
