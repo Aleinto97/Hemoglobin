@@ -269,6 +269,8 @@ pub enum News {
     Drags { page: u32, what: Option<page.Dragged> }
     /// Which of these words are wrong in these languages: `spelled`. Not on Linux, where we read the dictionaries.
     Spell { ask: u32, by: Vec<str>, words: Vec<str> }
+    /// The user says that this word is right. On a Mac all programs hear of that.
+    Learns(str)
     /// A page may see what is on the clipboard: `give_clipboard`.
     ReadsClipboard(u32)
     /// A page shows a notification, which takes the place of one with the same key, or takes it back. `notified` says what became of it.
@@ -447,7 +449,7 @@ struct Page {
     ended: Option<str> = .None
     /// How many bytes of fonts it got, and which files, by their number in `SystemFonts`, each with the question that it was for, and `page.In.Font.lacks`.
     fonts: u64 = 0
-    font_files: Vec<(u64, u32, Option<(u32, u64)>)> = []
+    font_files: Vec<(u64, u32, Option<u32>)> = []
     /// How many files it saved without anyone doing something.
     files: u32 = 0
     /// How often it printed itself like that.
@@ -597,7 +599,7 @@ const MAX_ICON: u64 = 256 * 1024
 /// Pictures don't get larger than this, in device pixels.
 const MAX_SIDE: u32 = 16384
 
-pub const VERSION: str = "0.6.5"
+pub const VERSION: str = "0.6.6"
 
 /// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this is the string of the
 /// browser that most know, as in all others, with our own name in the first brackets: at the end WhatsApp takes none that it doesn't know.
@@ -1414,6 +1416,9 @@ pub fn Browser.keeps_awake(b: Browser, window: u32) -> bool {
     b.pages.any({ p => p.is_awake && b.top_of(p.number) is .Some((top, id)) && b.is_shown(id) && b.tab(id) is .Some(t) && b.tabs[t].window == window && b.tabs[t].live == top })
 }
 
+/// A file for the user keeps the computer awake from its first byte, even without a window.
+pub fn Browser.downloading(b: Browser) -> bool { b.downloads.any({ d => d.is_users() && d.is_running() && d.got > d.had }) }
+
 /// The page with the film or song that was heard last, and what to show of it.
 pub fn Browser.media(b: Browser) -> Option<(u32, page.Media)> {
     let last: Option<u64> = .None
@@ -1550,7 +1555,7 @@ fn Browser.view_of(b: Browser, id: u32) -> page.View {
     if b.tab(id) is .Some(t) {
         if b.night_for(t) is .Some(on) { v = page.View { dark: on, night: on, ..v } }
         let g = b.guise(t)
-        if g.size is .Some((width, height)) { v = page.View { width, height, ..v } }
+        if g.size is .Some((width, height)) { v = page.View { width, height, outer: g.size, ..v } }
         v.is_little = b.little(b.tabs[t].window).is_some()
         v.scale = g.ratio ?? v.scale
         if g.screen is .Some((width, height)) { v = page.View { screen_width: width, screen_height: height, ..v } }
@@ -1559,6 +1564,7 @@ fn Browser.view_of(b: Browser, id: u32) -> page.View {
             if name == "prefers-reduced-motion" { v.reduced_motion = x == "reduce" }
         }
     }
+    if v.outer.is_none() { v.outer = .Some((v.width, v.height)) }
     if b.tab(id) is .Some(t) && b.tabs[t].full == 0 {
         if b.tabs[t].row != 0 {
             let row = b.places_in_row(t, v.width)
@@ -1621,8 +1627,8 @@ fn Browser.sheet_size(b: Browser, number: u32) -> Option<(u32, u32)> {
 /// That picture, for `Display.show_page`.
 fn Browser.sheet_picture(mut b: Browser, number: u32) -> Option<SheetPicture> {
     let (_, i) = (b.sheet_size(number)?, b.page(number)?)
-    let l = b.pages[i].shows
-    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, lies: l.moved(b.pages[i].coast.by), new: std.mem.take(mut b.pages[i].spots), stays: b.pages[i].coast.staying(l), came: b.pages[i].coast.came })
+    let (l, is_lent) = (b.pages[i].shows, b.pages[i].coast.stands && !b.pages[i].coast.is_read)
+    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, lies: l.moved(b.pages[i].coast.by), new: std.mem.take(mut b.pages[i].spots), stays: b.pages[i].coast.staying(l), came: b.pages[i].coast.came, is_lent })
 }
 
 /// Whether there is a page with this number.
@@ -1662,7 +1668,7 @@ pub fn Browser.is_as_large(b: Browser, number: u32) -> bool {
 /// Mouse, wheel, keys, paste, focus. Counts as something the user did.
 pub fn Browser.send(mut b: Browser, number: u32, message: page.In) needs { std.sys.Clock } {
     let i = b.page(number) ?? return
-    if message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(_) | .Paste(_) | .Access(.Press(_)) | .Little { .. } { b.touch(i) }
+    if message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(_) | .Paste(_) | .Access(.Press(_)) | .Little { .. } | .CopyImage(_) | .CanvasImage(_) { b.touch(i) }
     if message is .MouseLeft {
         b.pages[i].has_mouse = false
         b.pages[i].held = []
@@ -1706,13 +1712,6 @@ fn Browser.stuck_at(b: Browser, id: u32) -> u64 {
     let i = b.page(b.tabs[t].live) ?? return std.u64.MAX
     // While it asks the user something, it waits for them.
     if b.pages[i].pinged_at == 0 || b.tabs[t].is_stuck || b.tabs[t].dialog.is_some() { std.u64.MAX } else { b.pages[i].pinged_at + STUCK }
-}
-
-/// Puts a picture that a page shows on the clipboard.
-pub fn Browser.copy_image(mut b: Browser, number: u32, address: str) needs { std.sys.Clock } {
-    let i = b.page(number) ?? return
-    b.touch(i)
-    b.pages[i].send(.CopyImage(address.clone()))
 }
 
 /// For so long a page may be busy after somebody clicked or typed there.

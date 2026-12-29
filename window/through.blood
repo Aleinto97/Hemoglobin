@@ -14,8 +14,9 @@ struct Through {
     hole: Option<hemo.ui.Part> = .None
     scale: f32 = 1.0
     halves: Vec<Half> = []
-    /// The one with the upper rows.
+    /// The one with the upper rows. And whether that or the other one has another height than otherwise: `rows_of`.
     upper: u64 = 0
+    others: [bool; 2] = [false; 2]
     /// Something changed since the window was shown the last time.
     waits: bool = false
     /// Our number for the callback that comes once the compositor has drawn the last picture, as long as it hasn't.
@@ -31,10 +32,13 @@ struct Half {
     place: u32
     view: u32
     buffer: u32 = 0
-    /// The compositor reads it.
+    /// The compositor reads it. `is_twice`: it was given to it once more before it had read it, so what it says of that may be about the first time.
     is_taken: bool = false
+    is_twice: bool = false
     /// What is another one in the memory than in the compositor's own copy, which it keeps for each surface.
     stale: Vec<hemo.ui.Part> = []
+    /// Which rows of its picture it shows, and from which row of the window on.
+    shows: Option<(hemo.ui.Part, u32)> = .None
     /// Where the compositor thinks that it isn't opaque, if we said so for this picture.
     open: Option<[i32; 4]> = .None
     /// Of one of `covers`, what the compositor has: of which page, when that painted it, and where it lies in its memory.
@@ -57,11 +61,11 @@ priv fn grid(scale: f32) -> u32 {
 /// How many points so many pixels are that lie in there.
 priv fn points(pixels: u32, scale: f32) -> u32 { (pixels.to_f32() / scale).round().to_u32() }
 
-/// The part of these pixels that lies in there, with two rows of it or more.
+/// The part of these pixels that lies in there, with three rows of it or more.
 priv fn in_grid(at: hemo.ui.Part, n: u32) -> Option<hemo.ui.Part> {
     if n == 0 { return .None }
     let p = hemo.ui.Part { x0: (at.x0 + n - 1) / n * n, y0: (at.y0 + n - 1) / n * n, x1: at.x1 / n * n, y1: at.y1 / n * n }
-    if p.x0 < p.x1 && p.y0 + n < p.y1 { .Some(p) } else { .None }
+    if p.x0 < p.x1 && p.y0 + 2 * n < p.y1 { .Some(p) } else { .None }
 }
 
 /// Whether the page that fills these pixels of a window can lie below it.
@@ -79,9 +83,11 @@ fn Display.show_page(mut d: Display, w: Window, x: hemo.SheetPicture, at: hemo.u
     // While another tab still loads, the window goes on showing what was there, and the page can have a smaller picture by now. Whoever asks for more than that
     // has is thrown out by the compositor, with the window.
     if at.x1 - at.x0 > l.across || at.y1 - at.y0 > l.high { return .None }
-    let (is_still, seen) = (was == .Some((x.page, l, at)) && x.stays == d.way.tops[t].through.stays && hole == d.way.tops[t].through.hole && scale == d.way.tops[t].through.scale, l.spots(0, 0, l.across, at.y1 - at.y0))
-    // What is new beyond the view shows later. The window doesn't read what is in it once more for that, as the page may be painting its next picture there.
-    if is_still && !x.new.any({ p => seen.any({ s => s.1 < p.3 && p.1 < s.3 }) }) {
+    let is_same = was is .Some((page, m, _)) && page == x.page && hemo.Lies { first: l.first, ..m } == l
+    let is_there = is_same && was is .Some((_, _, a)) && a == at && hole == d.way.tops[t].through.hole && scale == d.way.tops[t].through.scale
+    let (is_still, seen) = (is_there && was == .Some((x.page, l, at)) && x.stays == d.way.tops[t].through.stays, l.spots(0, 0, l.across, at.y1 - at.y0))
+    // What is new beyond the view shows later, and nothing does as long as the page paints its next picture there.
+    if is_there && x.is_lent || is_still && !x.new.any({ p => seen.any({ s => s.1 < p.3 && p.1 < s.3 }) }) {
         for (x0, y0, x1, y1) in x.new { for h in mut d.way.tops[t].through.halves { h.note(hemo.ui.Part { x0, y0, x1, y1 }) } }
         return .None
     }
@@ -89,7 +95,6 @@ fn Display.show_page(mut d: Display, w: Window, x: hemo.SheetPicture, at: hemo.u
         let (surface, place, view) = surface_below(mut d, t)?
         d.way.tops[t].through.halves.push(Half { surface, place, view })
     }
-    let is_same = was is .Some((page, m, _)) && page == x.page && hemo.Lies { first: l.first, ..m } == l
     for k in 0..2 {
         if is_same {
             for (x0, y0, x1, y1) in x.new { d.way.tops[t].through.halves[k].note(hemo.ui.Part { x0, y0, x1, y1 }) }
@@ -105,21 +110,39 @@ fn Display.show_page(mut d: Display, w: Window, x: hemo.SheetPicture, at: hemo.u
         d.way.tops[t].through.halves[k].stale = [hemo.ui.Part.of(0, 0, l.across, l.rows().to_u32())]
         d.way.tops[t].through.halves[k].open = .None
     }
-    let ((upper, above), (lower, below), bare) = rows_of(l, at, bed, n)
+    // As long as nothing goes on each keeps its height.
+    let stands = was == .Some((x.page, l, at)) && scale == d.way.tops[t].through.scale
+    let others = if stands { d.way.tops[t].through.others } else { [false; 2] }
+    let ((upper, above), (lower, below), bare) = rows_of(l, at, bed, n, others)
     // Which of them has the upper rows changes where the memory begins again: each keeps what it has that way.
     let u = d.way.tops[t].through.upper
     let (as_is, turned) = (d.way.tops[t].through.halves[u].lacks(upper) + d.way.tops[t].through.halves[1 - u].lacks(lower), d.way.tops[t].through.halves[1 - u].lacks(upper) + d.way.tops[t].through.halves[u].lacks(lower))
     if turned < as_is { u = 1 - u }
+    let hide = [d.way.tops[t].through.halves[u].hides(upper, above), d.way.tops[t].through.halves[1 - u].hides(lower, below)]
+    if !stands && hide != [false; 2] {
+        let ((upper_, above_), (lower_, below_), bare_) = rows_of(l, at, bed, n, hide)
+        // One that has a single point at the end can't have another height. Then they change their places.
+        if d.way.tops[t].through.halves[u].hides(upper_, above_) || d.way.tops[t].through.halves[1 - u].hides(lower_, below_) { u = 1 - u } else {
+            others = hide
+            upper = upper_
+            above = above_
+            lower = lower_
+            below = below_
+            bare = bare_
+        }
+    }
     d.way.tops[t].through.upper = u
+    d.way.tops[t].through.others = others
     for (k, rows, y) in [(u, upper, above), (1 - u, lower, below)] {
         let (surface, place, view, buffer) = (d.way.tops[t].through.halves[k].surface, d.way.tops[t].through.halves[k].place, d.way.tops[t].through.halves[k].view, d.way.tops[t].through.halves[k].buffer)
         let stale = std.mem.take(mut d.way.tops[t].through.halves[k].stale)
         if stale.any({ s => s.of_both(rows).is_some() }) {
             say(mut d, surface, 1, [buffer, 0, 0]) // attach
-            d.way.tops[t].through.halves[k].is_taken = true
+            d.way.tops[t].through.halves[k].is_twice = std.mem.replace(mut d.way.tops[t].through.halves[k].is_taken, true)
         }
         for s in stale { if s.of_both(rows) is .Some(p) { say(mut d, surface, 9, [p.x0, p.y0, p.x1 - p.x0, p.y1 - p.y0]) } } // damage_buffer
         d.way.tops[t].through.halves[k].stale = rows.taken_from(stale)
+        d.way.tops[t].through.halves[k].shows = .Some((rows, y))
         let (width, height) = (bed.x1 - bed.x0, rows.y1 - rows.y0)
         say(mut d, place, 1, [points(bed.x0, scale), points(y, scale)]) // set_position
         say(mut d, view, 1, [(bed.x0 - at.x0) * 256, rows.y0 * 256, width * 256, height * 256]) // set_source
@@ -184,15 +207,23 @@ priv fn show_covers(mut d: Display, t: u64, x: hemo.SheetPicture, stays: [hemo.S
 /// Which rows of the memory the two show in `bed`, which lies in the grid of `n` pixels, and from which row of the window on: from the upper row on, and what comes after
 /// that. Where the memory begins again between two points neither can have the rows around that: the window draws those. Each shows something, though it be below
 /// them, or the compositor would forget what it has of it. It takes a row from one end to the other: what lies beside the page would be new for ever, and once that
-/// is too much to remember, all of it, while the page may paint its next picture there.
-priv fn rows_of(l: hemo.Lies, at: hemo.ui.Part, bed: hemo.ui.Part, n: u32) -> ((hemo.ui.Part, u32), (hemo.ui.Part, u32), Option<hemo.ui.Part>) {
+/// is too much to remember, all of it, while the page may paint its next picture there. `others`: the upper one, or the lower one, shall have another height than otherwise.
+priv fn rows_of(l: hemo.Lies, at: hemo.ui.Part, bed: hemo.ui.Part, n: u32, others: [bool; 2]) -> ((hemo.ui.Part, u32), (hemo.ui.Part, u32), Option<hemo.ui.Part>) {
     let rows = l.rows().to_u32()
     let (width, seen, first) = (l.across, bed.y1 - bed.y0, (l.first + bed.y0 - at.y0) % rows)
     let rest = rows - first
     let (above, below) = if rest >= seen { (seen - n, seen - n) } else { (rest / n * n, (rest + n - 1) / n * n) }
+    if others[0] { above = above.saturating_sub(n) }
+    if others[1] { below = if rest >= seen { below - n } else { std.num.min(below + n, seen) } }
     let upper = (if above > 0 { hemo.ui.Part.of(0, first, width, above) } else { hemo.ui.Part.of(0, rows - n, width, n) }, bed.y0)
     let lower = if below < seen { (hemo.ui.Part.of(0, (first + below) % rows, width, seen - below), bed.y0 + below) } else { (hemo.ui.Part.of(0, 0, width, n), bed.y1 - n) }
     (upper, lower, if above < below { .Some(hemo.ui.Part { y0: bed.y0 + above, y1: bed.y0 + below, ..bed }) } else { .None })
+}
+
+/// Whether it would show other rows in the same place and size. No desktop paints a surface anew for that, unless it paints the whole screen each time, as they do without a
+/// graphics card: with one the rows from before would stay there. One that gets another size is painted anew, and not copied again.
+priv fn Half.hides(h: Half, rows: hemo.ui.Part, y: u32) -> bool {
+    h.shows is .Some((was, at)) && at == y && was != rows && (was.x1 - was.x0, was.y1 - was.y0) == (rows.x1 - rows.x0, rows.y1 - rows.y0)
 }
 
 /// This spot of the memory is another one now.
@@ -226,7 +257,7 @@ priv fn Half.lacks(h: Half, rows: hemo.ui.Part) -> u64 {
 /// The compositor has read this one of the pictures, or all if it is 0.
 fn Through.was_read(mut x: Through, buffer: u32) {
     if buffer == 0 { x.asked = 0 }
-    for h in mut x.halves { if buffer == 0 || h.buffer == buffer { h.is_taken = false } }
+    for h in mut x.halves { if buffer == 0 || h.buffer == buffer && !h.is_twice { h.is_taken = false; h.is_twice = false } }
     for h in mut x.covers { if buffer == 0 || h.buffer == buffer { h.is_taken = false } }
 }
 
