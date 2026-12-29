@@ -24,7 +24,7 @@ priv struct Layer {
     /// `Canvas.picture` of what is below.
     pub picture: Option<Area>
     pub ground: Ground
-    /// The picture below is in it, too: `lay_ground`.
+    /// It began with the picture below.
     pub filled: bool
 }
 
@@ -35,7 +35,7 @@ pub enum Ground {
     Unknown
     /// What else is in the layer. Something there mixes with nothing else.
     Own
-    /// The picture below as well.
+    /// The picture below as well. So the layer begins with that wherever letters have stripes, and fades into it once it is done.
     Below
 }
 
@@ -83,10 +83,18 @@ fn Canvas.open_layer(mut c: Canvas, opacity: f32, move effects: Vec<Effect>, gro
     if area.is_empty() || !(opacity > 0.0) || held > MAX_PIXELS { w = 0 }
     let fresh = new_or_spare(mut c.spare, w.to_u32(), h.to_u32())
     let is_changed = !effects.is_empty() || k != 1 || place != IDENTITY
+    let filled = ground == .Below && !is_changed && c.grid.stripes != .None && !fresh.pixels.is_empty()
+    if filled {
+        let (n, wide) = (area.width(), c.bitmap.width.to_u64())
+        for j in 0..area.height() {
+            let at = (area.y0.to_u64() + j) * wide + area.x0.to_u64()
+            let _ = std.slice.copy_from(mut fresh.pixels.slice_mut(j * n, (j + 1) * n), c.bitmap.pixels.view_of()[at..at + n])
+        }
+    }
     let below = std.mem.replace(mut c.bitmap, move fresh)
     c.layers.push(Layer {
         below: move below, drawn: c.drawn, opacity, effects: move effects, x: area.x0, y: area.y0, k, place, saved: c.saved.len(), group, picture: c.picture,
-        ground: if is_changed { .Unknown } else { ground }, filled: false,
+        ground: if is_changed { .Unknown } else { ground }, filled,
     })
     if place != IDENTITY { c.picture = .None } else if c.picture is .Some(w) {
         let n = std.num.min(k, 1 << 30).to_i32()
@@ -94,28 +102,6 @@ fn Canvas.open_layer(mut c: Canvas, opacity: f32, move effects: Vec<Effect>, gro
     }
     c.drawn = NO_AREA
     c.now = State { matrix: into_layer(area, k).after(m), clip: c.bitmap.area(), masked: false, masks: 0 }
-}
-
-/// Puts the picture below under what is in the layers that only fade, wherever all of it is opaque. Once they are put down again that makes no difference, but
-/// until then letters know what they lie on.
-fn Canvas.lay_ground(mut c: Canvas) {
-    let n = c.layers.len()
-    for i in 0..n {
-        if c.layers[i].ground != .Below { continue }
-        let own = if i + 1 < n { std.mem.replace(mut c.layers[i + 1].below, new_bitmap(0, 0)) } else { std.mem.replace(mut c.bitmap, new_bitmap(0, 0)) }
-        c.layers[i].filled = own.lie_on(c.layers[i].below, c.layers[i].x.to_u64(), c.layers[i].y.to_u64())
-        c.layers[i].ground = .Own
-        if i + 1 < n { c.layers[i + 1].below = move own } else { c.bitmap = move own }
-    }
-}
-
-/// Puts the part of another picture that begins there under this one. Answers whether it is opaque: if not, nothing changes.
-priv fn Bitmap.lie_on(mut b: Bitmap, below: Bitmap, x: u64, y: u64) -> bool {
-    let (n, wide) = (b.width.to_u64(), below.width.to_u64())
-    let rows = [(y + j) * wide + x for j in 0..b.height.to_u64()]
-    if n == 0 || !rows.all({ at => is_solid(below.pixels.view_of()[at..at + n]) }) { return false }
-    for j in 0..rows.len() { put_under(mut b.pixels.slice_mut(j * n, (j + 1) * n), below.pixels.view_of()[rows[j]..rows[j] + n]) }
-    true
 }
 
 pub fn Canvas.pop_layer(mut c: Canvas) { c.pop_mixed(0) }
@@ -130,7 +116,12 @@ pub fn Canvas.pop_mixed(mut c: Canvas, how: u64) {
     }
     let (x, y, k, place, opacity, effects, filled) = (layer.x, layer.y, layer.k, layer.place, layer.opacity, std.mem.take(mut layer.effects), layer.filled)
     let (done, part) = take_layer(mut c, move layer)
-    let (drawn, stays) = (if filled { done.area() } else { part }, effects.is_empty())
+    if filled {
+        fade_onto(mut c, done, part, x, y, opacity)
+        let all = done.area()
+        return c.spare_layer(move done, all)
+    }
+    let (drawn, stays) = (part, effects.is_empty())
     // These leave nothing of what is below where nothing is above.
     if clears(how) { part = done.area() }
     let (all, from) = (done.area(), part.rect())
@@ -215,6 +206,24 @@ priv fn Canvas.leave_group(mut c: Canvas, layer: Layer) { while c.saved.len() > 
 
 /// Whether a way to mix changes pixels that have nothing above them.
 pub fn clears(how: u64) -> bool { how is 1 | 2 | 5 | 7 | 9 | 26 }
+
+/// Puts down this part of a layer that began with what is below it, where its corner is at `(x, y)`: each pixel goes as much of the way there as it is opaque.
+priv fn fade_onto(mut c: Canvas, above: Bitmap, part: Area, x: i32, y: i32, opacity: f32) {
+    if part.is_empty() { return }
+    let (n, k, row) = (part.width(), (opacity * 256.0).round().to_u32(), Vec.filled<u32>(part.width(), 0))
+    for j in part.y0..part.y1 {
+        let at = (y + j).to_u64() * c.bitmap.width.to_u64() + (x + part.x0).to_u64()
+        let from = j.to_u64() * above.width.to_u64() + part.x0.to_u64()
+        let below = c.bitmap.pixels.view_of()[at..at + n]
+        mix_rows(mut row.view_of_mut(), below, above.pixels.view_of()[from..from + n], k)
+        if current(c.masks, c.now) is .Some(mask) {
+            let cover = mask.row(y + j, x + part.x0, n)
+            for i in 0..n { row[i] = mix(below[i], row[i], cover[i].to_u32() + (cover[i] >> 7).to_u32()) }
+        }
+        let _ = std.slice.copy_from(mut c.bitmap.pixels.slice_mut(at, at + n), row)
+    }
+    c.drawn = c.drawn.join(Area { x0: part.x0 + x, y0: part.y0 + y, x1: part.x1 + x, y1: part.y1 + y })
+}
 
 /// Mixes the part `from` of a picture with the pixels of `to`.
 priv fn mix_onto(mut c: Canvas, above: Bitmap, from: Rect, to: Rect, opacity: f32, how: u64) {
