@@ -379,6 +379,7 @@ fn Lab.hear(mut l: Lab) {
             .Icon(address) => l.icons.push(address.clone())
             .Typed(all) => { l.typed = all }
             .Locate { on, stays } => l.said.push("locate $on $stays")
+            .CutOpener(id) => l.said.push("cut the opener of $id by $by")
             .Navigate(n) => l.said.push("${n.method} ${n.url}${if n.lent.is_empty() { "" } else { " lending ${n.lent.len()}" }}${if n.target != "" { " for ${n.target}" } else { "" }}${if n.window != 0 { " in ${n.window}" } else { "" }}${if n.source is .Some(m) { " with ${m.type}" } else { "" }}${if n.policy != "" { " as ${n.policy}" } else { "" }}${if n.size is .Some((width, height)) { ", ${width.to_u32()} x ${height.to_u32()}" } else { "" }}")
             .ReferrerPolicy(policy) => l.said.push("referrer policy $policy")
             .GoTo(key) => l.said.push("go to $key")
@@ -4462,6 +4463,64 @@ test "popstate finds the page where the user left it, hashchange where it was ba
     }
 }
 
+test "an entry of the history that the page itself has cut off is nowhere to go" {
+    let source = "<script>const said = []; onpopstate = e => said.push(location.search)</script>"
+    let l = lab_of([("https://a.example/", source)], Opening { entries: [Entry { key: "k0", id: "i0", url: "https://a.example/" }], ..Opening.blank() })
+    l.run(100.0)
+    let _ = l.eval("history.pushState(1, '', '?one'); history.pushState(2, '', '?two'); 0")
+    let keys = [e.key.clone() for e in l.p.opening.entries]
+    for (address, key, then) in [("?one", keys[1].clone(), "history.pushState(3, '', '?three')"), ("?two", keys[2].clone(), "0"), ("?one", keys[1].clone(), "0")] {
+        l.p.hear(.Traverse { url: "https://a.example/$address", state: .None, scroll_y: 0.0, key: key.clone() }, l.now)
+        l.run(50.0)
+        let _ = l.eval("said.push('at ' + location.search); $then")
+    }
+    assert l.eval("said.join()") == "\"?one,at ?one,at ?three,?one,at ?one\"" && l.said.count({ x => x.starts_with("stays at ") }) == 1
+}
+
+test "hashchange is for another fragment alone, on the way back, too" {
+    // Where a page listens to `navigation`, other code does it.
+    for more in ["", "; navigation.onnavigate = () => {}"] {
+        let source = "<script>const said = []; onhashchange = e => said.push(e.oldURL.slice(18) + ' to ' + e.newURL.slice(18))$more</script>"
+        let l = lab_of([("https://a.example/", source)], Opening { entries: [Entry { key: "k0", id: "i0", url: "https://a.example/" }], ..Opening.blank() })
+        l.run(100.0)
+        let _ = l.eval("for (const a of ['#a', '?one#b', '?one#c']) history.pushState(1, '', a); 0")
+        for (address, i) in [("?one#b", 2u64), ("#a", 1), ("", 0)] {
+            l.p.hear(.Traverse { url: "https://a.example/$address", state: .None, scroll_y: 0.0, key: l.p.opening.entries[i].key.clone() }, l.now)
+            l.run(50.0)
+        }
+        assert l.eval("said.join()") == "\"?one#c to ?one#b,#a to \""
+    }
+}
+
+test "a box that a script takes out and puts back begins at its start, however soon, and one that it moves stays" {
+    let l = played("<style>#s { height: 100px; overflow: auto } #s i { display: block; height: 600px }</style><div id=p><div id=s><i></i></div><b></b></div><script>var box = s, around = p</script>")
+    for (how, want) in [("around.append(box)", 0u64), ("box.remove(); around.append(box)", 0), ("around.remove(); document.body.append(around)", 0), ("around.moveBefore(box, null)", 150), ("box.style.display = 'none'; box.offsetHeight; box.style.display = ''", 150)] {
+        assert l.eval("box.scrollTop = 150; box.offsetHeight; $how; box.scrollTop") == "$want"
+    }
+}
+
+test "each page of a text begins with the line of the caret" {
+    let l = played("""
+<style>body { margin: 0 } textarea, div { font: 10px/20px monospace; border: 0; padding: 0; width: 200px; overflow: auto } p { margin: 0 }</style><p style="height: 300px"></p><textarea id=a style="height: 100px"></textarea><div id=b contenteditable style="height: 100px"></div>
+<div id=c contenteditable></div><script>a.value = Array(60).fill('line').join(String.fromCharCode(10)); a.setSelectionRange(0, 0); for (const x of [b, c]) x.innerHTML = '<p>line</p>'.repeat(60)</script>
+""")
+    let place = "[a.scrollTop / 20, b.scrollTop / 20, scrollY].map(Math.round).join()"
+    // A line less than seven eighths of the box, and with Shift only as far as it takes. What is around stays as long as the line shows.
+    for (id, want) in [("a", "0,0,0 4,0,0 8,0,0 4,0,0 4,0,0"), ("b", "4,0,0 4,4,0 4,8,0 4,4,0 4,4,0")] {
+        let _ = l.eval("$id.focus({ preventScroll: true }); 0")
+        let seen: Vec<str> = [l.eval(place).replace("\"", "")]
+        for key in ["PageDown", "PageDown", "PageUp", "Shift+PageDown"] {
+            let _ = l.ask(.Press { key: key.clone() })
+            seen.push(l.eval(place).replace("\"", ""))
+        }
+        assert std.text.join(seen, " ") == want
+    }
+    // Where the text is as long as the page, that begins with it.
+    let _ = l.eval("c.focus({ preventScroll: true }); scrollTo(0, 500); 0")
+    let _ = l.ask(.Press { key: "PageDown" })
+    assert l.eval("Math.abs(getSelection().getRangeAt(0).getBoundingClientRect().y) < 1 && scrollY > 500") == "true"
+}
+
 test "a movement begins with the first frame that shows it, however long that takes to come" {
     let l = played("<style>#a { height: 30px } .move { transition: transform 100ms linear }</style><body style='margin: 0'><div id=a></div>")
     let place = "a.getBoundingClientRect().y"
@@ -5439,6 +5498,30 @@ test "a page that a script loads again comes from itself" {
     assert from == "https://a.example/"
 }
 
+test "whoever leads another page somewhere is the one that the next page hears of, by its own rules" {
+    for (script, from, policy) in [
+        ("f.contentWindow.location.href = '/x'", "https://a.example/", "origin"), ("f.contentWindow.location.replace('/x')", "https://a.example/", "origin"),
+        ("f.contentWindow.own()", "https://a.example/in.html", ""), ("f.contentWindow.eval('parent.lead()')", "https://a.example/", "origin"), ("open('/x', 'n')", "https://a.example/", "origin"),
+        ("f.contentWindow.eval('parent.location = \"/x\"')", "https://a.example/in.html", "strict-origin-when-cross-origin"), ("location = '/x'", "https://a.example/", ""),
+    ] {
+        let l = lab_with([
+            ("https://a.example/", "<meta name=referrer content=origin><iframe id=f name=n src=/in.html></iframe><script>function lead() { f.contentWindow.location = '/x' }</script>"),
+            ("https://a.example/in.html", "<script>function own() { location.href = '/x' }</script>"),
+        ])
+        l.is_near = true
+        l.run(1000.0)
+        l.p.hear(.Do { id: 1, command: .Eval { script: script.clone() } }, l.now)
+        let sent = "nothing"
+        for _ in 0..500 {
+            l.now += 1.0
+            let _ = l.p.work(l.now)
+            for m in l.p.out { if m is .Navigate(n) { sent = "${n.referrer} ${n.policy}" } }
+            if sent != "nothing" { break }
+        }
+        assert "$script: $sent" == "$script: $from $policy"
+    }
+}
+
 test "a form that a page sends while it loads takes the place of that page, but not of one in another window" {
     for (target, script, replaces) in [("", "go()", true), ("n", "go()", false), ("", "onload = go", true), ("", "onpageshow = go", true), ("", "onload = () => setTimeout(go, 50)", false)] {
         let l = lab("<iframe name=n></iframe><form action=/to target='$target'></form><script>const go = () => document.forms[0].submit(); $script</script>")
@@ -6092,6 +6175,13 @@ test "the focus that a script gives shows until the mouse is used, and again aft
     }
     // The first one can't have it. A click on that isn't one that gives the focus.
     assert seen == ["ttrue auto", "atrue auto", "tfalse none", "tfalse none", "afalse none", "atrue auto", "tfalse none", "tfalse none", "tfalse none"]
+    // A click on what has it and shows that changes nothing. A list always shows it.
+    assert l.eval("t.focus(); a.onmousedown = b.onmousedown = null; a.onclick = () => t.focus(); document.body.append(Object.assign(document.createElement('select'), { id: 's' })); 0") == "0"
+    let _ = l.ask(.Press { key: "Shift+Tab 2" })
+    for (step, want) in [("#a", "ttrue"), ("#b", "tfalse"), ("#s", "strue")] {
+        let _ = l.click(step, 50.0)
+        assert l.eval("(e => e.id + e.matches(':focus-visible'))(document.activeElement)") == "\"$want\""
+    }
     // An editor that is a whole page has no line around that.
     assert l.eval("document.body.contentEditable = true; document.body.focus(); document.body.matches(':focus-visible') + getComputedStyle(document.body).outlineStyle") == "\"truenone\""
 }
@@ -6512,6 +6602,36 @@ test "a frame shows its picture and gets the mouse and the keys" {
     assert l.said.contains("input $id focus true") && l.eval("document.activeElement.id") == "\"f\""
     let _ = l.click("#p")
     assert l.said.contains("input $id other") && l.eval("f.remove()") == "undefined" && l.said.contains("gone $id")
+}
+
+test "what the mouse began beside a frame goes on behind it, and is over when somebody lets go over it" {
+    let l = played("""
+<style>body { margin: 0; font: 10px/20px monospace } p, input { margin: 0; position: absolute; left: 0; width: 300px } iframe { position: absolute; top: 40px; left: 0; width: 300px; height: 100px; border: 0 }</style>
+<p id=above>above</p><iframe src="https://b.example/x"></iframe><p id=below style="top: 140px">below</p><input id=s type=range value=0 style="top: 200px; width: 200px"><p id=h style="top: 240px; width: 50px; height: 20px"></p>
+<script>const said = []; for (const t of ['mouseup', 'click', 'change', 'lostpointercapture']) addEventListener(t, e => said.push(t + ' ' + (e.target.id || 'page')), true); h.onpointerdown = e => h.setPointerCapture(e.pointerId)
+const told = () => [said.splice(0), getSelection().toString().replace(/\\s+/g, ' '), s.value, document.querySelectorAll('body :active').length].join('|')</script>
+""")
+    // Pressed at the first place, let go at the last but one, and then moved once more.
+    for (path, want) in [
+        // Text is selected across it, and no further than to where somebody let go.
+        ([(1.0f32, 10.0f32), (50.0, 90.0), (290.0, 150.0), (1.0, 10.0)], "mouseup below,click page|abovebelow|0|0"),
+        ([(1.0, 10.0), (290.0, 10.0), (50.0, 90.0), (290.0, 150.0)], "|above|0|0"),
+        // A slider has the mouse for itself.
+        ([(5.0, 208.0), (50.0, 90.0), (100.0, 90.0), (180.0, 208.0)], "mouseup s,change s,lostpointercapture s,click s||50|0"),
+        // What a script gives the mouse to selects nothing but what is in it.
+        ([(10.0, 250.0), (10.0, 150.0), (1.0, 10.0), (1.0, 10.0)], "mouseup h,lostpointercapture h,click h||50|0"),
+    ] {
+        for i in 0..path.len() {
+            let (x, y) = path[i]
+            let is_up = i + 2 == path.len()
+            let kinds: Vec<MouseKind> = if i == 0 { [.Move, .Down] } else if is_up { [.Move, .Up] } else { [.Move] }
+            for kind in kinds { l.p.hear(.Mouse(Mouse { kind, x, y, button: 0, buttons: if i == 0 && kind == .Move || kind == .Up || i + 1 == path.len() { 0 } else { 1 }, clicks: if kind == .Move { 0 } else { 1 }, mods: 0 }), l.now) }
+            l.run(30.0)
+        }
+        assert l.eval("told()") == "\"$want\""
+        let _ = l.eval("getSelection().removeAllRanges()")
+        l.run(600.0)
+    }
 }
 
 test "a key has the number of the letter on it, wherever it is, and only those that there are twice have a side" {
@@ -6980,6 +7100,13 @@ test "whoever watches the size of the root hears when the page gets longer or sh
     let _ = l.eval("a.style.height = '100px'")
     l.run(100.0)
     assert l.log() == "3000 3000px 600\n100 100px 600"
+}
+
+test "a shape in a drawing is as large for its observer as what it draws" {
+    let l = played("<svg width=80 height=60><rect id=m x=5 y=5 width=40 height=30 /></svg><script>new ResizeObserver(l => console.log(l[0].contentRect.width, l[0].contentRect.height, l[0].borderBoxSize[0].blockSize)).observe(m)</script>")
+    let _ = l.eval("m.setAttribute('width', 10)")
+    l.run(100.0)
+    assert l.log() == "40 30 30\n10 30 30"
 }
 
 test "a lazy picture goes by the room that it has, and waits as long as it is far to the side" {
