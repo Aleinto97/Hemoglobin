@@ -2605,8 +2605,10 @@ test "locks go around in order" {
         setTimeout(() => {
           hold('y', {}, 100, 'f ').catch(e => console.log(e.name)); hold('y', { steal: true }, 0, 'g '); locks.request('-x', () => {}).catch(e => console.log(e.name))
           locks.request('z', () => { throw new RangeError }).catch(e => console.log(e.name))
-        }, 50)</script>"##)
-    assert l.log() == "a exclusive\ne none\ndone a \nb shared\nc shared\nxshared 1\nd exclusive\nNotSupportedError\nf exclusive\nAbortError\ng exclusive\nRangeError"
+        }, 50)
+        // One that had to be there at once can be taken away later, too.
+        setTimeout(() => { hold('w', { ifAvailable: true }, 100, 'h ').catch(e => console.log('h ' + e.name)); hold('w', { steal: true }, 0, 'i ') }, 200)</script>"##)
+    assert l.log() == "a exclusive\ne none\ndone a \nb shared\nc shared\nxshared 1\nd exclusive\nNotSupportedError\nf exclusive\nAbortError\ng exclusive\nRangeError\nh exclusive\nh AbortError\ni exclusive"
 }
 
 test "declaring what `window` has already takes nothing away" {
@@ -5550,7 +5552,7 @@ test "a page that a script loads again comes from itself" {
 test "whoever leads another page somewhere is the one that the next page hears of, by its own rules" {
     for (script, from, policy) in [
         ("f.contentWindow.location.href = '/x'", "https://a.example/", "origin"), ("f.contentWindow.location = '/x'", "https://a.example/", "origin"), ("f.contentWindow.location.replace('/x')", "https://a.example/", "origin"),
-        ("f.contentWindow.own()", "https://a.example/in.html", ""), ("f.contentWindow.eval('parent.lead()')", "https://a.example/", "origin"), ("open('/x', 'n')", "https://a.example/", "origin"),
+        ("f.contentWindow.own()", "https://a.example/in.html", ""), ("f.contentWindow.eval('parent.lead()')", "https://a.example/", "origin"), ("open('/x', 'n')", "https://a.example/", ""),
         ("f.contentWindow.eval('parent.location = \"/x\"')", "https://a.example/in.html", "strict-origin-when-cross-origin"), ("location = '/x'", "https://a.example/", ""),
     ] {
         let l = lab_with([
@@ -5568,6 +5570,30 @@ test "whoever leads another page somewhere is the one that the next page hears o
             if sent != "nothing" { break }
         }
         assert "$script: $sent" == "$script: $from $policy"
+    }
+}
+
+test "an address that `open` gets counts from the page whose script began it, whatever window it is called on" {
+    for (script, window, title) in [
+        ("f.contentWindow.setTimeout('parent.open(\"x.html\", \"w\")')", "window", "sub"),
+        ("f.contentWindow.open('x.html', 'w')", "f.contentWindow", "above"), ("open('x.html', 'w')", "window", "above"),
+    ] {
+        let l = lab_of([
+            ("https://a.example/", "<iframe id=f src=/sub/in.html></iframe>"), ("https://a.example/sub/in.html", "<p>"),
+            ("https://a.example/sub/x.html", "<title>sub</title>"), ("https://a.example/x.html", "<title>above</title>"),
+        ], Opening { may_open: true, ..Opening.blank() })
+        l.is_near = true
+        l.run(1000.0)
+        let _ = l.eval("$script; 0")
+        assert "$script ${l.eval("$window.open('', 'w').document.title")}" == "$script \"$title\""
+    }
+}
+
+test "only a page without an address takes the base of the page that made it" {
+    for (address, base) in [("about:srcdoc", "https://a.example/x?secret"), ("data:text/html,x", "data:text/html,x"), ("blob:https://a.example/1", "blob:https://a.example/1")] {
+        let l = lab_of([(address, "<p>")], Opening { base: "https://a.example/x?secret", ..Opening.blank() })
+        l.run(100.0)
+        assert l.eval("document.baseURI") == "\"$base\""
     }
 }
 
