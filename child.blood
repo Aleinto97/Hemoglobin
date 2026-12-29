@@ -79,6 +79,8 @@ priv fn begin(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, door: 
     let heap = begin_heap()
     let p = page.Page.new()
     go_on_heap(heap, p.vm.exec)
+    // Locked in it may not ask that on a Mac, and Blood takes ten.
+    let processors = std.num.min(std.tasks.Tasks.width(), 16)
     let is_roomy = true
     if !(std.os.target() is .Windows) {
         is_roomy = grow_stack()
@@ -92,17 +94,17 @@ priv fn begin(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, door: 
     // The clock on the wall can jump. The page's starts there and only goes forward.
     let ahead = std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()
     let pen: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex(0u32)
-    provide { Hiring.First } { live(mut p, mut poll, move bell, door, pen, ahead, sheet, trays, heap, 0, pace) }
+    provide { Hiring.First } { live(mut p, mut poll, move bell, door, pen, ahead, sheet, trays, heap, 0, pace, processors) }
     pen.release_mutex()
     0
 }
 
 /// Does all that there is for a page, until the browser is gone. Without a `bell` everything that wakes it comes to the `door`. Who has the `pen` may write to the browser. `number`:
 /// what that calls a Worker beside the pages, which runs in a thread of its own and leaves what is for the process as a whole to the first one, for which it is 0. `pace`: see `keep_pace`.
-priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, pen: std.sync.Shared<std.sync.Mutex<u32>>, ahead: i64, sheet: i32, trays: i32, heap: u64, number: u32, pace: std.sync.Channel<Pace>) needs { Jail, Hiring, Win32, Paper, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, pen: std.sync.Shared<std.sync.Mutex<u32>>, ahead: i64, sheet: i32, trays: i32, heap: u64, number: u32, pace: std.sync.Channel<Pace>, processors: u64) needs { Jail, Hiring, Win32, Paper, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     p.near.has_hands = true
     p.near.hands = std.num.min(std.tasks.Tasks.width(), MANY_PAINTERS).to_u32()
-    p.near.processors = std.num.min(std.tasks.Tasks.width(), 16)
+    p.near.processors = processors
     let (sheet, trays) = (Sheet { fd: sheet }, Sheet { fd: trays })
     let inbox = std.bytes.Bytes.new()
     let status = page.Status.Busy
@@ -1022,7 +1024,7 @@ priv fn Crew.begin(mut w: Crew, mut p: page.Page, number: u32, ahead: i64, pen: 
     while w.members.view_linear().any({ m => m.thread == thread }) || w.wanted.view_linear().any({ b => b.thread == thread }) { thread += 1 }
     let there = if thread.to_u64() < js.MOST_THREADS { p.vm.commons } else { 0 }
     js.with_commons(there, { c => c.clear(thread) }) ?? ()
-    w.wanted.push_linear(Beside { number, thread, mark: web.share_mark(mut p), ahead, commons: js.hold_too(there), room: js.hold_too(there), pen: pen.share() })
+    w.wanted.push_linear(Beside { number, thread, processors: p.near.processors, mark: web.share_mark(mut p), ahead, commons: js.hold_too(there), room: js.hold_too(there), pen: pen.share() })
     Seat { number, thread: if there == 0 { 0 } else { thread }, commons }
 }
 
@@ -1053,7 +1055,7 @@ priv fn hand_on_rings(room: u64, bell: Option<std.sys.Waker>, door: std.sync.Cha
 }
 
 /// What the thread of a Worker begins with. `mark`: `Vm.share_mark` of the page. `room`: another hold on the commons, for as long as the thread hears something in there.
-priv linear struct Beside { number: u32, thread: u32, mark: u64, ahead: i64, commons: u64, room: u64, pen: std.sync.Shared<std.sync.Mutex<u32>> }
+priv linear struct Beside { number: u32, thread: u32, processors: u64, mark: u64, ahead: i64, commons: u64, room: u64, pen: std.sync.Shared<std.sync.Mutex<u32>> }
 
 priv fn Beside.release(move b: Beside) {
     let Beside { commons, room, pen, .. } = move b
@@ -1104,7 +1106,7 @@ priv fn Beside.live(b: Beside, door: std.sync.Channel<Vec<u8>>) needs { Jail, Wi
     // The first thread keeps the pace for all.
     let pace: std.sync.Channel<Pace> = std.sync.Channel.new(0)
     pace.close()
-    provide { Hiring.Nobody } { live(mut p, mut poll, .None, door, b.pen, b.ahead, -1, -1, 0, b.number, pace) }
+    provide { Hiring.Nobody } { live(mut p, mut poll, .None, door, b.pen, b.ahead, -1, -1, 0, b.number, pace, b.processors) }
     pace.release()
     web.leave_commons(mut p)
 }
