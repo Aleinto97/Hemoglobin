@@ -31,15 +31,17 @@ priv struct History {
     ends: (dom.NodeId, dom.NodeId)
 }
 
-/// What belongs to one step of undoing with what comes right after it: letters with other letters, what is erased with more of
-/// that and with the letters that come in its place, and text that is dragged away with where it is dropped.
+/// What belongs to one step of undoing with what comes right after it: letters and what Delete takes with whatever was typed or erased, what Backspace
+/// takes only with more of that, whole words that are erased with what follows, and text that is dragged away with where it is dropped.
 @derive(Copy, Eq)
-priv enum Run { Alone, Typed, Erased, Taken, Dropped }
+priv enum Run { Alone, Typed, Erased, ErasedAhead, ErasedWord, Taken, Dropped }
 
 /// Which of these a step of editing is that brings so much text.
 priv fn run_of(type: str, len: u64) -> Run {
-    if type is "deleteContentBackward" | "deleteContentForward" { return .Erased }
+    if type == "deleteContentBackward" { return .Erased }
+    if type == "deleteContentForward" { return .ErasedAhead }
     if type == "deleteByDrag" { return .Taken }
+    if type.starts_with("delete") && type != "deleteByCut" { return .ErasedWord }
     if type is "insertFromDrop" | "dropHTML" { return .Dropped }
     if type is "insertText" | "insertLineBreak" | "insertParagraph" && len < 9 { .Typed } else { .Alone }
 }
@@ -48,7 +50,9 @@ priv struct Step {
     text: str
     from: u32
     to: u32
-    /// The same right after the change that led here. The two above are from before the next one.
+    /// The caret stands at the start of that.
+    back: bool = false
+    /// The same right after the change that led here. The ones above are from before the next one.
     end: (u32, u32)
     /// For an editing host, a fragment with copies of what is inside.
     copy: dom.NodeId
@@ -979,7 +983,7 @@ priv fn field_line(mut p: page.Page, n: dom.NodeId, text: str, at: u64, by: str,
 /// A move starts a new run even if the caret comes back to the same place.
 priv fn stop_typing(mut p: page.Page, n: dom.NodeId) {
     let h = p.web.input.undo.remove(n.i) ?? return
-    if h.typing is .Typed | .Erased { h.typing = .Alone }
+    if !(h.typing is .Taken | .Dropped) { h.typing = .Alone }
     p.web.input.undo.insert(n.i, move h)
 }
 
@@ -988,7 +992,7 @@ priv fn state_now(mut p: page.Page, n: dom.NodeId) -> Step {
     if p.dom.is_text_field(n) {
         let c = p.dom.control(n)
         let text = p.dom.typed_value(n)
-        return Step { size: text.len(), text, from: p.dom.controls[c].from, to: p.dom.controls[c].to, end: (p.dom.controls[c].from, p.dom.controls[c].to), copy: dom.NONE }
+        return Step { size: text.len(), text, from: p.dom.controls[c].from, to: p.dom.controls[c].to, back: p.dom.controls[c].backward, end: (p.dom.controls[c].from, p.dom.controls[c].to), copy: dom.NONE }
     }
     let flat = flatten(p, n)
     let (from, to) = host_range(p, n, flat)
@@ -1001,7 +1005,7 @@ priv fn state_now(mut p: page.Page, n: dom.NodeId) -> Step {
     }
     // `undo_copies` keeps this tree until the step or the editor goes.
     p.vm.debt += size
-    Step { text: flat.text, from: from.to_u32(), to: to.to_u32(), end: (from.to_u32(), to.to_u32()), copy, size }
+    Step { text: flat.text, from: from.to_u32(), to: to.to_u32(), back: from != to && p.web.chosen.backward, end: (from.to_u32(), to.to_u32()), copy, size }
 }
 
 /// Called before a change: the state now is one to come back to, unless this goes on with the same typing.
@@ -1012,8 +1016,12 @@ priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
     let is_same = h.at < h.steps.len() && h.steps[h.at].text == now.text && (now.copy.is_none() || p.dom.is_equal(h.steps[h.at].copy, now.copy))
     if is_same {
         h.steps.truncate(h.at + 1)
-        let goes_on = if run == .Dropped { h.typing == .Taken } else {
-            run is .Typed | .Erased && h.typing is .Typed | .Erased && !(run == .Erased && h.typing == .Typed) && h.steps[h.at].from == now.from && now.from == now.to
+        let is_near = h.steps[h.at].from == now.from && now.from == now.to
+        let goes_on = match run {
+            .Dropped => h.typing == .Taken
+            .Typed | .ErasedAhead => is_near && h.typing is .Typed | .Erased | .ErasedAhead | .ErasedWord
+            .Erased => is_near && h.typing is .Erased | .ErasedWord
+            _ => false
         }
         if goes_on && h.steps.len() > 1 {
             // The state after the last letter gives way to the one after this letter.
@@ -1022,6 +1030,7 @@ priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
         } else {
             h.steps[h.at].from = now.from
             h.steps[h.at].to = now.to
+            h.steps[h.at].back = now.back
         }
     } else {
         // Someone else changed the text in between.
@@ -1094,14 +1103,16 @@ priv fn go_back(mut p: page.Page, n: dom.NodeId, again: bool) -> bool {
         if again {
             s.from = s.end.0
             s.to = s.end.1
+            s.back = false
         }
         if s.copy.is_none() {
             p.dom.set_value(n, s.text, true)
-            select_field(mut p, n, s.from, s.to, false)
+            select_field(mut p, n, s.from, s.to, s.back)
         } else {
             p.dom.replace(n, dom.NONE, p.dom.clone_node(s.copy, true, dom.DOCUMENT))
             let flat = flatten(p, n)
-            select_span(mut p, point_in(flat, p.dom, s.from.to_u64()), point_in(flat, p.dom, s.to.to_u64()))
+            let (from, to) = (point_in(flat, p.dom, s.from.to_u64()), point_in(flat, p.dom, s.to.to_u64()))
+            if s.back { select_span(mut p, to, from) } else { select_span(mut p, from, to) }
         }
         h.ends = (p.dom.nodes[n.i].first, p.dom.nodes[n.i].last)
         done = true
