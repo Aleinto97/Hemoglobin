@@ -2135,6 +2135,25 @@ test "with upgrade-insecure-requests forms and the page's own server go by https
     }
 }
 
+test "a page hears of no promise that a script of another website rejects" {
+    // The same script twice. An error is from where it was made, anything else from the script that runs then, and with none the page hears of it.
+    let cases = r##"{
+        const who = document.currentScript.src[8], mark = name => ({ name: who + name }), ask = () => fetch('/nothing')
+        Promise.reject(mark('value')); setTimeout(() => Promise.reject(mark('timer'))); Promise.resolve().then(() => { throw mark('then') })
+        ;(async () => { await new Promise((_, no) => setTimeout(no, 5, mark('async'))) })()
+        ask(); ask().then(r => r.json()); eval('Promise.reject(new TypeError)')
+        // This lies in the text and in no script.
+        new Response('<').json(); fetch('/text.txt').then(r => r.json())
+    }"##
+    let l = lab_with([
+        ("https://a.example/", r##"<script>var log = []; onunhandledrejection = e => { const r = e.reason; log.push(r.name + ' ' + (r.stack?.match(/at (.*example)/)?.[1] ?? '')); e.preventDefault() }</script>
+            <script src=/cases.js></script><script src=https://b.example/cases.js></script>"##),
+        ("https://a.example/cases.js", cases.clone()), ("https://b.example/cases.js", cases), ("https://a.example/text.txt", "<p>"),
+    ])
+    l.run(1000.0)
+    assert l.eval("log.sort().join()") == "\"TypeError ask (https://a.example,TypeError ask (https://a.example,TypeError https://a.example,aasync ,athen ,atimer ,avalue ,bthen \""
+}
+
 test "pages don't hear what is in the scripts and sheets of other websites" {
     let l = lab_with([
         ("https://a.example/", r##"<script>
@@ -2206,6 +2225,21 @@ test "a page that keeps changing itself is as good as at rest once nothing loads
     let began = l.now
     let _ = l.ask(.Wait { condition: .Settled, timeout: 20_000 })
     assert l.now - began > 4000.0
+}
+
+test "text isn't painted while its font is on its way, but not for longer than two seconds from the start of the page" {
+    let l = lab("<style>@font-face { font-family: a; src: url(/slow.woff2) } @font-face { font-family: b; src: url(/late.woff2) } p { font: 20px a }</style><p>Words")
+    l.holds = true
+    let told = "performance.getEntriesByName('first-contentful-paint').length"
+    l.run(1000.0)
+    let _ = l.painted()
+    assert l.eval(told) == "0" && l.eval("document.querySelector('p').offsetHeight > 0") == "true"
+    l.run(1500.0)
+    let before = l.picture.pixels.count({ x => x & 0xFF < 100 })
+    assert l.eval(told) == "1" && l.painted() > 0 && before > 0
+    let _ = l.eval("document.body.insertAdjacentHTML('beforeend', '<p style=\"font-family: b\">More')")
+    l.run(100.0)
+    assert l.picture.pixels.count({ x => x & 0xFF < 100 }) > before
 }
 
 test "whether an answer waits for a timer goes by how long that takes, and not by when somebody looks" {
@@ -3166,7 +3200,7 @@ test "the browser hears what the page waits for, and what may come whenever it d
     l.run(1000.0)
     let all = ["${r.url[18..]}${match r.urgency { .Usual => "", .Later => " later", .First => " first" }}" for r in l.waiting]
     all.sort()
-    assert std.text.join(all, ", ") == "a, b later, c later, d later, e later, f, g first, h, i later, j first"
+    assert std.text.join(all, ", ") == "a, b later, c later, d later, e, f, g first, h, i later, j first"
 }
 
 test "the important pictures and a sheet go first in a batch, in order" {
@@ -3740,6 +3774,79 @@ test "promises of an animation come before its events" {
         """)
     l.run(100.0)
     assert l.log() == "ready\nstarted\nfinished\nended"
+}
+
+test "what is set in motion stands at its start until a frame shows it, also for scripts" {
+    let l = played(r##"
+        <!doctype html><style>@keyframes k { from { opacity: 0 } } .on { animation: k 1s linear } #b { transition: opacity 1s linear } .off { opacity: 0 } .still { animation-play-state: paused }</style><i id=a></i><i id=b></i><i id=c></i><i id=d></i><i id=e></i>
+        <script>
+        const look = x => `${x.playState} ${x.pending} ${x.startTime === null ? 'waits' : x.startTime === shown} ${Math.round(x.currentTime)}`, log = []
+        let shown, all, off
+        const begin = () => {
+          a.className = c.className = 'on'; b.className = 'off'; d.className = 'on still'
+          all = [a, b, d].map(x => x.getAnimations()[0]); off = c.getAnimations()[0]
+          all.push(e.animate({ opacity: [0, 1] }, 1000))
+          off.pause()
+          d.className = 'on'
+          const say = () => log.push([...all, off].map(look).join())
+          say()
+          all[0].ready.then(() => log.push('ready'))
+          requestAnimationFrame(t => { shown = t; say(); requestAnimationFrame(t => { say(); log.push(t - shown === all[3].currentTime) }) })
+        }
+        </script>
+        "##)
+    l.run(100.0)
+    let _ = l.eval("begin()", 0.0)
+    l.run(100.0)
+    let (waits, off) = ("running true waits 0", "paused true waits 0")
+    let first = "$waits,$waits,$waits,$waits,$off"
+    let goes = "running false true 16"
+    assert l.eval("log.join(' | ')") == "\"$first | $first | ready | $goes,$goes,$goes,$goes,paused false waits 0 | true\""
+}
+
+test "who takes away what has moved to its end does so before there is a picture of it back at its start" {
+    let sets = "a.className = 'out'"
+    let moves = "a.animate([{ background: '#000' }, { background: '#fff' }], 100)"
+    for way in ["$moves.finished.then(end)", "$moves.onfinish = end", "a.onanimationend = end; $sets", "$sets; a.getAnimations()[0].finished.then(end)"] {
+        let l = lab("""
+            <!doctype html><style>body { margin: 0 } #a { width: 50px; height: 50px; background: #000 } .out { animation: out 100ms linear } @keyframes out { to { background: #fff } }</style><div id=a></div>
+            <script>const end = () => a.remove()</script>
+            """)
+        l.run(100.0)
+        let _ = l.eval("$way; 0", 0.0)
+        let lightest: u32 = 0
+        for _ in 0..200 {
+            l.run(1.0)
+            let now = l.picture.pixels[10 * 800 + 10] & 0xFF
+            assert "$way $now" == "$way ${std.num.max(now, lightest)}"
+            lightest = now
+        }
+        assert lightest == 255
+    }
+}
+
+test "a script that only changes how fast an animation goes, or where it is, leaves it to the style whether it stands still" {
+    let l = played(r##"
+        <!doctype html><style>@keyframes k { from { opacity: 0 } } .on { animation: k 10s linear } .still { animation-play-state: paused }</style><i id=a></i>
+        <script>
+        const after = async (classes, way) => {
+          a.className = classes[0]
+          const [x] = a.getAnimations(), out = []
+          await x.ready
+          way(x)
+          for (const now of classes.slice(1)) { a.className = now; getComputedStyle(a).opacity; out.push(x.playState) }
+          a.className = ''; getComputedStyle(a).opacity
+          return out.join()
+        }
+        const goes = ['on', 'on still', 'on'], stands = ['on still', 'on', 'on still']
+        </script>
+        "##)
+    let cases: [(str, str, str); 8] = [
+        ("goes", "x.playbackRate = 2", "paused,running"), ("goes", "x.updatePlaybackRate(3)", "paused,running"), ("goes", "x.currentTime = 4000", "paused,running"),
+        ("goes", "x.startTime -= 1000", "paused,running"), ("goes", "x.play()", "running,running"),
+        ("stands", "x.currentTime = 4000", "running,paused"), ("stands", "x.pause()", "paused,paused"), ("stands", "x.startTime = document.timeline.currentTime - 1000", "running,running"),
+    ]
+    for (start, way, said) in cases { assert "$start $way ${l.eval("after($start, x => { $way })")}" == "$start $way \"$said\"" }
 }
 
 test "a script brings what a style has in motion to its end" {
@@ -7590,6 +7697,8 @@ test "a page and the tab that it opened know each other" {
     let _ = l.click("#k")
     let id = l.p.web.api.windows[0].id
     assert l.said.contains("GET https://b.example/ for login in $id, 300 x 600") && l.said.contains("post $id https://b.example") && l.log() == "false true true"
+    // Tools that watch what a website opens ask first where the new tab is, and if they hear it they reach for all that a window has.
+    assert l.eval("['w.location.href', 'w.document', 'w.innerWidth'].map(x => { try { return eval(x) + '' } catch (e) { return e.name } }).join()") == "\"SecurityError,undefined,undefined\""
     let (_, data) = l.posts[0].clone()
     l.p.hear(.WindowAt { id, url: "" }, l.now)
     l.p.hear(.Posted { from: id, data: move data, origin: "https://b.example", ports: [] }, l.now)

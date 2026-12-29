@@ -64,6 +64,8 @@ pub struct Browser {
     fronts: Vec<Front>
     /// Oldest first.
     pub downloads: Vec<Download> = []
+    /// Whose last Save as the user cancelled, while more files from that page wait.
+    cancelled_page: u32 = 0
     options: Options
     poll: std.sys.Poller
     net: view net.Net
@@ -266,6 +268,8 @@ pub enum News {
     /// The page that shows heard of a shortcut, and did something with it or not. Or it did nothing with the wheel, which turned so
     /// far with Ctrl.
     Took { page: u32, ask: u32, used: Option<bool> }
+    /// The page around this one gave it the shortcut.
+    Handed { page: u32, ask: u32 }
     Zooms { page: u32, by: f32 }
     /// Two fingers went so far to the right in the measure of the wheel, where nothing in the page scrolls that way.
     Swipes { page: u32, by: f32 }
@@ -316,7 +320,7 @@ pub enum News {
 pub fn News.page(n: News) -> u32 {
     match n {
         .Frame { page, .. } | .Cursor { page, .. } | .Caret { page, .. } | .Menu { page, .. } | .Pick { page, .. } | .Choose { page, .. } | .TakeMouse { page, .. } | .Found { page, .. }
-        | .Asked { page, .. } | .Popup { page, .. } | .Took { page, .. } | .Zooms { page, .. } | .Swipes { page, .. } | .DroppedAbove { page, .. } | .Drags { page, .. } | .Hint { page, .. } | .Complaint { page, .. } | .Aims { page, .. }
+        | .Asked { page, .. } | .Popup { page, .. } | .Took { page, .. } | .Handed { page, .. } | .Zooms { page, .. } | .Swipes { page, .. } | .DroppedAbove { page, .. } | .Drags { page, .. } | .Hint { page, .. } | .Complaint { page, .. } | .Aims { page, .. }
         | .Access { page, .. } | .Logins { page, .. } | .Signs { page, .. } | .WantsScreen { page, .. } | .Little { page, .. } => page
         .WantsSelected(page) | .ReadsClipboard(page) | .Film(page) => page
         .Refuses(w) => w.page
@@ -353,6 +357,12 @@ enum OpenerPolicy {
     NoOpenerAllowPopups
 }
 
+/// A file this page alone is handing over: the space it has and what has arrived.
+struct InParts {
+    size: u64 = 0
+    data: Vec<u8> = []
+}
+
 /// A page process, and what we know of its document.
 struct Page {
     number: u32
@@ -366,6 +376,7 @@ struct Page {
     queue: Vec<page.In> = []
     /// Whose messages its process sends right now: an `alias`, or 0 for its own.
     speaker: u32 = 0
+    in_parts: InParts = InParts {}
     url: str = ""
     origin: str = ""
     /// What suites know the way to its document by: `driver/events.blood`.
@@ -626,7 +637,7 @@ const MAX_ICON: u64 = 256 * 1024
 /// Pictures don't get larger than this, in device pixels.
 const MAX_SIDE: u32 = 16384
 
-pub const VERSION: str = "0.7.0"
+pub const VERSION: str = "0.7.2"
 
 /// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this is the string of the
 /// browser that most know, as in all others, with our own name in the first brackets: at the end WhatsApp takes none that it doesn't know.
@@ -825,6 +836,8 @@ pub fn Browser.caret_in(b: Browser, number: u32) -> Option<page.Caret> { if b.pa
 /// Waits until something happens, or until the clock (`std.sys.Clock.now`) reads `until`, and deals
 /// with it. Watches `also` for the caller, who calls `unwatch` before closing one of them.
 pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<News> needs { Machine } {
+    // `forget_page`
+    b.pages.retain { p => p.number != 0 }
     let all = also.to_vec()
     for fd in [b.host.listener, b.host.input] { if fd >= 0 { all.push(Watch { fd }) } }
     for g in b.host.guests { all.push(Watch { fd: g.fd, write: g.outbox.len() > 0 }) }
@@ -1003,6 +1016,7 @@ priv fn Page.was_killed(mut p: Page) -> bool needs { std.sys.ProcSys } {
 
 /// Ends the process and keeps the picture.
 fn Page.stop(mut p: Page) needs { std.os.Libc, std.sys.ProcSys, Sockets } {
+    p.in_parts = InParts {}
     if move std.mem.replace(mut p.process, .None) is .Some(c) { c.stop() }
     p.chip.stop()
 }
@@ -1011,7 +1025,7 @@ fn Page.stop(mut p: Page) needs { std.os.Libc, std.sys.ProcSys, Sockets } {
 pub fn Browser.has_page(b: Browser, number: u32) -> bool { b.page(number).is_some() }
 
 @inline(never)
-fn Browser.page(b: Browser, number: u32) -> Option<u64> { b.pages.find_index({ p => p.number == number }) }
+fn Browser.page(b: Browser, number: u32) -> Option<u64> { if number == 0 { .None } else { b.pages.find_index({ p => p.number == number }) } }
 
 @inline(never)
 fn Browser.tab(b: Browser, id: u32) -> Option<u64> { b.tabs.find_index({ t => t.id == id }) }
@@ -1212,11 +1226,7 @@ fn Browser.drop_page(mut b: Browser, number: u32) needs { Machine } {
         }
     }
     b.end_process(i)
-    if b.page(number) is .Some(i) {
-        b.pages[i].sheet.close()
-        b.pages[i].trays.close()
-        let _ = b.pages.try_remove(i)
-    }
+    if b.page(number) is .Some(i) { b.forget_page(i) }
 }
 
 /// Stops the process of a page. Its picture stays.
@@ -1257,9 +1267,14 @@ fn Browser.end_process(mut b: Browser, i: u64) needs { Machine } {
 fn Browser.retire(mut b: Browser, i: u64) needs { Machine } {
     if b.pages[i].fd() >= 0 { std.sys.Poll.deregister(mut b.poll, b.pages[i].fd()) ?? () }
     b.pages[i].stop()
+    b.forget_page(i)
+}
+
+/// Leaves nothing of a page but an empty place in the list until the next `wait`: whoever is at work with another page has its number there, and could go on with one of another website if they moved up.
+priv fn Browser.forget_page(mut b: Browser, i: u64) needs { Machine } {
     b.pages[i].sheet.close()
     b.pages[i].trays.close()
-    let _ = b.pages.try_remove(i)
+    b.pages[i] = Page { number: 0, role: .Nobody, process: .None, view: DEFAULT_VIEW, picture: blank_picture() }
 }
 
 /// Reads what a page sent, once all that it sent before was dealt with: until then it has to wait, or it would fill our memory.
@@ -2268,7 +2283,9 @@ const LET_IN: str = "hemo:let-in"
 
 // shortcut: give the actual name or date once tls.io returns it with the error
 priv fn certificate_advice(host: str, reason: str) -> (str, str) {
-    let tell = "Don't sign in or pay here. Let the website know about the problem."
+    let tell = if reason == "unsupported" {
+        "This website uses a kind of key, signature or certificate check that Hemoglobin doesn't support yet. Don't sign in or pay here."
+    } else { "Don't sign in or pay here. Let the website know about the problem." }
     match reason {
         "expired" => ("The certificate that identifies $host has expired", "The website may need to renew it. Try again later. If several websites say this, check your computer's date and time.")
         "future" => ("The certificate that identifies $host isn't valid yet", "Check your computer's date and time. If they're right, try again later.")
@@ -2308,6 +2325,8 @@ test "the certificate warning names the site that failed and says what to do" {
         let text = error_page(url, "Could not connect to last.example: its certificate $why", true)
         assert text.contains("This connection isn't safe") && text.contains("last.example") && text.contains(hint) && !text.contains(LET_IN)
     }
+    let key = error_page(url, "Could not connect to last.example: its certificate uses a key that Hemoglobin doesn't support", true)
+    assert key.contains("kind of key") && key.contains("Don't sign in or pay") && !key.contains("Let the website know")
     let why = "Could not connect to printer: nobody we trust has signed its certificate"
     let site = error_page(url, why, false)
     assert site.contains("Don't sign in or pay") && site.contains("work or school") && !site.contains("Try again")
@@ -2359,7 +2378,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
     b.tabs[t].status = status
     b.tabs[t].origin_failed = false
     b.tabs[t].trouble = ""
-    b.tabs[t].safety = if b.net.is_let_in(address) { .LetIn } else if b.net.is_rusty(address) { .Rusty } else { safety_of(address) }
+    b.tabs[t].safety = if b.net.is_let_in(address) { .LetIn } else if b.net.is_rusty(address, b.tabs[t].user) { .Rusty } else { safety_of(address) }
     if !b.settle_page(number, b.host_by_opener(id, origin)) { return b.lose_page(number, "its process could not start") }
     b.fit(i)
     b.pages[i].is_open = true
@@ -2432,7 +2451,7 @@ fn Browser.who_in(b: Browser, t: u64) -> net.Who {
     let extras: Vec<(str, str)> = []
     for u in b.users { if u.0 == ANYBODY || u.0 == b.tabs[t].user { if u.1.extras is .Some(all) { extras.append_move(all.clone()) } } }
     if b.tabs[t].guise.extras is .Some(all) { extras.append_move(all.clone()) }
-    net.Who { user: b.tabs[t].user, extras, fresh: g.fresh ?? false, agent: g.agent ?? "", language: g.language ?? "", is_offline: g.offline ?? false, dark: b.view_of(b.tabs[t].id).dark }
+    net.Who { user: b.tabs[t].user, extras, fresh: g.fresh ?? false, agent: g.agent ?? "", language: g.language ?? "", is_offline: g.offline ?? false, dark: b.view_of(b.tabs[t].id).dark, is_users: b.options.only_opens && !b.is_driven }
 }
 
 /// The same for the page with this number, wherever that is.
@@ -2448,7 +2467,7 @@ fn Browser.costume(b: Browser, t: u64, i: u64) -> page.Costume {
     let (g, origin) = (b.guise(t), b.pages[i].origin.clone())
     let path = if (try url.parse(b.pages[i].url, .None)) is .Ok(u) { u.path.clone() } else { "" }
     page.Costume {
-        user_agent: g.agent ?? b.net.agent_at(origin, path), languages: if g.language is .Some(x) { [x.clone()] } else { b.languages.clone() }, zone_name: g.zone ?? b.zone_name,
+        user_agent: g.agent ?? b.net.agent_at(origin, path, b.tabs[t].user), languages: if g.language is .Some(x) { [x.clone()] } else { b.languages.clone() }, zone_name: g.zone ?? b.zone_name,
         touches: g.touches, turn: g.turn.clone(), features: g.features ?? [], is_offline: g.offline ?? b.routes.offline, is_mute: g.mute ?? false,
         grants: if b.options.window && !b.is_driven { [(x.clone(), if x == PLACE && b.place_for(i).is_some() { "granted" } else if (is_capture(x) || x == PLACE) && !b.lets_use(b.pages[i].number, x) { "denied" } else { b.grant(t, origin, x) }) for x in WISHES] } else { [(x.2.clone(), x.3.clone()) for x in b.grants if x.0 == b.tabs[t].user && x.1 == origin] },
     }
