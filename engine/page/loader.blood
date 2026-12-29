@@ -59,6 +59,9 @@ pub struct Loader {
     /// that run as soon as they can.
     late: Vec<dom.NodeId>
     in_order: Vec<dom.NodeId>
+    /// Those that a builtin has put into the document and leaves to whoever called it, and whether it does.
+    inserted: Vec<Inserted> = []
+    leaves: bool = false
     /// A script before which others hear of what the parser did. `makes`: the same for a custom element.
     before: dom.NodeId = dom.NONE
     makes: bool = false
@@ -382,7 +385,7 @@ fn Page.start_over(mut p: Page) {
     p.dom.limited_quirks = false
     // What they import later is asked for as they were.
     let terms = std.mem.take(mut p.loader.terms)
-    p.loader = Loader { terms: move terms, ..Loader.new() }
+    p.loader = Loader { terms: move terms, inserted: std.mem.take(mut p.loader.inserted), ..Loader.new() }
     p.ready = .Loading
     web.load_anew(mut p)
     // Its first frame is still to come.
@@ -1556,8 +1559,8 @@ pub fn Page.is_loading(p: Page, n: dom.NodeId) -> bool {
 }
 
 /// A script or the parser changed the document: `dom.news` lists the elements to act on. Scripts
-/// among them run before the script that put them there goes on. `styles` have a new sheet.
-pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
+/// among them run before the script that put them there goes on. `styles` have a new sheet. `leaves`: at a script it stops, and `next_inserted` goes on.
+pub fn Page.react(mut p: Page, styles: [dom.NodeId], leaves: bool) fails { js.Throw } {
     let by_parser = p.loader_parses
     // What runs here can cause more.
     let news = std.mem.take(mut p.dom.news)
@@ -1571,7 +1574,7 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
         let before = p.out.len()
         match p.dom.nodes[n.i].tag {
             // The parser hands its own over when they are complete.
-            .Script => { if on && !by_parser && !web.is_streamed(p, n) { p.prepare(n, false) } }
+            .Script => { if on && !by_parser { p.prepare_inserted(n, leaves) } }
             .Link => p.took_link(n, on, by_parser)
             .Img | .Input => {
                 let anew = again.contains(n)
@@ -1598,8 +1601,15 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
                 web.film_changed(mut p, n, again.contains(n))?
             }
             .Other if p.dom.tag_name(n) is "image" | "use" | "feImage" => p.took_picture(n, false)
-            .Other if p.dom.tag_name(n) == "script" => { if on && !by_parser && !web.is_streamed(p, n) { p.prepare(n, false) } }
+            .Other if p.dom.tag_name(n) == "script" => { if on && !by_parser { p.prepare_inserted(n, leaves) } }
             _ => {}
+        }
+        let last = p.loader.inserted.len().saturating_sub(1)
+        if leaves && !p.loader.inserted.is_empty() && p.loader.inserted[last].node == n {
+            p.loader.inserted[last].news = [m for m in news[i + 1..] if !styles.any({ s => s == m })]
+            p.loader.inserted[last].again = std.mem.take(mut again)
+            p.web.api.hands_on = true
+            break
         }
         // Of the pictures found together, ask first for the important ones and for what holds up the page.
         // Never pass a different message, such as a change of policy.
