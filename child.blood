@@ -146,7 +146,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
         let is_heard = true
         while is_heard {
             if std.os.target() is .Windows && is_first {
-                let (wanted, alone) = (p.is_wanted(), hands.len_linear() + painters.len_linear() > 0)
+                let (wanted, alone) = (p.is_wanted(), crew.members.len_linear() + hands.len_linear() + painters.len_linear() > 0)
                 if (wanted, alone) != goes_first {
                     goes_first = (wanted, alone)
                     let _ = pace.try_send(.First(wanted && !alone))
@@ -158,7 +158,11 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
                 .Idle(.None) => .None
                 .Idle(.Some(at)) => due_in(at - page_time(ahead))
             } }
-            let has_news = wait(mut poll, mut events, mut ticks, bell, door, mut inbox, timeout, has_reader, pace)
+            // Inside a scope Blood's Poll checks for cancellation every second. If only the browser can wake us, wait on its socket alone.
+            let has_news = if !(std.os.target() is .Windows) && !has_reader && (timeout ?? std.u64.MAX) > SECOND
+                && crew.members.len_linear() + hands.len_linear() + painters.len_linear() + others.len_linear() + wakers.len_linear() + readers.len_linear() == 0 {
+                wait_alone(0, timeout)
+            } else { wait(mut poll, mut events, mut ticks, bell, door, mut inbox, timeout, has_reader, pace) }
             // The computer slept, or somebody set the clock.
             let jumped = (std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64() - ahead).to_f64() / 1.0e6
             if (jumped - p.vm.jumped).abs() > 1000.0 { p.vm.jumped = jumped }
@@ -362,7 +366,7 @@ priv enum Pace {
     /// Its clock ticks so often as long as somebody wants that: each says it before, and that it no longer does.
     Ticks(bool)
     /// While other programs use all of the processor, it has threads take turns of 30 to 180 ms. Those of this process go before them then, as in other browsers, as long as somebody sees
-    /// or hears the page, and it neither plays a film nor paints WebGL: `go_ahead`.
+    /// or hears the page, and it neither plays a film nor paints WebGL nor has Workers here: `go_ahead`.
     First(bool)
 }
 
@@ -389,8 +393,8 @@ priv fn Ticks.suit(mut t: Ticks, timeout: Option<u64>, pace: std.sync.Channel<Pa
     let _ = pace.try_send(.Ticks(is_short))
 }
 
-/// While the page plays a film or paints WebGL only its own thread goes before other programs, and the one that reads: the others can take all of the processor for that, and nobody
-/// else on the computer would get a turn.
+/// While the page plays a film, paints WebGL or has Workers in this process only its own thread goes before other programs, and the one that reads: the others can take all of the processor
+/// for that, and nobody else on the computer would get a turn.
 priv fn go_ahead(on: bool) needs { Win32 } {
     let (this_thread, two_steps) = (std.u64.MAX - 1, 2i32)
     if std.os.target() is .Windows { let _ = Win32.SetThreadPriority(this_thread, if on { two_steps } else { 0 }) }
@@ -401,6 +405,13 @@ priv fn receive<T: std.Portable>(ch: std.sync.Channel<T>, timeout: Option<u64>) 
     if timeout is .Some(ns) { return ch.recv_timeout(ns) }
     let x = ch.recv() ?? return .Err(.Closed)
     .Ok(move x)
+}
+
+/// `due_in` gives at most an hour. Round up so we don't wake twice for the same timer.
+priv fn wait_alone(fd: i32, timeout: Option<u64>) -> bool needs { std.os.Libc } {
+    let ms = if timeout is .Some(ns) { ((ns + 999_999) / 1_000_000).to_i32() } else { -1 }
+    let batch = std.os.poll_batch(fd, std.os.POLLIN)
+    (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms) ?? 0) > 0
 }
 
 /// Waits for the browser, a thread or the time. Answers whether it was the browser. What it said is in `inbox` then if a thread reads it, and otherwise
@@ -1046,11 +1057,6 @@ priv fn Beside.work(move b: Beside) needs { Jail, Win32, Paper, std.os.Libc, std
 
 /// Runs the Worker until the browser lets it go. `door`: where the first thread brings what that says.
 priv fn Beside.live(b: Beside, door: std.sync.Channel<Vec<u8>>) needs { Jail, Win32, Paper, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
-    if std.os.target() is .Windows {
-        // Its page goes before other programs (`Pace.First`), and this one with them, or many Workers would leave them nothing.
-        let (this_thread, two_steps_back) = (std.u64.MAX - 1, -2i32)
-        let _ = Win32.SetThreadPriority(this_thread, two_steps_back)
-    }
     let p = page.Page.new()
     let poll = std.sys.test_poller()
     p.vm.parse_depth = 4500
@@ -1274,6 +1280,25 @@ priv fn by_our_clock(move m: page.Out, ahead: i64) -> page.Out {
         .Runs(c) => .Runs(page.FilmClock { since: c.since - ahead.to_f64() / 1.0e6, ..c })
         .Coast(c) => .Coast(move c.by_clock(-ahead.to_f64() / 1.0e6))
         other => other
+    }
+}
+
+test "a page waiting on the browser alone hears a message, a timer and the browser going away" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Sockets, std.os.Libc } {
+        let (read, write) = new_line() ?? (-1, -1)
+        assert read >= 0 && (try std.os.write_raw_all(write, "x")).is_ok()
+        let inbox = std.bytes.Bytes.new()
+        let from = std.sys.Clock.now()
+        assert wait_alone(read, .None) && std.sys.Clock.now() - from < SECOND
+        assert (read_more(read, mut inbox) ?? 0) == 1
+        let began = std.sys.Clock.now()
+        assert !wait_alone(read, due_in(1500.0))
+        let took = std.sys.Clock.now() - began
+        assert took >= 1_500_000_000 && took < 3 * SECOND
+        std.sys.close_raw(write)
+        assert wait_alone(read, .None) && (read_more(read, mut inbox) ?? 1) == 0
+        std.sys.close_raw(read)
     }
 }
 
