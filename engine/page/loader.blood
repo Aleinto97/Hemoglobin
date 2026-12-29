@@ -75,6 +75,8 @@ pub struct Loader {
     modules: Map<str, ModuleState>
     needs: Map<u32, Vec<str>>
     roots: Vec<Root>
+    /// One of them is whole and waits until the parser has read what there is: `import_module`.
+    put_off: bool = false
     /// The ones that just didn't come, and why. Whoever wants one the next time asks for it again.
     gone: Map<str, str>
     /// How scripts were asked for, the usual way first. What they import is asked for like that, too.
@@ -891,6 +893,8 @@ fn Page.load_step(mut p: Page) -> bool {
         if p.out.len() > before { p.sheets_first(before) }
         return true
     }
+    // `DOMContentLoaded` comes right after the end of the document, or the last script that waited for that.
+    if p.loader.stage == .Late && p.loader.late.is_empty() { return p.next_phase() }
     if p.screen.seen.dom == std.u64.MAX && p.loader.has_module() {
         // To translate one takes a while, so all else that is there goes before that until there is something to see, and then the first frame: once all of the
         // document is there, since the next frame may have to wait for its scripts.
@@ -905,10 +909,10 @@ fn Page.load_step(mut p: Page) -> bool {
         p.arrive(move l)
         return true
     }
-    // The listeners of `DOMContentLoaded` find the page at its start, as in Chrome: some measure what sticks to its top.
-    if p.go_to_fragment() { return true }
-    // `DOMContentLoaded` comes right after the last script that waited for the end of the document.
-    if p.loader.stage == .Late && p.loader.late.is_empty() { return p.next_phase() }
+    if std.mem.replace(mut p.loader.put_off, false) {
+        p.check_roots(0)
+        return true
+    }
     p.run_next_script() || p.next_phase()
 }
 
@@ -1307,7 +1311,7 @@ priv fn Page.next_phase(mut p: Page) -> bool {
 
 /// Goes to what the address names, unless it goes to where the user was. Before the sheets are there nothing is at its place, so it waits for what the
 /// first picture waits for. Answers whether it went.
-priv fn Page.go_to_fragment(mut p: Page) -> bool {
+fn Page.go_to_fragment(mut p: Page) -> bool {
     if !p.loader.jumps { return false }
     // As in Chrome it goes there whatever scripts scrolled so far. Whoever scrolls while the sheets are still on their way goes elsewhere.
     let now = web.page_scroll(p).1
