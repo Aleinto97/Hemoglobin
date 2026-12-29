@@ -814,6 +814,7 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
             if std.os.linux() { d.wishes.downloading(on) } else { d.display.downloading(on) }
             if std.os.macos() { d.display.show_files([(x.part(), x.got, x.size ?? 0) for x in b.downloads if x.is_users() && x.is_running() && x.got > 0 && x.size is .Some(_)]) }
             for s in mut shells { s.tell_files(mut d, mut b) }
+            if b.waited_for_downloads() && shells.find_index({ s => s.id == b.front() && !s.done }) is .Some(i) { shells[i].restart(mut d, mut b, "", false) }
             return d.ask_save(shells, mut b)
         }
         .Saved(path) => return d.display.note_saved(path)
@@ -952,16 +953,17 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             d.display.paste(s.w, .Primary)
         }
         .Took { page, ask, used } => {
+            // A frame of the page hears the key, too.
+            let top_page = if b.top_of(page) is .Some((top, _)) { top } else { page }
+            let is_hoped = ask == s.hopes && s.hope is .Some((_, asked, _)) && asked == top_page
             let .Some(used) = used else {
-                if ask == s.hopes && s.hope is .Some((what, asked, _)) { s.hope = .Some((what.clone(), asked, std.sys.Clock.now() + hemo.STUCK)) }
+                if is_hoped && s.hope is .Some((what, asked, _)) { s.hope = .Some((what.clone(), asked, std.sys.Clock.now() + hemo.STUCK)) }
                 return
             }
             let tab = b.active_in(s.id)
-            // A frame of the page hears the key, too.
-            let top_page = if b.top_of(page) is .Some((top, _)) { top } else { page }
             if s.save_key.is_some() && b.tab_with(top_page) == tab && wants_save(mut s.save_key, ask, used, s.shown) {
                 if b.tabs.any({ t => t.id == tab && t.live == s.shown }) { b.save_page(tab) }
-            } else if ask == s.hopes { s.end_hope(mut d, mut b, used) }
+            } else if is_hoped { s.end_hope(mut d, mut b, used) }
             let paths = left_files(mut s.dropped, page, ask, used)
             if !paths.is_empty() { s.open_dropped(mut b, paths) }
         }
@@ -1211,6 +1213,16 @@ priv fn describe_place(x: hemo.Suggestion) -> str {
 }
 
 priv fn Shell.tell(s: Shell, mut b: hemo.Browser, name: str, data: str) { b.tell(s.id, "{\"name\":\"$name\",\"data\":$data}") }
+
+priv fn Shell.restart(s: Shell, mut d: Desktop, mut b: hemo.Browser, answer: str, after: bool) needs { Desk } {
+    b.newer.after_downloads = ""
+    if b.newer() == "" || b.newer.again { return }
+    let (question, files) = b.restart_question(d.stays && d.display.has_guests())
+    if question != "" && answer != question { return s.tell(mut b, "restart", "[${quote(question)},$files]") }
+    if !after || !files { return b.start_again() }
+    b.newer.after_downloads = b.newer()
+    s.tell(mut b, "notice", quote("Hemoglobin will restart when downloads finish. Choose Restart again to cancel."))
+}
 
 /// As JSON.
 priv fn quote(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
@@ -1558,11 +1570,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         }
         "ui.privacy" => if !(std.os.target() is .Linux) { s.start(mut d, hemo.privacy_settings(word(p, "what"))) }
         "ui.end_visit" => b.end_visit(s.id)
-        "ui.update" => if b.update_goes() != "there" { b.update() } else if b.newer() != "" && !b.newer.again {
-            let question = b.restart_question(d.stays && d.display.has_guests())
-            // Ask again if a download began while the question was up.
-            if question == "" || word(p, "answer") == question { b.start_again() } else { s.tell(mut b, "restart", quote(question)) }
-        }
+        "ui.update" => if b.update_goes() != "there" { b.update() } else { s.restart(mut d, mut b, word(p, "answer"), is_on(p, "after")) }
         "ui.keep" => b.keep_icon(word(p, "url"), word(p, "icon"))
         "ui.print" => {
             // It is on its way sheet by sheet, and stays as it is.
