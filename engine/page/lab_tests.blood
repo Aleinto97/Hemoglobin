@@ -7155,29 +7155,87 @@ test "automatic margins read back as the room they have, also of captions and wh
     assert l.eval("[a, b, c].map(e => getComputedStyle(e).margin).join()") == "\"0px 90px,75px 0px,20px 0px\""
 }
 
-test "a snapshot says what a person typed, and not an agent or a script" {
-    let l = lab("<label>Name <input id=a></label><label>Code <input id=b></label><script>b.value = 'x'</script>")
+/// A person presses these keys, one after the other.
+priv fn Lab.hits_keys(mut l: Lab, text: str) {
+    for i in 0..text.len() {
+        let key = text[i..i + 1].clone()
+        l.p.hear(.Key(KeyPress { down: true, key: key.clone(), code: "", text: key.clone(), mods: 0, repeat: false }), l.now)
+    }
+    l.run(100.0)
+}
+
+test "an agent that showed somebody a tab hears that they typed into a field, and not what" {
+    let l = lab("<label>Name <input id=a></label><label>Code <input id=b></label><script>b.value = 'x'; a.oninput = () => a.setAttribute('value', a.value)</script>")
     l.run(300.0)
     assert l.eval("a.focus()") == "undefined"
-    for key in ["4", "7"] { l.p.hear(.Key(KeyPress { down: true, key: key.clone(), code: "", text: key.clone(), mods: 0, repeat: false }), l.now) }
-    l.run(100.0)
+    l.hits_keys("47")
+    assert l.ask(.Snapshot { target: "" }).contains("= \"47\"") && l.ask(.Text { target: "#a" }) == "47" && l.ask(.Html { target: "#a" }).contains("value=\"47\"")
+    l.p.hear(.Hides, l.now)
     let said = l.ask(.Snapshot { target: "" })
-    assert said.contains("= \"47\"$BY_HAND") && said.contains("= \"x\"") && !said.contains("\"x\"$BY_HAND")
-    assert l.ask(.Text { target: "#a" }) == "47$BY_HAND" && l.ask(.Text { target: "#b" }) == "x"
+    assert said.contains(" $WITHHELD") && !said.contains("47") && said.contains("= \"x\"")
+    assert l.ask(.Text { target: "#a" }) == WITHHELD && l.ask(.Text { target: "#b" }) == "x" && l.ask(.Html { target: "" }).contains("<input id=\"a\" value=\"$WITHHELD\">")
+    // Nor in what is only said on the way.
+    let way = l.ask(.Press { key: "Shift+Tab 3" })
+    assert !way.contains("47") && l.eval("a.focus()") == "undefined"
     // Whoever writes something else there did it then.
-    assert l.ask(.Fill { target: "#a", text: "Ada" }).contains("= \"Ada\"") && !l.ask(.Snapshot { target: "" }).contains(BY_HAND)
+    assert l.ask(.Fill { target: "#a", text: "Ada" }).contains("= \"Ada\"") && !l.ask(.Snapshot { target: "" }).contains(WITHHELD)
     l.p.hear(.Paste(Clip { text: "y" }), l.now)
     l.run(100.0)
-    assert l.ask(.Snapshot { target: "" }).contains(BY_HAND)
+    assert l.ask(.Snapshot { target: "" }).contains(WITHHELD)
     // Nor is that forgotten when somebody comes back to the page.
     l.p.hear(.Leave(.Go), l.now)
     l.run(100.0)
     let back = lab_of([("https://a.example/", "<label>Name <input id=a></label><label>Code <input id=b></label>")], Opening { typed: l.typed.clone(), ..Opening.blank() })
+    back.p.hear(.Hides, back.now)
     back.run(1000.0)
     let said = back.ask(.Snapshot { target: "" })
-    assert said.contains("y\"$BY_HAND") && said.contains("= \"x\"") && !said.contains("\"x\"$BY_HAND")
+    assert said.contains(WITHHELD) && !said.contains("y\"") && said.contains("= \"x\"")
     let _ = l.eval("a.value = 'z'")
-    assert !l.ask(.Snapshot { target: "" }).contains(BY_HAND)
+    assert !l.ask(.Snapshot { target: "" }).contains(WITHHELD)
+}
+
+test "what they typed into an editor is told like that, however its script takes it, until the agent has written all of it" {
+    // One leaves the keys to the browser, one writes everything itself, and one makes everything anew a moment later.
+    let ways = ["", "x.onkeydown = e => { if (e.key.length == 1) { e.preventDefault(); x.lastChild.append(e.key) } }",
+        "x.oninput = () => setTimeout(() => { x.innerHTML = '<p>' + x.textContent + '</p>'; getSelection().selectAllChildren(x); getSelection().collapseToEnd() }, 5)"]
+    for way in ways {
+        let l = lab("<h1 id=h>Mail</h1><div id=x contenteditable role=article aria-label=Letter><p>Dear Ada, </p></div><button id=b>Send</button><script>$way</script>")
+        l.run(300.0)
+        assert l.ask(.Snapshot { target: "" }).contains("Dear Ada,")
+        l.p.hear(.Hides, l.now)
+        assert l.ask(.Snapshot { target: "" }).contains("Dear Ada,")
+        assert l.eval("x.focus(); getSelection().selectAllChildren(x); getSelection().collapseToEnd()") == "undefined"
+        l.hits_keys("4711")
+        let answers = [l.ask(.Snapshot { target: "" }), l.ask(.Snapshot { target: "#x p" }), l.ask(.Text { target: "" }), l.ask(.Text { target: "#x p" }), l.ask(.Html { target: "" }),
+            l.ask(.Html { target: "#x p" }), l.ask(.Press { key: "Tab" }), l.ask(.Press { key: "Shift+Tab Tab" }), l.ask(.Audit), l.ask(.Styles { target: "#x p", all: false }), l.ask(.Click { target: "Dear Adda", button: 0, clicks: 1, mods: 0 })]
+        for i in 0..answers.len() { assert "$i ${answers[i]}".contains("4711") == false && !answers[i].contains("Dear Ada,") }
+        for i in 0..6 { assert answers[i].contains(WITHHELD) }
+        assert numbered(answers[0]).contains("textbox \"Letter\" e") && answers[2] == "Mail\n$WITHHELD\nSend" && answers[4].contains("Letter\">$WITHHELD</div>")
+        // What the agent adds stands behind that, and it knows nothing more.
+        assert !l.ask(.Type { target: "#x", text: "Yours" }).contains("Yours") && l.eval("x.textContent.replace(/\\W/g, '').length") == "16"
+        // All of it anew is its own, until they write there again.
+        assert l.ask(.Fill { target: "#x", text: "- Hello\n- there" }).contains("Hello") && !l.ask(.Snapshot { target: "" }).contains(WITHHELD)
+        l.p.hear(.Paste(Clip { text: "y" }), l.now)
+        l.run(100.0)
+        assert l.ask(.Snapshot { target: "" }).contains(WITHHELD) && !l.ask(.Snapshot { target: "" }).contains("Hello")
+        // Once a script emptied it, as chats do, there is nothing of theirs any more.
+        assert l.eval("x.innerHTML = '<p><br></p>'") == "\"<p><br></p>\"" && !l.ask(.Snapshot { target: "" }).contains(WITHHELD)
+        assert l.ask(.Type { target: "#x", text: "Mine" }).contains("Mine")
+    }
+}
+
+test "what they typed is in no name of what is around it, and in nothing that they selected" {
+    let l = lab("<dialog open aria-labelledby=t><h2 id=t contenteditable>Untitled</h2></dialog><div role=combobox id=c tabindex=0><input id=i></div><ul role=tree><li role=treeitem tabindex=0 id=r><input id=j></ul><p id=p>A <span id=s contenteditable>red</span> one</p>")
+    l.run(300.0)
+    l.p.hear(.Hides, l.now)
+    for id in ["t", "i", "j", "s"] {
+        let _ = l.eval("$id.focus()")
+        l.hits_keys("4711")
+    }
+    let _ = l.eval("getSelection().selectAllChildren(p)")
+    let said = l.ask(.Snapshot { target: "" })
+    assert !said.contains("4711") && said.split(WITHHELD).len() > 4
+    assert l.ask(.Text { target: "#p" }) == "A $WITHHELD one" && !l.ask(.Click { target: "#p", button: 0, clicks: 1, mods: 0 }).contains("4711")
 }
 
 test "the picture of a tab is what the document names, whatever a script makes of it later" {
