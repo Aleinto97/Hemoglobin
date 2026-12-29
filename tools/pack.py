@@ -34,11 +34,11 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
 CLANG = 17 if MAC else 20
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-15/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-14/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': '2cd3bd3ba2958b8b01a8ef6aad28b9b8c6fd881f5d916e5694613b339e260914',
-    'hemo-linux-aarch64.profdata.xz': '9120d8af88eb7c5ec93ac53faa3f92bd7c40bf9acf133a83fc3daf9158a7968c',
-    'hemo-darwin-arm64.profdata.xz': '7b4b7a46a4c56b6cc1f2751fe27e0262013d01b198079889e64bb8041d964618',
+    'hemo-linux-x86_64.profdata.xz': '2fbeb9f949497963a7f0b366df9028c7246b345e09a4436048097fd648614ba7',
+    'hemo-linux-aarch64.profdata.xz': '8629270598270287193ce898cfd85071d409311b411d874506ad1399a42f1337',
+    'hemo-darwin-arm64.profdata.xz': '8e0ce29c0146b5ca3e32bdf2ec236a838f4088994c1981b179b9a60efdb07f79',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -56,21 +56,26 @@ def trained(folder):
     """The options for a build with a profile. Without one the program does the same, only slower."""
     # What runs all the time on Windows is what does so on Linux.
     name = 'hemo-linux-x86_64.profdata.xz' if WINDOWS else f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
-    if not PROFILES.get(name):
-        return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
     if here < CLANG:
         print(f'Building without a profile: that takes clang {CLANG}, and this is {here}')
         return []
+    return ['--pgo', f'use={folder / "profile"}'] if fetched(name, folder / 'profile') else []
+
+
+def fetched(name, to):
+    """Puts there what tools/train.py made, if it can be had."""
+    if not PROFILES.get(name):
+        return False
     try:
         data = urllib.request.urlopen(PROFILE + name).read()
     except OSError as error:
-        print(f'Building without a profile: {PROFILE}{name}: {error}')
-        return []
+        print(f'Building without {PROFILE}{name}: {error}')
+        return False
     if hashlib.sha256(data).hexdigest() != PROFILES[name]:
         sys.exit(f'{PROFILE}{name} is not the file it was')
-    (folder / 'profile').write_bytes(lzma.decompress(data))
-    return ['--pgo', f'use={folder / "profile"}']
+    to.write_bytes(lzma.decompress(data))
+    return True
 
 
 def built(folder):
@@ -102,6 +107,19 @@ def clang_for_all(folder):
     clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
 exec clang "$@" {more}
+''')
+    # The linker puts what runs most in front, by who calls whom. What it doesn't know that of, and what only a window needs, lies all over the other half of the
+    # program, that nobody ever runs, and each start had pieces from there in memory for it. So it links once more in the order that it chose, but all that ever
+    # ran comes before all that never did. No path that changes may stand in here, as Blood names the parts of the program after this file.
+    if not MAC and fetched(f'hemo-linux-{CPU}.order.xz', folder / 'order'):
+        clang.write_text(f'''#!/bin/sh
+case " $* " in *" -c "*) exec clang "$@";; *" -flto=thin "*) ;; *) exec clang "$@" {more};; esac
+here=${{0%/*}}
+clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,-Map="$here/map" || exit
+sed -n 's/.*:(\\.text\\.\\(hot\\.\\|unlikely\\.\\)\\{{0,1\\}}\\(.*\\))$/\\2/p' "$here/map" > "$here/names"
+awk 'NR == FNR {{ wanted[$0]; next }} {{ name = $0; sub(/\\.llvm\\.[0-9]+$/, "", name) }} name in wanted {{ print; next }} {{ others[n++] = $0 }}
+END {{ for (i = 0; i < n; i++) print others[i] }}' "$here/order" "$here/names" > "$here/all"
+exec clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,--symbol-ordering-file="$here/all"
 ''')
     clang.chmod(0o755)
     return clang
@@ -166,7 +184,8 @@ int main(int count, char **all) {
 }
 ''')
     real = pathlib.Path(shutil.which('clang')).as_posix()
-    subprocess.run(['clang', '-O1', '-Wno-deprecated-declarations', f'-DCLANG="{real}"', source, '-o', clang], check=True)
+    # Without the time in it: Blood names the parts of the program after this file, and by their names the linker decides a little here and there.
+    subprocess.run(['clang', '-O1', '-Wno-deprecated-declarations', '-Wl,/Brepro', f'-DCLANG="{real}"', source, '-o', clang], check=True)
     return clang
 
 
@@ -230,7 +249,7 @@ def mac_app(folder, hemo):
         if size > 128:
             (icons / f'icon_{size // 2}x{size // 2}@2x.png').write_bytes(picture)
     subprocess.run(['iconutil', '-c', 'icns', icons, '-o', app / 'Contents/Resources/Hemoglobin.icns'], check=True)
-    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser/browser.blood').read_text(encoding='utf-8'))[1]
     kinds = [
         ('Web page', 'Default', ['public.html', 'public.xhtml']), ('PDF document', 'Alternate', ['com.adobe.pdf']),
         ('Picture', 'Alternate', ['public.svg-image', 'public.png', 'public.jpeg', 'com.compuserve.gif', 'org.webmproject.webp', 'public.avif', 'com.microsoft.bmp', 'com.microsoft.ico']),
@@ -264,7 +283,7 @@ def box(name, value=b'', inner=(), is_text=False):
 
 
 def dress(hemo):
-    """Gives the program for Windows its icon, and a name for lists of programs."""
+    """Gives the program for Windows its icon, a name for lists of programs, and a start without a terminal."""
     import ctypes
     from ctypes import c_void_p, c_uint16, c_uint32
     kernel = ctypes.WinDLL('kernel32')
@@ -272,21 +291,26 @@ def dress(hemo):
     kernel.BeginUpdateResourceW.argtypes = [ctypes.c_wchar_p, c_uint32]
     kernel.UpdateResourceW.argtypes = [c_void_p, c_void_p, c_void_p, c_uint16, ctypes.c_char_p, c_uint32]
     kernel.EndUpdateResourceW.argtypes = [c_void_p, c_uint32]
-    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser/browser.blood').read_text(encoding='utf-8'))[1]
     sizes = [16, 20, 24, 32, 40, 48, 64, 256]
     pictures = [drawn(hemo, size) for size in sizes]
-    icons, group, about, any_language, english = 3, 14, 16, 0, 0x409
+    icons, group, about, manifest, any_language, english = 3, 14, 16, 24, 0, 0x409
     entries = b''.join(struct.pack('<BBBBHHIH', size % 256, size % 256, 0, 0, 1, 32, len(png), i + 1) for i, (size, png) in enumerate(zip(sizes, pictures)))
     a, b, c = map(int, version.split('.'))
     fixed = struct.pack('<13I', 0xFEEF04BD, 0x10000, a << 16 | b, c << 16, a << 16 | b, c << 16, 0x3F, 0, 0x40004, 1, 0, 0, 0)
     words = {'FileDescription': 'Hemoglobin', 'ProductName': 'Hemoglobin', 'FileVersion': version, 'ProductVersion': version, 'OriginalFilename': 'hemo.exe'}
     said = [box(name, (text + '\0').encode('utf-16le'), is_text=True) for name, text in words.items()]
     everything = box('VS_VERSION_INFO', fixed, [box('StringFileInfo', inner=[box('040904B0', inner=said, is_text=True)], is_text=True), box('VarFileInfo', inner=[box('Translation', struct.pack('<HH', english, 1200))], is_text=True)])
-    parts = [*((icons, i + 1, png) for i, png in enumerate(pictures)), (group, 1, struct.pack('<HHH', 0, 1, len(sizes)) + entries), (about, 1, everything)]
+    # Whoever starts this file from a folder got a terminal first, which nobody needs, and on Windows 11 that took longer than all the rest of the start. Since 24H2 a program can say that it wants
+    # none, and in a terminal that is there it writes as before. https://learn.microsoft.com/windows/console/console-allocation-policy
+    wants = re.search(rb'<\?xml[^<]*<assembly.*?</assembly>', hemo.read_bytes(), re.S)[0].decode()
+    wants = wants.replace('</windowsSettings>', '<consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy></windowsSettings>')
+    assert 'detached' in wants, 'the manifest of the compiler looks different now'
+    parts = [*((icons, i + 1, any_language, png) for i, png in enumerate(pictures)), (group, 1, any_language, struct.pack('<HHH', 0, 1, len(sizes)) + entries), (about, 1, any_language, everything), (manifest, 1, english, wants.encode())]
     # It has just run to draw those, and as long as that isn't quite over, or somebody looks for viruses in it, nobody can write there.
     for _ in range(100):
         update = kernel.BeginUpdateResourceW(str(hemo), 0)
-        if update and all(kernel.UpdateResourceW(update, kind, number, any_language, data, len(data)) for kind, number, data in parts) and kernel.EndUpdateResourceW(update, 0):
+        if update and all(kernel.UpdateResourceW(update, kind, number, language, data, len(data)) for kind, number, language, data in parts) and kernel.EndUpdateResourceW(update, 0):
             return
         time.sleep(0.2)
     sys.exit('Windows writes no icon into the program')

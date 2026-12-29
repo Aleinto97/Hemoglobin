@@ -202,12 +202,24 @@ fn Page.note_sheet(mut p: Page, l: Load) {
     if l.url.starts_with("http") && !p.css.outside.any({ x => x.0 == l.url }) { p.css.outside.push((l.url.clone(), referrer_policy_in("strict-origin-when-cross-origin,$said"))) }
 }
 
+/// An address without what stands behind its `#`: that is the same file.
+fn without_fragment(address: str) -> str { address[..address.find("#") ?? address.len()].clone() }
+
+/// Whether the page may use what it has from the same request again. Then the link has that from now on.
+fn Page.has_kept_sheet(mut p: Page, n: dom.NodeId, ask: str) -> bool {
+    if !p.loader.imports.is_empty() || !web.give_kept_sheet(mut p, n, ask) { return false }
+    let mark = p.loader.links.get_cloned(n.i) ?? return true
+    p.web.sheets.addresses.insert(n.i, mark[6..].clone())
+    p.sheet_done(n, true)
+    true
+}
+
 fn Page.sheet_came(mut p: Page, n: dom.NodeId, l: Load) {
     let current = p.loader.links.get_cloned(n.i) ?? ""
     if !current.starts_with("sheet ") || p.dom.kind(n) == .Free { return }
     // It may be for an address that the link no longer has.
     let address = current[6..].clone()
-    if p.upgraded(address) != l.asked { return }
+    if without_fragment(p.upgraded(address)) != without_fragment(l.asked) { return }
     let fits = p.is_sheet(l)
     // One that didn't come is an empty sheet, as in Chrome: pages look there for what they needn't wait for. A policy leaves nothing.
     if l.problem != .Some("") {
@@ -215,6 +227,7 @@ fn Page.sheet_came(mut p: Page, n: dom.NodeId, l: Load) {
         p.note_sheet(l)
         web.set_sheet(mut p, n, if fits { htm.decode_sheet(l.data, charset_in(l.type()), p.encoding_for(n)) } else { "" }, l.url, secret)
         p.web.sheets.addresses.insert(n.i, move address)
+        if fits && l.head is .Some(h) && h.lasts > 0 { p.css.cascade.keep(n, l.ask, p.now, p.now + h.lasts.to_f64() * 1000.0, secret) }
         p.fetch_imports()
     } else { web.drop_sheet(mut p, n) }
     p.sheet_done(n, fits)
@@ -269,9 +282,11 @@ fn Page.took_picture(mut p: Page, n: dom.NodeId, anew: bool) {
     // With an address that is none it fails like one that doesn't come.
     let asks = found.is_some() || p.dom.attr_or_empty(n, "src") != ""
     if asks && now == .Some("") { let _ = p.loader.shown.remove(n.i) }
-    // A script may be about to change more of it, unless the picture is there at once.
-    let plain = found is .Some((url, _)) && p.loader.pictures.get_cloned(url) == .Some(.There) && !p.uses_srcset(n)
-    if p.loader_parses || plain || !p.dom.is_tag(n, .Img) {
+    // What it had before may be there, and its event still on its way.
+    if now.is_some() && !p.loader_parses { for type in ["load", "error"] { web.call_off(mut p, n, type) } }
+    // A script may be about to change more of it, unless the picture is there at once: then some measure it in the next line.
+    let is_there = found is .Some((url, _)) && p.loader.pictures.get_cloned(url) == .Some(.There)
+    if p.loader_parses || is_there || !p.dom.is_tag(n, .Img) {
         p.loader.due.retain { x => x.0 != n }
         return p.choose_picture(n, anew)
     }
@@ -664,8 +679,21 @@ fn Page.put_aside(mut p: Page, n: dom.NodeId) {
 
 fn Page.load_lazy(mut p: Page) {
     if p.loader.lazy.is_empty() { return }
-    for (n, base) in p.loader.lazy.clone() {
-        if p.dom.kind(n) == .Free || p.dom.attr_or_empty(n, "loading").ascii_lower_str() == "lazy" && !p.is_near(n) { continue }
+    // Share places only until the first load, which can run a script. Spend at most 512 bytes per picture on the index of boxes.
+    let first = if p.loader.lazy.len() <= 1 + p.tree.boxes.len() / 128 { 0u64 } else {
+        let places = p.tree.places()
+        p.loader.lazy.find_index({ x =>
+            let n = x.0
+            if p.dom.kind(n) == .Free { return false }
+            if !p.dom.attr_or_empty(n, "loading").eq_ignore_ascii_case("lazy") { return true }
+            if p.tree.boxes.is_empty() || !p.dom.is_connected(n) { return false }
+            let b = p.tree.of_node.get_cloned(n.i.to_u64()) ?? layout.NO_BOX
+            if b.is_none() || p.tree.boxes[b.i].more.is_some() || p.tree.is_cut(b) { return p.is_near(n) }
+            p.near_view(places.rect_of(p.tree, p.dom, p.css, b), false)
+        }) ?? return
+    }
+    for (n, base) in p.loader.lazy[first..].to_vec() {
+        if p.dom.kind(n) == .Free || p.dom.attr_or_empty(n, "loading").eq_ignore_ascii_case("lazy") && !p.is_near(n) { continue }
         // Behind another tab only pictures come, for the one that is painted ahead.
         if p.rests() && !p.dom.is_tag(n, .Img) { continue }
         p.loader.drop_lazy(n)
@@ -686,11 +714,13 @@ fn Page.load_lazy(mut p: Page) {
 fn Page.is_near(p: Page, n: dom.NodeId, for_pixels: bool = false) -> bool {
     if p.tree.boxes.is_empty() || !p.dom.is_connected(n) { return false }
     let rects = p.tree.rects(p.dom, p.css, n)
-    if rects.is_empty() { return false }
+    !rects.is_empty() && p.near_view(rects[0], for_pixels)
+}
+
+priv fn Page.near_view(p: Page, r: paint.Rect, for_pixels: bool) -> bool {
     // Paper needs every file, but the screen shouldn't read or keep the pixels of distant sheets.
     if p.loader.shows_all && !for_pixels { return true }
     let (x, y) = web.page_scroll(p)
-    let r = rects[0]
     let (left, top) = (r.x - x.to_f32(), r.y - y.to_f32())
     top + r.h > -1250.0 && top < p.view.height + 1250.0 && left + r.w > -1250.0 && left < p.view.width + 1250.0
 }
@@ -731,8 +761,9 @@ pub fn Page.ask_fonts(mut p: Page) {
 
 priv fn Page.load_font(mut p: Page, id: u32, move urls: Vec<str>) {
     let .Some(url) = urls.try_remove(0) else {
+        let all = p.fonts.asked_with(id)
         p.fonts.loaded(id, [])
-        web.font_came(mut p, .Some(id))
+        for n in all { web.font_came(mut p, .Some(n)) }
         return
     }
     if url.starts_with(font.LOCAL) {
@@ -746,7 +777,8 @@ priv fn Page.load_font(mut p: Page, id: u32, move urls: Vec<str>) {
 
 /// The bytes of a font that came at `at`, or of nothing, and then it is the turn of the others.
 fn Page.font_came(mut p: Page, id: u32, others: Vec<str>, move data: Vec<u8>, at: f64, lacks: Option<u32> = .None) {
-    if p.fonts.takes(id, move data, at, lacks) { web.font_came(mut p, .Some(id)) } else { p.load_font(id, others.clone()) }
+    let all = p.fonts.asked_with(id)
+    if p.fonts.takes(id, move data, at, lacks) { for n in all { web.font_came(mut p, .Some(n)) } } else { p.load_font(id, others.clone()) }
 }
 
 // --- Icons and the rest -------------------------------------------------------------------------

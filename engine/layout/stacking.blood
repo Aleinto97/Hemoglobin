@@ -32,8 +32,8 @@ pub struct Pane {
     /// Where it cuts things off, if it doesn't.
     pub clip: Area
     pub radii: paint.Radii
-    /// It is the window of a box that scrolls: sticky boxes stay inside, and that far from its edges.
-    pub scrolls: bool
+    /// It is the window of a box that scrolls, from side to side and up and down: sticky boxes stay inside, and that far from its edges.
+    pub scrolls: (bool, bool)
     priv gap: css.Edges<f32> = NO_GAP
     pub to_view: paint.Matrix
     /// What is seen through it, in its own coordinates.
@@ -102,6 +102,8 @@ pub enum StepKind {
     Break
     Outline
     Scrollbars
+    /// What scrolls in `b` shows through from below: `Belt`.
+    Hole
 }
 
 pub struct Stack {
@@ -130,10 +132,20 @@ pub struct Stack {
     priv looks: bool
     /// Boxes whose outline comes later in the steps, and those that get scrollbars when all others are done.
     priv outlined: Vec<BoxId>
-    priv scrollers: Vec<BoxId>
+    priv scrollers: Vec<Scroller>
     /// Boxes that aren't painted here, since a view transition shows a picture of them.
     priv away: Set<u32> = Set.new()
+    /// `note_grounds`
+    priv grounds: Vec<Under> = []
 }
+
+/// A box whose scrollbars come after so many steps: over all that moves with it, and under what lies over the box.
+@derive(Copy)
+priv struct Scroller { b: BoxId, end: u64 }
+
+/// A box that is opaque, casts no shadow and covers `part` of its pane, for letters in the same picture: `Stack.has_ground`.
+@derive(Copy)
+priv struct Under { b: BoxId, last: BoxId, pane: u32, part: Area }
 
 /// What a `Stack` knows about all boxes, whatever part of the view it is for. This holds until a box changes, or gets a style that
 /// `css.same_order` doesn't take for the old one. The `Tree` keeps it for that long.
@@ -226,6 +238,19 @@ pub fn Area.touches(a: Area, b: Area) -> bool {
     a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom
 }
 
+/// What is left of it beside another one: up to four parts.
+fn Area.without(a: Area, b: Area) -> Vec<Area> {
+    let m = a.meet(b)
+    if m == NO_AREA { return [a] }
+    [x for x in [Area { bottom: m.top, ..a }, Area { top: m.top, bottom: m.bottom, right: m.left, ..a }, Area { top: m.top, bottom: m.bottom, left: m.right, ..a }, Area { top: m.bottom, ..a }] if x.right > x.left && x.bottom > x.top]
+}
+
+/// The rows in it that end in no round corner.
+fn Area.but_corners(a: Area, r: paint.Radii) -> Area {
+    let (top, bottom) = (a.top + r.y[0].max(r.y[1]), a.bottom - r.y[2].max(r.y[3]))
+    if top < bottom { Area { top, bottom, ..a } } else { NO_AREA }
+}
+
 pub fn Area.grow(a: Area, by: f32) -> Area {
     if a.right < a.left { return a }
     Area { left: a.left - by, top: a.top - by, right: a.right + by, bottom: a.bottom + by }
@@ -245,7 +270,7 @@ fn view_pane(t: Tree, seen: Area) -> Pane {
     let page = t.boxes[PAGE.i]
     Pane {
         up: 0, moves: .None, clip: Area { left: 0.0, top: 0.0, right: page.width, bottom: page.height }, radii: paint.SQUARE,
-        scrolls: true, to_view: paint.IDENTITY, seen,
+        scrolls: (true, true), to_view: paint.IDENTITY, seen,
     }
 }
 
@@ -372,7 +397,7 @@ priv fn seat_in(t: Tree, d: dom.Dom, c: css.Css, mut panes: Vec<Pane>, up: Seat,
     }
     panes.push(Pane {
         up: pane, moves: .None, clip, radii: if across && down && box.cuts.len < 2 { cut_radii(inner_radii(radii_of(c, s, box, whole.right - whole.left, whole.bottom - whole.top), border), edges, border, inset(whole, border)) } else { paint.SQUARE },
-        scrolls: can_scroll(s) || box.kind == .Replaced && kind_of(d, box.node) == .List,
+        scrolls: if box.kind == .Replaced && kind_of(d, box.node) == .List { (true, true) } else { scrolls_of(s) },
         gap: box.padding, to_view: around.to_view, seen: around.seen.meet(clip), pieces: if box.cuts.len > 1 { .Some((b, x, y)) } else { .None },
         bent: if s.shape != 0 && c.shapes[s.shape].edge.is_some() { .Some((b, x, y)) } else { .None },
     })
@@ -441,7 +466,10 @@ fn cut_radii(r: paint.Radii, edges: css.Edges<f32>, border: css.Edges<f32>, a: A
     if edges == border { r } else { outer_radii(r, css.Edges { top: border.top - edges.top, right: border.right - edges.right, bottom: border.bottom - edges.bottom, left: border.left - edges.left }, a) }
 }
 
-priv fn can_scroll(s: css.Style) -> bool { s.overflow_x is .Hidden | .Scroll | .Auto || s.overflow_y is .Hidden | .Scroll | .Auto }
+/// Whether a box scrolls from side to side, and up and down. With `overflow: auto clip` it does so along one of them.
+priv fn scrolls_of(s: css.Style) -> (bool, bool) { (s.overflow_x is .Hidden | .Scroll | .Auto, s.overflow_y is .Hidden | .Scroll | .Auto) }
+
+priv fn can_scroll(s: css.Style) -> bool { scrolls_of(s) != (false, false) }
 
 /// Whether what is in a box is in a pane that slides. Controls move their text themselves.
 fn has_slide(t: Tree, c: css.Css, b: BoxId) -> bool { t.boxes[b.i].kind != .Replaced && can_scroll(c.styles[t.boxes[b.i].style]) && scroll_room(t, b) != (0.0, 0.0) }
@@ -489,7 +517,7 @@ priv fn keeps_depth(s: css.Style) -> bool {
 
 /// Adds a pane that cuts off all that is outside of `clip`.
 priv fn add_cut(mut panes: Vec<Pane>, up: u32, clip: Area) -> u32 {
-    panes.push(Pane { up, moves: .None, clip, radii: paint.SQUARE, scrolls: false, to_view: panes[up].to_view, seen: NO_AREA })
+    panes.push(Pane { up, moves: .None, clip, radii: paint.SQUARE, scrolls: (false, false), to_view: panes[up].to_view, seen: NO_AREA })
     (panes.len() - 1).to_u32()
 }
 
@@ -515,7 +543,7 @@ priv fn cut_around(t: Tree, d: dom.Dom, c: css.Css, mut panes: Vec<Pane>, up: u3
 priv fn add_turned(mut panes: Vec<Pane>, up: u32, m: paint.Matrix) -> u32 {
     let around = panes[up]
     panes.push(Pane {
-        up, moves: .Some(m), clip: NO_AREA, radii: paint.SQUARE, scrolls: false, to_view: around.to_view.after(m),
+        up, moves: .Some(m), clip: NO_AREA, radii: paint.SQUARE, scrolls: (false, false), to_view: around.to_view.after(m),
         seen: if m.inverse() is .Some(back) { around.seen.through(back) } else { NO_AREA },
     })
     (panes.len() - 1).to_u32()
@@ -590,20 +618,22 @@ priv fn transform_of(c: css.Css, s: css.Style, left: f32, top: f32, width: f32, 
     paint.Matrix { e: x, f: y, ..paint.IDENTITY }.after(c.matrix(s, width, height)).after(paint.Matrix { e: -x, f: -y, ..paint.IDENTITY })
 }
 
-/// How far a sticky box moves from `at_x` and `at_y` to stay in the window around it, as far as the box
-/// around it has room.
+/// How far a sticky box moves from `at_x` and `at_y` to stay in the window around it, along each axis the next one that scrolls along that, as far as the
+/// box around it has room.
 priv fn stuck(t: Tree, d: dom.Dom, c: css.Css, panes: Vec<Pane>, up: Seat, b: BoxId, at_x: f32, at_y: f32) -> (f32, f32) {
     let x: view Box = t.boxes[b.i]
     let s: view css.Style = c.styles[x.style]
-    let window = up.inner
-    while !panes[window].scrolls { window = panes[window].up }
+    let (wide, high) = (up.inner, up.inner)
+    while !panes[wide].scrolls.0 { wide = panes[wide].up }
+    while !panes[high].scrolls.1 { high = panes[high].up }
     // Paper doesn't scroll.
-    if window == 0 && t.sheets > 0 { return (0.0, 0.0) }
-    let port = window_from(panes, up.inner, window, inset(panes[window].clip, panes[window].gap))
+    if wide == 0 && high == 0 && t.sheets > 0 { return (0.0, 0.0) }
+    let across = window_from(panes, up.inner, wide, inset(panes[wide].clip, panes[wide].gap))
+    let down = if high == wide { across } else { window_from(panes, up.inner, high, inset(panes[high].clip, panes[high].gap)) }
     let (free, back) = leeway(t, d, c, b)
     (
-        stick(c, at_x, at_x + x.width, port.left, port.right, s.inset.left, s.inset.right, free.left + up.drift.0, free.right - up.drift.0, back),
-        stick(c, at_y, at_y + x.height, port.top, port.bottom, s.inset.top, s.inset.bottom, free.top + up.drift.1, free.bottom - up.drift.1, false),
+        stick(c, at_x, at_x + x.width, across.left, across.right, s.inset.left, s.inset.right, free.left + up.drift.0, free.right - up.drift.0, back),
+        stick(c, at_y, at_y + x.height, down.top, down.bottom, s.inset.top, s.inset.bottom, free.top + up.drift.1, free.bottom - up.drift.1, false),
     )
 }
 
@@ -615,14 +645,15 @@ pub fn Tree.staying(mut t: Tree, d: dom.Dom, c: css.Css) -> Vec<BoxId> {
     out
 }
 
-priv fn Stage.stays_put(g: Stage, t: Tree, d: dom.Dom, c: css.Css, b: BoxId) -> bool {
+/// `window`: the same while what is in this pane goes on, and not the page.
+fn Stage.stays_put(g: Stage, t: Tree, d: dom.Dom, c: css.Css, b: BoxId, window: u32 = 0) -> bool {
     let position = c.styles[t.boxes[b.i].style].position
-    if position != .Sticky { return position == .Fixed && t.boxes[b.i].parent == PAGE }
+    if position != .Sticky { return window == 0 && position == .Fixed && t.boxes[b.i].parent == PAGE }
     let at = g.seats[b.i].pane
     while at != 0 && g.panes[at].slides != .Stick(b) { at = g.panes[at].up }
     let by = if g.panes[at].moves is .Some(m) { m.f } else { 0.0 }
-    while at != 0 && !g.panes[at].scrolls { at = g.panes[at].up }
-    if at != 0 || by == 0.0 { return false }
+    while at != 0 && !g.panes[at].scrolls.1 { at = g.panes[at].up }
+    if at != window || by == 0.0 { return false }
     // At the end of the block around it, it goes along with that.
     let (room, _) = leeway(t, d, c, b)
     if by > 0.0 { by < room.bottom - 0.5 } else { -by < room.top - 0.5 }
@@ -640,17 +671,18 @@ priv fn leeway(t: Tree, d: dom.Dom, c: css.Css, b: BoxId) -> (css.Edges<f32>, bo
     let around = t.boxes[p.i]
     let (cut_x, cut_y) = cuts(t, d, c, p)
     // What is only cut off, as with `overflow: clip`, has no more room inside than it shows.
-    let scrolls = (cut_x || cut_y) && can_scroll(c.styles[around.style])
+    let (rolls_x, rolls_y) = scrolls_of(c.styles[around.style])
+    let (scrolls_x, scrolls_y) = (p == PAGE || cut_x && rolls_x, p == PAGE || cut_y && rolls_y)
     let inside = Area {
         left: around.border.left + around.padding.left, top: around.border.top + around.padding.top,
         right: around.width - around.border.right - around.padding.right, bottom: around.height - around.border.bottom - around.padding.bottom,
     }
-    if p == PAGE || scrolls {
+    if scrolls_x || scrolls_y {
         // As long as boxes are placed, only what `sized_up` has is known.
         let own = (around.width - around.border.left - around.border.right, around.height - around.border.top - around.border.bottom)
         let (width, height) = if !t.sized_up.is_empty() { t.sized_up.get_cloned(p.i) ?? own } else if p == PAGE { (t.width, t.height) } else { (around.scroll_width, around.scroll_height) }
-        if around.back.0 { inside.left = inside.left.min(around.width - around.border.right - width + around.padding.left) } else { inside.right = inside.right.max(around.border.left + width - around.padding.right) }
-        if around.back.1 { inside.top = inside.top.min(around.height - around.border.bottom - height + around.padding.top) } else { inside.bottom = inside.bottom.max(around.border.top + height - around.padding.bottom) }
+        if scrolls_x { if around.back.0 { inside.left = inside.left.min(around.width - around.border.right - width + around.padding.left) } else { inside.right = inside.right.max(around.border.left + width - around.padding.right) } }
+        if scrolls_y { if around.back.1 { inside.top = inside.top.min(around.height - around.border.bottom - height + around.padding.top) } else { inside.bottom = inside.bottom.max(around.border.top + height - around.padding.bottom) } }
     }
     let (right, bottom) = (left + x.margin.left + x.width + x.margin.right, top + x.margin.top + x.height + x.margin.bottom)
     (css.Edges { left: left - inside.left, right: inside.right - right, top: top - inside.top, bottom: inside.bottom - bottom }, c.styles[around.style].direction == .Rtl)
@@ -1364,8 +1396,14 @@ priv fn Stack.reach(s: Stack, b: BoxId) -> Area {
     // What scrolls can be anywhere in there.
     if s.panes[seat.inner].slides == .Scroll(b) { inside = s.panes[s.window(b)].clip } else if seat.inner != seat.pane { inside = inside.meet(s.panes[seat.inner].clip) }
     if s.t.drawn is .Some(all) && all.get_cloned(b.i) is .Some(a) { inside = inside.join(a.moved(seat.x, seat.y)) }
-    reach_of(s.c, s.c.styles[style_number(s.t, s.c, b)], s.t.boxes[b.i], seat, inside)
+    let style: view css.Style = s.c.styles[style_number(s.t, s.c, b)]
+    let out = reach_of(s.c, style, s.t.boxes[b.i], seat, inside)
+    if s.marks[b.i].has_outline && !s.is_outlined_later(b) { for a in s.outlined_parts(b) { out = out.join(a.grow(line_beside(style).max(0.0))) } }
+    out
 }
+
+/// How far the outline of a box goes from it. The ring around what has the focus is always as wide.
+priv fn line_beside(s: css.Style) -> f32 { s.outline_offset + match s.outline_style { .None | .Hidden => 0.0f32, .Auto => 2.0 * s.zoom, _ => s.outline_width } }
 
 /// How far a box with `inside` in it reaches with what is drawn around it.
 priv fn reach_of(c: css.Css, s: css.Style, x: Box, seat: Seat, inside: Area) -> Area {
@@ -1385,9 +1423,7 @@ priv fn reach_of(c: css.Css, s: css.Style, x: Box, seat: Seat, inside: Area) -> 
     if x.kind == .Marker { out = out.join(frame.grow(1.0)) }
     // Half of a line around a table is outside of its cells.
     if x.rules.is_some() { out = out.join(frame.grow(x.border.top.max(x.border.right).max(x.border.bottom).max(x.border.left) + 1.0)) }
-    // The ring around what has the focus is always as wide.
-    let line = match s.outline_style { .None | .Hidden => 0.0f32, .Auto => 2.0 * s.zoom, _ => s.outline_width }
-    if line > 0.0 { out = out.join(frame.grow((s.outline_offset + line).max(0.0))) }
+    if s.outline_width > 0.0 && !(s.outline_style is .None | .Hidden) { out = out.join(frame.grow(line_beside(s).max(0.0))) }
     out
 }
 
@@ -1752,14 +1788,15 @@ pub fn Tree.ground_behind(mut t: Tree, d: dom.Dom, c: css.Css, b: BoxId, paper: 
         return if is_seen { .Ok(.None) } else { .Err(()) }
     }
     let s = Stack.new(t, d, c, move stage, part, true)
-    let found = s.ground_behind(b, part, paper)
+    let found = if s.steps.find_index({ x => x.b == b && x.does == .Content }) is .Some(i) { s.ground_below(i, b, part, paper) } else { Option<css.Color>.None }
     let after = s.leave_stage(scroll)
     t.stage = .Some(move after)
     .Ok(found)
 }
 
-priv fn Stack.ground_behind(s: Stack, b: BoxId, part: Area, paper: Option<css.Color>) -> Option<css.Color> {
-    let (i, ground): (u64, BoxId) = (s.steps.find_index({ x => x.b == b && x.does == .Content })?, ground_of(s.t, s.d, s.c))
+/// The same below step `i`, which is about what is in `b`.
+fn Stack.ground_below(s: Stack, move i: u64, b: BoxId, part: Area, paper: Option<css.Color>) -> Option<css.Color> {
+    let ground = ground_of(s.t, s.d, s.c)
     while i > 0 {
         i -= 1
         let step = s.steps[i]
@@ -1767,6 +1804,8 @@ priv fn Stack.ground_behind(s: Stack, b: BoxId, part: Area, paper: Option<css.Co
         let style: view css.Style = s.c.styles[x.style]
         // It is in this, which is only paler and begins with what is below.
         if step.does == .Open && step.run == 0 { continue }
+        // Others are aside together.
+        if step.does == .Close && s.reach_of_step(Step { does: .Open, ..step }).meet(part) != NO_AREA { return .None }
         if step.does == .Frame && style.box_shadow == 0 && style.border_image == 0 {
             // The ground of the page lies below everything, and not in its box.
             if step.b == ground && x.border == css.all_edges(0.0) && !frame_parts(s.t, s.d, x, style).2 { continue }
@@ -1778,7 +1817,9 @@ priv fn Stack.ground_behind(s: Stack, b: BoxId, part: Area, paper: Option<css.Co
         }
         let a = s.reach_of_step(step).meet(part)
         if a.right <= a.left || a.bottom <= a.top { continue }
-        let solid = if step.does == .Frame && step.b != ground && style.background == 0 { s.solid_part(step.b) } else { NO_AREA }
+        let is_plain = step.does == .Frame && step.b != ground && style.background == 0 && !s.c.shadows[style.box_shadow].any({ k => k.inset })
+        if is_plain && s.lies_on(step.b, s.window(b), part) { return .Some(style.background_color) }
+        let solid = if is_plain { inset(s.solid_part(step.b), x.border) } else { NO_AREA }
         return if solid.left <= part.left && solid.top <= part.top && solid.right >= part.right && solid.bottom >= part.bottom { .Some(style.background_color) } else { .None }
     }
     if ground.is_none() { return .Some(paper ?? paper_color(s.d, s.c)) }
@@ -1815,6 +1856,10 @@ pub struct Loose {
     pub below: u64
     /// How much one sees of it, from 0 to 1, where that is the most: a group can let what is below it through.
     pub shows: f32
+    /// The colour of its ground if that is over all of the view and above all that scrolls, or 0: there the page goes on below as if it weren't there. And where the
+    /// rest of it shows.
+    pub tint: u32 = 0
+    pub rest: Area = NO_AREA
 }
 
 pub fn Loose.moved(o: Loose, x: f32, y: f32) -> Loose { Loose { x: o.x + x, y: o.y + y, area: o.area.moved(x, y), clear: o.clear.moved(x, y), ..o } }
@@ -1902,39 +1947,68 @@ priv fn Stack.cleared(s: Stack) -> Vec<Loose> {
     for k in 0..all.len() { owners[all[k].b.i] = k.to_u32() }
     let ground = ground_of(s.t, s.d, s.c)
     let is_plain = ground.is_none() || s.c.styles[style_number(s.t, s.c, ground)].background == 0
-    // Whether what is below shows nowhere so far, and where a ground of its own is over all of that.
+    // Whether what is below shows nowhere so far, and where a ground of its own is over all of that, or the largest one of something in it.
     let bare = Vec.filled<bool>(all.len(), is_plain)
-    let solid = Vec.filled<Area>(all.len(), NO_AREA)
+    let (solid, inner) = (Vec.filled<Area>(all.len(), NO_AREA), Vec.filled<Area>(all.len(), NO_AREA))
     let depth: u32 = 0
     for step in s.steps {
         if step.does == .Open { depth += 1 } else if step.does == .Close { depth -= 1 }
         let b = if step.does == .Text { s.t.runs[step.run].parent } else { step.b }
         let owner = s.owner_of(mut owners, b)
         if owner != ALONG {
-            if step.does == .Frame && depth == 0 && step.b == all[owner].b {
-                solid[owner] = s.solid_part(b).meet(all[owner].area)
-                if solid[owner] != NO_AREA { all[owner].below = 0 }
+            if step.does == .Frame && depth == 0 {
+                let part = s.solid_part(b).meet(all[owner].area)
+                if step.b == all[owner].b {
+                    solid[owner] = part
+                    if part != NO_AREA { all[owner].below = 0 }
+                } else if size_of(part) > size_of(inner[owner]) { inner[owner] = part }
             }
+            // The first thing that it shows, be it the ground of a box in it.
+            if step.does == .Frame && depth == 0 && all[owner].tint == 0 && all[owner].rest == NO_AREA && s.is_tint(b) { all[owner].tint = s.c.styles[s.t.boxes[b.i].style].background_color.rgba }
+            else { all[owner].rest = all[owner].rest.join(s.shown_by(step)) }
             // What is seen through glass is never the same.
-            if s.c.styles[s.t.boxes[b.i].style].backdrop_filter != 0 { bare[owner] = false; solid[owner] = NO_AREA }
+            if s.c.styles[s.t.boxes[b.i].style].backdrop_filter != 0 { bare[owner] = false; solid[owner] = NO_AREA; inner[owner] = NO_AREA }
             continue
         }
-        let area = s.reach_of_step(step)
-        if step.does == .Scrollbars && b != PAGE { for bar in s.bars(b) { area = area.join(seen_from(s.panes, bar.track, s.seats[b.i].pane, 0)) } }
+        let area = s.shown_by(step)
         if area.right <= area.left { continue }
         for k in 0..all.len() {
             // Edges are drawn between pixels.
             let near = all[k].area.grow(2.0)
             if !area.touches(near) { continue }
+            all[k].tint = 0
             let x: view Box = s.t.boxes[b.i]
             all[k].below = (all[k].below ^ (x.node.i.to_u64() << 8 | x.pseudo.index())).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1)
             if step.does == .Frame && s.is_even(step.b, near) { continue }
             bare[k] = false
             if area.touches(solid[k]) { solid[k] = NO_AREA }
+            if area.touches(inner[k]) { inner[k] = NO_AREA }
         }
     }
-    for k in 0..all.len() { all[k].clear = if solid[k] == NO_AREA && bare[k] { all[k].area.grow(2.0) } else { solid[k] } }
+    for k in 0..all.len() {
+        if !bare[k] && size_of(inner[k]) > size_of(solid[k]) {
+            all[k].clear = inner[k]
+            all[k].below = 0
+        } else { all[k].clear = if solid[k] == NO_AREA && bare[k] { all[k].area.grow(2.0) } else { solid[k] } }
+    }
     all
+}
+
+/// Where a step shows something in the view, with the bars of a box that scrolls.
+priv fn Stack.shown_by(s: Stack, step: Step) -> Area {
+    let area = s.reach_of_step(step)
+    if step.does == .Scrollbars && step.b != PAGE { for bar in s.bars(step.b) { area = area.join(seen_from(s.panes, bar.track, s.seats[step.b.i].pane, 0)) } }
+    area
+}
+
+/// Whether the frame of a box is one colour over all of the view that one sees through.
+priv fn Stack.is_tint(s: Stack, b: BoxId) -> bool {
+    let x: view Box = s.t.boxes[b.i]
+    let (seat, style, all): (Seat, view css.Style, Area) = (s.seats[b.i], s.c.styles[x.style], s.panes[0].clip)
+    if style.background_color.rgba & 255 is 0 | 255 || style.background != 0 || style.border_image != 0 || style.backdrop_filter != 0 || style.box_shadow != 0 || !shows_frame(s.t, s.d, x, style) || !s.is_simple(x, style, seat)
+        || !radii_of(s.c, style, x, x.width, x.height).is_square() { return false }
+    let a = seen_from(s.panes, Area { left: seat.x + x.border.left, top: seat.y + x.border.top, right: seat.x + x.width - x.border.right, bottom: seat.y + x.height - x.border.bottom }, seat.pane, 0)
+    a.left <= all.left && a.top <= all.top && a.right >= all.right && a.bottom >= all.bottom
 }
 
 /// The loose box around `b`, or `b` itself, by its place in `apart`.
@@ -1954,8 +2028,39 @@ priv fn Stack.owner_of(s: Stack, mut owners: Vec<u32>, b: BoxId) -> u32 {
 priv fn Stack.solid_part(s: Stack, b: BoxId) -> Area {
     let x: view Box = s.t.boxes[b.i]
     let (seat, style): (Seat, view css.Style) = (s.seats[b.i], s.c.styles[x.style])
-    if style.background_color.rgba & 255 != 255 || !shows_frame(s.t, s.d, x, style) || !s.is_simple(x, style, seat) || !radii_of(s.c, style, x, x.width, x.height).is_square() { return NO_AREA }
-    seen_from(s.panes, Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }, seat.pane, 0)
+    if style.background_color.rgba & 255 != 255 || !shows_frame(s.t, s.d, x, style) || !s.is_simple(x, style, seat) { return NO_AREA }
+    // Without the rows where its corners are round.
+    let r = radii_of(s.c, style, x, x.width, x.height)
+    let (above, below) = (r.y[0].max(r.y[1]), r.y[2].max(r.y[3]))
+    if above + below >= x.height { return NO_AREA }
+    seen_from(s.panes, Area { left: seat.x, top: seat.y + above, right: seat.x + x.width, bottom: seat.y + x.height - below }, seat.pane, 0)
+}
+
+/// Whether all of this part of the view that shows through pane `window` is inside of box `g`, which is around that and has a ground of one colour. Its corners may be round
+/// where it cuts off by them what is in it, or where they are elsewhere. All of it is upright.
+priv fn Stack.lies_on(s: Stack, g: BoxId, window: u32, part: Area) -> bool {
+    let x: view Box = s.t.boxes[g.i]
+    let (seat, style): (Seat, view css.Style) = (s.seats[g.i], s.c.styles[x.style])
+    if style.background_color.rgba & 255 != 255 || !shows_frame(s.t, s.d, x, style) || x.kind != .Block || x.cuts.len != 0 || frame_parts(s.t, s.d, x, style).2 || x.pseudo is .Button | .Sign || flat_style(s.d, s.c, x, style).is_some() { return false }
+    let (at, cuts) = (window, false)
+    while at != seat.pane {
+        if at == 0 { return false }
+        cuts = cuts || at == s.window(g) && !s.panes[at].radii.is_square()
+        at = s.panes[at].up
+    }
+    // Where it is in the coordinates of the box, which lose a little.
+    let (p, all) = (seen_from(s.panes, part, 0, seat.pane, false), Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height })
+    let inside = inset(all, x.border).grow(0.02)
+    if p.left < inside.left || p.top < inside.top || p.right > inside.right || p.bottom > inside.bottom { return false }
+    let (r, edge) = (radii_of(s.c, style, x, x.width, x.height), 1.0 / s.c.scale)
+    if !cuts { for i in 0..4u64 {
+        let (wide, high) = (r.x[i], r.y[i])
+        // How far the corner of the part is from where that of the box begins to be round. With a pixel for its edge it has to be on this side of that.
+        let across = wide - (if i == 0 || i == 3 { p.left - all.left } else { all.right - p.right }) + edge
+        let down = high - (if i < 2 { p.top - all.top } else { all.bottom - p.bottom }) + edge
+        if wide > 0.0 && high > 0.0 && across > 0.0 && down > 0.0 && (r.shape[i] < 1.0 || (across / wide) * (across / wide) + (down / high) * (down / high) > 1.0) { return false }
+    } }
+    true
 }
 
 /// Whether the frame of a box looks the same all over the height of an area of the view, so that it doesn't matter how far that scrolls: it has one
@@ -1999,7 +2104,7 @@ priv fn blurs(c: css.Css, s: css.Style, does: StepKind) -> bool {
 /// What the steps from `i` on paint of the view, with the scrollbars of `scrollers` from `k` on.
 priv fn Stack.painted(s: Stack, move i: u64, k: u64) -> Area {
     let out = NO_AREA
-    for j in k..s.scrollers.len() { for bar in s.bars(s.scrollers[j]) { out = out.join(seen_from(s.panes, bar.track, s.seats[s.scrollers[j].i].pane, 0)) } }
+    for j in k..s.scrollers.len() { for bar in s.bars(s.scrollers[j].b) { out = out.join(seen_from(s.panes, bar.track, s.seats[s.scrollers[j].b.i].pane, 0)) } }
     while i < s.steps.len() {
         let step = s.steps[i]
         i += 1
@@ -2033,16 +2138,16 @@ priv fn Stack.most_seen(s: Stack, b: BoxId, i: u64) -> f32 {
 }
 
 /// How far a step paints in the view.
-priv fn Stack.reach_of_step(s: Stack, step: Step) -> Area {
+fn Stack.reach_of_step(s: Stack, step: Step) -> Area {
     let x: view Box = s.t.boxes[step.b.i]
     let (seat, style): (Seat, view css.Style) = (s.seats[step.b.i], s.c.styles[x.style])
     let (area, pane) = (NO_AREA, seat.pane)
     match step.does {
         .Open => { area = s.marks[step.b.i].reach; pane = s.roof(step.b) }
-        .Close | .Scrollbars | .Piece => {}
+        .Close | .Scrollbars | .Piece | .Hole => {}
         // Lines in the gaps can be farther out.
         .Frame => if shows_frame(s.t, s.d, x, style) { if frame_parts(s.t, s.d, x, style).2 { area = s.marks[step.b.i].reach; pane = s.roof(step.b) } else { area = reach_of(s.c, style, x, seat, NO_AREA) } }
-        .Outline => if style.visibility == .Visible { area = reach_of(s.c, s.c.styles[style_number(s.t, s.c, step.b)], x, seat, NO_AREA) }
+        .Outline => if style.visibility == .Visible { area = s.marks[step.b.i].reach; pane = s.roof(step.b) }
         .Content => if style.visibility == .Visible { area = s.marks[step.b.i].reach; pane = s.roof(step.b) }
         .Text => {
             let run: view Run = s.t.runs[step.run]
@@ -2141,9 +2246,16 @@ priv fn Stack.all_of(mut s: Stack, b: BoxId, depth: u32) {
     }
     for k in outlined..s.outlined.len() { s.push(.Outline, s.outlined[k]) }
     s.outlined.truncate(outlined)
+    for k in scrollers..s.scrollers.len() { if s.marks[s.scrollers[k].b.i].whole == b { s.scrollers[k].end = s.steps.len() } }
+    let (over, begins): (u64, Vec<u64>) = (i, [])
     while i < lifted.len() {
+        begins.push(s.steps.len())
         s.whole(BoxId { i: lifted[i].1 }, depth + 1)
         i += 1
+    }
+    for k in scrollers..s.scrollers.len() {
+        let x = s.scrollers[k].b
+        if s.marks[x.i].context == b && s.last_over(b, x) is .Some(last) { s.scrollers[k].end = if lifted[over..].find_index({ y => s.goes_first(b, last, y) }) is .Some(n) { begins[n] } else { s.steps.len() } }
     }
     if aside { s.steps.push(Step { does: .Close, b, line: 0, run: how }) }
     if is_loose(s.c.styles[style]) {
@@ -2167,6 +2279,92 @@ fn Stack.glides(s: Stack, b: BoxId) -> bool {
 fn Stack.is_bare(s: Stack, b: BoxId) -> bool {
     let x: view Box = s.t.boxes[b.i]
     x.kind == .Replaced && x.pseudo == .None && kind_of(s.d, x.node) is .Image | .Canvas && x.first.is_none() && !is_framed(s.c, s.c.styles[x.style])
+}
+
+/// Whether the letters of a run have a ground that goes along with them. Whatever stays in the window while the page scrolls, or may be moved by itself, is a picture of its own in
+/// Chrome, and letters in there have colours at their edges only where a box of that picture, around them or beside them, is opaque behind them and casts no shadow. The page has a
+/// ground for all others, but if it is `clear`.
+fn Stack.has_ground(s: Stack, step: Step, clear: bool) -> bool {
+    let from = s.t.runs[step.run].parent
+    let last = s.picture_of(from)
+    if last == PAGE && !clear { return true }
+    if last != PAGE && s.c.styles[s.t.boxes[last.i].style].will & css.WILL_HOLD_ALL != 0 { return false }
+    // What has to be covered, by the pane that the ground is in: the letters, and for one outside of a box that cuts them off or moves them all the room in that.
+    let (at, pane, area) = (from, s.seats[from.i].inner, run_area(s.t, s.seats[step.b.i], step.line, step.run))
+    let needs: Vec<(u32, Area)> = [(pane, area)]
+    while at.is_some() {
+        let x: view Box = s.t.boxes[at.i]
+        let (seat, style): (Seat, view css.Style) = (s.seats[at.i], s.c.styles[x.style])
+        // What scrolls takes its ground along, as large as all that is in it.
+        if has_slide(s.t, s.c, at) && shows_frame(s.t, s.d, x, style) && has_opaque_ground(s.c, style) { return true }
+        let box = Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }
+        let room = if style.overflow_x is .Scroll | .Auto || style.overflow_y is .Scroll | .Auto { EVERYWHERE } else { inset(inset(box, x.border), x.padding) }
+        for (to, all) in [(seat.pane, room), (if at == last { seat.pane } else { s.seats[x.parent.i].inner }, box)] {
+            if to == pane { continue }
+            area = seen_from(s.panes, if needs.len() == 1 { area.join(all) } else { area }, pane, to)
+            needs.push((to, area))
+            pane = to
+        }
+        if at == last { break }
+        at = x.parent
+    }
+    s.grounds.any({ g => g.last == last && s.covers(g, from, needs) })
+}
+
+/// Finds all grounds in view that `has_ground` may need. Otherwise each run would look through all steps for one.
+fn Stack.note_grounds(mut s: Stack, clear: bool) {
+    let out: Vec<Under> = []
+    for o in s.steps {
+        let x: view Box = s.t.boxes[o.b.i]
+        let (seat, style): (Seat, view css.Style) = (s.seats[o.b.i], s.c.styles[x.style])
+        // One without a place, a blur and a spread of its own shows nothing. All others count, also those that nobody can see: measured in Chrome.
+        let casts = s.c.shadows[style.box_shadow].any({ w => !w.inset && (w.x, w.y, w.blur, w.spread) != (0.0, 0.0, 0.0, 0.0) })
+        if o.does != .Frame || !has_opaque_ground(s.c, style) || !shows_frame(s.t, s.d, x, style) || casts { continue }
+        let last = s.picture_of(o.b)
+        if last == PAGE && !clear { continue }
+        // How much round corners take away at each side: in Chrome between .2985 and .325 of their size.
+        let r = radii_of(s.c, style, x, x.width, x.height)
+        let lost = css.Edges { top: r.y[0].max(r.y[1]) * 0.3, right: r.x[1].max(r.x[2]) * 0.3, bottom: r.y[2].max(r.y[3]) * 0.3, left: r.x[0].max(r.x[3]) * 0.3 }
+        out.push(Under { b: o.b, last, pane: seat.pane, part: inset(Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }, lost) })
+    }
+    s.grounds = move out
+}
+
+/// Whether a ground does for the letters in `from` what `has_ground` needs.
+// shortcut: one ground has to cover all of it, join those beside each other once letters over two of them turn out grey
+priv fn Stack.covers(s: Stack, g: Under, from: BoxId, needs: Vec<(u32, Area)>) -> bool {
+    // The first pane of them that it is in.
+    let (pane, all) = needs.find({ n =>
+        let at = g.pane
+        while at > n.0 { at = s.panes[at].up }
+        at == n.0
+    }) ?? return false
+    let part = seen_from(s.panes, g.part, g.pane, pane)
+    if part.left > all.left || part.top > all.top || part.right < all.right || part.bottom < all.bottom { return false }
+    // What is paler, or looks otherwise than it is drawn, is no ground for what isn't in there, too.
+    let at = g.b
+    while !is_box_in(s.t, from, at) {
+        if lies_apart(s.c, s.c.styles[s.t.boxes[at.i].style]) { return false }
+        at = s.t.boxes[at.i].parent
+    }
+    true
+}
+
+// shortcut: a picture may be opaque, too, ask `Images` once letters on one turn out grey in a head that stays
+priv fn has_opaque_ground(c: css.Css, s: css.Style) -> bool {
+    s.background_color.rgba & 255 == 255 || c.backgrounds[s.background].any({ x => x.image is .Gradient(i) && (x.size == .Auto || x.repeat_x == .Repeat && x.repeat_y == .Repeat) && c.gradients[i].stops.all({ g => g.hint || g.color.rgba & 255 == 255 }) })
+}
+
+/// The box whose picture `b` is in, as `has_ground` has it, or the page.
+priv fn Stack.picture_of(s: Stack, b: BoxId) -> BoxId {
+    let at = s.marks[b.i].context
+    while at != PAGE && at.is_some() {
+        let style: view css.Style = s.c.styles[s.t.boxes[at.i].style]
+        // shortcut: in Chrome what follows an anchor in a box that scrolls, and isn't in there itself, is one as well, with grey letters, add it once somebody wants those
+        if style.position is .Fixed | .Sticky || style.will & (css.WILL_HOLD_ALL | css.WILL_GROUP) != 0 || style.hides_back || s.c.names_space(style) { return at }
+        at = s.marks[s.t.boxes[at.i].parent.i].context
+    }
+    PAGE
 }
 
 /// Whether a box in this one shows what is below it through a filter, and sees no farther than this one, since that does the same,
@@ -2196,7 +2394,7 @@ priv fn Stack.lifted(s: Stack, b: BoxId) -> (Vec<(u64, u32)>, u64) {
     if keeps_depth(s.c.styles[s.t.boxes[b.i].style]) { return s.by_depth(b) }
     while at.is_some() {
         let m = s.marks[at.i]
-        if s.in_view(at) || keeps_depth(s.c.styles[s.t.boxes[at.i].style]) { out.push(((m.z.to_i64() + 0x8000_0000).to_u64() << 32 | first_piece(s.t, at).i.to_u64(), at.i)) }
+        if s.in_view(at) || keeps_depth(s.c.styles[s.t.boxes[at.i].style]) { out.push(s.lifted_key(at)) }
         at = m.next
     }
     js.sort(mut out)
@@ -2207,6 +2405,30 @@ priv fn Stack.lifted(s: Stack, b: BoxId) -> (Vec<(u64, u32)>, u64) {
         out = [out[i] for i in all]
     }
     (move out, 0)
+}
+
+/// The last of the boxes that the stacking context `b` lifts over its text out of the window of `x`, by its key in `lifted`. It may be out of view, as the scrollbars of `x` lie over it all
+/// the same: what they lie under can't depend on which part is painted.
+priv fn Stack.last_over(s: Stack, b: BoxId, x: BoxId) -> Option<(u64, u32)> {
+    let (window, at, out): (u32, BoxId, Option<(u64, u32)>) = (s.window(x), s.marks[b.i].lifted, .None)
+    while at.is_some() {
+        let (m, pane) = (s.marks[at.i], s.seats[at.i].pane)
+        while pane > window { pane = s.panes[pane].up }
+        if m.z >= 0 && pane == window {
+            let key = s.lifted_key(at)
+            if !(out is .Some(last) && s.goes_first(b, key, last)) { out = .Some(key) }
+        }
+        at = m.next
+    }
+    out
+}
+
+priv fn Stack.lifted_key(s: Stack, b: BoxId) -> (u64, u32) { ((s.marks[b.i].z.to_i64() + 0x8000_0000).to_u64() << 32 | first_piece(s.t, b).i.to_u64(), b.i) }
+
+/// Whether `b` paints the first of two boxes that it lifts before the other. Where they are in space together it never says so, as their keys don't tell.
+priv fn Stack.goes_first(s: Stack, b: BoxId, x: (u64, u32), y: (u64, u32)) -> bool {
+    let way = if s.marks[b.i].sorts_inside && x.0 >> 32 == y.0 >> 32 { s.path(BoxId { i: x.0.to_u32() }, b).cmp(s.path(BoxId { i: y.0.to_u32() }, b)) } else { Ordering.Equal }
+    way == .Less || way == .Equal && x < y
 }
 
 /// Where a box comes in `outer` when items go by their `order`: a list to compare, of the containers with such items that it is in
@@ -2265,36 +2487,20 @@ priv fn Stack.frame(mut s: Stack, b: BoxId) {
     s.push(.Frame, b)
     if s.marks[b.i].has_outline { s.outlined.push(b) }
     let seat = s.seats[b.i]
-    if b == PAGE || seat.inner != seat.pane && s.panes[s.window(b)].scrolls && s.c.styles[s.t.boxes[b.i].style].visibility == .Visible { s.scrollers.push(b) }
+    if b == PAGE || seat.inner != seat.pane && s.panes[s.window(b)].scrolls != (false, false) && s.c.styles[s.t.boxes[b.i].style].visibility == .Visible { s.scrollers.push(Scroller { b, end: s.steps.len() }) }
 }
 
-/// The scrollbars of a box lie over all that moves with it, and under what lies over the box.
+/// Puts the scrollbars in between the steps. Of boxes that end together, the inner one comes first. Those of the page lie over everything.
 fn Stack.add_bars(mut s: Stack) {
-    // By pane: how many steps there are up to the last one that is seen through it.
-    let upto = Vec.filled<u32>(s.panes.len(), 0)
-    for i in 0..s.steps.len() {
-        let seat = s.seats[s.steps[i].b.i]
-        upto[if s.steps[i].does is .Open | .Close | .Outline { seat.pane } else { seat.inner }] = i.to_u32() + 1
-    }
-    let i = upto.len()
-    while i > 1 {
-        i -= 1
-        // A pane has a smaller number than those in it.
-        let up = s.panes[i].up
-        if upto[i] > upto[up] { upto[up] = upto[i] }
-    }
-    // Of boxes that end together, the inner one comes first. Those of the page lie over everything.
-    let bars = [(upto[s.window(b)], u32.MAX - s.window(b), b.i) for b in s.scrollers]
+    let bars = [(if x.b == PAGE { s.steps.len() } else { x.end }, u32.MAX - s.window(x.b), x.b.i) for x in s.scrollers]
     js.sort(mut bars)
-    let steps: Vec<Step> = []
-    let k: u64 = 0
-    for i in 0..s.steps.len() {
-        steps.push(s.steps[i])
-        while k < bars.len() && bars[k].0 == i.to_u32() + 1 {
-            steps.push(Step { does: .Scrollbars, b: BoxId { i: bars[k].2 }, line: 0, run: 0 })
-            k += 1
-        }
+    let (steps, at): (Vec<Step>, u64) = ([], 0)
+    for (end, _, b) in bars {
+        for i in at..end { steps.push(s.steps[i]) }
+        steps.push(Step { does: .Scrollbars, b: BoxId { i: b }, line: 0, run: 0 })
+        at = end
     }
+    for i in at..s.steps.len() { steps.push(s.steps[i]) }
     s.steps = move steps
 }
 
@@ -2404,7 +2610,11 @@ priv fn Stack.text(mut s: Stack, mut pen: Pen, until: u32) {
         if run < runs.from { continue }
         let up = s.t.runs[run].parent
         let seen = s.panes[s.seats[up.i].inner].seen
-        if s.marks[up.i].whole != pen.whole || !s.ink(s.seats[pen.holder.i], line, run).touches(seen) { continue }
+        if s.marks[up.i].whole != pen.whole { continue }
+        // What is selected is as high as the line, and as wide as that where it is turned.
+        let (own, all) = (s.ink(s.seats[pen.holder.i], line, run), s.on_line(pen.holder, line))
+        let reach = if s.t.lines[line].turn == .None { Area { top: own.top.min(all.top), bottom: own.bottom.max(all.bottom), ..own } } else { Area { left: own.left.min(all.left), right: own.right.max(all.right), ..own } }
+        if !reach.touches(seen) { continue }
         s.open_inline(up, 0)
         s.steps.push(Step { does: .Text, b: pen.holder, line, run })
     }

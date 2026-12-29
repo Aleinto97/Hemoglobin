@@ -17,6 +17,9 @@ priv struct Desktop {
     /// What the desktop says about how the user wants programs to look.
     wishes: hemo.window.Wishes
     choosers: hemo.window.Choosers = hemo.window.Choosers {}
+    /// One Save as at a time: its window and download. A reply is never a file for a page.
+    saving: Option<(u32, u32)> = .None
+    saves: hemo.window.Choosers = hemo.window.Choosers {}
     /// What it shows for pages.
     notices: hemo.window.Notices = hemo.window.Notices {}
     remote: hemo.window.Remote = hemo.window.Remote {}
@@ -142,10 +145,10 @@ priv struct Shell {
     /// The mouse belongs to the interface. While a button is down it stays with whoever has it.
     over_face: bool = false
     is_held: bool = false
-    /// `only_wakes`.
-    wakes: bool = false
+    /// `woken`.
+    woke_at: Option<(f32, f32)> = .None
     face_cursor: css.Cursor = .Default
-    page_cursor: css.Cursor = .Default
+    page_look: hemo.Look = hemo.Look {}
     /// Where the mouse was last.
     mouse_at: (f32, f32)
     /// The page that has the mouse for itself, and how far that went in it. The pointer stays in the window all the same: it goes back
@@ -176,10 +179,12 @@ priv struct Shell {
     pinched: f32 = 0.0
     /// The questions to the page, about shortcuts and file drops, have separate answers.
     asked: u32 = 0
-    /// A shortcut of which the page heard first, as it may have its own for that, and when we do ours whatever it does. The number of
+    /// A shortcut of which that page heard first, as it may have its own for that, and when we do ours whatever it does. The number of
     /// that question, and what the user typed meanwhile.
-    hope: Option<(str, u64)> = .None
+    hope: Option<(str, u32, u64)> = .None
     hopes: u32 = 0
+    /// The tab that showed when the user pressed it.
+    hope_tab: u32 = 0
     /// The key that was taken last, as the system has it. Others may wait behind it: `later`.
     raw: hemo.window.RawKey = hemo.window.RawKey { symbol: 0, code: 0, state: 0, down: false }
     /// Saving a file has to wait for the page's answer, not the next key. The question and the page that heard it.
@@ -245,7 +250,7 @@ priv struct Shell {
     dropped: Option<(u32, u32, Vec<str>)> = .None
     /// The page that the menu of the right button is about.
     menu_by: u32 = 0
-    /// The page that waits for files, or 0 when the user opens one, which ones it takes, and the folder to look in first.
+    /// The page that waits for files, OPEN, STARS, IMPORT or 0 for none, which ones it takes, and the folder to look in first.
     picking: u32 = 0
     accept: str = ""
     /// It wants all that is in a folder.
@@ -289,12 +294,14 @@ const WARNING: u64 = 8_000_000_000
 const HINT_AFTER: u64 = 500_000_000
 /// How long an input method may think about a key.
 const THINKING: u64 = 1_000_000_000
-/// How long a page may think about a shortcut.
+/// How long a page may be busy with something else before it hears of a shortcut. Once its scripts are at it they have as long as for a click.
 const PATIENCE: u64 = 200_000_000
 /// With more parts than that all of the window may as well be drawn.
 const MANY_PARTS: u64 = 100
 /// How far fingers go for the last page or the next one.
 const SWIPE_FAR: f32 = 110.0
+/// So far the mouse goes with its button down before that is a pull, and not a hand that isn't still.
+const PULLS: f32 = 8.0
 /// A screen that says nothing for so long is off, or shows other windows.
 const NO_BEAT: u64 = 50_000_000
 
@@ -311,7 +318,7 @@ const LONG_ENOUGH: u64 = 20_000_000_000
 const FREE: u64 = 1_250_000_000
 
 /// Shows the browser in windows until the user closes the last one, or on a Mac until they quit. `wishes`: how the user wants it to look.
-pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.window.Wishes) -> bool
+pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.window.Wishes) -> Option<hemo.Restart>
     needs { Desk, std.tasks.Tasks }
     fails { hemo.window.NoDisplay, std.sys.IoError } {
     let (has_agents, is_private) = (!options.only_opens, options.private_of != "")
@@ -346,7 +353,7 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
         shells[0].find_method(d)
         options.view = shells[0].page_view(d)
     }
-    let (again, goes_on, begun, font) = (options.again, false, std.sys.Clock.now(), hemo.last_font(options))
+    let (again, calm, goes_on, begun, font) = (options.again, options.calm, false, std.sys.Clock.now(), hemo.last_font(options))
     // Whoever ends the session says so with a signal, and what the user did last is still to be saved.
     let signals = std.sys.Signals.open([.Term, .Hup, .Int])?
     let ends = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
@@ -361,7 +368,7 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
             shells[0].begin(mut d, mut b, b.front())
             for a in addresses { let _ = b.open_tab(a, true) }
             if b.tabs.is_empty() { shells[0].act(mut d, mut b, "new tab") }
-            if again { shells[0].reopen(mut b) }
+            if again { shells[0].reopen(mut b, calm) }
         }
         b.look_for_newer()
         read(mut shells, mut d, mut b)
@@ -372,6 +379,7 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
         })
         // On a Mac and on Windows the windows are in a process of their own, and much code of the system with them. If that breaks the browser begins anew with all tabs, as after an
         // update, but not if it broke right away, or whenever somebody ended it by force.
+        if !d.done || d.lost != "" { b.newer.again = false }
         goes_on = d.done && (b.newer.again || d.lost != "" && !has_agents && !is_private && std.sys.Clock.now() > begun + LONG_ENOUGH && d.display.broke())
         // Somebody may have moved it since.
         if shells.find_index({ s => s.id == b.front() }) is .Some(i) { shells[i].note_shape(mut d, b) }
@@ -380,9 +388,9 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
         d.display.leave()
     }? }
     std.sys.Signals.close(move signals) ?? ()
-    ended?
+    let restart = ended?
     if d.lost != "" && !goes_on { fail hemo.window.NoDisplay { why: d.lost.clone() } }
-    goes_on
+    if goes_on { .Some(move restart) } else { .None }
 }
 
 /// Goes over to the display that has the small window, or back to that of the others.
@@ -412,12 +420,15 @@ priv fn go_on(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, has_a
             due = std.num.min(due, d.display.due)
             d.turn(false)
         }
+        if std.sys.Clock.now() >= d.wishes.settles_at { d.wishes.settle() }
+        due = std.num.min(due, d.wishes.settles_at)
         if d.wishes.fd() >= 0 { watches.push(hemo.Watch { fd: d.wishes.fd(), write: d.wishes.flush() }) }
         if d.keyring.fd() >= 0 { watches.push(hemo.Watch { fd: d.keyring.fd(), write: d.keyring.flush() }) }
         if d.finder.fd() >= 0 { watches.push(hemo.Watch { fd: d.finder.fd(), write: d.finder.flush() }) }
         if d.notices.bus.fd >= 0 { watches.push(hemo.Watch { fd: d.notices.bus.fd, write: d.notices.bus.flush() }) }
         if d.remote.bus.fd >= 0 { watches.push(hemo.Watch { fd: d.remote.bus.fd, write: d.remote.bus.flush() }) }
         for fd in d.choosers.fds() { watches.push(hemo.Watch { fd }) }
+        for fd in d.saves.fds() { watches.push(hemo.Watch { fd }) }
         for s in mut shells {
             watches.append_move(s.access.watches())
             if s.method.fd >= 0 { watches.push(hemo.Watch { fd: s.method.fd, write: s.method.flush() }) }
@@ -489,7 +500,7 @@ pub fn show(mut b: hemo.Browser, id: u32, hear: (mut hemo.Browser, move hemo.New
 }
 
 /// Opens a private window. On a Mac that is one app with the others.
-priv fn open_private(mut d: Desktop, b: hemo.Browser, addresses: [str] = []) needs { Desk } { if d.stays { d.display.start_guest(b.private_words(addresses)) } else { b.open_private() } }
+priv fn open_private(mut d: Desktop, b: hemo.Browser, addresses: [str] = []) needs { Desk } { if d.stays { d.display.start_guest(b.private_words(addresses)) } else { b.open_private(addresses) } }
 
 /// Opens a window, where `size` is for its page. Without one it is as the last one was, but not over all of the screen if it `is_apart`. It has
 /// nothing in it yet.
@@ -678,8 +689,9 @@ priv fn Shell.close(move s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
         b.unwatch(s.method.fd)
         s.method.close()
     }
+    end_files(mut d.choosers, mut b, s.id, mut s.picking)
+    if d.saving is .Some((id, ask)) && id == s.id { d.finish_save(mut b, ask, .Some("")) }
     b.close_front(s.id)
-    d.choosers.leave(s.id)
     d.display.close_window(s.w)
 }
 
@@ -688,7 +700,7 @@ priv fn Shell.due(s: Shell, d: Desktop, b: hemo.Browser) -> u64 needs { Desk } {
     let answer_due = if s.offered.is_empty() { std.u64.MAX } else { s.offered_at + THINKING }
     let beat_due = if s.asked_at == 0 { std.u64.MAX } else { s.asked_at + NO_BEAT }
     let whole_due = if s.lacks_page(d, b) { s.page_by } else if s.waits_for_rest(d, b) { s.whole_by } else { std.u64.MAX }
-    let hope_due = if s.hope is .Some((_, at)) { at } else { std.u64.MAX }
+    let hope_due = if s.hope is .Some((_, _, at)) { at } else { std.u64.MAX }
     let due = s.access.due()
     for at in [s.hint_at, answer_due, beat_due, whole_due, hope_due] { due = std.num.min(due, at) }
     due
@@ -697,12 +709,20 @@ priv fn Shell.due(s: Shell, d: Desktop, b: hemo.Browser) -> u64 needs { Desk } {
 /// Does that, and draws what changed.
 priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
     let now = std.sys.Clock.now()
+    if s.picking != 0 && s.picking < OPEN && b.window_of(s.picking) != s.id {
+        end_files(mut d.choosers, mut b, s.id, mut s.picking)
+        s.tell(mut b, "pick", "null")
+    }
+    if s.choosing != 0 && (s.is_choosing || s.is_typing) && b.window_of(s.choosing) != s.id {
+        s.choosing = 0
+        s.tell(mut b, "left field", "null")
+    }
     if now >= s.hint_at {
         s.hint_at = std.u64.MAX
         s.is_hinting = true
         s.tell(mut b, "hint", "{\"text\":${quote(s.hint)},\"x\":${s.mouse_at.0},\"y\":${s.mouse_at.1}}")
     }
-    if s.hope is .Some((_, at)) && now >= at { s.end_hope(mut d, mut b, false) }
+    if s.hope is .Some((_, asked, at)) && (now >= at || !can_answer(b, asked)) { s.end_hope(mut d, mut b, false) }
     if !s.offered.is_empty() && now >= s.offered_at + THINKING { s.lose_method(mut d, mut b) }
     if s.asked_at != 0 && now >= s.asked_at + NO_BEAT { s.beat(mut b, 0) }
     s.access.work(mut b, if s.access.is_on() { s.sight(d, b) } else { hemo.access.Sight {} })
@@ -745,9 +765,14 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
                 }
                 return d.turn(false)
             }
+            if d.saves.fds().contains(fd) {
+                let (ask, _, paths) = d.saves.hear(fd) ?? return
+                return d.finish_save(mut b, ask, if paths is .Some(all) { .Some(if all.len() == 1 { all[0].clone() } else { "" }) } else { .None })
+            }
             if d.choosers.fds().contains(fd) {
                 let (id, many, paths) = d.choosers.hear(fd) ?? return
                 b.unwatch(fd)
+                if move d.choosers.leave(id) is .Some(p) { p.stop() }
                 let i = shells.find_index({ s => s.id == id }) ?? return
                 return if paths is .Some(all) { shells[i].chose(mut b, all) } else { shells[i].list_files(mut b, many) }
             }
@@ -789,7 +814,7 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
             if std.os.linux() { d.wishes.downloading(on) } else { d.display.downloading(on) }
             if std.os.macos() { d.display.show_files([(x.part(), x.got, x.size ?? 0) for x in b.downloads if x.is_users() && x.is_running() && x.got > 0 && x.size is .Some(_)]) }
             for s in mut shells { s.tell_files(mut d, mut b) }
-            return
+            return d.ask_save(shells, mut b)
         }
         .Saved(path) => return d.display.note_saved(path)
         .Notify { page: number, id, key, title, text, buttons, picture, stays } => {
@@ -863,8 +888,8 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             }
             if !by_itself && !s.ahead.contains(page) { s.ahead.push(page) }
         }
-        .Cursor { page, cursor } => {
-            if page == s.face { s.face_cursor = cursor } else if page == s.page_of(s.over) { s.page_cursor = cursor }
+        .Cursor { page, look } => {
+            if page == s.face { s.face_cursor = look.name } else if page == s.page_of(s.over) { s.page_look = look.clone() }
             s.point(mut d)
         }
         .Hint { page, text } => if page == s.under() { s.note_hint(mut b, text) }
@@ -927,6 +952,10 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: he
             d.display.paste(s.w, .Primary)
         }
         .Took { page, ask, used } => {
+            let .Some(used) = used else {
+                if ask == s.hopes && s.hope is .Some((what, asked, _)) { s.hope = .Some((what.clone(), asked, std.sys.Clock.now() + hemo.STUCK)) }
+                return
+            }
             let tab = b.active_in(s.id)
             // A frame of the page hears the key, too.
             let top_page = if b.top_of(page) is .Some((top, _)) { top } else { page }
@@ -1037,7 +1066,7 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
         s.shown = b.tabs[i].page
         s.is_empty = is_empty
         s.tell_caret(mut d, mut b)
-        s.page_cursor = css.Cursor.at(b.tabs[i].cursor.to_u64())
+        s.page_look = b.tabs[i].look.clone()
         s.point(mut d)
         s.soil_all()
     }
@@ -1085,7 +1114,7 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { 
     }
     let newer = "[${quote(b.newer())},\"${b.update_goes()}\"]"
     if std.mem.replace(mut s.newer, newer.clone()) != newer { s.tell(mut b, "newer", newer) }
-    let state = describe(s.id, b.tabs, b.starred_tabs(), active, s.lacks_place() || full, b.can_reopen(), b.is_driven, agents, b.quiet(), b.space_of(s.id), [b.tabs[t].id for t in 0..b.tabs.len() if !b.is_here(t)], !full, s.look.night, b.has_film(s.id))
+    let state = describe(s.id, b.tabs, b.starred_tabs(), active, s.lacks_place() || full, b.can_reopen(), b.is_driven, agents, b.quiet(), b.space_of(s.id), [b.tabs[t].id for t in 0..b.tabs.len() if !b.is_here(t)], !full, s.look.night, b.has_film(s.id), b.usual_zoom(i))
     if state != s.told {
         s.tell(mut b, "state", state)
         s.told = state
@@ -1144,7 +1173,7 @@ priv fn dimmed(t: hemo.Tab, can_reopen: bool) -> Vec<str> {
 /// The state of the tabs of a window, for its interface. `starred`: those with a bookmark. `is_driven`: by a test suite, which may write into
 /// empty tabs. `agents`: what `agent_in` says of each, as JSON. `quiet`: `Browser.quiet`. `has_rows`: no page fills the screen alone. `night`: `Look.night`.
 /// `has_film`: `Browser.has_film`.
-priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, full_screen: bool, can_reopen: bool, is_driven: bool, agents: [str], quiet: str = "", space: u32 = 0, elsewhere: Vec<u32> = [], has_rows: bool = true, night: bool = false, has_film: bool = false) -> str {
+priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, full_screen: bool, can_reopen: bool, is_driven: bool, agents: [str], quiet: str = "", space: u32 = 0, elsewhere: Vec<u32> = [], has_rows: bool = true, night: bool = false, has_film: bool = false, usual_zoom: f32 = 1.0) -> str {
     let all: Vec<str> = []
     for t in tabs {
         if t.window != window { continue }
@@ -1167,7 +1196,7 @@ priv fn describe(window: u32, tabs: [hemo.Tab], starred: [u32], active: u32, ful
         let how = "\"fresh\":${!is_driven && t.is_fresh()},\"settings\":${t.is_settings()},\"crashed\":${quote(t.crashed)},\"stuck\":${t.is_stuck},\"failed\":${t.is_failed()},\"heard\":${t.is_heard},\"captures\":${quote(t.captures)},\"silent\":${t.is_silent},\"starred\":${starred.any({ id => id == t.id })},\"apart\":${!hemo.is_ours(t.user)},\"asks\":${quote_some(t.asked())},\"home\":${quote(t.home)},\"gone\":${t.is_gone()},\"space\":${t.space},\"everywhere\":${t.is_everywhere()},\"row\":${if has_rows { t.row } else { 0 }},\"part\":${t.part},\"here\":${!elsewhere.contains(t.id)},\"agent\":${if all.len() < agents.len() { agents[all.len()].clone() } else { "null" }}"
         all.push("{$what,$how,\"loading\":${t.loading},\"can_back\":${t.can_back()},\"can_forward\":${t.can_forward()},\"safety\":\"$safety\",\"zoom\":${t.zoom}}")
     }
-    "{\"tabs\":[${std.text.join(all, ",")}],\"active\":$active,\"full_screen\":$full_screen,\"can_reopen\":$can_reopen,\"quiet\":\"$quiet\",\"space\":$space,\"night\":$night,\"film\":$has_film}"
+    "{\"tabs\":[${std.text.join(all, ",")}],\"active\":$active,\"full_screen\":$full_screen,\"can_reopen\":$can_reopen,\"quiet\":\"$quiet\",\"space\":$space,\"night\":$night,\"film\":$has_film,\"usual_zoom\":$usual_zoom}"
 }
 
 /// What stays at the side, for the interface, and the spaces.
@@ -1266,7 +1295,7 @@ priv fn Shell.save(mut s: Shell, mut b: hemo.Browser, a: hemo.Answer) needs { De
         std.sys.Fs.write_atomic(path, a.data)?
         "Saved as $path"
     } catch {
-        std.sys.IoError { kind, .. } => "The picture could not be saved as $path: ${kind.message()}"
+        std.sys.IoError { kind, .. } => "The picture could not be saved as $path: ${hemo.trouble(kind)}"
     }
     s.tell(mut b, "notice", quote(text))
 }
@@ -1349,7 +1378,9 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
             }
             let (across, scale) = (part.x1 - part.x0, s.scale(d))
             let spot = desk.Spot { x: part.x0.to_f32() / scale, y: part.y0.to_f32() / scale, width: across.to_f32() / scale, height: (part.y1 - part.y0).to_f32() / scale }
-            if !d.display.give(s.w, desk.Load { is_tab: true }, spot, across, [faded(c) for c in picture]) { return "{\"result\":false}" }
+            let url = word(p, "url")
+            let what = if url == "" { desk.Load { is_tab: true } } else { desk.Load { text: url.clone(), html: word(p, "html"), url, name: word(p, "name") } }
+            if !d.display.give(s.w, what, spot, across, [faded(c) for c in picture]) { return "{\"result\":false}" }
             s.is_held = false
             return "{\"result\":true}"
         }
@@ -1376,6 +1407,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         "ui.pin" => b.pin(number(p.get_view("tab")).to_u32(), word(p, "what"), word(p, "into"), word(p, "before"), word(p, "from"), word(p, "name"))
         "ui.unpin" => b.unpin(word(p, "what"), word(p, "folder"), if is_on(p, "stays") { s.id } else { 0 })
         "ui.name_pin" => b.rename_pin(word(p, "what"), word(p, "folder"), word(p, "name"))
+        "ui.star" => return "{\"result\":${quote(b.edit_star(word(p, "url"), word(p, "name"), (word(p, "folder"), word(p, "into"))))}}"
         "ui.open_pin" => b.open_pin(word(p, "what"), word(p, "folder"), s.id)
         "ui.space" => b.go_to_space(s.id, number(p.get_view("to")).to_u32())
         "ui.next_space" => b.next_space(s.id, is_on(p, "back"))
@@ -1407,16 +1439,30 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         "ui.save" => b.save_address(b.active_in(s.id), word(p, "url"))
         "ui.key" => s.act(mut d, mut b, word(p, "do"))
         "ui.open" => {
-            let (address, _) = lead(word(p, "url"), b.search())
+            let (guest, from) = (is_on(p, "private"), number(p.get_view("kin")).to_u32())
+            let apart = guest || is_on(p, "new_window")
+            let address = word(p, "url")
+            if from == 0 && !apart { address = lead(address, b.search()).0 }
             // What a page leads to has the cookies of that page. `kin`: its tab.
-            let from = number(p.get_view("kin")).to_u32()
             let user = 0u32
-            if b.tabs.find_index({ t => t.id == from }) is .Some(i) {
+            if from != 0 || apart {
+                let i = b.tab(from) ?? return "{}"
                 user = b.tabs[i].user
-                if (try { hemo.net.keeps_out(url.parse(b.tabs[i].url, .None)?, url.parse(address, .None)?) }) is .Ok(.Some(why)) { s.tell(mut b, "notice", quote(why)); return "{}" }
+                // A link may become a program argument. Only pass a parsed address, never a search or a path from the page.
+                let to = (try url.parse(address, .None)).ok() ?? return "{}"
+                if apart {
+                    if b.top_of(s.menu_by) != .Some((s.shown, from)) || !(to.scheme is "http" | "https" | "file") { return "{}" }
+                    to.username = ""
+                    to.password = ""
+                }
+                address = to.text()
+                let source = (try url.parse(if apart { b.url_of_page(s.menu_by) } else { b.tabs[i].url.clone() }, .None)).ok() ?? return "{}"
+                if hemo.net.keeps_out(source, to) is .Some(why) { s.tell(mut b, "notice", quote(why)); return "{}" }
             }
             let beside = number(p.get_view("beside")).to_u32()
-            if beside != 0 {
+            if guest { open_private(mut d, b, [address.clone()]) }
+            else if apart { b.open_window(address, user, from) }
+            else if beside != 0 {
                 let id = b.open_tab(address, false, user, beside)
                 if !b.put_beside(id, beside, is_on(p, "left")) { b.select(id) }
             }
@@ -1452,7 +1498,9 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         }
         "ui.forget" => {
             let address = word(p, "url")
-            if address == "" { b.forget_last() } else if is_on(p, "starred") { b.set_star(address, "", false, word(p, "folder").replace(" / ", "/")) } else { b.forget(address) }
+            if address == "" { b.forget_last() } else if is_on(p, "starred") {
+                return "{\"result\":${b.set_star(address, "", false, word(p, "folder").replace(" / ", "/"))}}"
+            } else { b.forget(address) }
         }
         "ui.reopen" => s.reopen(mut b)
         "ui.file" => s.do_file(mut d, mut b, number(p.get_view("id")).to_u32(), word(p, "do"))
@@ -1510,7 +1558,11 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         }
         "ui.privacy" => if !(std.os.target() is .Linux) { s.start(mut d, hemo.privacy_settings(word(p, "what"))) }
         "ui.end_visit" => b.end_visit(s.id)
-        "ui.update" => if b.update_goes() != "there" { b.update() } else if s.may_quit(mut b) { b.start_again() }
+        "ui.update" => if b.update_goes() != "there" { b.update() } else if b.newer() != "" && !b.newer.again {
+            let question = b.restart_question(d.stays && d.display.has_guests())
+            // Ask again if a download began while the question was up.
+            if question == "" || word(p, "answer") == question { b.start_again() } else { s.tell(mut b, "restart", quote(question)) }
+        }
         "ui.keep" => b.keep_icon(word(p, "url"), word(p, "icon"))
         "ui.print" => {
             // It is on its way sheet by sheet, and stays as it is.
@@ -1572,7 +1624,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, name: str
         "ui.folder" => return try {
             "{\"result\":{${look_into(word(p, "path"), s.accept)?}}}"
         } catch {
-            std.sys.IoError { kind, .. } => "{\"error\":${quote(kind.message())}}"
+            std.sys.IoError { kind, .. } => "{\"error\":${quote(hemo.trouble(kind))}}"
         }
         "ui.pick" => {
             let paths: Vec<str> = []
@@ -1593,6 +1645,8 @@ priv fn describe_settings(d: Desktop, b: hemo.Browser) -> str needs { Desk } {
     if b.quiet() != "" { out.push("\"quiet\":${b.quiet() == "on"},\"allowed\":[${std.text.join([quote(x) for x in b.profile.quiet.but], ",")}]") }
     if !b.is_private() { out.push("\"dark\":\"${hemo.dark_word(d.dark)}\",\"night\":${d.night}") }
     if !b.is_private() && b.profile.own != "" {
+        out.push("\"zoom\":${(b.profile.default_zoom * 100.0).round().to_u32()}")
+        out.push("\"ask-save\":${b.profile.ask_save}")
         out.push("\"places\":${b.profile.lists_places},\"small\":${b.has_small_links()},\"newer\":${b.looks_for_newer()}")
         if can_guess { out.push("\"guess\":$guesses") }
     }
@@ -1610,7 +1664,9 @@ priv fn change_setting(mut d: Desktop, mut b: hemo.Browser, what: str, on: bool,
             b.keep_dark(d.dark, d.night)
             d.looks_new = true
         }
+        "zoom" => return b.set_default_zoom(to)
         "places" => b.list_places(on)
+        "ask-save" => b.ask_to_save(on)
         "quiet" => b.set_quiet(on)
         "allowed" => b.set_quiet_at(to, true)
         "grants" => b.forget_grants(to)
@@ -1647,6 +1703,30 @@ priv fn Shell.site(s: Shell, b: hemo.Browser) -> str {
 /// Starts another program, together with the right to come to the front if the desktop gives any.
 priv fn Shell.start(mut s: Shell, mut d: Desktop, move x: hemo.Start) needs { Desk } { if std.os.windows() { d.display.launch(x) } else if d.display.ask_right(s.w) { s.starts.push(x) } else { x.go("") } }
 
+/// A stopped download takes its question away too. A desktop without a Save as dialog leaves the file in Downloads.
+priv fn Desktop.ask_save(mut d: Desktop, shells: [Shell], mut b: hemo.Browser) needs { Desk } {
+    if d.saving is .Some((_, active)) {
+        if !std.os.linux() || b.downloads.any({ x => x.id == active && x.choosing() }) { return }
+        d.finish_save(mut b, active, .Some(""))
+    }
+    let (ask, id, folder, name) = b.next_save() ?? return
+    let i = shells.find_index({ s => s.id == id }) ?? return b.save_at(ask, .None)
+    let w = shells[i].w
+    d.saving = .Some((id, ask))
+    d.turn(shells[i].little.is_some())
+    let asked = d.display.save_where(w, ask, folder, name) || d.saves.ask(ask, d.display.handle_of(w), false, "", false, name, folder)
+    d.turn(false)
+    if !asked { d.finish_save(mut b, ask, .None) }
+}
+
+priv fn Desktop.finish_save(mut d: Desktop, mut b: hemo.Browser, ask: u32, answer: Option<str>) needs { Desk } {
+    let (_, active) = d.saving ?? return
+    if active != ask { return }
+    if move d.saves.leave(ask) is .Some(p) { b.unwatch(p.fd); p.stop() }
+    d.saving = .None
+    b.save_at(ask, answer)
+}
+
 /// What the user wants with a download.
 priv fn Shell.do_file(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, id: u32, what: str) needs { Desk } {
     if what == "clear" { return b.forget_downloads() }
@@ -1665,7 +1745,7 @@ priv fn Shell.do_file(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, id: u32
 /// Tells the interface how the downloads are, but not more often than somebody could read it.
 priv fn Shell.tell_files(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
     let now = std.sys.Clock.now()
-    let (files, running) = (b.downloads.count({ x => x.is_users() }), b.downloads.count({ x => x.is_users() && x.is_running() }))
+    let (files, running) = (b.downloads.count({ x => x.is_users() }), b.downloads.count({ x => x.is_users() && x.is_running() && !x.ready }))
     if files == s.files && running == s.running && running > 0 && now < s.files_at + FILES_PAUSE { return }
     s.files = files
     s.running = running
@@ -1692,9 +1772,14 @@ priv fn describe_files(all: [hemo.Download]) -> str needs { std.sys.Clock } {
         if !d.is_users() { continue }
         let state = if d.is_running() { "running" } else if d.done { "done" } else { "failed" }
         let of = if d.size is .Some(n) { " of ${hemo.bytes_text(n)}" } else { "" }
-        let text = match state { "running" => "${hemo.bytes_text(d.got)}$of${time_left(d)}", "done" => hemo.bytes_text(d.got), _ => sentence(d.error) }
+        let text = match state {
+            "running" if d.ready => if d.choosing() { "Choose where to save" } else { "Saving" }
+            "running" => "${hemo.bytes_text(d.got)}$of${time_left(d)}"
+            "done" => hemo.bytes_text(d.got)
+            _ => sentence(d.error)
+        }
         let part = if d.size is .Some(n) && n > 0 { (d.got.to_f64() / n.to_f64()).min(1.0) } else { 0.0 }
-        out.push("{\"id\":${d.id},\"name\":${quote(d.title())},\"state\":\"$state\",\"text\":${quote(text)},\"part\":$part,\"again\":${d.can_retry()},\"goes_on\":${d.can_go_on()}}")
+        out.push("{\"id\":${d.id},\"name\":${quote(d.title())},\"state\":\"$state\",\"text\":${quote(text)},\"part\":$part,\"moving\":${d.moving()},\"again\":${d.can_retry()},\"goes_on\":${d.can_go_on()}}")
     }
     "[${std.text.join(out, ",")}]"
 }
@@ -1740,9 +1825,19 @@ priv fn is_wanted(name: str, accept: str) -> bool {
 priv const IMPORT: u32 = std.u32.MAX
 /// The same for one with bookmarks.
 priv const STARS: u32 = std.u32.MAX - 1
+/// A late answer for a page that went away mustn't open the file in the next one.
+priv const OPEN: u32 = std.u32.MAX - 2
 
-/// Lets the user pick files for a page, or all of a `folder`, or with 0 one to look at.
+/// A new list can get the very same socket number. A page left without an answer won't ask again.
+priv fn end_files(mut lists: hemo.window.Choosers, mut b: hemo.Browser, id: u32, mut picking: u32) needs { hemo.Machine } {
+    if move lists.leave(id) is .Some(p) { b.unwatch(p.fd); p.stop() }
+    let asker = std.mem.replace(mut picking, 0)
+    if asker != 0 && asker < OPEN { b.send(asker, .Picked([])) }
+}
+
+/// Lets the user pick files for a page, or all of a `folder`, or with `OPEN` one to look at.
 priv fn Shell.show_files(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, asker: u32, many: bool, accept: str, folder: bool) needs { Desk } {
+    end_files(mut d.choosers, mut b, s.id, mut s.picking)
     s.picking = asker
     s.accept = if folder { "" } else { accept.clone() }
     s.wants_folder = folder
@@ -1758,6 +1853,7 @@ priv fn Shell.list_files(mut s: Shell, mut b: hemo.Browser, many: bool) needs { 
 
 /// What the user chose in the list of the desktop. A folder isn't on its way with that: who holds Enter for a game would give away all that they have.
 priv fn Shell.chose(mut s: Shell, mut b: hemo.Browser, paths: [str]) needs { Desk } {
+    if s.picking == 0 { return }
     if !s.wants_folder || paths.is_empty() || s.picking == STARS { return s.give_files(mut b, paths) }
     s.folder = hemo.net.slashed(paths[0])
     s.list_files(mut b, false)
@@ -1765,15 +1861,13 @@ priv fn Shell.chose(mut s: Shell, mut b: hemo.Browser, paths: [str]) needs { Des
 
 /// Hands the files that the user chose to the page that asked. None means that they chose nothing.
 priv fn Shell.give_files(mut s: Shell, mut b: hemo.Browser, paths: [str]) needs { Desk } {
-    if s.picking == 0 {
-        if !paths.is_empty() {
-            s.folder = std.path.parent(paths[0]) ?? "~"
-            b.visit(b.active_in(s.id), link_in_file(paths[0]) ?? hemo.file_address(paths[0]))
-        }
+    let asker = std.mem.replace(mut s.picking, 0)
+    if asker == 0 { return }
+    if !paths.is_empty() { s.folder = std.path.parent(paths[0]) ?? "~" }
+    if asker == OPEN {
+        if !paths.is_empty() { b.visit(b.active_in(s.id), link_in_file(paths[0]) ?? hemo.file_address(paths[0])) }
         return
     }
-    let asker = std.mem.replace(mut s.picking, 0)
-    if !paths.is_empty() { s.folder = std.path.parent(paths[0]) ?? "~" }
     if asker != IMPORT && asker != STARS { return b.give_files(asker, paths) }
     if paths.is_empty() { return }
     if asker == STARS { return s.import_stars(mut b, "", if s.wants_folder { "${paths[0]}/Bookmarks.plist" } else { paths[0].clone() }) }
@@ -1820,8 +1914,12 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
     match what {
         "private window" => open_private(mut d, b)
         "reopen" => b.reopen()
-        // One that is pinned doesn't go from the side by a key that somebody presses by mistake.
-        "bookmark" => if d.side.how != .Top && b.is_pinned(tab) { s.tell(mut b, "notice", quote("This page is pinned at the side. The right button of the mouse unpins it there.")) } else { b.star(tab) }
+        "bookmark" => if b.star(tab) is .Some((star, folders, added)) {
+            // What the user types right behind is for its field.
+            s.focus(mut d, mut b, true)
+            let names = std.text.join([quote(x) for x in folders], ",")
+            s.tell(mut b, "bookmark", "{\"star\":${describe_place(star)},\"folders\":[$names],\"added\":$added}")
+        }
         "caret" | "start caret" => {
             let mode = b.caret_browsing()
             if mode.is_none() && what == "caret" {
@@ -1876,7 +1974,7 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
         "find selected" => d.display.seek(s.w, .None)
         "zoom in" | "zoom out" => b.zoom(tab, next_zoom(b.tabs[i].zoom, what == "zoom in"))
         "zoom reset" => {
-            b.zoom(tab, 1.0)
+            b.zoom(tab, b.usual_zoom(i))
             b.send(s.shown, .Pinch { x: 0.0, y: 0.0, by: 0.0 })
         }
         "full screen" => {
@@ -1888,7 +1986,7 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
         "picture" => s.saving = b.run("screenshot", "{\"full\":true}")
         "save" => b.save_page(tab)
         "share" => if hemo.scheme_of(b.tabs[i].url) is "http" | "https" { d.display.hand_out(s.w, .Share, "", b.tabs[i].url, s.view(d).width / 2.0, s.top) }
-        "open file" => s.show_files(mut d, mut b, 0, false, "", false)
+        "open file" => s.show_files(mut d, mut b, OPEN, false, "", false)
         "little" => b.move_film(tab)
         "print" => if b.tabs[i].print.is_none() && b.print_of(tab) is .Some(p) { s.print(mut b, p) }
         "close window" => s.leave(d, mut b)
@@ -1912,12 +2010,12 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) 
     }
 }
 
-/// Opens the tabs of the last time, in the place of an empty one.
-priv fn Shell.reopen(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
+/// Opens the tabs of the last time, in the place of an empty one, or if it shall be `calm`, behind that.
+priv fn Shell.reopen(mut s: Shell, mut b: hemo.Browser, calm: bool = false) needs { Desk } {
     let empty = b.active_in(s.id)
     let is_fresh = b.tabs.any({ t => t.id == empty && t.is_fresh() })
     b.reopen_last()
-    if is_fresh && b.active_in(s.id) != empty { b.close_tab(empty) }
+    if calm { b.show_empty() } else if is_fresh && b.active_in(s.id) != empty { b.close_tab(empty) }
 }
 
 /// Where an entry of the menus leads, or nowhere.
@@ -2142,6 +2240,7 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
         .Looks => s.look_again(mut d, mut b)
         .Picked(what) => if what == "end" { b.end_now() } else { s.act(mut d, mut b, what) }
         .Chose(paths) => s.chose(mut b, paths)
+        .SaveAt { ask, path } => if d.saving is .Some((id, _)) && id == s.id { d.finish_save(mut b, ask, .Some(path.clone())) }
         .Printed(ok) => s.printed(mut b, ok)
         .Opens(addresses) => {
             // Nobody reads their mail to have it in a private window, or in one of an agent.
@@ -2212,7 +2311,7 @@ priv fn Shell.follow_mouse(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, x:
     s.over_face = over
     if !over {
         s.over = tab
-        if b.tabs.find_index({ t => t.id == (if tab == 0 { s.tab } else { tab }) }) is .Some(i) { s.page_cursor = css.Cursor.at(b.tabs[i].cursor.to_u64()) }
+        if b.tabs.find_index({ t => t.id == (if tab == 0 { s.tab } else { tab }) }) is .Some(i) { s.page_look = b.tabs[i].look.clone() }
     }
     s.point(mut d)
 }
@@ -2277,7 +2376,7 @@ priv fn Shell.take_files(mut s: Shell, mut b: hemo.Browser, x: f32, y: f32, path
     // What a page doesn't want of its own opens nowhere.
     let own = !is_ours && to != 0 && s.gives == to
     // The page shows by its pointer what it would do with them.
-    let taken = !is_ours && s.carries && s.page_cursor != .NoDrop
+    let taken = !is_ours && s.carries && s.page_look.name != .NoDrop
     if taken {
         s.carries = false
         let (to, x, y) = b.under_files(to, x, y)
@@ -2493,13 +2592,18 @@ priv fn Shell.press_on(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, face: 
     s.focus(mut d, mut b, face)
 }
 
-/// Whether this belongs to the press with which a window of a Mac came to the front, until the button is up again: a page hears nothing of it, or whoever only wanted the
-/// window would follow a link.
-priv fn only_wakes(mut wakes: bool, m: page.Mouse, on_page: bool) -> bool {
-    if m.kind == .Down { wakes = on_page && m.clicks == 0 }
-    let did = wakes
-    wakes = did && m.buttons != 0
-    wakes || did && m.kind == .Up
+/// What a page hears of the press with which a window of a Mac came to the front.
+@derive(Copy, Eq)
+enum Woken { All, Nothing, Late(f32, f32) }
+
+/// Until the button is up again that is nothing, or whoever only wanted the window would follow a link. But who goes on with the button down wants what is there, as
+/// a picture from a window behind in a letter in front: then the page hears of the press after all, at this place. `at` is where that was.
+priv fn woken(mut at: Option<(f32, f32)>, m: page.Mouse, on_page: bool) -> Woken {
+    if m.kind == .Down { at = if on_page && m.clicks == 0 { .Some((m.x, m.y)) } else { .None } }
+    let (x, y) = at ?? return .All
+    if m.buttons != 0 && (m.x - x).hypot(m.y - y) < PULLS { return .Nothing }
+    at = .None
+    if m.buttons != 0 { .Late(x, y) } else if m.kind == .Up { .Nothing } else { .All }
 }
 
 priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: page.Mouse) needs { Desk } {
@@ -2522,7 +2626,15 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: p
     }
     if s.little == .Some(.Film) { s.point(mut d) }
     s.follow_mouse(mut d, mut b, m.x, m.y)
-    if only_wakes(mut s.wakes, m, !s.over_face && s.little.is_none()) { return }
+    if s.page_look.across != 0 { s.point(mut d) }
+    match woken(mut s.woke_at, m, !s.over_face && s.little.is_none()) {
+        .All => {}
+        .Nothing => return
+        .Late(x, y) => {
+            s.move_mouse(mut d, mut b, page.Mouse { kind: .Down, x, y, clicks: 1, ..m })
+            s.mouse_at = (m.x, m.y)
+        }
+    }
     s.is_held = m.buttons != 0
     if s.is_held { s.note_hint(mut b, "") } else if s.hint_at != std.u64.MAX { s.hint_at = std.sys.Clock.now() + HINT_AFTER }
     if m.kind == .Down {
@@ -2584,15 +2696,23 @@ priv fn wants_save(mut pending: Option<(u32, u32)>, ask: u32, used: bool, shown:
     std.mem.replace(mut pending, .None) == .Some((ask, shown)) && !used
 }
 
-/// The page did something with a shortcut or not, or takes too long: then we do.
+/// Whether a page can still say something to a shortcut. Once the next document is there it can't, though its picture shows until that has one.
+priv fn can_answer(b: hemo.Browser, page: u32) -> bool { b.tabs.any({ t => t.live == page }) }
+
+/// The page did something with a shortcut or not, or takes too long: then we do, as long as the user is still in that tab, whichever page it has now. What they typed
+/// meanwhile goes to no other tab either.
 priv fn Shell.end_hope(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, used: bool) needs { Desk } {
-    let .Some((what, _)) = std.mem.replace(mut s.hope, .None) else { return }
-    if !used { s.act(mut d, mut b, what) }
-    for (k, raw) in std.mem.take(mut s.later) { s.take_key(mut d, mut b, k, raw) }
+    let .Some((what, asked, _)) = std.mem.replace(mut s.hope, .None) else { return }
+    let is_here = b.active_in(s.id) == s.hope_tab
+    if !used {
+        // One that sleeps by now would do its own once somebody comes back to it.
+        b.send(asked, .KeyOver(s.hopes))
+        if is_here && !s.is_typing { s.act(mut d, mut b, what) }
+    }
+    for (k, raw) in std.mem.take(mut s.later) { if is_here { s.take_key(mut d, mut b, k, raw) } else { b.send(asked, .Key(k.clone())) } }
 }
 
 priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, k: page.KeyPress, raw: hemo.window.RawKey) needs { Desk } {
-    if s.hope.is_some() { return s.later.push((k.clone(), raw)) }
     if k.down && k.key == "Escape" && (s.page_full || s.locked != 0) {
         // Whatever the page says to that.
         s.swallowed.push(k.code.clone())
@@ -2606,6 +2726,14 @@ priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, k: pag
     if k.down && k.key == "Escape" && k.mods == 0 && !s.is_typing && b.tabs.any({ t => t.id == tab && t.question().starts_with("$tab wish ") }) {
         s.swallowed.push(k.code.clone())
         return b.answer(tab, .None)
+    }
+    if s.hope is .Some((_, asked, _)) && !can_answer(b, asked) { s.end_hope(mut d, mut b, false) }
+    if s.hope is .Some((_, asked, _)) {
+        let what = if k.down { shortcut(k) } else { "" }
+        if asked == s.typed_into() && (what == "" || is_shared(what, k.key, s.full_screen || s.page_full)) { return s.later.push((k.clone(), raw)) }
+        // What is for tabs and windows alone doesn't wait for a page, nor does what has the keyboard by now.
+        s.hope = .None
+        for (x, _) in move std.mem.take(mut s.later) { b.send(asked, .Key(move x)) }
     }
     if k.down {
         s.raw = raw
@@ -2622,7 +2750,10 @@ priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, k: pag
                 if !goes { return b.send(s.shown, .Key(k.clone())) }
                 s.hopes = s.next_ask()
                 if what == "save" { s.save_key = .Some((s.hopes, s.shown)) }
-                else { s.hope = .Some((what, std.sys.Clock.now() + PATIENCE)) }
+                else {
+                    s.hope = .Some((what, s.shown, std.sys.Clock.now() + PATIENCE))
+                    s.hope_tab = tab
+                }
                 return b.send(s.shown, .Key(page.KeyPress { ask: s.hopes, ..k.clone() }))
             }
             if !s.swallowed.contains(k.code) { s.swallowed.push(k.code.clone()) }
@@ -2959,7 +3090,32 @@ priv fn Shell.round(s: Shell, d: Desktop) -> [u32; 2] {
     [if s.top > 0.0 { r } else { 0u32 }, if s.edge > 0.0 { r } else { 0 }]
 }
 
-priv fn Shell.point(mut s: Shell, mut d: Desktop) needs { Desk } { d.display.set_cursor(s.w, if s.locked != 0 { .None } else if s.over_face { s.face_cursor } else { s.page_cursor }) }
+priv fn Shell.point(mut s: Shell, mut d: Desktop) needs { Desk } {
+    if s.locked == 0 && !s.over_face && s.shows_own(d) { return d.display.set_pointer(s.w, s.page_look) }
+    d.display.set_cursor(s.w, if s.locked != 0 { .None } else if s.over_face { s.face_cursor } else { s.page_look.name })
+}
+
+/// A page's own picture for the mouse pointer up to so many CSS pixels wide and high shows wherever the mouse is in the page.
+priv const SMALL_POINTER: f32 = 32.0
+/// And none that is wider or higher than so many shows at all, as in Chrome.
+priv const LARGEST_POINTER: f32 = 128.0
+
+/// Whether that picture shows. A larger one could pass for a part of our window, so all of it has to be in the page, and nothing of ours below it.
+priv fn Shell.shows_own(s: Shell, d: Desktop) -> bool {
+    let (own, k): (view hemo.Look, f32) = (s.page_look, s.scale(d))
+    if own.across == 0 { return false }
+    let (w, h) = (own.across.to_f32() / k, (own.pixels.len() / own.across.to_u64()).to_f32() / k)
+    if w <= SMALL_POINTER && h <= SMALL_POINTER { return true }
+    let Part { x0, y0, x1, y1 } = s.sheet_of(d, s.page_of(s.over)) ?? return false
+    let r = paint.Rect { x: s.mouse_at.0 - own.x.to_f32() / k, y: s.mouse_at.1 - own.y.to_f32() / k, w, h }
+    let page = paint.Rect { x: x0.to_f32() / k, y: y0.to_f32() / k, w: (x1 - x0).to_f32() / k, h: (y1 - y0).to_f32() / k }
+    may_lie(r, page, s.covered) && may_lie(r, page, s.glass)
+}
+
+/// Whether a pointer may lie there that is larger than most: in the page alone, and over none of these places of ours.
+priv fn may_lie(r: paint.Rect, page: paint.Rect, ours: Vec<paint.Rect>) -> bool {
+    r.w <= LARGEST_POINTER && r.h <= LARGEST_POINTER && r.x >= page.x && r.y >= page.y && r.x + r.w <= page.x + page.w && r.y + r.h <= page.y + page.h && !ours.any({ o => !o.intersect(r).is_empty() })
+}
 
 priv fn Shell.beat(mut s: Shell, mut b: hemo.Browser, at: u64) needs { std.sys.Clock } {
     s.asked_at = 0
@@ -3291,5 +3447,5 @@ fn Look.now(wishes: hemo.window.Wishes) -> Look needs { std.sys.Fs, std.sys.Env 
         }
     }
     // What the desktop says counts more.
-    Look { dark: wishes.dark() ?? out.dark, still: wishes.still() || out.still, contrast: wishes.contrast() }
+    Look { dark: wishes.dark() ?? out.dark, still: wishes.still() || out.still, contrast: wishes.contrast(), picked: wishes.picked() }
 }

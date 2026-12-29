@@ -163,13 +163,17 @@ test "selected text stands out, and the caret shows where nothing is selected" {
     let highlight = 0x33_67D1u32
     assert color_of(s.canvas(1.0, all), 0, 0) == highlight && color_of(s.canvas(1.0, no_selection()), 0, 0) == 0xFF_FFFF
     // One that the user has shows through, and the letters stay black instead of getting white.
-    for (picked, ground, is_black) in [(Option<(css.Color, css.Color)>.None, highlight, false), (.Some((css.Color { rgba: 0x80BC_FF99 }, css.BLACK)), 0xB3_D7FF, true)] {
+    for (picked, ground, is_black) in [(Option<(css.Color, css.Color)>.None, highlight, false), (.Some((css.Color { rgba: 0x67AF_FF80 }, css.BLACK)), 0xB3_D7FF, true)] {
         let c = s.canvas(1.0, PaintState { from: all.from, to: all.to, caret: true, picked })
         assert color_of(c, 0, 0) == ground && c.bitmap.pixels.any({ p => p & 0xFF_FFFF < 0x20_0000 }) == is_black
     }
     let here = PaintState { from: all.to, to: all.to, caret: true }
     let x = s.t.lines[0].width.round().to_u32()
     assert color_of(s.canvas(1.0, here), x, 5) == 0 && color_of(s.canvas(1.0, PaintState { caret: false, ..here }), x, 5) == 0xFF_FFFF
+    // It is as high as the line, also where only that is in sight and no letter.
+    s.t.lines[0].y = -50.0
+    s.t.lines[0].height = 60.0
+    assert color_of(s.canvas(1.0, all), 0, 5) == highlight && color_of(s.canvas(1.0, all), 0, 15) == 0xFF_FFFF
 }
 
 test "the hint of a text field can be fainter than the field" {
@@ -628,6 +632,16 @@ test "the ring around what has the focus is two pixels thick, half of it outside
     }
 }
 
+test "the outline of a link goes around the pictures in its lines, and the ring of the focus around all that is in it" {
+    let out = ""
+    for (look, markup) in [("2px solid #00f", "ab<i></i>"), ("auto #00f", "ab<i></i>"), ("2px solid #00f", "<p>ab</p>"), ("auto #00f", "<p>ab</p>"), ("2px solid #00f", "abcd<br>ab")] {
+        let c = painted("body { margin: 10px; font: 20px/20px Half } i { display: inline-block; width: 30px; height: 40px } p { margin: 0; width: 60px } a { outline: $look }", "<a>$markup</a>")
+        // Down through the letters, and further to the right through the box.
+        for x in [14u32, 45] { out.push("${std.text.join(["$y" for y in 0..100u32 if color_of(c, x, y) == 0xFF], " ")} | ") }
+    }
+    assert out == "30 31 55 56 | 8 9 55 56 | 31 32 54 55 | 9 10 54 55 |  |  | 7 8 30 31 | 9 10 29 30 | 6 7 51 52 | 6 7 31 32 | "
+}
+
 test "what nobody sees has no scrollbars" {
     for (look, shows) in [("", true), ("visibility: hidden", false)] {
         let c = painted("div { width: 50px; height: 50px } p { height: 200px }", "<div style='overflow: auto; $look'><p style='visibility: visible'></p></div>")
@@ -646,6 +660,26 @@ test "the scrollbar of a box lies over all that moves with it, and under what li
     ] {
         let c = painted("div { width: 50px; height: 50px; overflow: auto } p { height: 200px } b { position: absolute; top: 0; left: 0; width: 50px; height: 50px; background: #f00 }", markup)
         assert (color_of(c, 45, 10) is 0xFF_FFFF | 0xFF_0000) != shows
+    }
+}
+
+test "a scrollbar lies over or under the same, also where only a part without what is lifted out of its box is painted" {
+    let rules = "main { width: 50px; height: 60px; overflow: auto } p { margin: 0; height: 200px } b { display: block; position: relative; top: -155px; width: 10px; height: 10px; background: #0f0 } i { position: absolute; top: 0; left: 40px; width: 10px; height: 60px; background: #f00 }"
+    for (markup, shows) in [
+        ("<i></i><main><p></p></main>", false), ("<i></i><main><p></p><b></b></main>", true), ("<main><p></p><b></b></main><i></i>", false), ("<main><p></p><b style='z-index: 1'></b></main><i></i>", true),
+        ("<main><p></p><b style='z-index: 1'></b></main><i style='z-index: 2'></i>", false), ("<i></i><main><p></p><b style='z-index: -1'></b></main>", false), ("<i></i><main style='position: relative'><p></p><b></b></main>", true),
+        ("<section style='display: flex'><main style='order: 1'><p></p><b></b></main><u style='order: 0'><i></i></u></section>", true), ("<section style='display: flex'><main><p></p><b></b></main><u style='order: 1'><i></i></u></section>", false),
+    ] {
+        let fonts = even_fonts()
+        let (d, c, t) = page_in(mut fonts, rules, markup, css.Viewport { width: 200.0, height: 100.0, ..PAGE_VIEW })
+        for (top, high) in [(0.0f32, 100.0f32), (5.0, 10.0)] {
+            let part = paint.Canvas.new(200, 100)
+            part.clip_rect(paint.Rect { x: 0.0, y: top, w: 200.0, h: high })
+            paint_page(mut t, d, c, mut fonts, Images.new(), no_selection(), mut part)
+            assert "$markup $high ${!(color_of(part, 45, 10) is 0xFF_FFFF | 0xFF_0000)}" == "$markup $high $shows"
+        }
+        // The mouse takes hold of what shows.
+        assert t.bar_at(d, c, 45.0, 10.0).is_some() == shows
     }
 }
 
@@ -699,12 +733,32 @@ test "where it makes no difference what scrolls below something that doesn't" {
         ("", "<p>text", "none"), ("p { margin-left: 70px }", "<p>text", "-2 8 62 62"), ("main { background: #eee; border-radius: 80px }", "", "none"),
         // A ground of its own hides that, but not beside it, nor what is above it.
         ("nav { background: #fff }", "<p>text", "0 10 60 60"), ("nav { background: #fff; box-shadow: 0 0 9px }", "<p>text", "0 10 60 60"), ("nav { background: #fff; visibility: hidden }", "<p>text", ""),
-        ("nav { background: #fff; opacity: 0.9 }", "<p>text", "none"), ("nav { background: #fff; border-radius: 4px }", "<p>text", "none"), ("nav { background: #fff } p { position: relative; z-index: 9 }", "<p>text", "none"),
+        ("nav { background: #fff; opacity: 0.9 }", "<p>text", "none"), ("nav { background: #fff; border-radius: 4px 9px 0 0 }", "<p>text", "0 19 60 60"), ("nav { background: #fff; border-radius: 25px }", "<p>text", "none"), ("nav { background: #fff } p { position: relative; z-index: 9 }", "<p>text", "none"),
+        // Or that of something in it, unless that is all of it anyway.
+        ("nav::before { content: ''; position: absolute; inset: 5px; background: #fff }", "<p>text", "5 15 55 55"), ("nav::before { content: ''; position: absolute; inset: 5px; background: #fff }", "", "-2 8 62 62"),
+        ("nav::before { content: ''; position: absolute; inset: 5px; background: #fff; opacity: 0.9 }", "<p>text", "none"), ("nav::before { content: ''; position: absolute; inset: 5px; background: #fff } p { position: relative; z-index: 9 }", "<p>text", "none"),
         ("nav { background: #fff; backdrop-filter: blur(2px) }", "", "none"), ("main { opacity: 0.9 } nav { background: #fff }", "<p>text", "0 10 60 60"),
     ] {
         let (d, c, t) = sheet_page("main { height: 900px } nav { background: #fff8 } $style", "<main>$markup</main><nav style='$bar'></nav>", css.Viewport { width: 200.0, height: 100.0, ..PAGE_VIEW })
         let all = t.loose_parts(d, c).0
         assert "$style $markup: ${std.text.join([sides_of(x.clear) for x in all], ", ")}" == "$style $markup: $want"
+    }
+}
+
+test "a ground of one colour over all of the view is a tint, and only the rest of the box is somewhere" {
+    let (over, box) = ("position: fixed; inset: 0; background: #1238;", "<b style='position: absolute; left: 20px; top: 30px; width: 9px; height: 9px; background: red'></b>")
+    let cover = "<i style='position: absolute; inset: 0; background: #1238'></i>"
+    for (look, inside, page, want) in [
+        ("", "", "<p>text", "true none"), ("inset: -1px; border: 1px solid", "", "", "true none"), ("", box.clone(), "<p>text", "true 20 30 29 39"),
+        // Or it is the first thing in a box that has nothing itself.
+        ("background: none", "$cover$box", "<p>text", "true 20 30 29 39"), ("background: none; border-top: 1px solid", cover, "", "false"),
+        // One that doesn't reach everywhere, isn't of one colour, or changes what is below in another way, and one with something of the page above it.
+        ("background: #123", "", "", "false"), ("background: linear-gradient(#0008, #0004)", "", "", "false"), ("opacity: 0.9", "", "", "false"), ("border: 1px solid", "", "", "false"), ("bottom: 1px", "", "", "false"), ("border-radius: 9px", "", "", "false"),
+        ("backdrop-filter: blur(1px)", "", "", "false"), ("", "", "<p style='position: relative; z-index: 9'>text", "false"),
+    ] {
+        let (d, c, t) = sheet_page("main { height: 900px }", "<main>$page</main><nav style='$over $look'>$inside</nav>", css.Viewport { width: 200.0, height: 100.0, ..PAGE_VIEW })
+        let x = t.loose_parts(d, c).0[0]
+        assert "$look $inside $page ${if x.tint == 0x1122_3388 { "true ${sides_of(x.rest)}" } else { "false" }}" == "$look $inside $page $want"
     }
 }
 
@@ -950,4 +1004,18 @@ test "in a drawing newer colours mix as in CSS, and arrowheads fade along with t
     let mark = "<marker id=m markerWidth=9 markerHeight=9 markerUnits=userSpaceOnUse><rect width=9 height=9 /></marker>"
     let faint = painted("svg { display: block }", "<svg width=100 height=20>$mark<path d='M20 0H40' stroke=black opacity=.5 marker-start='url(#m)' /></svg>")
     assert color_of(faint, 25, 5) == 0x7F_7F7F
+}
+
+test "a canvas that is only paler needs no layer, and with one of its size below it both are drawn at once" {
+    // In one place, both filled; with holes; with something more in the layer; with something between them; and beside each other.
+    for (style, between, solid, want) in [("", "", true, "both"), ("", "", false, "fades"), ("outline: 1px solid", "", true, ""), ("border: 1px solid", "", true, ""), ("filter: blur(1px)", "", true, ""), ("", "<p>x</p>", true, "fades"), ("left: 1px", "", true, "fades")] {
+        let (d, c, t) = sheet_page("canvas { position: absolute; left: 0; top: 0; width: 90px; height: 60px } p { position: relative }", "<canvas id=a></canvas>$between<canvas id=b style='opacity: 0.5; $style'></canvas>", PAGE_VIEW)
+        let (images, state) = (Images.new(), no_selection())
+        for id in ["a", "b"] { images.nodes.insert(d.by_id(id, dom.DOCUMENT).i, paint.Bitmap { width: 3, height: 2, pixels: Vec.filled(6, if solid { 0xFF20_4060u32 } else { 0x8020_4060 }), opaque: false }) }
+        let stage = t.take_stage(d, c)
+        let w = Scene { s: Stack.new(t, d, c, move stage, Area { left: 0.0, top: 0.0, right: 400.0, bottom: 300.0 }, true), images, state, selected: [], field: (0, 0), ground: NO_BOX }
+        let out = ""
+        for i in 0..w.s.steps.len() { if out == "" { out = if w.two_in_one(i).is_some() { "both" } else if w.only_fades(i) { "fades" } else { "" } } }
+        assert "$style $between $solid $out" == "$style $between $solid $want"
+    }
 }
