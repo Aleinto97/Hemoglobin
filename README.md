@@ -8,7 +8,7 @@ You are on a page, and something about it is wrong. Tell Claude Code or Codex to
 
 Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and each click or edit says what it changed.
 
-Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 37 MB. On Linux it needs glibc and libgcc, which every desktop has, and nothing else.
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 38 MB. On Linux it needs glibc and libgcc, which every desktop has, and nothing else.
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -24,7 +24,7 @@ On Windows 10 and 11 it is one line in PowerShell, and again for an update:
 
     irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
 
-This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2. The window is new there, too. Narrator and NVDA read it. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
+This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2. Windows 11 on ARM, as on laptops with a Snapdragon, translates it while it runs, so it is slower there. The window is new, too. Narrator and NVDA read it. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
 
 Then it opens like any other program, or in a terminal:
 
@@ -66,14 +66,14 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 37 MB | 481 MB |
-| Start, read a page, end | 62 ms | 287 ms |
-| Memory with one page open | 41 MB | 332 MB |
-| Read a website of 597 pages in 4 tabs | 10.6 s | 24.7 s |
-| Most memory for that | 603 MB | 1,699 MB |
-| Speedometer 3.1, more is better | 17.1 | 26.5 |
+| The program on the disk | 38 MB | 481 MB |
+| Start, read a page, end | 66 ms | 360 ms |
+| Memory with one page open | 45 MB | 333 MB |
+| Read a website of 597 pages in 4 tabs | 13.2 s | 28.3 s |
+| Most memory for that | 780 MB | 1,697 MB |
+| Speedometer 3.1, more is better | 14.7 | 22.2 |
 
-Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.4, the middle of three runs for each number. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.7, the middle of three runs for each number. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 We also visited 100 websites in turns, each with a new profile and all of its ads. The one in the middle shows its first content after 275 ms and is loaded after 1.03 seconds, and in Chrome 159 after 326 ms and 1.04 seconds.
 
@@ -105,7 +105,9 @@ An empty tab lists your bookmarks and where you often go. After a start it can b
 
 When a Linux computer runs short of memory, tabs that you haven't looked at for ten minutes let go of theirs, the oldest first, and load again once you come back to them. Those that play something, download, may notify you, are pinned, have an agent in them or something that you wrote stay as they are.
 
-If the environment names no proxy, Hemoglobin follows the settings of Windows, macOS, GNOME or Plasma. On Linux the desktop portal can also choose a proxy by script. When an HTTP proxy asks you to sign in with a name and a password (Basic), the window names the proxy and remembers your answer only until you quit. The connection to the proxy itself is not encrypted.
+If the environment names no proxy, Hemoglobin follows the settings of Windows, macOS, GNOME or Plasma. On Linux the desktop portal can also choose a proxy by script. If such a script names several ways and the first proxy can't be reached, the next one leads on, and the first is asked again after five minutes. When an HTTP proxy asks you to sign in with a name and a password (Basic), the window names the proxy and remembers your answer only until you quit. The connection to the proxy itself is not encrypted.
+
+On Windows, servers and proxies of your company can hear from Windows who you are (Kerberos and NTLM), and nobody asks you: proxies that the settings of Windows name, and websites that Windows counts as local intranet. Those that count only by a rule, such as every name without a dot, also have to be in a private network, and this computer in that of your company. Others you add in the internet options, under "Security", "Local intranet", "Sites", and "Custom level", "Logon" there turns it off. Private windows and agents tell no website. Everywhere else the window asks you for a name and a password, and the password stays in this computer.
 
 <a href="https://www.hemoglobin.io/#side"><img src="docs/assets/side.webp" alt="The Hemoglobin window with its tabs at the side: a favourite, a pinned tab and the tabs of today beside an article about salt marshes. At the bottom an agent that works at a tea shop asks: All filled in. Please check it, and pay. Below that are the buttons Not now and Show."></a>
 
@@ -183,6 +185,8 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
       use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
       puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })
 
+  Suites that others wrote run like that, too: of those of SvelteKit, Astro, Django, Vue and Turbo we ran 121 tests with this one line changed, and all pass.
+
 [For agents and test suites](docs/agents.md) has the rest: phones, slow networks, other time zones, printing, and what is missing over BiDi.
 
 ## Plugins
@@ -214,7 +218,6 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
 - In calls: the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
-- Historical time zone rules: `Temporal` and `Intl` know only the rules that hold now, and `Temporal` no calendars but `iso8601`, `gregory`, `buddhist` and `persian`.
 - `hyphens: auto` divides words of English, German and Swedish only, and lines in Lao, Khmer and Burmese end between syllables, not always between words.
 - A check for revoked certificates. Hemoglobin doesn't know if the issuer has withdrawn a website's certificate before it expires.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package. For servers that it can't talk to, the handshakes are `net/newer.blood`, and `net/older.blood` with version 1.2.
