@@ -1,0 +1,590 @@
+/// Does what the processor does with machine code, one instruction after the other, for tests: on any computer, and with a look at each step whether it may do that. What it reads and writes
+/// are the lists of the page themselves. An address says in its upper bits which list, and in the others which of its bytes, so that nothing leads from one into another. Whatever is outside of
+/// them, has another size than the engine gives it, or is no instruction of `arm64.blood`, ends the test.
+namespace jit
+
+// Which list: the upper 16 bits of an address.
+priv const IN_PAGE: u64 = 1
+priv const IN_STACK: u64 = 2
+priv const IN_OBJS: u64 = 3
+priv const IN_ITEMS: u64 = 4
+priv const IN_SLOTS: u64 = 5
+priv const IN_STRS: u64 = 6
+priv const IN_SHAPES: u64 = 7
+priv const IN_LOOKUPS: u64 = 8
+priv const IN_KEPT: u64 = 9
+priv const IN_FRAMES: u64 = 10
+priv const IN_WORDS: u64 = 11
+priv const IN_CODES: u64 = 12
+priv const IN_SITES: u64 = 13
+priv const IN_PLACES: u64 = 14
+priv const IN_OWN: u64 = 15
+priv const IN_HELPERS: u64 = 16
+priv const IN_ROOM: u64 = 17
+priv const IN_BUFFERS: u64 = 19
+priv const IN_BYTES: u64 = 20
+/// Where a call comes back to that began it all.
+priv const AT_END: u64 = 18
+
+/// How things lie here. Blood says something else about most of them.
+priv const MIMICKED: Layout = Layout {
+    items: 0, kind: 24, code: 28, scope: 32, parent: 28, shape: 48, class: 57, flags: 58, realm: 59, array: 2, function: 5, accessor: 35, native: 34, bound: 6, proxy: 7, scopes: 24,
+    view: 36, view_data: 36, view_offset: 40, view_len: 44, view_kind: 33, buffer: 72, bytes: 8, plain: 40, quick: 60,
+    text: 48, text_len: 32, text_key: 36, form: 56, proto: 24, names: 28, near: 1,
+    of_vm: InVm {
+        objs: 0, slots: 8, strs: 16, shapes: 24, lookups: 32, kept: 40, stack: 48, frames: 56, words: 64, codes: 72, sites: 80, pc: 96, base: 100, top: 104, epoch: 108, depth: 112, fuel: 120,
+        debt: 128, limit: 136, globals: 144, realm: 152, places: 160, buffers: 176, bare_proto: 184, bare_epoch: 188, itself: 0x5008,
+    },
+}
+
+/// Has the scripts of this page run in machine code that nobody but `mimic` ever runs.
+pub fn open_mimic(mut p: page.Page) {
+    let m = Machine { places: Vec.zeroed_atomic_u32(1 << 16), lay: MIMICKED, size: 1 << 20, mimics: true }
+    let (words, stubs) = shared_code(MIMICKED, 2)
+    m.stubs = move stubs
+    m.first = 2 + words.len().to_u32()
+    m.used = m.first
+    m.write(2, words)
+    p.vm.exec.machine = move m
+}
+
+/// `put` for that.
+fn Machine.write(mut m: Machine, at: u32, words: [u32]) {
+    while m.room.len() < at.to_u64() + words.len { m.room.push(0) }
+    for i in 0..words.len { m.room[at.to_u64() + i] = words[i] }
+}
+
+/// The registers: whole numbers with the stack behind them, fractions, and what the last comparison said.
+priv struct Chip {
+    x: [u64; 32] = [0; 32]
+    f: [f64; 8] = [0.0; 8]
+    minus: bool = false
+    zero: bool = false
+    carry: bool = false
+    over: bool = false
+    /// What is on the stack.
+    own: [u64; 32] = [0; 32]
+    /// Whose elements or bytes the last addresses of some are.
+    items: [u32; 64] = [0; 64]
+    lent: u64 = 0
+}
+
+/// Something is wrong with the machine code.
+@cold
+priv fn wrong(what: str, n: u64) { assert "machine code: $what ${std.text.fmt_hex_u64(n, 1)}" == "" }
+
+/// A register, where 31 stands for nothing.
+@inline(always)
+priv fn Chip.get(c: Chip, r: u32) -> u64 { if r & 31 == 31 { 0 } else { c.x[r & 31] } }
+/// The same where 31 is the stack.
+@inline(always)
+priv fn Chip.get_sp(c: Chip, r: u32) -> u64 { c.x[r & 31] }
+@inline(always)
+priv fn Chip.set(mut c: Chip, r: u32, v: u64, wide: bool) { if r & 31 != 31 { c.x[r & 31] = if wide { v } else { v & 0xFFFF_FFFF } } }
+
+@overflow(wrap)
+priv fn Chip.compare(mut c: Chip, x: u64, y: u64, wide: bool) {
+    let (a, b) = if wide { (x, y) } else { (x << 32, y << 32) }
+    let d = a - b
+    c.minus = d >> 63 != 0
+    c.zero = d == 0
+    c.carry = a >= b
+    c.over = ((a ^ b) & (a ^ d)) >> 63 != 0
+}
+
+priv fn Chip.compare_f(mut c: Chip, x: f64, y: f64) {
+    let is_nan = x != x || y != y
+    c.minus = x < y
+    c.zero = x == y
+    c.carry = is_nan || x >= y
+    c.over = is_nan
+}
+
+priv fn Chip.holds(c: Chip, w: u32) -> bool {
+    match w {
+        0 => c.zero
+        1 => !c.zero
+        2 => c.carry
+        3 => !c.carry
+        4 => c.minus
+        5 => !c.minus
+        6 => c.over
+        7 => !c.over
+        8 => c.carry && !c.zero
+        9 => !(c.carry && !c.zero)
+        10 => c.minus == c.over
+        11 => c.minus != c.over
+        12 => !c.zero && c.minus == c.over
+        13 => !(!c.zero && c.minus == c.over)
+        _ => true
+    }
+}
+
+/// Runs machine code from this word of the room on. See `enter`.
+@inline(never)
+@overflow(wrap)
+fn mimic(mut p: page.Page, commons: Option<view js.Commons>, helpers: [Helper], start: u64) -> u64 {
+    let c = Chip {}
+    // Nobody may count on what is in the others.
+    for i in 0..31u64 { c.x[i] = 0xDEAD_0000_0000_0000 + i }
+    c.x[0] = IN_PAGE << 48
+    c.x[1] = 0xC0_0000
+    c.x[2] = IN_HELPERS << 48
+    c.x[3] = helpers.len
+    c.x[4] = start
+    c.x[30] = AT_END << 48
+    c.x[31] = IN_OWN << 48 | 256
+    for i in 0..8u64 { c.f[i] = 1.0e300 }
+    let kept = c.x
+    let at = start
+    loop {
+        if at >= p.vm.exec.machine.room.len() { wrong("it goes to", at) }
+        let w = p.vm.exec.machine.room[at]
+        let next = at + 1
+        if w >> 26 & 0x1F == 5 {
+            if w >> 31 != 0 { c.x[30] = IN_ROOM << 48 | next * 4 }
+            next = at + ((w << 6).to_i32() >> 6).to_i64().to_u64()
+        } else if w & 0xFF00_0010 == 0x5400_0000 {
+            if c.holds(w & 15) { next = at + near(w) }
+        } else if w & 0x7E00_0000 == 0x3400_0000 {
+            let v = if w >> 31 != 0 { c.get(w) } else { c.get(w) & 0xFFFF_FFFF }
+            if (v != 0) == (w >> 24 & 1 != 0) { next = at + near(w) }
+        } else if w & 0x7E00_0000 == 0x3600_0000 {
+            let bit = w >> 31 << 5 | w >> 19 & 31
+            if (c.get(w) >> bit & 1 != 0) == (w >> 24 & 1 != 0) { next = at + (((w << 13).to_i32() >> 18).to_i64().to_u64()) }
+        } else if w & 0xFFFF_FC1F == 0xD61F_0000 || w & 0xFFFF_FC1F == 0xD65F_0000 {
+            let to = c.get(w >> 5)
+            if to == AT_END << 48 {
+                // Whoever called it gets these back as they were.
+                for i in 19..30u64 { if c.x[i] != kept[i] { wrong("it changed register", i) } }
+                if c.x[31] != kept[31] { wrong("it left the stack at", c.x[31]) }
+                return c.x[0]
+            }
+            if to >> 48 != IN_ROOM || to & 3 != 0 { wrong("it jumps to", to) }
+            next = (to & 0xFFFF_FFFF_FFFF) / 4
+        } else if w & 0xFFFF_FC1F == 0xD63F_0000 {
+            let to = c.get(w >> 5)
+            if to >> 48 != IN_HELPERS || c.x[0] != IN_PAGE << 48 || c.x[1] != 0xC0_0000 { wrong("it calls", to) }
+            let go = helpers[to & 0xFFFF].go
+            let answer = go(mut p, commons, c.x[2] & 0xFFFF_FFFF)
+            for i in 1..19u64 { c.x[i] = 0xBEEF_0000_0000_0000 + i }
+            c.x[0] = answer
+        } else { c.step(mut p, w, at) }
+        at = next
+    }
+    0
+}
+
+/// How far a jump goes that says so in 19 bits.
+@inline(always)
+priv fn near(w: u32) -> u64 { ((w << 8).to_i32() >> 13).to_i64().to_u64() }
+
+/// Does an instruction that goes on with the one behind it.
+@overflow(wrap)
+priv fn Chip.step(mut c: Chip, mut p: page.Page, w: u32, at: u64) {
+    let (to, n, m, wide) = (w & 31, w >> 5 & 31, w >> 16 & 31, w >> 31 != 0)
+    if w & 0x1F80_0000 == 0x1280_0000 {
+        // MOVN, MOVZ, MOVK
+        let (part, shift) = ((w >> 5 & 0xFFFF).to_u64(), 16 * (w >> 21 & 3))
+        match w >> 29 & 3 {
+            0 => c.set(to, ~(part << shift), wide)
+            2 => c.set(to, part << shift, wide)
+            3 => c.set(to, c.get(to) & ~(0xFFFFu64 << shift) | part << shift, wide)
+            _ => wrong("unknown instruction", w.to_u64())
+        }
+    } else if w & 0x1F00_0000 == 0x1100_0000 {
+        // ADD, SUB with a number, where 31 is the stack unless it compares.
+        let (x, y) = (c.get_sp(n), (w >> 10 & 0xFFF).to_u64() << if w >> 22 & 1 != 0 { 12 } else { 0 })
+        if n == 31 && w >> 29 & 1 != 0 { x = c.get_sp(31) }
+        if w >> 29 & 1 != 0 {
+            if w >> 30 & 1 == 0 || to != 31 { wrong("unknown instruction", w.to_u64()) }
+            return c.compare(x, y, wide)
+        }
+        let v = if w >> 30 & 1 != 0 { x - y } else { x + y }
+        c.x[to] = if wide { v } else { v & 0xFFFF_FFFF }
+    } else if w & 0x1F20_0000 == 0x0B00_0000 {
+        let y = shifted(c.get(m), w >> 22 & 3, w >> 10 & 63, wide)
+        c.add_up(w, to, c.get(n), y, wide)
+    } else if w & 0x1FE0_0000 == 0x0B20_0000 {
+        // With the lower half of the other one.
+        if w >> 13 & 7 != 2 { wrong("unknown instruction", w.to_u64()) }
+        c.add_up(w, to, c.get_sp(n), (c.get(m) & 0xFFFF_FFFF) << (w >> 10 & 7), wide)
+    } else if w & 0x1F00_0000 == 0x0A00_0000 {
+        let y = shifted(c.get(m), w >> 22 & 3, w >> 10 & 63, wide)
+        if w >> 21 & 1 != 0 { y = ~y }
+        let x = c.get(n)
+        match w >> 29 & 3 { 0 => c.set(to, x & y, wide), 1 => c.set(to, x | y, wide), 2 => c.set(to, x ^ y, wide), _ => wrong("unknown instruction", w.to_u64()) }
+    } else if w & 0x1F80_0000 == 0x1200_0000 {
+        let v = c.get(n) & run_bits(w >> 22 & 1, w >> 16 & 63, w >> 10 & 63, wide)
+        match w >> 29 & 3 {
+            0 => c.set(to, v, wide)
+            3 => {
+                c.minus = if wide { v >> 63 != 0 } else { v >> 31 & 1 != 0 }
+                c.zero = v & (if wide { std.u64.MAX } else { 0xFFFF_FFFF }) == 0
+                c.carry = false
+                c.over = false
+            }
+            _ => wrong("unknown instruction", w.to_u64())
+        }
+    } else if w & 0x1F80_0000 == 0x1300_0000 {
+        c.move_bits(w, to, n, wide)
+    } else if w & 0x7FE0_0000 == 0x1AC0_0000 {
+        let (x, y) = (c.get(n), c.get(m))
+        let by = y & if wide { 63 } else { 31 }
+        match w >> 10 & 63 {
+            2 => { if wide || y & 0xFFFF_FFFF == 0 { wrong("unknown instruction", w.to_u64()) }; c.set(to, (x & 0xFFFF_FFFF) / (y & 0xFFFF_FFFF), false) }
+            8 => c.set(to, x << by, wide)
+            9 => c.set(to, if wide { x >> by } else { (x & 0xFFFF_FFFF) >> by }, wide)
+            10 => { if wide { wrong("unknown instruction", w.to_u64()) }; c.set(to, (x.to_u32().to_i32() >> by.to_i32()).to_i64().to_u64(), false) }
+            _ => wrong("unknown instruction", w.to_u64())
+        }
+    } else if w & 0xFFE0_0000 == 0x1B00_0000 {
+        let (x, y) = (c.get(n) * c.get(m), c.get(w >> 10 & 31))
+        c.set(to, if w >> 15 & 1 != 0 { y - x } else { y + x }, false)
+    } else if w & 0xFFE0_0800 == 0x9A80_0000 {
+        // CSEL, CSINC
+        let one = w >> 10 & 1
+        c.set(to, if c.holds(w >> 12 & 15) { c.get(n) } else { c.get(m) + one.to_u64() }, true)
+    } else if w & 0x9F00_0000 == 0x1000_0000 {
+        c.set(to, IN_ROOM << 48 | (at + near(w)) * 4 + (w >> 29 & 3).to_u64(), true)
+    } else if w & 0x3B00_0000 == 0x3900_0000 {
+        let size = 1u64 << (w >> 30)
+        c.memory(mut p, w, to, c.get_sp(n) + (w >> 10 & 0xFFF).to_u64() * size, size)
+    } else if w & 0x3B20_0C00 == 0x3820_0800 {
+        let size = 1u64 << (w >> 30)
+        if w >> 13 & 7 != 2 && w >> 13 & 7 != 3 { wrong("unknown instruction", w.to_u64()) }
+        let i = if w >> 13 & 7 == 2 { c.get(m) & 0xFFFF_FFFF } else { c.get(m) }
+        c.memory(mut p, w, to, c.get_sp(n) + if w >> 12 & 1 != 0 { i * size } else { i }, size)
+    } else if w & 0x3F80_0000 == 0x2900_0000 {
+        let (size, other) = (if w >> 31 != 0 { 8u64 } else { 4 }, w >> 10 & 31)
+        let from = c.get_sp(n) + (((w << 10).to_i32() >> 25).to_i64() * size.to_i64()).to_u64()
+        if w >> 22 & 1 != 0 {
+            let (x, y) = (c.load(p, from, size), c.load(p, from + size, size))
+            c.set(to, x, true)
+            c.set(other, y, true)
+        } else {
+            c.store(mut p, from, size, c.get(to))
+            c.store(mut p, from + size, size, c.get(other))
+        }
+    } else { c.fraction(w, to, n, m) }
+}
+
+@overflow(wrap)
+priv fn Chip.add_up(mut c: Chip, w: u32, to: u32, x: u64, y: u64, wide: bool) {
+    let less = w >> 30 & 1 != 0
+    if w >> 29 & 1 != 0 {
+        if !less || to != 31 { wrong("unknown instruction", w.to_u64()) }
+        c.compare(x, y, wide)
+    } else { c.set(to, if less { x - y } else { x + y }, wide) }
+}
+
+priv fn shifted(x: u64, how: u32, by: u32, wide: bool) -> u64 {
+    let v = if wide { x } else { x & 0xFFFF_FFFF }
+    match how { 0 => v << by, 1 => v >> by, _ => { wrong("unknown shift", how.to_u64()); 0 } }
+}
+
+/// The lowest so many bits.
+priv fn ones(k: u32) -> u64 { if k >= 64 { std.u64.MAX } else { (1u64 << k) - 1 } }
+
+/// The bits that an instruction names so: a row of ones that goes round.
+@overflow(wrap)
+priv fn run_bits(n: u32, right: u32, count: u32, wide: bool) -> u64 {
+    if (n != 0) != wide || !wide && count > 31 { wrong("unknown bits", count.to_u64()) }
+    let (row, size) = (ones(count + 1), if wide { 64u32 } else { 32 })
+    if right == 0 { row } else { (row >> right | row << (size - right)) & if wide { std.u64.MAX } else { 0xFFFF_FFFF } }
+}
+
+/// UBFM and SBFM: shifts by a number, and bits from the middle.
+@overflow(wrap)
+priv fn Chip.move_bits(mut c: Chip, w: u32, to: u32, n: u32, wide: bool) {
+    let (right, last, x, size) = (w >> 16 & 63, w >> 10 & 63, if wide { c.get(n) } else { c.get(n) & 0xFFFF_FFFF }, if wide { 64u32 } else { 32 })
+    match w >> 29 & 3 {
+        2 => {
+            c.set(to, if last >= right { x >> right & ones(last - right + 1) } else { (x & ones(last + 1)) << (size - right) }, wide)
+        }
+        0 => {
+            if wide || last != 31 { wrong("unknown instruction", w.to_u64()) }
+            c.set(to, (x.to_u32().to_i32() >> right.to_i32()).to_i64().to_u64(), false)
+        }
+        _ => wrong("unknown instruction", w.to_u64())
+    }
+}
+
+/// Fractions.
+priv fn Chip.fraction(mut c: Chip, w: u32, to: u32, n: u32, m: u32) {
+    if w & 0xFFE0_1FE0 == 0x1E60_1000 {
+        // The numbers of `small_f`.
+        let k = w >> 13 & 0xFF
+        let high = k >> 7 << 15 | (if k >> 6 & 1 != 0 { 0x3FC0u32 } else { 0x4000 }) | k & 63
+        c.f[to] = std.f64.from_bits(high.to_u64() << 48)
+        return
+    }
+    if w & 0xFFE0_FC07 == 0x1E60_2000 { return c.compare_f(c.f[n], if w & 0x18 == 8 { 0.0 } else { c.f[m] }) }
+    match w & 0xFFE0_FC00 {
+        0x1E60_0800 => { c.f[to] = c.f[n] * c.f[m]; return }
+        0x1E60_1800 => { c.f[to] = c.f[n] / c.f[m]; return }
+        // Both are numbers, and -0 is less than 0.
+        0x1E60_4800 => { c.f[to] = if c.f[n] == c.f[m] { if c.f[n].to_bits() >> 63 != 0 { c.f[m] } else { c.f[n] } } else { c.f[n].max(c.f[m]) }; return }
+        0x1E60_5800 => { c.f[to] = if c.f[n] == c.f[m] { if c.f[n].to_bits() >> 63 != 0 { c.f[n] } else { c.f[m] } } else { c.f[n].min(c.f[m]) }; return }
+        0x1E60_2800 => { c.f[to] = c.f[n] + c.f[m]; return }
+        0x1E60_3800 => { c.f[to] = c.f[n] - c.f[m]; return }
+        _ => {}
+    }
+    match w & 0xFFFF_FC00 {
+        0x1E22_C000 => { c.f[to] = std.f32.from_bits(c.f[n].to_bits().to_u32()).to_f64() }
+        0x1E62_4000 => { c.f[to] = std.f64.from_bits(c.f[n].to_f32().to_bits().to_u64()) }
+        0x1E60_4000 => { c.f[to] = c.f[n] }
+        0x1E61_4000 => { c.f[to] = -c.f[n] }
+        0x1E60_C000 => { c.f[to] = c.f[n].abs() }
+        0x1E61_C000 => { c.f[to] = c.f[n].sqrt() }
+        0x1E64_C000 => { c.f[to] = c.f[n].ceil() }
+        0x1E65_4000 => { c.f[to] = c.f[n].floor() }
+        0x1E65_C000 => { c.f[to] = c.f[n].trunc() }
+        0x9E66_0000 => c.set(to, c.f[n].to_bits(), true)
+        0x9E67_0000 => { c.f[to] = std.f64.from_bits(c.get(n)) }
+        // Towards 0, to the nearest that there is, and 0 for a NaN.
+        0x1E78_0000 => c.set(to, c.f[n].to_i32().to_i64().to_u64(), false)
+        0x9E78_0000 => c.set(to, c.f[n].to_i64().to_u64(), true)
+        0x1E79_0000 => c.set(to, c.f[n].to_u32().to_u64(), false)
+        0x1E62_0000 => { c.f[to] = c.get(n).to_u32().to_i32().to_f64() }
+        0x1E63_0000 => { c.f[to] = c.get(n).to_u32().to_f64() }
+        _ => wrong("unknown instruction", w.to_u64())
+    }
+}
+
+/// Reads or writes one register.
+priv fn Chip.memory(mut c: Chip, mut p: page.Page, w: u32, r: u32, at: u64, size: u64) {
+    let (is_fraction, reads) = (w >> 26 & 1 != 0, w >> 22 & 3 == 1)
+    if w >> 22 & 3 > 1 || is_fraction && size < 4 { wrong("unknown instruction", w.to_u64()) }
+    if reads {
+        let v = c.load(p, at, size)
+        if is_fraction { c.f[r] = std.f64.from_bits(v) } else { c.set(r, v, true) }
+    } else { c.store(mut p, at, size, if is_fraction { c.f[r].to_bits() & if size == 4 { 0xFFFF_FFFF } else { std.u64.MAX } } else { c.get(r) }) }
+}
+
+// --- The lists as memory ------------------------------------------------------------------------
+
+/// The place of something of this size in a list with so many bytes, that every so many bytes has one like it.
+priv fn place_in(at: u64, size: u64, bytes: u64) -> u64 {
+    let i = at & 0xFFFF_FFFF_FFFF
+    if i % size != 0 || i + size > bytes { wrong("it looks at", at) }
+    i
+}
+
+/// The same for the bytes of a buffer, where a typed array may begin anywhere that fits its elements.
+priv fn place_in_bytes(at: u64, size: u64, bytes: u64) -> u64 {
+    let i = at & 0xFF_FFFF_FFFF
+    if i + size > bytes { wrong("it looks at", at) }
+    i
+}
+
+/// The number of the kind in `MIMICKED`.
+priv fn kind_number(k: js.Kind) -> u64 { match k { .Plain => 40, .Array => 2, .Function(_) => 5, .Accessor { .. } => 35, .Native(_) => 34, .Bound { .. } => 6, .Proxy { .. } => 7, .Scope { .. } => 24, .View(_) => 36, _ => 99 } }
+
+priv fn Chip.load(mut c: Chip, p: page.Page, at: u64, size: u64) -> u64 {
+    let x: view js.Exec = p.vm.exec
+    match at >> 48 {
+        IN_PAGE => load_vm(p.vm, at, size)
+        IN_STACK => x.stack[only(place_in(at, size, x.stack.len() * 8), size, 8, at)].bits
+        IN_SLOTS => p.vm.slots[only(place_in(at, size, p.vm.slots.len() * 8), size, 8, at)].bits
+        IN_OBJS => {
+            let i = place_in(at, size, p.vm.objs.len() * 64)
+            let o: view js.ObjCell = p.vm.objs[i / 64]
+            match (i % 64, size) {
+                (0, 8) => {
+                    c.lent += 1
+                    c.items[c.lent % 64] = (i / 64).to_u32()
+                    IN_ITEMS << 48 | c.lent % 64 << 40
+                }
+                (8, 8) => o.items.len()
+                (8, 4) => o.items.len() & 0xFFFF_FFFF
+                (24, 1) => kind_number(o.kind)
+                (28, 4) => match o.kind { .Function(g) => g.code.to_u64(), .Scope { parent, .. } => parent.id.to_u64(), _ => 0xBAD_BAD }
+                (32, 4) => match o.kind { .Function(g) => g.scope.id.to_u64(), _ => 0xBAD_BAD }
+                (33, 1) => match o.kind { .View(v) => (VIEW_KINDS[..].find_index({ k => k == v.kind }) ?? 99), _ => 99 }
+                (36, 4) => match o.kind { .View(v) => v.data.to_u64(), _ => 0xBAD_BAD }
+                (40, 4) => match o.kind { .View(v) => v.offset.to_u64(), _ => 0xBAD_BAD }
+                (44, 4) => match o.kind { .View(v) => v.len.to_u64(), _ => 0xBAD_BAD }
+                (48, 4) => o.shape.to_u64()
+                (52, 4) => o.base.to_u64()
+                (57, 1) => o.class.to_u64()
+                (58, 1) => o.flags.to_u64()
+                (59, 1) => o.realm.to_u64()
+                (60, 1) => QUICKS[..].find_index({ q => q == o.quick }) ?? 99
+                (16, 8) => o.items.cap()
+                _ => nothing_there(at)
+            }
+        }
+        IN_ITEMS => {
+            let items: view Vec<js.Value> = p.vm.objs[c.items[at >> 40 & 63]].items
+            items[only(place_in(at & 0xFF_FFFF_FFFF, size, items.len() * 8), size, 8, at)].bits
+        }
+        IN_BUFFERS => {
+            let i = place_in(at, size, p.vm.buffers.cells.len() * 72)
+            match (i % 72, size) {
+                (8, 8) => {
+                    c.lent += 1
+                    c.items[c.lent % 64] = (i / 72).to_u32()
+                    IN_BYTES << 48 | c.lent % 64 << 40
+                }
+                (16, 8) => p.vm.buffers.cells[i / 72].bytes.len()
+                _ => nothing_there(at)
+            }
+        }
+        IN_BYTES => {
+            let bytes: view Vec<u8> = p.vm.buffers.cells[c.items[at >> 40 & 63]].bytes
+            let (i, n) = (place_in_bytes(at, size, bytes.len()), 0u64)
+            for k in 0..size { n |= bytes[i + k].to_u64() << (8 * k).to_u32() }
+            n
+        }
+        IN_STRS => {
+            let i = place_in(at, size, p.vm.strs.len() * 48)
+            match (i % 48, size) { (32, 4) => p.vm.strs[i / 48].len.to_u64(), (36, 4) => p.vm.strs[i / 48].key.bits.to_u64(), _ => nothing_there(at) }
+        }
+        IN_SHAPES => {
+            let i = place_in(at, size, p.vm.shapes.len() * 56)
+            match (i % 56, size) { (24, 4) => p.vm.shapes[i / 56].proto.id.to_u64(), (28, 4) => p.vm.shapes[i / 56].names.id.to_u64(), _ => nothing_there(at) }
+        }
+        IN_LOOKUPS => {
+            let i = place_in(at, size, p.vm.lookups.len() * 12)
+            let l = p.vm.lookups[i / 12]
+            match (i % 12, size) { (0, 4) => l.shape.to_u64(), (4, 4) => l.key.bits.to_u64(), (8, 4) => l.slot.to_u64(), _ => nothing_there(at) }
+        }
+        IN_KEPT => p.vm.kept.changed.words[only(place_in(at, size, p.vm.kept.changed.words.len() * 8), size, 8, at)]
+        IN_FRAMES => {
+            let i = place_in(at, size, x.frames.len() * 32)
+            let f = x.frames[i / 32]
+            // What isn't in use is left over from before.
+            if i / 32 > x.depth { return nothing_there(at) }
+            match (i % 32, size) {
+                (0, 4) => f.code.to_u64()
+                (4, 4) => f.f.id.to_u64()
+                (8, 4) => f.pc.to_u64()
+                (12, 4) => f.to.to_u64()
+                (16, 4) => f.base.to_u64()
+                (20, 4) => f.top.to_u64()
+                (24, 4) => f.count.to_u64()
+                (28, 1) => if f.kind == .Near { 1 } else { 77 }
+                (29, 1) => f.realm.to_u64()
+                _ => nothing_there(at)
+            }
+        }
+        IN_WORDS => {
+            let i = place_in(at, size, x.code.len() * 8)
+            match (i % 8, size) { (0, 8) => x.code[i / 8].bits(), (6, 2) => x.code[i / 8].c.to_u64(), _ => nothing_there(at) }
+        }
+        IN_CODES => {
+            let i = place_in(at, size, x.codes.len() * 64)
+            let k = x.codes[i / 64]
+            match (i % 64, size) { (0, 4) => k.start.to_u64(), (4, 4) => k.registers.to_u64(), (8, 4) => k.params.to_u64(), (12, 4) => k.filled.to_u64(), (16, 4) => k.flags.to_u64(), _ => nothing_there(at) }
+        }
+        IN_SITES => {
+            let i = place_in(at, size, x.sites.len() * 40)
+            let s = x.sites[i / 40]
+            if size != 4 { return nothing_there(at) }
+            [s.key.bits, s.last.shape, s.last.slot, s.last.holder.id, s.last.epoch, s.before.shape, s.before.slot, s.before.holder.id, s.before.epoch, s.misses][i % 40 / 4].to_u64()
+        }
+        IN_PLACES => x.machine.place(only(place_in(at, size, x.machine.places.len() * 4), size, 4, at)).to_u64()
+        IN_OWN => c.own[only(place_in(at, size, 256), size, 8, at)]
+        IN_HELPERS => {
+            let i = only(place_in(at, size, 16 * HELPS), size, 8, at)
+            if i % 2 == 0 { IN_HELPERS << 48 | i / 2 } else { 0 }
+        }
+        _ => nothing_there(at)
+    }
+}
+
+/// The number of that element, if they have the size that somebody looks for.
+priv fn only(i: u64, size: u64, want: u64, at: u64) -> u64 {
+    if size != want { wrong("it looks for a part of", at) }
+    i / size
+}
+
+@cold
+priv fn nothing_there(at: u64) -> u64 {
+    wrong("it looks where nothing is:", at)
+    0
+}
+
+priv fn load_vm(vm: js.Vm, at: u64, size: u64) -> u64 {
+    let i = (at & 0xFFFF_FFFF_FFFF).wrapping_sub(MIMICKED.of_vm.itself.to_u64())
+    let lists: [u64; 11] = [IN_OBJS, IN_SLOTS, IN_STRS, IN_SHAPES, IN_LOOKUPS, IN_KEPT, IN_STACK, IN_FRAMES, IN_WORDS, IN_CODES, IN_SITES]
+    if i < 88 && i % 8 == 0 && size == 8 { return lists[i / 8] << 48 }
+    match (i, size) {
+        (160, 8) => IN_PLACES << 48
+        (168, 4) => vm.exec.machine.places.len()
+        (176, 8) => IN_BUFFERS << 48
+        (184, 4) => vm.bare_proto.id.to_u64()
+        (188, 4) => vm.bare_epoch.to_u64()
+        (96, 4) => vm.exec.pc.to_u64()
+        (100, 4) => vm.exec.base.to_u64()
+        (104, 4) => vm.exec.top.to_u64()
+        (108, 4) => vm.epoch.to_u64()
+        (112, 8) => vm.exec.depth
+        (120, 8) => vm.exec.fuel
+        (128, 8) => vm.debt
+        (136, 8) => vm.debt_limit
+        (144, 8) => vm.exec.machine.globals
+        (152, 1) => vm.realm.to_u64()
+        _ => nothing_there(at)
+    }
+}
+
+priv fn Chip.store(mut c: Chip, mut p: page.Page, at: u64, size: u64, v: u64) {
+    match at >> 48 {
+        IN_PAGE => match ((at & 0xFFFF_FFFF_FFFF).wrapping_sub(MIMICKED.of_vm.itself.to_u64()), size) {
+            (96, 4) => { p.vm.exec.pc = v.to_u32() }
+            (100, 4) => { p.vm.exec.base = v.to_u32() }
+            (104, 4) => { p.vm.exec.top = v.to_u32() }
+            (112, 8) => { p.vm.exec.depth = v }
+            (120, 8) => { p.vm.exec.fuel = v }
+            (128, 8) => { p.vm.debt = v }
+            _ => wrong("it writes to", at)
+        }
+        IN_STACK => { p.vm.exec.stack[only(place_in(at, size, p.vm.exec.stack.len() * 8), size, 8, at)] = js.Value { bits: v } }
+        IN_SLOTS => { p.vm.slots[only(place_in(at, size, p.vm.slots.len() * 8), size, 8, at)] = js.Value { bits: v } }
+        IN_OBJS => {
+            let i = place_in(at, size, p.vm.objs.len() * 64)
+            match (i % 64, size) {
+                (48, 4) => { p.vm.objs[i / 64].shape = v.to_u32() }
+                // A new element is there already: see below.
+                (8, 8) => { if v != p.vm.objs[i / 64].items.len() { wrong("it changes how many elements there are:", v) } }
+                _ => wrong("it writes to", at)
+            }
+        }
+        IN_ITEMS => {
+            let (o, i) = (c.items[at >> 40 & 63], place_in(at & 0xFF_FFFF_FFFF, size, std.u64.MAX))
+            let k = only(i, size, 8, at)
+            // The first place that is free takes another one, if there is room.
+            if k == p.vm.objs[o].items.len() && k < p.vm.objs[o].items.cap() { p.vm.objs[o].items.push(js.Value { bits: v }) } else { p.vm.objs[o].items[k] = js.Value { bits: v } }
+        }
+        IN_KEPT => { p.vm.kept.changed.words[only(place_in(at, size, p.vm.kept.changed.words.len() * 8), size, 8, at)] = v }
+        IN_BYTES => {
+            let cell = c.items[at >> 40 & 63]
+            let i = place_in_bytes(at, size, p.vm.buffers.cells[cell].bytes.len())
+            for k in 0..size { p.vm.buffers.cells[cell].bytes[i + k] = (v >> (8 * k).to_u32()).to_u8() }
+        }
+        IN_FRAMES => {
+            let i = place_in(at, size, p.vm.exec.frames.len() * 32)
+            let (f, n) = (p.vm.exec.frames[i / 32], v.to_u32())
+            match (i % 32, size) {
+                (0, 4) => { f.code = n }
+                (4, 4) => { f.f = js.Object { id: n } }
+                (8, 4) => { f.pc = n }
+                (12, 4) => { f.to = n }
+                (16, 4) => { f.base = n }
+                (20, 4) => { f.top = n }
+                (24, 4) => { f.count = n }
+                (28, 2) => {
+                    if v & 0xFF != 1 { wrong("a call of another kind:", v) }
+                    f.kind = .Near
+                    f.realm = (v >> 8 & 0xFF).to_u8()
+                }
+                _ => wrong("it writes to", at)
+            }
+            p.vm.exec.frames[i / 32] = f
+        }
+        IN_OWN => { c.own[only(place_in(at, size, 256), size, 8, at)] = v }
+        _ => wrong("it writes to", at)
+    }
+}
