@@ -233,6 +233,14 @@ Needs [Blood](https://blood-lang.org) 0.0.26; `workspace.blood` picks the versio
 
 `tools/pack.py` makes what others download, which also runs on older systems. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R G-man3207/Hemoglobin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
 
+A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.7.3 and compare it with the list that we published:
+
+    git clone -b v0.7.3 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
+    PATH=/usr/lib/llvm-20/bin:$PATH tools/pack.py out && cd out
+    curl -fsSL https://github.com/G-man3207/Hemoglobin/releases/download/v0.7.3/SHA256SUMS | sha256sum -c --ignore-missing
+
+They end with `OK` for the archive and the AppImage of your processor. The packages have to be those of the day of the release: once Ubuntu has newer ones, take an older image and `apt-get --snapshot`.
+
 ## License
 
 Hemoglobin is free software under the [GNU General Public License, version 3](LICENSE).
