@@ -6,8 +6,8 @@ makes a list of the functions that a start with a window runs and, below an empt
     tools/train.py [FOLDER]
 
 Needs blood, clang, llvm-profdata of the same version, the network, and on Linux a desktop: `xvfb-run tools/train.py` where there is none. A function that
-changed later is built as if there were no profile, so a new one is worth it only now and then, and a compiler of another version may not know what to do
-with it.
+changed later is built as if there were no profile, so a new one is the last thing before a release: with one of its very source 0.7.3 was 1 % quicker in
+Speedometer than with that of an hour before. A compiler of another version may not know what to do with it.
 """
 import argparse
 import lzma
