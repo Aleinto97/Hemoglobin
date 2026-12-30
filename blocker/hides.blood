@@ -1,0 +1,161 @@
+/// What is hidden on pages. General rules are for all websites: 13,500 of them name a class or an id and nothing else, and those are only hashes here. All others stand by the website that they are for, in
+/// a file, so that a page gets its own few without anybody keeping the rest.
+namespace blocker
+
+/// A hash of a class, with a dot before it, or of an id, with a `#`.
+pub fn name_hash(sign: u8, name: str) -> u64 { std.hash.wyhash(name, sign.to_u64()) }
+
+/// General rules, as each process with pages has them.
+@derive(bind.Pack)
+pub struct General {
+    /// Classes and ids by the highest bits of their hashes, and the 32 bits behind those.
+    priv heads: Vec<u16> = []
+    priv names: Vec<u32> = []
+    /// The others, one in each line.
+    pub others: str = ""
+}
+
+priv const NAME_BITS: u32 = 12
+
+/// Whether something with this class or id is hidden everywhere.
+pub fn General.has(g: General, hash: u64) -> bool {
+    if g.heads.is_empty() { return false }
+    let (place, x) = (hash >> (64 - NAME_BITS), (hash >> (32 - NAME_BITS)).to_u32())
+    for i in g.heads[place].to_u64()..g.heads[place + 1].to_u64() { if g.names[i] == x { return true } }
+    false
+}
+
+pub fn General.len(g: General) -> u64 { g.names.len() }
+
+/// All that is for one website, as lines: a selector, with a `@` before it if it isn't hidden there whatever others say, and `+js(..)` for what a script does. By the lowest bits of the hash of its
+/// name there is a place in the file, and that has them one after the other: eight bytes for the hash, four for the length, and the lines.
+@derive(Eq)
+pub struct Own { pub selectors: Vec<str> = [], pub not: Vec<str> = [], pub scripts: Vec<str> = [], pub not_scripts: Vec<str> = [] }
+
+priv const PLACE_BITS: u32 = 12
+priv const PLACES: u64 = 1 << 12
+/// The file begins with this, so that one from another version is made again.
+pub const MARK: str = "hides 1\n"
+
+/// Selectors that only look like such: what goes by texts, by styles, or by somebody around it.
+priv const BY_HAND: [str; 21] = [
+    ":has-text(", ":upward(", ":xpath(", ":matches-css", ":matches-path(", ":matches-attr(", ":min-text-length(", ":others(", ":remove(", ":remove-attr(", ":remove-class(", ":style(", ":watch-attr(", ":watch-attrs(", ":matches-media(", ":matches-prop(", ":nth-ancestor(",
+    ":if(", ":if-not(", ":-abp-", ":contains(",
+]
+
+/// Whether CSS knows all of it.
+pub fn is_selector(text: str) -> bool { !BY_HAND[..].any({ x => text.contains(x) }) }
+
+/// Packs rules about hiding: what is general, and the file for all others.
+pub fn pack_hides(all: Vec<Hide>) -> (General, Vec<u8>) {
+    // What a rule without a name says no to counts everywhere.
+    let nowhere: Set<str> = Set.new()
+    for h in all { if h.is_exception && h.from.is_empty() { let _ = nowhere.insert(h.what.clone()) } }
+    let (names, others): (Vec<u64>, Vec<str>) = ([], [])
+    let own: Map<str, str> = Map.new()
+    let seen: Set<u64> = Set.new()
+    for h in all {
+        // What changes the text of a page before it is there.
+        if h.what.starts_with("^") || !seen.insert(std.hash.wyhash("${std.text.join(h.from, ",")}\n${h.is_exception}\n${h.what}", 0)) { continue }
+        let line = if h.what.contains("\n") { continue } else { h.what.clone() }
+        if !h.is_exception && !line.starts_with("+js") && nowhere.contains(line) { continue }
+        let is_general = h.from.all({ x => x.starts_with("~") })
+        for x in h.from {
+            let (site, is_not) = if x.starts_with("~") { (x[1..].clone(), true) } else { (x.clone(), h.is_exception) }
+            // A place that is left out of an exception has the rule again, which is so without a word, too.
+            if h.is_exception && x.starts_with("~") { continue }
+            let lines = own.remove(site) ?? ""
+            lines.push(if is_not { "@$line\n" } else { "$line\n" })
+            own.insert(move site, move lines)
+        }
+        if !is_general || h.is_exception || line.starts_with("+js") { continue }
+        if plain_name(line) is .Some(hash) { names.push(hash) } else if is_selector(line) { others.push(move line) }
+    }
+    names.sort()
+    names.dedup()
+    let g = General { others: std.text.join(others, "\n") }
+    for hash in names {
+        while g.heads.len() <= hash >> (64 - NAME_BITS) { g.heads.push(g.names.len().to_u16()) }
+        g.names.push((hash >> (32 - NAME_BITS)).to_u32())
+    }
+    while g.heads.len() <= 1u64 << NAME_BITS { g.heads.push(g.names.len().to_u16()) }
+    (move g, pack_own(own))
+}
+
+/// The hash of a selector that is a class or an id and nothing else.
+priv fn plain_name(line: str) -> Option<u64> {
+    let b: [u8] = line
+    if b.len < 2 || !(b[0] is '.' | '#') || !b[1..].all({ c => std.text.is_ascii_alnum(c) || c is '-' | '_' }) || b[1] >= '0' && b[1] <= '9' { return .None }
+    .Some(name_hash(b[0], line[1..]))
+}
+
+priv fn pack_own(own: Map<str, str>) -> Vec<u8> {
+    let places: Vec<Vec<u8>> = [[] for _ in 0..PLACES]
+    for (site, lines) in own.entries() {
+        let hash = std.hash.wyhash(site, 0)
+        let i = hash & (PLACES - 1)
+        let place = std.mem.take(mut places[i])
+        place.push_u64_le(hash)
+        place.push_u32_le(lines.len().to_u32())
+        place.push_bytes(std.bytes.of_str(lines))
+        places[i] = move place
+    }
+    let (out, at): (Vec<u8>, u64) = (std.bytes.of_str(MARK), MARK.len() + (PLACES + 1) * 4)
+    for x in places {
+        out.push_u32_le(at.to_u32())
+        at += x.len()
+    }
+    out.push_u32_le(at.to_u32())
+    for x in places { out.push_bytes(x) }
+    out
+}
+
+/// The names under which rules for a host stand: itself and all that it is part of, also with any ending. See `Asked.new` for `ending`.
+pub fn names_of(host: str, ending: u64) -> Vec<str> {
+    let (out, at): (Vec<str>, u64) = ([], 0)
+    while at < host.len() && out.len() < 40 {
+        out.push(host[at..].clone())
+        if ending > 0 && at + ending + 1 < host.len() { out.push("${host[at..host.len() - ending]}*") }
+        at = std.bytes.find_byte(host, at, host.len(), '.') + 1
+    }
+    out
+}
+
+/// Reads what is for a host out of the file, which `read` gives in pieces: so many bytes from a place on.
+pub fn own_rules(host: str, ending: u64, read: |u64, u64| -> Vec<u8> from {}) -> Own {
+    let out = Own {}
+    for name in names_of(host, ending) {
+        let hash = std.hash.wyhash(name, 0)
+        let ends = read(MARK.len() + (hash & (PLACES - 1)) * 4, 8)
+        if ends.len() != 8 { return out }
+        let (from, to) = (std.bytes.load_u32_le(ends, 0).to_u64(), std.bytes.load_u32_le(ends, 4).to_u64())
+        if to <= from || to - from > 1 << 22 { continue }
+        let (all, at) = (read(from, to - from), 0u64)
+        while at + 12 <= all.len() {
+            let len = std.bytes.load_u32_le(all, at + 8).to_u64()
+            if at + 12 + len > all.len() { break }
+            if std.bytes.load_u64_le(all, at) == hash { out.take(std.text.from_utf8_lossy(all.slice(at + 12, at + 12 + len)).clone()) }
+            at += 12 + len
+        }
+    }
+    out.selectors.retain({ x => !out.not.contains(x) })
+    if out.not_scripts.contains("+js()") { out.scripts = [] } else { out.scripts.retain({ x => !out.not_scripts.contains(x) }) }
+    out
+}
+
+priv fn Own.take(mut o: Own, lines: str) {
+    for x in lines.lines() {
+        let line: str = x.clone()
+        let is_not = line.starts_with("@")
+        let what = if is_not { line[1..].clone() } else { move line }
+        if what == "" { continue }
+        match (what.starts_with("+js"), is_not) {
+            (true, true) => put_once(mut o.not_scripts, what)
+            (true, false) => put_once(mut o.scripts, what)
+            (false, true) => put_once(mut o.not, what)
+            (false, false) => put_once(mut o.selectors, what)
+        }
+    }
+}
+
+priv fn put_once(mut all: Vec<str>, move x: str) { if !all.contains(x) { all.push(move x) } }

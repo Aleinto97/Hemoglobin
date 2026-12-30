@@ -1,0 +1,320 @@
+/// One line of a list: what it stops, or lets through, or hides. The syntax is what "Adblock Plus filters explained" says, with what other blockers have added to it since: options that go by who
+/// asks, stand-ins for what is left out, and names of hosts alone, as in the file that every system has for those.
+namespace blocker
+
+// What asks for something, as a bit for each.
+pub const SCRIPT: u32 = 1
+pub const IMAGE: u32 = 2
+pub const STYLE: u32 = 4
+pub const OBJECT: u32 = 8
+pub const FETCH: u32 = 16
+pub const FRAME: u32 = 32
+pub const PING: u32 = 64
+pub const SOCKET: u32 = 128
+pub const MEDIA: u32 = 256
+pub const FONT: u32 = 512
+pub const OTHER: u32 = 1024
+pub const POPUP: u32 = 2048
+/// The page itself.
+pub const DOCUMENT: u32 = 4096
+/// Not a request: what an exception switches off on a page. All that is hidden there, or only what general rules or those for this website hide, or general filters.
+pub const NO_HIDING: u32 = 8192
+pub const NO_GENERAL_HIDING: u32 = 16384
+pub const NO_SPECIAL_HIDING: u32 = 32768
+pub const NO_GENERAL_BLOCKING: u32 = 65536
+
+/// What a filter is about that says nothing of it.
+pub const USUAL: u32 = 2047
+priv const ALL: u32 = 8191
+
+/// Who a request goes to, seen from the page: anybody, another website or the same one, and the same host or not.
+@derive(Copy, Eq, Hash, std.arena.Ordinal)
+pub enum Party { Any, Third, First, OtherHost, SameHost }
+
+/// How the pattern begins and ends.
+pub const AT_HOST: u8 = 1
+pub const AT_START: u8 = 2
+pub const AT_END: u8 = 4
+pub const EXCEPTION: u8 = 8
+/// No exception counts against it.
+pub const IMPORTANT: u8 = 16
+pub const MATCH_CASE: u8 = 32
+/// It only says what stands in for something that another filter stops.
+pub const ONLY_STANDS_IN: u8 = 64
+pub const REGEX: u8 = 128
+
+/// What it stops, or, as an `EXCEPTION`, lets through.
+@derive(Eq)
+pub struct Filter {
+    /// Without what `flags` say, and in lower case unless that matters. With `*` for anything, and `^` for what separates the parts of an address.
+    pub pattern: str
+    pub flags: u8 = 0
+    pub types: u32 = USUAL
+    pub party: Party = .Any
+    /// The pages that it is for, and with a `~` those that it isn't for: `a.example`, or `a.*` with any ending. And the same for the hosts that something is asked of.
+    pub from: Vec<str> = []
+    pub to: Vec<str> = []
+    pub methods: Vec<str> = []
+    /// What stands in for what it stops: `noopjs`.
+    pub stand_in: str = ""
+    /// `removeparam=x`
+    pub drops: str = ""
+}
+
+pub enum Line {
+    /// A comment, or something that nobody here can do.
+    Nothing
+    Net(Filter)
+    /// `badfilter`: the filter that is just like this one doesn't count.
+    Not(Filter)
+    Hide(Hide)
+}
+
+/// `example.com,~a.example.com##.ad`
+@derive(Eq)
+pub struct Hide {
+    /// Where, and where not. Nowhere in particular is everywhere.
+    pub from: Vec<str> = []
+    /// `#@#`: not hidden there, whatever else says so.
+    pub is_exception: bool = false
+    pub what: str
+}
+
+/// Reads a line of a list.
+pub fn read_line(text: str) -> Line {
+    let line = text.trim()
+    if line == "" || line.starts_with("!") || line.starts_with("[") && line.ends_with("]") && !line.contains("#") || line.starts_with("# ") || line == "#" || line.starts_with("####") { return .Nothing }
+    if marks_hiding(line) is .Some((at, len)) { return read_hide(line, at, len) }
+    if hosts_line(line) is .Some(host) { return if host == "" { .Nothing } else { .Net(Filter { pattern: move host, flags: AT_HOST }) } }
+    read_net(line)
+}
+
+/// Where `##` and its kin stand in a line, and how long that is.
+priv fn marks_hiding(line: str) -> Option<(u64, u64)> {
+    let b: [u8] = line
+    let at = std.bytes.find_byte(b, 0, b.len, '#')
+    while at < b.len {
+        // Before it stand names of websites, and nothing else.
+        if !b[..at].all({ c => std.text.is_ascii_alnum(c) || c is '.' | '-' | '_' | ',' | '~' | '*' | ' ' || c >= 128 }) { return .None }
+        for mark in ["##", "#@#", "#?#", "#@?#", "#$#", "#@$#", "#$?#", "#%#", "#@%#"] { if line.matches_at(at, mark) { return .Some((at, mark.len())) } }
+        at = std.bytes.find_byte(b, at + 1, b.len, '#')
+    }
+    .None
+}
+
+priv fn read_hide(line: str, at: u64, len: u64) -> Line {
+    let (mark, what) = (line[at..at + len].clone(), line[at + len..].trim().clone())
+    // What others do with scripts and with styles of their own is no selector.
+    if mark.contains("$") || mark.contains("%") || what == "" { return .Nothing }
+    let from: Vec<str> = []
+    let names: str = line[..at].clone()
+    for x in names.split(",") {
+        let name = x.trim().lower()
+        if name != "" { from.push(move name) }
+    }
+    // `*##x` is `##x`.
+    from.retain({ x => x != "*" })
+    .Hide(Hide { from: move from, is_exception: mark.contains("@"), what: move what })
+}
+
+/// The host in a line of the kind `0.0.0.0 ads.example`, or a name alone. Nothing in it if that is about the computer itself.
+priv fn hosts_line(line: str) -> Option<str> {
+    let words: Vec<str> = [w.clone() for w in line.split(" ") if w != ""]
+    if words.len() >= 2 && words[0] is "0.0.0.0" | "127.0.0.1" | "::1" | "::" {
+        let host = words[1].lower()
+        return .Some(if is_host(host) && host.contains(".") && host != "0.0.0.0" && !host.starts_with("localhost") { host } else { "" })
+    }
+    if words.len() == 1 && line.contains(".") && is_host(line) && !line.starts_with("-") && !line.starts_with(".") && !line.ends_with(".") { .Some(line.lower()) } else { .None }
+}
+
+/// Whether all of it can be in the name of a host.
+priv fn is_host(text: str) -> bool {
+    let b: [u8] = text
+    b.len > 0 && b.all({ c => std.text.is_ascii_alnum(c) || c is '.' | '-' | '_' })
+}
+
+priv fn read_net(line: str) -> Line {
+    let (rest, f) = (line.clone(), Filter { pattern: "" })
+    if rest.starts_with("@@") {
+        f.flags |= EXCEPTION
+        rest = rest[2..].clone()
+    }
+    let (at, is_bad) = (options_at(rest), false)
+    if at < rest.len() {
+        let options = rest[at + 1..].clone()
+        rest = rest[..at].clone()
+        is_bad = read_options(mut f, options) ?? return .Nothing
+    }
+    if rest.len() > 2 && rest.starts_with("/") && rest.ends_with("/") {
+        f.pattern = rest[1..rest.len() - 1].clone()
+        // Some mean a folder, and wrote a pattern as programs have them, which fits much more. Without any sign it is a plain one.
+        if f.pattern.starts_with("/") || !is_plain(f.pattern) { f.flags |= REGEX } else if f.flags & MATCH_CASE == 0 { f.pattern = f.pattern.lower() }
+        return if is_bad { .Not(move f) } else { .Net(move f) }
+    }
+    if rest.starts_with("||") {
+        f.flags |= AT_HOST
+        rest = rest[2..].clone()
+    } else if rest.starts_with("|") {
+        f.flags |= AT_START
+        rest = rest[1..].clone()
+    }
+    if rest.ends_with("|") {
+        f.flags |= AT_END
+        rest = rest[..rest.len() - 1].clone()
+    }
+    // What isn't bound to an end may have anything there anyway.
+    let (from, to) = (0u64, rest.len())
+    let b: [u8] = rest
+    while from < to && b[from] == '*' { from += 1 }
+    while to > from && b[to - 1] == '*' { to -= 1 }
+    if from > 0 { f.flags &= ~(AT_HOST | AT_START) }
+    if to < rest.len() { f.flags &= ~AT_END }
+    let pattern = rest[from..to].clone()
+    f.pattern = if f.flags & MATCH_CASE == 0 { pattern.lower() } else { move pattern }
+    // A name alone, and one with options.
+    if at < line.len() && f.flags & (AT_HOST | AT_START | AT_END) == 0 && f.pattern.contains(".") && is_host(f.pattern) && !f.pattern.starts_with("-") && !f.pattern.starts_with(".") && !f.pattern.starts_with("_") && !f.pattern.ends_with(".") && !f.pattern.ends_with("-") && ends_as_host(f.pattern) {
+        f.flags |= AT_HOST
+        f.pattern.push("^")
+    }
+    // One that stops everything is a mistake, unless it says for whom.
+    if f.pattern.len() < 2 && f.from.is_empty() && f.to.is_empty() && f.flags & EXCEPTION == 0 && f.drops == "" { return .Nothing }
+    if f.flags & AT_HOST != 0 && is_host(f.pattern) && f.flags & AT_END != 0 {
+        f.flags &= ~AT_END
+        f.pattern.push("^")
+    }
+    if is_bad { .Not(move f) } else { .Net(move f) }
+}
+
+/// Whether a pattern as programs have them stands for itself.
+priv fn is_plain(text: str) -> bool {
+    let b: [u8] = text
+    b.all({ c => std.text.is_ascii_alnum(c) || c is '/' | '-' | '_' | '%' | '&' | '=' | ':' | ',' })
+}
+
+/// Whether its last part can be that of a name that somebody registered, and isn't the ending of a file.
+priv fn ends_as_host(text: str) -> bool {
+    let last = text[(text.rfind(".") ?? return false) + 1..].clone()
+    let b: [u8] = last
+    b.len > 1 && b.all({ c => c >= 'a' && c <= 'z' }) && !(last is "js" | "css" | "gif" | "png" | "jpg" | "jpeg" | "html" | "htm" | "php" | "svg" | "webp" | "json" | "swf" | "xml" | "asp" | "aspx" | "cgi" | "mp4" | "txt")
+}
+
+/// Where the `$` before the options stands, or the length of the line.
+priv fn options_at(line: str) -> u64 {
+    let b: [u8] = line
+    let at = std.bytes.find_byte(b, 0, b.len, '$')
+    while at < b.len {
+        let end = at + 1
+        while end < b.len && (std.text.is_ascii_alnum(b[end]) || b[end] is '~' | '-' | '_') { end += 1 }
+        if end > at + 1 && (end == b.len || b[end] is ',' | '=') && is_option(line[at + 1..end]) { return at }
+        at = std.bytes.find_byte(b, at + 1, b.len, '$')
+    }
+    b.len
+}
+
+priv fn is_option(name: str) -> bool {
+    let bare = if name.starts_with("~") { name[1..].clone() } else { name.clone() }
+    if type_of(bare) != 0 || bare.starts_with("_") { return true }
+    bare is "1p" | "3p" | "first-party" | "third-party" | "strict1p" | "strict3p" | "all" | "badfilter" | "cname" | "csp" | "denyallow" | "domain" | "from" | "empty" | "header" | "important" | "inline-script" | "inline-font" | "ipaddress"
+        | "match-case" | "method" | "mp4" | "permissions" | "popunder" | "reason" | "redirect" | "redirect-rule" | "rewrite" | "removeparam" | "queryprune" | "replace" | "requestheader" | "to" | "uritransform" | "urlskip" | "webrtc" | "genericblock"
+}
+
+/// The bit for the name of a type, or 0.
+priv fn type_of(name: str) -> u32 {
+    match name {
+        "script" => SCRIPT
+        "image" => IMAGE
+        "stylesheet" | "css" => STYLE
+        "object" | "object-subrequest" => OBJECT
+        "xmlhttprequest" | "xhr" => FETCH
+        "subdocument" | "frame" => FRAME
+        "ping" | "beacon" => PING
+        "websocket" => SOCKET
+        "media" => MEDIA
+        "font" => FONT
+        "other" => OTHER
+        "popup" => POPUP
+        "document" | "doc" => DOCUMENT
+        "elemhide" | "ehide" => NO_HIDING
+        "generichide" | "ghide" => NO_GENERAL_HIDING
+        "specifichide" | "shide" => NO_SPECIAL_HIDING
+        "genericblock" => NO_GENERAL_BLOCKING
+        _ => 0
+    }
+}
+
+/// Reads what stands behind the `$`, and answers whether the line only takes another one back. Nothing if one of them is something that nobody here can do: without that it would be another filter.
+priv fn read_options(mut f: Filter, text: str) -> Option<bool> {
+    let (types, others, is_bad): (u32, u32, bool) = (0, 0, false)
+    for option in split_options(text) {
+        let (is_not, body) = if option.starts_with("~") { (true, option[1..].clone()) } else { (false, option.clone()) }
+        let at = body.find("=") ?? body.len()
+        let (name, value) = (body[..at].lower(), if at < body.len() { body[at + 1..].clone() } else { "" })
+        let type = type_of(name)
+        if type != 0 {
+            if is_not { others |= type } else { types |= type }
+            continue
+        }
+        match name {
+            "3p" | "third-party" => { f.party = if is_not { .First } else { .Third } }
+            "1p" | "first-party" => { f.party = if is_not { .Third } else { .First } }
+            "strict1p" => { f.party = if is_not { .OtherHost } else { .SameHost } }
+            "strict3p" => { f.party = if is_not { .SameHost } else { .OtherHost } }
+            "all" => { types |= ALL }
+            "domain" | "from" => { f.from = names_in(value) ?? return .None }
+            "to" => { f.to.append_move(names_in(value) ?? return .None) }
+            // All but these.
+            "denyallow" => { for x in names_in(value) ?? return .None { f.to.push("~$x") } }
+            "method" => { f.methods = [m.lower() for m in value.split("|") if m != ""] }
+            "important" => { f.flags |= IMPORTANT }
+            "match-case" => { f.flags |= MATCH_CASE }
+            "badfilter" => { is_bad = true }
+            "redirect" | "rewrite" | "redirect-rule" => {
+                // A number behind it says which of several counts.
+                let bare: str = value.replace("abp-resource:", "")
+                f.stand_in = bare[..bare.rfind(":") ?? bare.len()].trim().clone()
+                if name == "redirect-rule" { f.flags |= ONLY_STANDS_IN }
+            }
+            "empty" => { f.stand_in = "nooptext" }
+            "mp4" => {
+                f.stand_in = "noopmp4-1s"
+                types |= MEDIA
+            }
+            "removeparam" | "queryprune" => { f.drops = if value == "" { "*" } else { move value } }
+            "cname" | "reason" => {}
+            _ if name.starts_with("_") => {}
+            _ => { return .None }
+        }
+    }
+    // Popups and pages only if somebody says so.
+    f.types = if types != 0 { types & ~others } else if others != 0 { USUAL & ~others } else { USUAL }
+    if f.drops != "" && types == 0 { f.types = DOCUMENT | FRAME | FETCH }
+    if f.types == 0 { return .None }
+    .Some(is_bad)
+}
+
+/// At the commas, but not at those that have a `\` before them.
+priv fn split_options(text: str) -> Vec<str> {
+    let (out, part): (Vec<str>, str) = ([], "")
+    for piece in text.split(",") {
+        part.push(piece)
+        if part.ends_with("\\") {
+            part = "${part[..part.len() - 1]},"
+            continue
+        }
+        if part != "" { out.push(std.mem.take(mut part)) }
+    }
+    if part != "" { out.push(move part) }
+    out
+}
+
+/// The names in `a.example|~b.example`. Nothing if one of them is a pattern of its own.
+priv fn names_in(value: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for x in value.split("|") {
+        let x = x.trim().lower()
+        if x == "" { continue }
+        if x.starts_with("/") || x.starts_with("~/") { return .None }
+        out.push(move x)
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}

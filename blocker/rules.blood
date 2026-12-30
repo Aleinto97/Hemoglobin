@@ -1,0 +1,538 @@
+/// All filters about requests, packed so that a hundred thousand of them take two megabytes, and so that few of them have to be looked at for an address. Most are the name of a host and nothing
+/// else: those are in a table by a hash of that. Each of the others is found by one word that every address that it means has in it, the one that the fewest other filters have.
+namespace blocker
+
+/// What asks for what.
+pub struct Asked {
+    /// The address, and the same in lower case.
+    pub address: str
+    priv low: str
+    /// Where the name of the host stands in it.
+    priv from: u64
+    priv to: u64
+    /// By their hashes, the host of the page or frame that asks, and that of the address, with all that they belong to: `places_of`.
+    priv by: Vec<u32>
+    priv at: Vec<u32>
+    pub type: u32
+    pub party: Party
+    pub is_same_host: bool
+    pub method: str
+}
+
+/// What comes of it.
+@derive(Eq, Show)
+pub struct Answer {
+    pub is_stopped: bool = false
+    /// The filter that says so, as far as it is still known.
+    pub by: str = ""
+    /// What stands in for it, if anything does.
+    pub stand_in: str = ""
+    /// Which parameters go out of the address.
+    pub drops: Vec<str> = []
+}
+
+/// Types and party of a filter, as most of them have the same.
+@derive(Copy, Eq, Hash, bind.Pack)
+priv struct Kind { types: u32, party: u8 }
+
+@derive(Copy, bind.Pack)
+priv struct Rule {
+    /// Where its pattern begins in `text`, and how long that is.
+    at: u32
+    len: u16
+    kind: u16
+    /// Where its names begin in `more`, or 0.
+    more: u32
+    flags: u8
+}
+
+/// Rules by the hash of a word.
+@derive(bind.Pack)
+priv struct Index {
+    /// Where the rules begin whose word has these highest bits, and at the end how many there are.
+    heads: Vec<u32> = []
+    rules: Vec<Rule> = []
+    /// So many at the front have no such word.
+    loose: u32 = 0
+}
+
+@derive(bind.Pack)
+pub struct Rules {
+    /// Hosts by the lowest bits of a hash. Of the next ones 24 are here, and in the highest byte stands which of `kinds` it is.
+    priv host_heads: Vec<u32> = []
+    priv hosts: Vec<u32> = []
+    priv kinds: Vec<Kind> = []
+    /// What has no say against exceptions, and those.
+    priv stops: Index = Index {}
+    priv lets: Index = Index {}
+    priv text: Vec<u8> = []
+    /// For rules with names: how many hosts of pages they are for, how many they aren't for, the same for hosts of addresses, the methods as bits, the places of the stand-in and of the parameter in
+    /// `words`, and then the hashes of all these names, each list in order.
+    priv more: Vec<u32> = []
+    priv words: Vec<str> = []
+    /// How many filters there are.
+    pub count: u32 = 0
+}
+
+priv const HOST_BITS: u32 = 15
+priv const WORD_BITS: u32 = 15
+priv const FEW_BITS: u32 = 12
+
+fn hash_of(text: [u8]) -> u32 { std.hash.wyhash(text, 0).to_u32() }
+
+/// The hashes of a host and of all that it is part of, the nearest first: of `a.b.co.uk` those of itself, `a.b.*`, `b.co.uk`, `b.*`, `co.uk` and `uk`. `ending`: how long the last part is that nobody
+/// can have for themselves, as `co.uk`.
+fn places_of(host: str, ending: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let b: [u8] = host
+    let at = 0u64
+    while at < b.len && out.len() < 40 {
+        out.push(hash_of(b[at..]))
+        if ending > 0 && at + ending + 1 < b.len {
+            let open = b[at..b.len - ending].to_vec()
+            open.push('*')
+            out.push(hash_of(open))
+        }
+        at = std.bytes.find_byte(b, at, b.len, '.') + 1
+    }
+    out
+}
+
+/// `host`: that of the page or frame that asks, and `ending` as for `places_of`. `is_third`: the address belongs to another website than that.
+pub fn Asked.new(address: str, host: str, ending: u64, type: u32, is_third: bool, method: str = "get") -> Asked {
+    let low = address.lower()
+    let b: [u8] = low
+    let from = if low.contains("://") { (low.find("://") ?? 0) + 3 } else { 0 }
+    let to = from
+    while to < b.len && !(b[to] is '/' | '?' | '#') { to += 1 }
+    // A name and a password before it, and a number behind it.
+    let k = from
+    while k < to {
+        if b[k] == '@' { from = k + 1 }
+        k += 1
+    }
+    if from < b.len && b[from] != '[' { to = std.num.min(to, std.bytes.find_byte(b, from, to, ':')) }
+    let name: str = low[from..to].clone()
+    Asked { address: address.clone(), from, to, by: places_of(host.lower(), ending), at: places_of(name, 0), type, party: if is_third { .Third } else { .First }, is_same_host: name == host.lower(), method: method.lower(), low: move low }
+}
+
+// --- One pattern --------------------------------------------------------------------------------
+
+/// Whether that is what `^` stands for: anything but what names and numbers are made of.
+priv fn separates(c: u8) -> bool { !std.text.is_ascii_alnum(c) && !(c is '_' | '-' | '.' | '%') && c < 128 }
+
+/// Whether the pattern is what stands in `t` from `from` on, up to the end with `whole`. The end separates, too.
+priv fn runs(p: [u8], t: [u8], from: u64, whole: bool) -> bool {
+    let (i, k, star, mark) = (0u64, from, std.u64.MAX, 0u64)
+    loop {
+        if i == p.len {
+            if !whole || k == t.len { return true }
+        } else if p[i] == '*' {
+            star = i
+            mark = k
+            i += 1
+            continue
+        } else if k < t.len && (p[i] == t[k] || p[i] == '^' && separates(t[k])) {
+            i += 1
+            k += 1
+            continue
+        } else if k == t.len && p[i] == '^' && p[i + 1..].all({ c => c == '*' }) { return true }
+        // Whatever the last `*` stands for may be longer.
+        if star == std.u64.MAX || mark == t.len { return false }
+        mark += 1
+        i = star + 1
+        k = mark
+    }
+}
+
+/// Whether a pattern fits an address. `from` and `to`: where the name of its host is.
+fn fits(p: [u8], t: [u8], flags: u8, from: u64, to: u64) -> bool {
+    let whole = flags & AT_END != 0
+    if flags & AT_START != 0 { return runs(p, t, 0, whole) }
+    if flags & AT_HOST != 0 {
+        let at = from
+        while at < to {
+            if runs(p, t, at, whole) { return true }
+            at = std.bytes.find_byte(t, at, to, '.') + 1
+        }
+        return false
+    }
+    if p.len == 0 { return true }
+    let at = 0u64
+    while at <= t.len {
+        if p[0] != '^' {
+            at = std.bytes.find_byte(t, at, t.len, p[0])
+            if at == t.len { return false }
+        }
+        if runs(p, t, at, whole) { return true }
+        at += 1
+    }
+    false
+}
+
+/// What words are made of.
+priv fn in_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '%' }
+
+/// The words of a pattern that stand alone in every address that it fits, from where to where.
+priv fn words_in(p: [u8], flags: u8) -> Vec<(u64, u64)> {
+    let (out, at): (Vec<(u64, u64)>, u64) = ([], 0)
+    while at < p.len {
+        if !in_word(p[at]) {
+            at += 1
+            continue
+        }
+        let end = at
+        while end < p.len && in_word(p[end]) { end += 1 }
+        let begins = if at == 0 { flags & (AT_HOST | AT_START) != 0 } else { p[at - 1] != '*' }
+        let ends = if end == p.len { flags & AT_END != 0 } else { p[end] != '*' }
+        if begins && ends { out.push((at, end)) }
+        at = end
+    }
+    out
+}
+
+/// Words that most addresses have, so that no filter shall be found by one of them.
+priv const COMMON: [str; 22] = ["http", "https", "www", "com", "net", "org", "js", "css", "html", "php", "png", "jpg", "gif", "svg", "min", "api", "static", "cdn", "images", "js2", "v1", "v2"]
+
+// --- Putting them together ----------------------------------------------------------------------
+
+/// What reads the lists, one after the other, and packs them in the end.
+pub struct Packer {
+    priv rules: Rules = Rules {}
+    priv kind_of: Map<Kind, u32>
+    priv word_of: Map<str, u32>
+    /// All hosts, with their kinds, as `hosts` has them behind the lowest bits.
+    priv hosts: Vec<(u64, u32)> = []
+    priv stops: Vec<Rule> = []
+    priv lets: Vec<Rule> = []
+    /// What is there already, by hash, and what doesn't count.
+    priv seen: Set<u64>
+    priv not: Set<u64>
+    /// The same for each rule, in the order of `stops` and `lets`.
+    priv stop_ids: Vec<u64> = []
+    priv let_ids: Vec<u64> = []
+    pub hides: Vec<Hide> = []
+    /// Lines that nobody here can do.
+    pub skipped: u32 = 0
+}
+
+pub fn Packer.new() -> Packer {
+    let p = Packer { kind_of: Map.new(), word_of: Map.new(), seen: Set.new(), not: Set.new() }
+    p.rules.more.push(0)
+    p.rules.words.push("")
+    p
+}
+
+/// What tells a filter apart from all others.
+priv fn Filter.id(f: Filter) -> u64 {
+    let names = [std.text.join(f.from, "|"), std.text.join(f.to, "|"), std.text.join(f.methods, "|")]
+    std.hash.wyhash("${f.pattern}\n${f.flags}\n${f.types}\n${Party.index(f.party)}\n${names[0]}\n${names[1]}\n${names[2]}\n${f.stand_in}\n${f.drops}", 0)
+}
+
+priv fn Packer.kind(mut p: Packer, types: u32, party: Party) -> u32 {
+    let k = Kind { types, party: Party.index(party).to_u8() }
+    if p.kind_of.get_cloned(k) is .Some(i) { return i }
+    p.rules.kinds.push(k)
+    p.kind_of.insert(k, p.rules.kinds.len().to_u32() - 1)
+    p.rules.kinds.len().to_u32() - 1
+}
+
+priv fn Packer.word(mut p: Packer, text: str) -> u32 {
+    if text == "" { return 0 }
+    if p.word_of.get_cloned(text) is .Some(i) { return i }
+    p.rules.words.push(text.clone())
+    p.word_of.insert(text.clone(), p.rules.words.len().to_u32() - 1)
+    p.rules.words.len().to_u32() - 1
+}
+
+pub fn Packer.read(mut p: Packer, list: str) {
+    for line in list.lines() {
+        match read_line(line) {
+            .Nothing => {}
+            .Net(f) => p.add(f)
+            .Not(f) => { let _ = p.not.insert(f.id()) }
+            .Hide(h) => p.hides.push(h.clone())
+        }
+    }
+}
+
+const METHODS: [str; 8] = ["get", "post", "head", "put", "delete", "options", "patch", "connect"]
+
+priv fn Packer.add(mut p: Packer, f: Filter) {
+    // shortcut: patterns as programs write them are left out, about 300 of 130,000. The package `regex` could read them
+    if f.flags & REGEX != 0 || f.pattern.len() > 60_000 {
+        p.skipped += 1
+        return
+    }
+    let id = f.id()
+    if !p.seen.insert(id) { return }
+    let is_bare = f.from.is_empty() && f.to.is_empty() && f.methods.is_empty() && f.stand_in == "" && f.drops == ""
+    let b: [u8] = f.pattern
+    if is_bare && f.flags == AT_HOST && b.len > 1 && b[b.len - 1] == '^' && b[..b.len - 1].all({ c => std.text.is_ascii_alnum(c) || c is '.' | '-' | '_' }) {
+        let kind = p.kind(f.types, f.party)
+        if kind < 256 {
+            p.hosts.push((std.hash.wyhash(b[..b.len - 1], 0), kind))
+            return
+        }
+    }
+    let more = 0u32
+    if !is_bare {
+        more = p.rules.more.len().to_u32()
+        let lists: [Vec<u32>; 4] = [[], [], [], []]
+        for x in f.from { if x.starts_with("~") { lists[1].push(hash_of(std.bytes.of_str(x[1..]))) } else { lists[0].push(hash_of(std.bytes.of_str(x))) } }
+        for x in f.to { if x.starts_with("~") { lists[3].push(hash_of(std.bytes.of_str(x[1..]))) } else { lists[2].push(hash_of(std.bytes.of_str(x))) } }
+        let methods = 0u32
+        for m in f.methods { if METHODS[..].find_index({ x => x == m }) is .Some(i) { methods |= 1u32 << i.to_u32() } }
+        let (stand_in, drops) = (p.word(f.stand_in), p.word(f.drops))
+        for l in mut lists { l.sort() }
+        for l in lists { p.rules.more.push(l.len().to_u32()) }
+        p.rules.more.append_copy([methods, stand_in, drops])
+        for l in lists { p.rules.more.append_copy(l) }
+    }
+    let rule = Rule { at: p.rules.text.len().to_u32(), len: b.len.to_u16(), kind: p.kind(f.types, f.party).to_u16(), more, flags: f.flags }
+    p.rules.text.push_bytes(b)
+    if f.flags & EXCEPTION != 0 {
+        p.lets.push(rule)
+        p.let_ids.push(id)
+    } else {
+        p.stops.push(rule)
+        p.stop_ids.push(id)
+    }
+}
+
+/// Everything that was read, but for what one of the lists takes back.
+pub fn Packer.pack(mut p: Packer) -> Rules {
+    // A name alone is its own hash here, and the one that takes it back is another line.
+    let not = std.mem.take(mut p.not)
+    let (stops, lets) = (std.mem.take(mut p.stops), std.mem.take(mut p.lets))
+    let (stop_ids, let_ids) = (std.mem.take(mut p.stop_ids), std.mem.take(mut p.let_ids))
+    let some_stops: Vec<Rule> = [stops[i] for i in 0..stops.len() if !not.contains(stop_ids[i])]
+    let some_lets: Vec<Rule> = [lets[i] for i in 0..lets.len() if !not.contains(let_ids[i])]
+    let counts: Map<u32, u32> = Map.new()
+    for word in COMMON { counts.insert(hash_of(std.bytes.of_str(word)), 1_000_000) }
+    p.rules.count_words(some_stops, mut counts)
+    p.rules.count_words(some_lets, mut counts)
+    p.rules.count = (p.hosts.len() + some_stops.len() + some_lets.len()).to_u32()
+    p.rules.stops = p.rules.index(some_stops, counts, WORD_BITS)
+    p.rules.lets = p.rules.index(some_lets, counts, FEW_BITS)
+    let hosts = std.mem.take(mut p.hosts)
+    hosts.retain({ x => !not.contains(host_id(x)) })
+    hosts.sort_by { a, b => (a.0 & HOST_MASK, a.0, a.1).cmp((b.0 & HOST_MASK, b.0, b.1)) }
+    let (heads, all): (Vec<u32>, Vec<u32>) = ([], [])
+    for (h, kind) in hosts {
+        while heads.len() <= h & HOST_MASK { heads.push(all.len().to_u32()) }
+        let x = (h >> HOST_BITS.to_u64()).to_u32() & 0xFF_FFFF | kind << 24
+        if all.len() == 0 || heads[heads.len() - 1] == all.len().to_u32() || all[all.len() - 1] != x { all.push(x) }
+    }
+    while heads.len() <= HOST_MASK + 1 { heads.push(all.len().to_u32()) }
+    p.rules.host_heads = move heads
+    p.rules.hosts = move all
+    std.mem.replace(mut p.rules, Rules {})
+}
+
+/// How many of these have each word.
+priv fn Rules.count_words(r: Rules, all: Vec<Rule>, mut counts: Map<u32, u32>) {
+    for x in all {
+        let pattern = r.pattern(x)
+        for (from, to) in words_in(pattern, x.flags) {
+            let h = hash_low(pattern[from..to])
+            counts.insert(h, (counts.get_cloned(h) ?? 0) + 1)
+        }
+    }
+}
+
+priv const HOST_MASK: u64 = (1 << 15) - 1
+
+/// Nobody takes back a name alone this way yet: `badfilter` is for filters with a pattern.
+priv fn host_id(x: (u64, u32)) -> u64 { x.0 ^ x.1.to_u64() << 56 }
+
+/// The same hash whether the letters are large or small.
+priv fn hash_low(word: [u8]) -> u32 { hash_of([std.text.ascii_lower(c) for c in word]) }
+
+priv fn Rules.pattern(r: Rules, x: Rule) -> [u8] from { r } { r.text[x.at.to_u64()..x.at.to_u64() + x.len.to_u64()] }
+
+/// Sorts rules by the rarest word of each.
+priv fn Rules.index(r: Rules, all: Vec<Rule>, counts: Map<u32, u32>, bits: u32) -> Index {
+    let (loose, found): (Vec<Rule>, Vec<(u32, Rule)>) = ([], [])
+    for x in all {
+        let (best, least): (Option<u32>, u32) = (.None, std.u32.MAX)
+        let pattern = r.pattern(x)
+        for (from, to) in words_in(pattern, x.flags) {
+            let h = hash_low(pattern[from..to])
+            let n = counts.get_cloned(h) ?? 0
+            if n < least {
+                best = .Some(h)
+                least = n
+            }
+        }
+        if best is .Some(h) { found.push((h >> (32 - bits), x)) } else { loose.push(x) }
+    }
+    found.sort_by { a, b => (a.0, a.1.at).cmp((b.0, b.1.at)) }
+    let out = Index { loose: loose.len().to_u32(), rules: move loose }
+    for (place, x) in found {
+        while out.heads.len() <= place { out.heads.push(out.rules.len().to_u32()) }
+        out.rules.push(x)
+    }
+    while out.heads.len() <= 1u64 << bits { out.heads.push(out.rules.len().to_u32()) }
+    out
+}
+
+// --- Asking them --------------------------------------------------------------------------------
+
+/// Whether a filter of this kind is about such a request.
+priv fn Kind.is_about(k: Kind, a: Asked) -> bool {
+    k.types & a.type != 0 && match k.party {
+        0 => true
+        1 => a.party == .Third
+        2 => a.party == .First
+        3 => !a.is_same_host
+        _ => a.is_same_host
+    }
+}
+
+/// What a list of names for hosts, and one of those that are left out, say about a host: the nearest name counts. `at`: where these begin in `more`.
+priv fn Rules.names_allow(r: Rules, places: Vec<u32>, at: u64, yes: u64, no: u64) -> bool {
+    if yes + no == 0 { return true }
+    for h in places {
+        if holds(r.more[at..at + yes], h) { return true }
+        if holds(r.more[at + yes..at + yes + no], h) { return false }
+    }
+    yes == 0
+}
+
+/// Whether a list in order has it.
+priv fn holds(all: [u32], x: u32) -> bool {
+    let (from, to) = (0u64, all.len)
+    while from < to {
+        let middle = (from + to) / 2
+        if all[middle] == x { return true }
+        if all[middle] < x { from = middle + 1 } else { to = middle }
+    }
+    false
+}
+
+priv fn Rules.is_for(r: Rules, x: Rule, a: Asked) -> bool {
+    if !r.kinds[x.kind].is_about(a) { return false }
+    let pattern = r.pattern(x)
+    let text: str = if x.flags & MATCH_CASE != 0 { a.address.clone() } else { "" }
+    if !(if x.flags & MATCH_CASE != 0 { fits(pattern, std.bytes.of_str(text), x.flags, a.from, a.to) } else { fits(pattern, a.low, x.flags, a.from, a.to) }) { return false }
+    if x.more == 0 { return true }
+    let m = x.more.to_u64()
+    let (yes, no, to, not_to, methods) = (r.more[m].to_u64(), r.more[m + 1].to_u64(), r.more[m + 2].to_u64(), r.more[m + 3].to_u64(), r.more[m + 4])
+    let first = m + 7
+    if methods != 0 && !(METHODS[..].find_index({ x => x == a.method }) is .Some(i) && methods >> i.to_u32() & 1 != 0) { return false }
+    r.names_allow(a.by, first, yes, no) && r.names_allow(a.at, first + yes + no, to, not_to)
+}
+
+/// Those of an index that are about this. `words`: the hashes of the words in the address. Stops when `f` says so.
+priv fn Rules.each(r: Rules, of: Index, bits: u32, words: Vec<u32>, a: Asked, f: |Rule| -> bool from {}) {
+    for i in 0..of.loose.to_u64() { if r.is_for(of.rules[i], a) && f(of.rules[i]) { return } }
+    if of.heads.is_empty() { return }
+    for h in words {
+        let place = (h >> (32 - bits)).to_u64()
+        for i in of.heads[place].to_u64()..of.heads[place + 1].to_u64() { if r.is_for(of.rules[i], a) && f(of.rules[i]) { return } }
+    }
+}
+
+/// The words in an address, each once.
+priv fn words_of(low: [u8]) -> Vec<u32> {
+    let (out, at): (Vec<u32>, u64) = ([], 0)
+    while at < low.len && out.len() < 300 {
+        if !in_word(low[at]) {
+            at += 1
+            continue
+        }
+        let end = at
+        while end < low.len && in_word(low[end]) { end += 1 }
+        let h = hash_of(low[at..end])
+        if !out.contains(h) { out.push(h) }
+        at = end
+    }
+    out
+}
+
+/// The kind of a host that is in the table, and how much of the name that is.
+priv fn Rules.host_in(r: Rules, a: Asked) -> Option<(u64, u64)> {
+    if r.host_heads.is_empty() { return .None }
+    let b: [u8] = a.low
+    let at = a.from
+    while at < a.to {
+        let h = std.hash.wyhash(b[at..a.to], 0)
+        let (place, x) = (h & HOST_MASK, (h >> HOST_BITS.to_u64()).to_u32() & 0xFF_FFFF)
+        for i in r.host_heads[place].to_u64()..r.host_heads[place + 1].to_u64() { if r.hosts[i] & 0xFF_FFFF == x && r.kinds[r.hosts[i] >> 24].is_about(a) { return .Some((at, a.to)) } }
+        at = std.bytes.find_byte(b, at, a.to, '.') + 1
+    }
+    .None
+}
+
+/// How the filter reads, but for its options.
+priv fn Rules.shown(r: Rules, x: Rule) -> str {
+    let text = std.text.from_utf8_lossy(r.pattern(x)).clone()
+    "${if x.flags & EXCEPTION != 0 { "@@" } else { "" }}${if x.flags & AT_HOST != 0 { "||" } else if x.flags & AT_START != 0 { "|" } else { "" }}$text${if x.flags & AT_END != 0 { "|" } else { "" }}"
+}
+
+/// What becomes of a request.
+pub fn Rules.ask(r: Rules, a: Asked) -> Answer {
+    let (words, out) = (words_of(a.low), Answer {})
+    let (is_important, stands_in): (bool, Vec<Rule>) = (false, [])
+    if r.host_in(a) is .Some((from, to)) {
+        out.is_stopped = true
+        out.by = "||${a.low[from..to]}^"
+    }
+    r.each(r.stops, WORD_BITS, words, a) { x =>
+        let is_plain = x.more == 0 || r.more[x.more.to_u64() + 5] == 0
+        if x.more != 0 && r.more[x.more.to_u64() + 6] != 0 {
+            out.drops.push(r.words[r.more[x.more.to_u64() + 6]].clone())
+            return false
+        }
+        if !is_plain { stands_in.push(x) }
+        if x.flags & ONLY_STANDS_IN != 0 { return false }
+        if !out.is_stopped || x.flags & IMPORTANT != 0 { out.by = r.shown(x) }
+        out.is_stopped = true
+        is_important = is_important || x.flags & IMPORTANT != 0
+        // The others could only say what stands in for it.
+        false
+    }
+    if !out.is_stopped && out.drops.is_empty() { return out }
+    if !is_important {
+        r.each(r.lets, FEW_BITS, words, a) { x =>
+            if x.more != 0 && r.more[x.more.to_u64() + 6] != 0 {
+                let kept = r.words[r.more[x.more.to_u64() + 6]].clone()
+                out.drops.retain({ d => kept != "*" && d != kept })
+                return false
+            }
+            if x.more != 0 && r.more[x.more.to_u64() + 5] != 0 {
+                // Only what stands in for it is taken back.
+                let word = r.more[x.more.to_u64() + 5]
+                stands_in.retain({ y => r.more[y.more.to_u64() + 5] != word })
+                return false
+            }
+            out.is_stopped = false
+            out.by = r.shown(x)
+            true
+        }
+    }
+    if out.is_stopped && stands_in.len() > 0 { out.stand_in = r.words[r.more[stands_in[0].more.to_u64() + 5]].clone() }
+    out
+}
+
+/// What exceptions switch off on a page, as `NO_HIDING` and its kin: `a` is the page itself.
+pub fn Rules.switches(r: Rules, a: Asked) -> u32 {
+    let (words, out) = (words_of(a.low), 0u32)
+    let about = Asked { type: NO_HIDING | NO_GENERAL_HIDING | NO_SPECIAL_HIDING | NO_GENERAL_BLOCKING, ..a.clone() }
+    r.each(r.lets, FEW_BITS, words, about) { x =>
+        out |= r.kinds[x.kind].types & about.type
+        false
+    }
+    out
+}
+
+/// How many bytes all of it takes.
+pub fn Rules.size(r: Rules) -> u64 {
+    (r.host_heads.len() + r.hosts.len() + r.stops.heads.len() + r.lets.heads.len() + r.more.len()) * 4 + (r.stops.rules.len() + r.lets.rules.len()) * std.mem.size_of<Rule>() + r.text.len() + r.words.len() * 24 + r.kinds.len() * 8
+}
+
+/// What it is made of, for whoever wants to make it smaller.
+pub fn Rules.about(r: Rules) -> str {
+    "hosts ${r.hosts.len()}, stops ${r.stops.rules.len()} (${r.stops.loose} loose), lets ${r.lets.rules.len()} (${r.lets.loose} loose), kinds ${r.kinds.len()}, text ${r.text.len()}, names ${r.more.len()}, words ${r.words.len()}, a rule ${std.mem.size_of<Rule>()}"
+}

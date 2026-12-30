@@ -1,0 +1,77 @@
+namespace blocker
+
+/// What these filters say about an address that a page of `host` asks for: `stop`, `let`, or what stands in for it.
+priv fn said(list: str, address: str, type: u32 = SCRIPT, host: str = "www.example.com", method: str = "get") -> str {
+    let p = Packer.new()
+    p.read(list)
+    let r = p.pack()
+    let ending = if host.ends_with(".co.uk") { 5u64 } else { (host.len() - (host.rfind(".") ?? 0) - 1) }
+    let own = address.contains("example.com") && host.ends_with("example.com")
+    let a = r.ask(Asked.new(address, host, ending, type, !own, method))
+    if !a.drops.is_empty() { "without ${std.text.join(a.drops, " ")}" } else if !a.is_stopped { "let" } else if a.stand_in != "" { a.stand_in } else { "stop" }
+}
+
+test "filters for addresses" {
+    for (list, address, want) in [
+        // Names of hosts, and what belongs to them.
+        ("||ads.test^", "https://ads.test/x.js", "stop"), ("||ads.test^", "https://a.b.ads.test:8080/", "stop"), ("||ads.test^", "https://notads.test/", "let"), ("||ads.test^", "https://ads.test.org/", "let"), ("||ads.test^", "https://x.org/?u=https://ads.test/", "let"),
+        ("0.0.0.0 ads.test", "https://ads.test/", "stop"), ("127.0.0.1 ads.test # a comment", "http://x.ads.test/", "stop"), ("127.0.0.1 localhost", "http://localhost/", "let"), ("ads.test", "https://ads.test/", "stop"), ("||ads.test^", "HTTPS://ADS.TEST/X", "stop"),
+        ("||ads.test^", "https://user:pass@ads.test/", "stop"), ("||ads.test^", "wss://ads.test", "stop"),
+        // Patterns.
+        ("/banner/*/img^", "https://a.test/banner/foo/img", "stop"), ("/banner/*/img^", "https://a.test/banner/foo/bar/img?param", "stop"), ("/banner/*/img^", "https://a.test/banner//img/foo", "stop"), ("/banner/*/img^", "https://a.test/banner/img", "let"),
+        ("/banner/*/img^", "https://a.test/banner/foo/imgraph", "let"), ("/banner/*/img^", "https://a.test/banner/foo/img.gif", "let"), ("||a.test/ad.js", "https://a.test/ad.js?x=1", "stop"), ("||a.test/ad.js", "https://b.test/a.test/ad.js", "let"), ("||a.test/ad.js|", "https://a.test/ad.js?x=1", "let"),
+        ("||a.test/ad.js|", "https://a.test/ad.js", "stop"), ("|https://a.test/", "https://a.test/x", "stop"), ("|https://a.test/", "https://b.test/https://a.test/", "let"), ("swf|", "https://a.test/annoying.swf", "stop"), ("swf|", "https://a.test/swf/index.html", "let"),
+        ("-ad-300x250.", "https://a.test/x-ad-300x250.png", "stop"), ("&adunit=", "https://a.test/?a=1&adunit=2", "stop"), ("&adunit=", "https://a.test/?a=1&adunits=2", "let"), ("adunit", "https://a.test/myadunits/x", "stop"), ("^ads^", "https://a.test/ads", "stop"), ("^ads^", "https://a.test/adsx", "let"),
+        ("||a.test^*/track^", "https://a.test/x/y/track?z", "stop"), ("||a.test^*/track^", "https://a.test/track", "let"), ("a*b*c", "https://x.test/a1b2c3", "stop"), ("/AdServer/*", "https://a.test/adserver/1", "stop"), ("/AdServer/*$$match-case", "https://a.test/adserver/1", "let"), ("/AdServer/*$$match-case", "https://a.test/AdServer/1", "stop"),
+        ("||a.test/%20x", "https://a.test/%20x", "stop"), ("/ads/*$$script", "https://a.test/ads/1", "stop"),
+        // As programs have them. One without any sign is easy.
+        ("/adserver/", "https://a.test/myadservers", "stop"), ("/ad[0-9]+/", "https://a.test/ad12", "let"),
+        // Comments and headings, and what nobody can read here.
+        ("! ||a.test^", "https://a.test/", "let"), ("[Adblock Plus 2.0]", "https://a.test/", "let"), ("||a.test^$$strange", "https://a.test/", "let"), ("||a.test^$$replace=/a/b/", "https://a.test/", "let"), ("a.test##.ad", "https://a.test/", "let"),
+        // Exceptions, and what is stronger.
+        ("||a.test^\n@@||a.test/ok^", "https://a.test/ok", "let"), ("||a.test^\n@@||a.test/ok^", "https://a.test/no", "stop"), ("||a.test^$$important\n@@||a.test/ok^", "https://a.test/ok", "stop"), ("||a.test^\n@@||a.test^$$image", "https://a.test/", "stop"),
+        ("/ads/*\n/ads/*$$badfilter", "https://a.test/ads/1", "let"), ("/ads/*$$script\n/ads/*$$badfilter", "https://a.test/ads/1", "stop"), ("||a.test/x$$third-party,script\n||a.test/x$$script,third-party,badfilter", "https://a.test/x", "let"),
+        // Stand-ins.
+        ("||a.test/x.js$$script,redirect=noopjs", "https://a.test/x.js", "noopjs"), ("||a.test/x.js$$script,redirect=noopjs:100", "https://a.test/x.js", "noopjs"), ("||a.test/x.js$$redirect-rule=noopjs", "https://a.test/x.js", "let"), ("||a.test^\n||a.test/x.js$$redirect-rule=noopjs", "https://a.test/x.js", "noopjs"),
+        ("||a.test/x.js$$redirect=noopjs\n@@||a.test/x.js", "https://a.test/x.js", "let"), ("||a.test^$$rewrite=abp-resource:blank-js", "https://a.test/", "blank-js"), ("||a.test/x.js$$redirect=noopjs\n@@||a.test/x.js$$redirect=noopjs", "https://a.test/x.js", "stop"),
+        // Parameters.
+        ("||a.test^$$removeparam=utm_source,script", "https://a.test/?utm_source=1", "without utm_source"), ("||a.test^$$removeparam=x,script\n||a.test^", "https://a.test/?x=1", "without x"),
+    ] { assert "$list $address ${said(list, address)}" == "$list $address $want" }
+}
+
+test "filters say for what they are, for whom, and from where" {
+    for (list, address, type, host, want) in [
+        ("||a.test^$$script", "https://a.test/", SCRIPT, "x.test", "stop"), ("||a.test^$$script", "https://a.test/", IMAGE, "x.test", "let"), ("||a.test^$$~script", "https://a.test/", IMAGE, "x.test", "stop"), ("||a.test^$$~script,~image", "https://a.test/", IMAGE, "x.test", "let"),
+        ("||a.test^$$script,image", "https://a.test/", IMAGE, "x.test", "stop"), ("||a.test^", "https://a.test/", DOCUMENT, "a.test", "let"), ("||a.test^$$document", "https://a.test/", DOCUMENT, "a.test", "stop"), ("||a.test^", "https://a.test/", POPUP, "x.test", "let"), ("||a.test^$$popup", "https://a.test/", POPUP, "x.test", "stop"),
+        ("||a.test^$$all", "https://a.test/", POPUP, "x.test", "stop"), ("||a.test^$$xhr", "https://a.test/", FETCH, "x.test", "stop"), ("||a.test^$$frame", "https://a.test/", FRAME, "x.test", "stop"), ("||a.test^$$css,3p", "https://a.test/", STYLE, "x.test", "stop"),
+        ("/ads/*$$third-party", "https://example.com/ads/1", SCRIPT, "www.example.com", "let"), ("/ads/*$$third-party", "https://example.com/ads/1", SCRIPT, "x.test", "stop"), ("/ads/*$$~third-party", "https://example.com/ads/1", SCRIPT, "x.test", "let"), ("/ads/*$$1p", "https://example.com/ads/1", SCRIPT, "www.example.com", "stop"),
+        ("/ads/*$$strict1p", "https://example.com/ads/1", SCRIPT, "www.example.com", "let"), ("/ads/*$$strict1p", "https://example.com/ads/1", SCRIPT, "example.com", "stop"), ("/ads/*$$strict3p", "https://example.com/ads/1", SCRIPT, "www.example.com", "stop"),
+        // The nearest name of a website counts.
+        ("/ads/*$$domain=x.test", "https://a.test/ads/", SCRIPT, "www.x.test", "stop"), ("/ads/*$$domain=x.test", "https://a.test/ads/", SCRIPT, "y.test", "let"), ("/ads/*$$domain=~x.test", "https://a.test/ads/", SCRIPT, "x.test", "let"), ("/ads/*$$domain=~x.test", "https://a.test/ads/", SCRIPT, "y.test", "stop"),
+        ("/ads/*$$domain=x.test|~b.x.test", "https://a.test/ads/", SCRIPT, "a.b.x.test", "let"), ("/ads/*$$domain=x.test|~b.x.test", "https://a.test/ads/", SCRIPT, "c.x.test", "stop"), ("/ads/*$$domain=~x.test|b.x.test", "https://a.test/ads/", SCRIPT, "b.x.test", "stop"), ("/ads/*$$from=y.test|x.test", "https://a.test/ads/", SCRIPT, "x.test", "stop"),
+        ("/ads/*$$domain=shop.*", "https://a.test/ads/", SCRIPT, "www.shop.co.uk", "stop"), ("/ads/*$$domain=shop.*", "https://a.test/ads/", SCRIPT, "www.shop.de", "stop"), ("/ads/*$$domain=shop.*", "https://a.test/ads/", SCRIPT, "shop.example.de", "let"), ("/ads/*$$domain=co.*", "https://a.test/ads/", SCRIPT, "www.shop.co.uk", "let"),
+        // Where it goes.
+        ("*$$script,to=a.test,domain=x.test", "https://b.a.test/1", SCRIPT, "x.test", "stop"), ("*$$script,to=a.test,domain=x.test", "https://c.test/1", SCRIPT, "x.test", "let"), ("*$$script,3p,denyallow=a.test,domain=x.test", "https://b.a.test/1", SCRIPT, "x.test", "let"),
+        ("*$$script,3p,denyallow=a.test,domain=x.test", "https://c.test/1", SCRIPT, "x.test", "stop"),
+    ] { assert "$list $host ${said(list, address, type, host)}" == "$list $host $want" }
+    assert said("||a.test^$$method=post", "https://a.test/", FETCH, "x.test", "POST") == "stop" && said("||a.test^$$method=post", "https://a.test/", FETCH, "x.test", "GET") == "let"
+}
+
+test "exceptions switch things off on a page" {
+    for (list, want) in [("@@||a.test^$$elemhide", NO_HIDING), ("@@||a.test^$$ghide", NO_GENERAL_HIDING), ("@@||a.test^$$generichide,specifichide", NO_GENERAL_HIDING | NO_SPECIAL_HIDING), ("@@||b.test^$$elemhide", 0), ("@@||a.test^", 0), ("@@||a.test/x$$genericblock", 0), ("@@||a.test^$$genericblock", NO_GENERAL_BLOCKING)] {
+        let p = Packer.new()
+        p.read(list)
+        assert p.pack().switches(Asked.new("https://www.a.test/", "www.a.test", 4, DOCUMENT, false)) == want
+    }
+}
+
+test "lines about what is hidden" {
+    for (line, from, is_exception, what) in [
+        ("##.ad", "", false, ".ad"), ("a.test##.ad", "a.test", false, ".ad"), ("A.test,~b.a.test###x", "a.test|~b.a.test", false, "#x"), ("a.test#@#.ad", "a.test", true, ".ad"), ("#@#.ad", "", true, ".ad"), ("a.test#?#div:has-text(x)", "a.test", false, "div:has-text(x)"),
+        ("*##.ad", "", false, ".ad"), ("a.*##a[href^=\"x##y\"]", "a.*", false, "a[href^=\"x##y\"]"), ("a.test##+js(x, y)", "a.test", false, "+js(x, y)"),
+    ] {
+        let .Hide(h) = read_line(line) else { assert "nothing" == line; continue }
+        assert "$line ${std.text.join(h.from, "|")} ${h.is_exception} ${h.what}" == "$line $from $is_exception $what"
+    }
+    for line in ["a.test#$$#body { x: y }", "a.test#%#x()", "! a.test##.ad", "||a.test/#ad", "# comment", "a.test##"] { assert !(read_line(line) is .Hide(_)) }
+}
