@@ -315,7 +315,10 @@ priv fn seat_in(t: Tree, d: dom.Dom, c: css.Css, mut panes: Vec<Pane>, up: Seat,
     else if box.pseudo is .Button | .Sign && box.parent == t.of_node[box.node.i] && t.boxes[box.parent.i].kind == .Replaced && d.input_type(box.node) != .File {
         x = up.x + box.x
         y = up.y + box.y
-        pane = up.pane
+        // As in Chrome they don't show outside of it, wherever a style puts them.
+        let (field, own): (view Box, view css.Style) = (t.boxes[box.parent.i], c.styles[t.boxes[box.parent.i].style])
+        let room = if own.holds_back() { NO_AREA } else { inset(Area { left: up.x, top: up.y, right: up.x + field.width, bottom: up.y + field.height }, field.border) }
+        pane = if x >= room.left && y >= room.top && x + box.width <= room.right && y + box.height <= room.bottom { up.pane } else { add_cut(mut panes, up.pane, room) }
     }
     let around: view css.Style = c.styles[t.boxes[box.parent.i].style]
     if !drawn && s.position == .Sticky {
@@ -1174,7 +1177,7 @@ priv fn traits_of(s: css.Style, kind: BoxKind) -> Traits {
         placed: s.position != .Static, gone: s.position is .Absolute | .Fixed,
         context: s.position is .Fixed | .Sticky || s.draws_aside() || s.isolated || s.will & css.WILL_STACK != 0 || s.backdrop_filter != 0
             || can_turn(s, kind) && (s.transform != 0 || s.perspective.is_some() || s.keeps_depth || kept_in(s) & (css.CONTAIN_LAYOUT | css.CONTAIN_PAINT) != 0),
-        z: s.z_index, floats: s.float != .None, inline: kind == .Marker || s.display.is_inline(), outline: s.outline_width > 0.0 && !(s.outline_style is .None | .Hidden) && !(s.display is .TableColumn | .TableColumnGroup),
+        z: s.z_index, floats: s.float != .None, inline: kind == .Marker || s.display.is_inline(), outline: has_line(s) && !(s.display is .TableColumn | .TableColumnGroup),
         items: s.display is .Flex | .InlineFlex | .Grid | .InlineGrid, may_order: s.will & css.WILL_ORDER != 0, order: order_of(s), loose: is_loose(s), glass: s.backdrop_filter != 0,
         mixes: s.blend != .Normal,
     }
@@ -1425,8 +1428,11 @@ priv fn Stack.reach(s: Stack, b: BoxId) -> Area {
     out
 }
 
+/// Whether a box has an outline.
+fn has_line(s: css.Style) -> bool { s.outline_width > 0.0 && !(s.outline_style is .None | .Hidden) }
+
 /// How far the outline of a box goes from it. The ring around what has the focus is always as wide.
-priv fn line_beside(s: css.Style) -> f32 { s.outline_offset + match s.outline_style { .None | .Hidden => 0.0f32, .Auto => 2.0 * s.zoom, _ => s.outline_width } }
+fn line_beside(s: css.Style) -> f32 { s.outline_offset + match s.outline_style { .None | .Hidden => 0.0f32, .Auto => 2.0 * s.zoom, _ => s.outline_width } }
 
 /// How far a box with `inside` in it reaches with what is drawn around it. `lines`: `room_for_lines`.
 priv fn reach_of(c: css.Css, s: css.Style, x: Box, seat: Seat, inside: Area, lines: f32 = 0.0) -> Area {
@@ -1446,7 +1452,7 @@ priv fn reach_of(c: css.Css, s: css.Style, x: Box, seat: Seat, inside: Area, lin
     if x.kind == .Marker { out = out.join(frame.grow(1.0)) }
     // Half of a line around a table is outside of its cells.
     if x.rules.is_some() { out = out.join(frame.grow(x.border.top.max(x.border.right).max(x.border.bottom).max(x.border.left) + 1.0)) }
-    if s.outline_width > 0.0 && !(s.outline_style is .None | .Hidden) { out = out.join(frame.grow(line_beside(s).max(0.0))) }
+    if has_line(s) { out = out.join(frame.grow(line_beside(s).max(0.0))) }
     out
 }
 
@@ -1659,7 +1665,7 @@ pub fn Tree.wholes(mut t: Tree, d: dom.Dom, c: css.Css, nodes: Vec<dom.NodeId>, 
     for n in nodes {
         let b = t.of_node.get_cloned(n.i.to_u64()) ?? NO_BOX
         while b.is_some() {
-            out.push(g.whole(t, c, b))
+            out.push(g.whole(t, c, b).grow(t.rim(c, b)))
             b = t.boxes[b.i].more
         }
         // That lies beside its element, and not in it.
