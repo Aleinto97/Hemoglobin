@@ -1,0 +1,114 @@
+/// Elements that nothing tells apart get the same rules: the items of a list, for one, and what is in each of them. Only the first of them is matched.
+///
+/// What rules can go by is the name of an element, its ids, classes and attributes, what it is in, which `Marks.inside` says of each element around it, and some more that is written down
+/// while the first one is matched: whether it is checked or the last one of all, say, or how the element before it is. Another one gets its list if all of that is the same for it.
+namespace css
+
+/// Something about an element that `Cascade.likeness` doesn't tell.
+@derive(Copy, Eq)
+enum Question {
+    Fits(Part)
+    /// Whether there is an element right before it, and whether that fits.
+    HasPrev
+    PrevFits(Part)
+    /// Whether any element before it fits all of these.
+    Later(Span)
+}
+
+/// What `Cascade.match_node` found for an element, and what was asked on the way, with the answers. Both lists are in `AllAlike`, and so is the next one that looks the same from outside, by its
+/// number and one more.
+@derive(Copy)
+struct Alike { list: u32, marks: Marks, place: u8, fits: Span, asks: Span, next: u32 }
+
+struct AllAlike {
+    /// The last one for each `Cascade.likeness`.
+    of: Map<u64, u32> = Map.new()
+    all: Vec<Alike> = []
+    fits: Vec<u64> = []
+    asks: Vec<(Question, bool)> = []
+    /// Bits for the names of the attributes that rules ask for.
+    tests: u64 = std.u64.MAX
+}
+
+/// So many of those that look the same are tried, and so many are kept in all.
+priv const MOST_KINDS: u64 = 4
+priv const MOST_ALIKE: u64 = 4096
+/// Who asks for more than that is matched each time.
+const MOST_ASKS: u64 = 64
+
+@inline(always)
+@overflow(wrap)
+priv fn stirred(h: u64, x: u64) -> u64 { ((h ^ x) * 0x9E37_79B9_7F4A_7C15).rotate_left(29) }
+
+/// The way down to what is inside of an element with these marks, where `way` led to that.
+@inline(always)
+fn way_into(way: u64, m: Marks) -> u64 { stirred(way, m.inside) | 1 }
+
+/// Everything that rules can see of `n` without asking for more, as one number. 0 if it isn't one of those that this is for.
+fn Cascade.likeness(k: Cascade, d: dom.Dom, n: dom.NodeId, at: Frame) -> u64 {
+    let e: view dom.Node = d.nodes[n.i]
+    if k.lit != dom.NO_WORD || k.scopes.len() > 1 || e.space != .Html || at.tree != 0 || at.light || at.host.is_some() || e.shadow.is_some() || !k.outlooks.is_empty() || !d.is_element(e.parent) || goes_by_text(d, n) { return 0 }
+    if (at.linked || e.tag is .A | .Area) && !k.as_new && is_in_followed(d, n) || at.way == 0 { return 0 }
+    let h = stirred(at.way, e.tag.hash() ^ e.name.id.to_u64() << 32)
+    h = stirred(h, e.id.id.to_u64() | (nature(d, n) | if d.is_leaving(n) { LEAVES } else { 0 } | if d.is_on_top(n) { ON_TOP } else { 0 }).to_u64() << 32)
+    for c in e.classes { h = stirred(h, c.id.to_u64()) }
+    if e.named & k.alike.tests != 0 {
+        for i in 0..e.attrs.len() {
+            let a: view dom.Attr = e.attrs[i]
+            if a.name == "style" || a.space != dom.NO_WORD { return 0 }
+            if d.asked.contains_str(a.name) || DECIDES.any({ x => x == a.name }) { h = stirred(stirred(h, a.name.hash()), a.value.hash()) }
+        }
+    }
+    h | 1
+}
+
+/// Leaves what is known of another element that `n` is like where `match_node` leaves what it finds, and answers the number of the list.
+fn Cascade.as_alike(mut k: Cascade, d: dom.Dom, n: dom.NodeId, key: u64) -> Option<u32> {
+    let next = k.alike.of.get_cloned(key)?
+    for _ in 0..MOST_KINDS {
+        let (x, same) = (k.alike.all[next], true)
+        for j in x.asks.from..x.asks.to {
+            let (ask, was) = k.alike.asks[j]
+            let now = match ask {
+                .Fits(p) => k.sel.part_fits(d, mut k.m, p, n)
+                .HasPrev => d.prev_element(n).is_some()
+                .PrevFits(p) => d.prev_element(n).is_some() && k.sel.part_fits(d, mut k.m, p, d.prev_element(n))
+                .Later(p) => k.sel.any_before(d, mut k.m, p, n)
+            }
+            if now != was {
+                same = false
+                break
+            }
+        }
+        if same {
+            k.marks = x.marks
+            k.m.place = x.place
+            if x.marks.inside != 0 && !k.fitting.contains(x.marks.inside) { k.fits.append_copy(k.alike.fits.slice(x.fits.from.to_u64(), x.fits.to.to_u64())) }
+            return .Some(x.list)
+        }
+        if x.next == 0 { break }
+        next = x.next - 1
+    }
+    k.m.place = 0
+    .None
+}
+
+/// Keeps what was found for an element for those that are like it.
+fn Cascade.keep_alike(mut k: Cascade, key: u64, list: u32) {
+    if k.m.odd { return }
+    if k.alike.all.len() >= MOST_ALIKE { k.alike = AllAlike { tests: k.alike.tests } }
+    let (fits, asks) = (k.alike.fits.len().to_u32(), k.alike.asks.len().to_u32())
+    k.alike.fits.append_copy(k.fits)
+    k.alike.asks.append_copy(k.m.asks)
+    let next = if k.alike.of.get_cloned(key) is .Some(i) { i + 1 } else { 0 }
+    k.alike.of.insert(key, k.alike.all.len().to_u32())
+    k.alike.all.push(Alike { list, marks: k.marks, place: k.m.place, fits: Span { from: fits, to: k.alike.fits.len().to_u32() }, asks: Span { from: asks, to: k.alike.asks.len().to_u32() }, next })
+}
+
+/// Other rules, or other numbers for lists: nothing that was found counts any more.
+fn Cascade.forget_alike(mut k: Cascade, d: dom.Dom) {
+    let tests = dom.attr_bit("style")
+    for name in DECIDES { tests |= dom.attr_bit(name) }
+    for name in d.asked.items_view() { tests |= dom.attr_bit(name) }
+    k.alike = AllAlike { tests }
+}

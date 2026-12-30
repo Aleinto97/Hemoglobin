@@ -32,6 +32,8 @@ pub struct Memory {
     // What it was made from.
     priv of_node: Vec<u32>
     priv of_pseudo: Map<(u32, u32), u32>
+    /// How much of `Css.parts` is in there.
+    priv parts_at: u64 = 0
     priv restarts: u32
     priv fonts: u64
     priv width: f32
@@ -218,9 +220,26 @@ pub fn Tree.update(
 fn Memory.suspects(m: Memory, c: css.Css, all: bool) -> Vec<u64> {
     let n = std.num.min(m.of_node.len(), c.of_node.len())
     if all || c.restyled.len() * 8 > n { return [i for i in 0..n] }
-    let out = [x.i.to_u64() for x in c.restyled if x.i < n]
-    out.sort_by { a, b => a.cmp(b) }
-    out.dedup()
+    let (bits, out): (Vec<u64>, Vec<u64>) = (Vec.filled((n + 63) / 64, 0), Vec.with_capacity(c.restyled.len()))
+    for x in c.restyled { if x.i < n { bits[(x.i >> 6).to_u64()] |= 1u64 << (x.i & 63) } }
+    for w in 0..bits.len() {
+        let rest = bits[w]
+        while rest != 0 {
+            out.push(w * 64 + rest.trailing_zeros())
+            rest &= rest - 1
+        }
+    }
+    out
+}
+
+/// Whether `Css.parts` still has all that `m` doesn't know.
+priv fn Memory.follows_parts(m: Memory, c: css.Css) -> bool { m.restarts == c.restarts && m.parts_at >= c.parts_gone }
+
+/// The same for pseudo-elements, some of them more than once, and those that are gone among them.
+fn Memory.suspect_parts(m: Memory, c: css.Css, all: bool) -> Vec<(u32, u32)> {
+    if !all && m.follows_parts(c) { return c.parts.slice(m.parts_at - c.parts_gone, c.parts.len()) }
+    let out: Vec<(u32, u32)> = [k for k in c.of_pseudo.keys_view()]
+    for k in m.of_pseudo.keys_view() { if !c.of_pseudo.contains(k) { out.push(k) } }
     out
 }
 
@@ -232,7 +251,10 @@ fn Memory.note_styles(mut m: Memory, d: dom.Dom, c: css.Css) {
         // The same number twice does no harm here: no need for a sorted list of suspects.
         for n in c.restyled { if n.i < c.of_node.len() { m.of_node[n.i] = c.of_node[n.i] } }
     } else { m.of_node = c.of_node.clone() }
-    if m.of_pseudo.keys_view() != c.of_pseudo.keys_view() || m.of_pseudo.values_view() != c.of_pseudo.values_view() { m.of_pseudo = c.of_pseudo.clone() }
+    if m.follows_parts(c) {
+        for k in m.suspect_parts(c, false) { if c.of_pseudo.get_cloned(k) is .Some(s) { m.of_pseudo.insert(k, s) } else { let _ = m.of_pseudo.remove(k) } }
+    } else { m.of_pseudo = c.of_pseudo.clone() }
+    m.parts_at = c.parts_gone + c.parts.len()
     m.restarts = c.restarts
 }
 
@@ -344,15 +366,13 @@ priv fn Memory.stale(
         mark(mut out, d, dom.NodeId { i: i.to_u32() })
     }
     let (keys, styles) = (c.of_pseudo.keys_view(), c.of_pseudo.values_view())
-    if keys != m.of_pseudo.keys_view() || styles != m.of_pseudo.values_view() || !plain || m.fonts != fonts.version {
-        let also: Vec<(u32, u32)> = [keys[i] for i in 0..keys.len() if other[styles[i]] || (m.of_pseudo.get_cloned(keys[i]) ?? 0) != styles[i] || c.resized.contains(styles[i])]
-        for k in m.of_pseudo.keys_view() { if !c.of_pseudo.contains(k) { also.push(k) } }
-        for k in also {
-            // Some stand elsewhere.
-            let outside = k.1 == css.Pseudo.index(.Backdrop).to_u32() || k.1 >= css.Pseudo.index(.ScrollMarkerGroup).to_u32() && k.1 <= css.Pseudo.index(.ScrollDown).to_u32()
-            changed.push(if outside { dom.NONE } else { dom.NodeId { i: k.0 } })
-            mark(mut out, d, dom.NodeId { i: k.0 })
-        }
+    for k in m.suspect_parts(c, !plain || m.fonts != fonts.version) {
+        let now = c.of_pseudo.get_cloned(k) ?? 0
+        if now == (m.of_pseudo.get_cloned(k) ?? 0) && !other[now] && (plain || !c.resized.contains(now)) { continue }
+        // Some stand elsewhere.
+        let outside = k.1 == css.Pseudo.index(.Backdrop).to_u32() || k.1 >= css.Pseudo.index(.ScrollMarkerGroup).to_u32() && k.1 <= css.Pseudo.index(.ScrollDown).to_u32()
+        changed.push(if outside { dom.NONE } else { dom.NodeId { i: k.0 } })
+        mark(mut out, d, dom.NodeId { i: k.0 })
     }
     // What came on top of everything else, or went back to its place, or moved where nothing is shown.
     let top = [x.node for x in d.top if !m.top.contains(x.node) || is_shown_on_top(d, c, x.node) != (x.node.i < t.of_node.len() && t.of_node[x.node.i].is_some())]

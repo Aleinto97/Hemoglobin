@@ -79,6 +79,10 @@ pub struct Frame {
     turns: bool
     /// The nearest container around them.
     container: dom.NodeId
+    /// What the elements around them decide for them, each in its place: `way_into`. 0 if nobody went that way.
+    way: u64 = 0
+    /// Something around them is a link.
+    linked: bool = false
     /// The style around them in the first line of a block with `::first-line`, or 0.
     led: u32 = 0
     /// The last of them that something changed in, if there are rules with `:has()` that look at siblings.
@@ -136,6 +140,7 @@ pub fn Cascade.start_over(mut k: Cascade, mut c: Css) {
     k.known_styles = Map.new()
     k.ranks = []
     k.lists = []
+    k.alike = AllAlike { tests: k.alike.tests }
     k.measuring = false
     k.known_lists = Map.new()
     k.made = Map.new()
@@ -196,6 +201,7 @@ pub fn Cascade.update(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts: fon
             !moved && k.keep_matches(c, mut d, old)
         }
         k.changed = false
+        k.forget_alike(d)
         notes = Notes.new()
         if !keeps {
             k.ranks = []
@@ -241,7 +247,7 @@ pub fn Cascade.update(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts: fon
     let first = d.nodes[dom.DOCUMENT.i].first
     let frames: Vec<Frame> = [Frame {
         first, next: first, style: 0, calm: 0, force, names: NOBODY, tree: 0, host: dom.NONE, light: false,
-        fresh: false, hidden: false, turns: false, container: dom.NONE, stirs: k.last_stirred(d, first), moved: news == .Children,
+        fresh: false, hidden: false, turns: false, container: dom.NONE, stirs: k.last_stirred(d, first), moved: news == .Children, way: 1,
     }]
     // Whether anything might, so that they all have to be looked at.
     let has_motion = c.animations.len() > 1 || k.uses_starts || !k.movers.is_empty()
@@ -335,7 +341,7 @@ pub fn Cascade.update(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts: fon
         let inside = Frame {
             first: e.first, next: e.first, style, calm: k.rows[n.i].base, force: inner, names, light: shadow.is_some(), hidden, skipped: at.skipped || c.styles[style].skips(),
             container: k.container_for(c.styles[style], n, at.container), stirs: if dirty < .Inside { dom.NONE } else { k.last_stirred(d, e.first) }, led: if k.leads { c.of_pseudo.get_cloned((n.i, Pseudo.FirstLine.index().to_u32())) ?? 0 } else { 0 },
-            moved: dirty == .Children, is_beside: false, is_behind: false, ..at
+            moved: dirty == .Children, is_beside: false, is_behind: false, way: way_into(at.way, k.rows[n.i].marks), linked: at.linked || is_link(d, n), ..at
         }
         for top in [if n == html { d.curtain } else { dom.NONE }, d.columns.get_cloned(n.i) ?? dom.NONE] {
             if top.is_none() { continue }
@@ -616,6 +622,7 @@ priv fn Cascade.put_led(mut k: Cascade, mut c: Css, key: (u32, u32), made: u32) 
     let old = c.of_pseudo.get_cloned(key) ?? 0
     if made == old { return false }
     if made == 0 { let _ = c.of_pseudo.remove(key) } else { c.of_pseudo.insert(key, made) }
+    c.note_part(key)
     c.note_restyled(dom.NodeId { i: key.0 })
     k.note(c, old, made)
     true
@@ -741,7 +748,10 @@ priv fn Cascade.put_pseudos(
             n, pseudo: p, list, from, calm: from, base: made, plain: made, was: NOTHING, shown: old, fresh: at.fresh || at.turns, hidden, skipped: at.skipped,
         })
         if made == 0 { let _ = c.of_pseudo.remove(key) } else { c.of_pseudo.insert(key, made) }
-        if old != made { k.note(c, old, made) }
+        if old != made {
+            c.note_part(key)
+            k.note(c, old, made)
+        }
         if !(p is .Before | .After | .Sign) { continue }
         // shortcut: `::before::marker` is no selector here, have rules for these markers once a page uses one
         let marker = if made != 0 && c.styles[made].display.is_item() {
