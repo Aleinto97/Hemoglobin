@@ -1,0 +1,386 @@
+/// Where machine code for scripts lies, how it gets there, and how it runs.
+///
+/// The page's process can't make memory that runs: it is locked in before it sees anything of a website. So whoever starts it makes a room before that, which is there twice: once
+/// to write, once to run, and never both in one place. The engine gets a `Door` to it, and has no other way in.
+///
+/// All that a script has stays where the interpreter has it: in `Exec.stack`, in the frames and in the heap. So machine code can stop at any instruction that it can't do, and the
+/// interpreter goes on there; and once that comes to a place with machine code, this goes on. What instructions remember (`cache.blood`) lies in their words, where both read it.
+namespace jit
+
+/// What the process has put at the beginning of the room.
+@derive(Copy)
+pub struct Door {
+    /// Runs from the place on that is in `Desk.pc`, until something comes that machine code doesn't do.
+    pub enter: fn(
+        mut [u64], mut [js.Value], mut [js.ObjCell], mut [js.Value], mut [js.Frame], mut [u64], [js.Word], [js.Code], [js.Site], [js.StrCell], [js.Shape], [js.Lookup], [std.sync.Atomic<u32>],
+    ) -> u64
+    /// Puts words at this place in the room, counted in words from its beginning, so that they can run.
+    pub put: fn(u64, [u32]) -> u64
+    /// The eight bytes at an address, and the addresses of these lists.
+    pub peek: fn(u64) -> u64
+    pub cells: fn([js.ObjCell]) -> u64
+    pub texts: fn([js.StrCell]) -> u64
+    pub shapes: fn([js.Shape]) -> u64
+    pub frames: fn([js.Frame]) -> u64
+    pub codes: fn([js.Code]) -> u64
+    pub sites: fn([js.Site]) -> u64
+}
+
+/// The code behind the door: where each of its functions begins, in the order that `Door` has them, and where the address of the room goes at which it can be written, all counted in words.
+pub struct DoorCode { pub words: Vec<u32>, pub starts: [u32; 9], pub address: u32 }
+
+// --- What the two tell each other ---------------------------------------------------------------
+
+// Places on the desk, in bytes. The first ones say where a script is, in and out.
+/// The next instruction, in `Exec.code`.
+const PC: u32 = 0
+const BASE: u32 = 8
+const TOP: u32 = 16
+const DEPTH: u32 = 24
+const GAS: u32 = 32
+const REALM: u32 = 40
+const EPOCH: u32 = 48
+/// `Exec.lexical.len()`
+const GLOBALS: u32 = 56
+// The rest is for the code itself: addresses, and where it goes back to.
+const STACK: u32 = 64
+const FRAMES: u32 = 72
+const KEPT: u32 = 80
+const WORDS: u32 = 88
+const CODES: u32 = 96
+const TEXTS: u32 = 104
+const FORMS: u32 = 112
+const LOOKUPS: u32 = 120
+const PLACES: u32 = 128
+const BACK: u32 = 136
+const FULL: u32 = 144
+const DESK: u64 = 20
+
+// Registers that keep what they have.
+const D: u32 = 0
+/// The registers of the call that runs, as the interpreter has them.
+const REGS: u32 = 1
+const OBJS: u32 = 2
+const SLOTS: u32 = 3
+const CODE: u32 = 4
+/// The lowest value that is an object.
+const TAG: u32 = 5
+const FUEL: u32 = 6
+const SITES: u32 = 7
+/// The value `true`. The other special ones are beside it.
+const YES: u32 = 17
+
+/// Where things lie in the cells of the heap, in bytes. That is for the compiler of Blood to decide, so we look.
+@derive(Copy, Eq)
+pub struct Layout {
+    /// Of a cell: its elements, and behind that how many; the byte that says its kind, and what the kind has; the shape, and behind it the first slot.
+    items: u32 = 0
+    kind: u32 = 0
+    code: u32 = 0
+    scope: u32 = 0
+    parent: u32 = 0
+    shape: u32 = 0
+    class: u32 = 0
+    flags: u32 = 0
+    realm: u32 = 0
+    array: u32 = 0
+    function: u32 = 0
+    accessor: u32 = 0
+    native: u32 = 0
+    bound: u32 = 0
+    proxy: u32 = 0
+    scopes: u32 = 0
+    /// Of a text: its length and its name.
+    text: u32 = 0
+    text_len: u32 = 0
+    text_key: u32 = 0
+    /// Of a shape: the prototype.
+    form: u32 = 0
+    proto: u32 = 0
+    /// `FrameKind.Near`
+    near: u32 = 0
+}
+
+/// What scripts of one `js.Vm` have of it. The door is in `page.Near`: other threads can have a `Vm` made for this one, and no door goes with that.
+pub struct Machine {
+    lay: Layout = Layout {}
+    /// For each word of `Exec.code`, where the machine code for it begins in the room, or 0. Most of them are never looked at, and take no memory then.
+    places: Vec<std.sync.Atomic<u32>> = []
+    /// What of that isn't 0: the functions, from where to where.
+    ranges: Vec<(u32, u32)> = []
+    /// How many words the room has, how many of them the door takes with what all functions share, and how many are taken.
+    size: u32 = 0
+    first: u32 = 0
+    used: u32 = 0
+    stubs: Vec<u32> = []
+    desk: Vec<u64> = []
+    maker: Maker = Maker {}
+    /// A function that is worth it by now, by its number in `Exec.codes`, plus 1.
+    pub wanted: u32 = 0
+    /// What is left of the fuel for a loop that has no machine code yet: see `interpret`.
+    pub spare: u64 = 0
+    /// How many functions there are, how many of them got too large, and how often the room was full.
+    pub made: u64 = 0
+    pub refused: u64 = 0
+    pub emptied: u64 = 0
+}
+
+pub fn Machine.new() -> Machine { Machine {} }
+
+/// Whether scripts can run in machine code here.
+@inline(always)
+pub fn Machine.is_on(m: Machine) -> bool { !m.places.is_empty() }
+
+/// Where the machine code for an instruction is, or 0.
+@inline(always)
+pub fn Machine.place(m: Machine, pc: u64) -> u32 { if pc < m.places.len() { m.places[pc].load(.Relaxed) } else { 0 } }
+
+/// Opens it. `size`: how many words have room. Without a door that fits everything goes on as before.
+pub fn Machine.open(mut m: Machine, door: Door, size: u32) {
+    let lay = look(door) ?? return
+    m.lay = lay
+    m.size = size
+    let (words, stubs) = shared_code(lay, door_code().words.len().to_u32())
+    let from = door_code().words.len().to_u32()
+    if words.is_empty() || from + words.len().to_u32() >= size { return }
+    let put = door.put
+    let _ = put(from.to_u64(), words)
+    m.stubs = stubs
+    m.first = from + words.len().to_u32()
+    m.used = m.first
+    m.desk = Vec.filled<u64>(DESK, 0)
+    m.places = Vec.zeroed_atomic_u32(1 << 16)
+}
+
+/// Lets go of all machine code: instructions went away or lie somewhere else. No call of it goes on, since there is never one while Blood code runs.
+pub fn Machine.forget(mut m: Machine, mut codes: Vec<js.Code>) {
+    if m.ranges.is_empty() { return }
+    for (from, to) in m.ranges { for i in from..to { m.places[i].store(0, .Relaxed) } }
+    m.ranges.clear()
+    m.used = m.first
+    for c in mut codes { c.is_native = false }
+}
+
+/// The same for functions that end behind this instruction.
+pub fn Machine.forget_from(mut m: Machine, pc: u64) {
+    if !m.ranges.any({ r => r.1.to_u64() > pc }) { return }
+    for (from, to) in m.ranges { if to.to_u64() > pc { for i in from..to { m.places[i].store(0, .Relaxed) } } }
+    m.ranges.retain({ r => r.1.to_u64() <= pc })
+}
+
+/// Makes room in `places` for that many instructions.
+priv fn Machine.reach(mut m: Machine, to: u64) {
+    if to <= m.places.len() { return }
+    let n = m.places.len()
+    while n < to { n *= 2 }
+    let more: Vec<std.sync.Atomic<u32>> = Vec.zeroed_atomic_u32(n)
+    for (from, end) in m.ranges { for i in from..end { more[i].store(m.places[i].load(.Relaxed), .Relaxed) } }
+    m.places = move more
+}
+
+/// The largest function that gets machine code, in words, so that nothing waits long for it.
+const MOST_WORDS: u32 = 20_000
+
+/// Makes machine code for a function, if that can be.
+@inline(never)
+pub fn compile(mut x: js.Exec, door: Door, code: u32) {
+    let from = x.codes[code].start
+    let to = if code.to_u64() + 1 < x.codes.len() { x.codes[code + 1].start } else { x.code.len().to_u32() }
+    if to <= from || to - from > MOST_WORDS || x.codes[code].is_native {
+        x.machine.refused += 1
+        return
+    }
+    let maker = std.mem.replace(mut x.machine.maker, Maker {})
+    maker.make(x, code, from, to)
+    if maker.fails || !maker.a.finish() {
+        x.machine.refused += 1
+        x.machine.maker = move maker
+        return
+    }
+    let n = maker.a.words.len().to_u32()
+    if x.machine.used + n > x.machine.size {
+        x.machine.emptied += 1
+        x.machine.forget(mut x.codes)
+    }
+    if x.machine.used + n <= x.machine.size {
+        // Calls of what all functions share depend on where the code lies.
+        maker.a.link(x.machine.used, x.machine.stubs)
+        let put = door.put
+        let _ = put(x.machine.used.to_u64(), maker.a.words)
+        x.machine.reach(to.to_u64())
+        for (pc, place) in maker.starts { x.machine.places[pc].store(x.machine.used + place, .Relaxed) }
+        x.machine.ranges.push((from, to))
+        x.machine.used += n
+        x.machine.made += 1
+        x.codes[code].is_native = true
+    }
+    x.machine.maker = move maker
+}
+
+/// Runs machine code from `pc` on. Afterwards `pc` is the first instruction that it left.
+@inline(always)
+pub fn run(mut vm: js.Vm, door: Door, mut pc: u64, mut base: u64) {
+    let enter = door.enter
+    vm.exec.machine.desk[0] = pc
+    vm.exec.machine.desk[1] = base
+    vm.exec.machine.desk[2] = vm.exec.top.to_u64()
+    vm.exec.machine.desk[3] = vm.exec.depth
+    vm.exec.machine.desk[4] = vm.exec.fuel
+    vm.exec.machine.desk[5] = vm.realm.to_u64()
+    vm.exec.machine.desk[6] = vm.epoch.to_u64()
+    vm.exec.machine.desk[7] = vm.exec.lexical.len()
+    let _ = enter(
+        mut vm.exec.machine.desk, mut vm.exec.stack, mut vm.objs, mut vm.slots, mut vm.exec.frames, mut vm.kept.changed.words, vm.exec.code, vm.exec.codes, vm.exec.sites, vm.strs, vm.shapes, vm.lookups, vm.exec.machine.places,
+    )
+    pc = vm.exec.machine.desk[0]
+    base = vm.exec.machine.desk[1]
+    vm.exec.base = base.to_u32()
+    vm.exec.top = vm.exec.machine.desk[2].to_u32()
+    vm.exec.depth = vm.exec.machine.desk[3]
+    vm.exec.fuel = vm.exec.machine.desk[4]
+}
+
+// --- Looking where things lie -------------------------------------------------------------------
+
+/// The bytes of a list, `size` of them from `from` on. Whoever has it keeps it until they are read: a list is gone after its last use.
+priv fn bytes_of<T>(d: Door, list: [T], place: fn([T]) -> u64, size: u64, from: u64 = 0) -> Vec<u8> {
+    let (out, peek, at): (Vec<u8>, fn(u64) -> u64, u64) = ([], d.peek, place(list) + from)
+    for k in 0..size / 8 { out.push_u64_le(peek(at + k * 8)) }
+    out
+}
+
+/// Where a number of 32 bits lies that is nowhere else.
+priv fn find32(bytes: [u8], n: u32) -> Option<u32> {
+    let found: Option<u32> = .None
+    for k in 0..bytes.len / 4 {
+        if std.bytes.load_u32_le(bytes, k * 4) != n { continue }
+        if found.is_some() { return .None }
+        found = .Some((k * 4).to_u32())
+    }
+    found
+}
+
+/// Where the byte lies that is each of these in each of the things.
+priv fn find8(all: [Vec<u8>], want: [u8]) -> Option<u32> {
+    let found: Option<u32> = .None
+    for k in 0..all[0].len() {
+        let is_it = true
+        for i in 0..all.len { is_it = is_it && all[i][k] == want[i] }
+        if !is_it { continue }
+        if found.is_some() { return .None }
+        found = .Some(k.to_u32())
+    }
+    found
+}
+
+/// Finds out where all that lies, or that it isn't as machine code needs it.
+priv fn look(d: Door) -> Option<Layout> {
+    let lay = Layout {}
+    if look_cells(d, mut lay) && look_others(d, mut lay) && look_flat(d, mut lay) { .Some(lay) } else { .None }
+}
+
+/// A cell of which every byte has something else, for the `k`th.
+priv fn sample(move kind: js.Kind, k: u8) -> js.ObjCell {
+    js.ObjCell { shape: 0x1111_1100 + k.to_u32(), base: 0x2222_2200 + k.to_u32(), class: 0x31 + k, flags: 0x41 + k, realm: 0x51 + k, quick: .None, here: [0x61 + k], kind: move kind, items: [] }
+}
+
+priv fn samples() -> Vec<js.ObjCell> {
+    let (one, two): (js.Object, js.Object) = (js.Object { id: 1 }, js.Object { id: 2 })
+    let kinds: Vec<js.Kind> = [
+        .Plain, .Array, .Error, .RawJson, .Values, .Function(js.Func { code: 0x7171_7171, scope: js.Object { id: 0x7272_7272 }, home: js.Object { id: 0x7373_7373 } }),
+        .Scope { parent: js.Object { id: 0x7474_7474 }, names: 0x7575_7575 }, .Accessor { get: js.TRUE, set: js.TRUE }, .Native(js.NativeFunc { call: .Core(.IsArray), data: js.TRUE }), .Bound { target: one, this: js.TRUE }, .Proxy { target: one, handler: two },
+    ]
+    let out: Vec<js.ObjCell> = []
+    for k in move kinds { out.push(sample(move k, out.len().to_u8())) }
+    out
+}
+
+/// The bytes of each of them, if they are as large as machine code takes them to be.
+priv fn cells_as_bytes(d: Door, cells: Vec<js.ObjCell>) -> Option<Vec<Vec<u8>>> {
+    let place = d.cells
+    if place(cells[1..]) - place(cells) != 64 { return .None }
+    .Some([bytes_of(d, cells, place, 64, i * 64) for i in 0..cells.len()])
+}
+
+priv fn look_cells(d: Door, mut lay: Layout) -> bool {
+    let cells = samples()
+    for _ in 0..77u32 { cells[1].items.push(js.TRUE) }
+    let all = cells_as_bytes(d, cells) ?? return false
+    lay.shape = find32(all[1], cells[1].shape) ?? return false
+    if (find32(all[1], cells[1].base) ?? 0) != lay.shape + 4 { return false }
+    lay.class = find8(all[0..8], [0x31u8, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38]) ?? return false
+    lay.flags = find8(all[0..8], [0x41u8, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48]) ?? return false
+    lay.realm = find8(all[0..8], [0x51u8, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58]) ?? return false
+    lay.code = find32(all[5], 0x7171_7171) ?? return false
+    lay.scope = find32(all[5], 0x7272_7272) ?? return false
+    lay.parent = find32(all[6], 0x7474_7474) ?? return false
+    lay.items = find_items(d, cells, all) ?? return false
+    let again = cells_as_bytes(d, samples()) ?? return false
+    lay.kind = find_kind(lay, all, again) ?? return false
+    lay.array = all[1][lay.kind].to_u32()
+    lay.function = all[5][lay.kind].to_u32()
+    lay.scopes = all[6][lay.kind].to_u32()
+    lay.accessor = all[7][lay.kind].to_u32()
+    lay.native = all[8][lay.kind].to_u32()
+    lay.bound = all[9][lay.kind].to_u32()
+    lay.proxy = all[10][lay.kind].to_u32()
+    true
+}
+
+/// The elements: their number is behind their address, and only the second of these cells has any, 77 times `true`.
+priv fn find_items(d: Door, cells: Vec<js.ObjCell>, all: Vec<Vec<u8>>) -> Option<u32> {
+    let (found, peek): (Option<u32>, fn(u64) -> u64) = (.None, d.peek)
+    for k in 0..7u64 {
+        if std.bytes.load_u64_le(all[1], k * 8 + 8) != cells[1].items.len() || std.bytes.load_u64_le(all[0], k * 8 + 8) != 0 { continue }
+        if peek(std.bytes.load_u64_le(all[1], k * 8)) != js.TRUE.bits || found.is_some() { return .None }
+        found = .Some((k * 8).to_u32())
+    }
+    found
+}
+
+/// The byte that says the kind is another one in each of them, and the same in cells of the same kind. `here` is so, too, but it has what we gave it.
+priv fn find_kind(lay: Layout, all: Vec<Vec<u8>>, again: Vec<Vec<u8>>) -> Option<u32> {
+    let found: Option<u32> = .None
+    for k in 0..64u32 {
+        if k == lay.class || k == lay.flags || k == lay.realm || k >= lay.shape && k < lay.shape + 8 || k >= lay.items && k < lay.items + 24 || all[0][k] >= 0x61 { continue }
+        let is_it = true
+        for i in 0..all.len() {
+            is_it = is_it && all[i][k] == again[i][k]
+            for j in 0..i { is_it = is_it && all[i][k] != all[j][k] }
+        }
+        if !is_it { continue }
+        if found.is_some() { return .None }
+        found = .Some(k)
+    }
+    found
+}
+
+priv fn look_others(d: Door, mut lay: Layout) -> bool {
+    let texts: Vec<js.StrCell> = [js.StrCell { chars: .Free, len: 0x1212_1212, key: js.Key { bits: 0x1313_1313 }, hash: 0x1414_1414, here: [0] }, js.StrCell { chars: .Free, len: 1, key: js.Key { bits: 2 }, hash: 3, here: [0] }]
+    let of_texts = d.texts
+    lay.text = (of_texts(texts[1..]) - of_texts(texts)).to_u32()
+    let text = bytes_of(d, texts, of_texts, lay.text.to_u64())
+    lay.text_len = find32(text, 0x1212_1212) ?? return false
+    lay.text_key = find32(text, 0x1313_1313) ?? return false
+    let forms: Vec<js.Shape> = [js.Shape.about(js.Object { id: 0x1515_1515 }), js.Shape.about(js.Object { id: 1 })]
+    let of_shapes = d.shapes
+    lay.form = (of_shapes(forms[1..]) - of_shapes(forms)).to_u32()
+    lay.proto = find32(bytes_of(d, forms, of_shapes, lay.form.to_u64()), 0x1515_1515) ?? return false
+    lay.text % 8 == 0 && lay.form % 8 == 0
+}
+
+/// Whether the numbers there are 1, 2, 3 and so on.
+priv fn counts(bytes: [u8], n: u64) -> bool {
+    for i in 0..n { if std.bytes.load_u32_le(bytes, i * 4).to_u64() != i + 1 { return false } }
+    true
+}
+
+/// These lie as they are written down, one after the other.
+priv fn look_flat(d: Door, mut lay: Layout) -> bool {
+    let frames: Vec<js.Frame> = [js.Frame { code: 1, f: js.Object { id: 2 }, pc: 3, to: 4, base: 5, top: 6, count: 7, kind: .Near, realm: 9 }]
+    let frame = bytes_of(d, frames, d.frames, 32)
+    lay.near = frame[28].to_u32()
+    let codes: Vec<js.Code> = [js.Code { start: 1, registers: 2, params: 3, filled: 4, flags: 5, name: js.Key { bits: 6 }, length: 7, source: 8, from: 9, to: 10, positions: 11, handlers: 12, handler_count: 13, hidden: 14 }]
+    let sites: Vec<js.Site> = [js.Site { key: js.Key { bits: 1 }, last: js.Cache { shape: 2, slot: 3, holder: js.Object { id: 4 }, epoch: 5 }, before: js.Cache { shape: 6, slot: 7, holder: js.Object { id: 8 }, epoch: 9 }, misses: 10 }]
+    counts(frame, 7) && frame[29] == 9 && counts(bytes_of(d, codes, d.codes, 64), 14) && counts(bytes_of(d, sites, d.sites, 40), 10)
+}
