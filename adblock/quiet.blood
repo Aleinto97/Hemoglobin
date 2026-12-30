@@ -75,7 +75,7 @@ fn listed(address: str, list: str = QUIET_NAMES) -> Option<str> {
 }
 
 /// Whether this is a window that has the switch.
-priv fn Browser.may_quiet(b: Browser) -> bool { b.options.only_opens && !b.is_driven && b.profile.own != "" }
+fn Browser.may_quiet(b: Browser) -> bool { b.options.only_opens && !b.is_driven && b.profile.own != "" }
 
 /// For the interface: `on`, `off`, or nothing where there is no such thing.
 pub fn Browser.quiet(b: Browser) -> str { if !b.may_quiet() { "" } else if b.profile.quiet.is_on { "on" } else { "off" } }
@@ -84,6 +84,7 @@ pub fn Browser.quiet(b: Browser) -> str { if !b.may_quiet() { "" } else if b.pro
 pub fn Browser.set_quiet(mut b: Browser, on: bool) needs { Machine } {
     b.profile.quiet.is_on = on
     b.save_quiet()
+    if on && b.shield.rules.is_none() { b.shield.due = 0 }
     b.news.push(.Tabs)
 }
 
@@ -124,21 +125,37 @@ priv fn Browser.save_quiet(mut b: Browser) needs { Machine } {
     b.keep("${b.profile.folder}/quiet", std.bytes.of_str(std.text.join(lines, "")))
 }
 
-/// Whether what page `number` asks for is left out. Then the log of its requests says so, and the page hears no more than that it failed. What the
-/// website in the tab has itself is never left out.
-fn Browser.leaves_out(mut b: Browser, number: u32, address: str, method: str, purpose: page.Purpose) -> bool {
-    if !b.profile.quiet.is_on || !b.may_quiet() { return false }
-    let name = listed(address) ?? return false
-    // The page around all others. Its tab may have closed already, and a service worker has none.
-    let top = b.page(number) ?? return false
-    while b.pages[top].role is .Child(around) { top = b.page(around) ?? return false }
+/// The page around `number` and all others in its tab, with its website, if ads and trackers are left out there.
+fn Browser.guards(b: Browser, number: u32) -> Option<(u64, str)> {
+    if !b.profile.quiet.is_on || !b.may_quiet() { return .None }
+    // Its tab may have closed already, and a service worker has none.
+    let top = b.page(number)?
+    while b.pages[top].role is .Child(around) { top = b.page(around)? }
     // Agents see what a website does, but not with the cookies of the user.
-    if b.pages[top].role is .Tab(id) | .Resting(id) && b.tab(id) is .Some(t) && !is_ours(b.tabs[t].user) { return false }
+    if b.pages[top].role is .Tab(id) | .Resting(id) && b.tab(id) is .Some(t) && !is_ours(b.tabs[t].user) { return .None }
     let site = website_of(b.pages[top].url)
-    if site == website_of(address) || b.profile.quiet.but.contains(site) { return false }
+    if b.profile.quiet.but.contains(site) { .None } else { .Some((top, site)) }
+}
+
+/// Whether what page `number` asks for is left out, and then what the lists want in its place, or nothing. The log of its requests says so, and the page hears no more than that it failed. `type`: what a
+/// filter calls it, if `purpose` doesn't say that.
+fn Browser.leaves_out(mut b: Browser, number: u32, address: str, method: str, purpose: page.Purpose, type: u32 = 0) -> Option<str> {
+    let (top, site) = b.guards(number)?
+    let by = b.page(number)?
+    // What a page made itself has the website of that.
+    while !b.pages[by].url.starts_with("http") && b.pages[by].role is .Child(around) { by = b.page(around)? }
+    let said = b.shield.answer(address, b.pages[by].url, method, if type != 0 { type } else { type_of(purpose, method) })
+    if said is .None {
+        // The website in the tab has its own things.
+        let name = listed(address)?
+        if type == blocker.POPUP || site == website_of(address) { return .None }
+        said = .Some(blocker.Answer { is_stopped: true, by: move name })
+    }
+    let .Some(a) = said else { return .None }
+    if !a.is_stopped { return .None }
     b.pages[top].left_out = b.pages[top].left_out.saturating_add(1)
-    b.net.log_refused(number, method, address, purpose, "${page.LEFT_OUT}: $name is on the list")
-    true
+    b.net.log_refused(number, method, address, purpose, "${page.LEFT_OUT}: ${a.by} is on the list")
+    .Some(a.stand_in)
 }
 
 priv const SOME: str = "ads.example\nads.example.org /x\nbad-ads.example\nexample.com /tr /pixel/ /a.js\nm.example.net\nmost.example -/js/look.js -/ask\nz.example\n"

@@ -1,0 +1,185 @@
+/// The lists that the blocker goes by: which requests are left out, and what doesn't show on a page. Others keep them, and they change every day, so a window of the user gets them by itself, without
+/// cookies, and packs them: the package `blocker`. What comes of that is for all profiles, in the folder `lists` beside the caches: `rules` for requests, `general` for what every page has to know, and
+/// `hides` with the rest, by website. Until they are there the names in `quiet_names.blood` do.
+namespace hemo
+
+/// The file that each of them gets, and where it is.
+priv const LISTS: [(str, str); 9] = [
+    ("easylist", "https://easylist.to/easylist/easylist.txt"),
+    ("easyprivacy", "https://easylist.to/easylist/easyprivacy.txt"),
+    ("easylist-italy", "https://easylist-downloads.adblockplus.org/easylistitaly.txt"),
+    ("filters", "https://ublockorigin.github.io/uAssets/filters/filters.min.txt"),
+    ("privacy", "https://ublockorigin.github.io/uAssets/filters/privacy.min.txt"),
+    ("unbreak", "https://ublockorigin.github.io/uAssets/filters/unbreak.min.txt"),
+    ("quick-fixes", "https://ublockorigin.github.io/uAssets/filters/quick-fixes.min.txt"),
+    ("badware", "https://ublockorigin.github.io/uAssets/filters/badware.min.txt"),
+    ("hosts", "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=1&mimetype=plaintext"),
+]
+/// For so long they are good, in seconds, and so long we wait after something of it didn't come.
+priv const GOOD_FOR: u64 = 24 * 3600
+priv const TRY_AGAIN: u64 = 1800
+/// None of them is that long.
+priv const MOST_LIST: u64 = 20 * 1024 * 1024
+
+priv struct ListAsked { number: u32, list: u64, data: Vec<u8> = [] }
+
+struct Shield {
+    rules: Option<blocker.Rules> = .None
+    /// `blocker.General` for the processes of pages, packed.
+    general: Vec<u8> = []
+    /// What is on its way, and what came of the rest.
+    asks: Vec<ListAsked> = []
+    came: Vec<(str, Vec<u8>)> = []
+    lacks: bool = false
+    /// When it is time for new ones, on the clock of `wait`.
+    due: u64 = std.u64.MAX
+}
+
+/// What lies in the folder: what was packed, and for how many seconds more it is good.
+struct TakenLists { rules: Option<blocker.Rules> = .None, general: Vec<u8> = [], good_for: u64 = 0 }
+
+priv fn lists_folder() -> str needs { std.sys.Env } { "${cache_folder()}/lists" }
+
+/// Has what is there read, for a window of the user that begins. What is old is asked for anew after that.
+pub fn Browser.raise_shield(mut b: Browser) needs { Machine } {
+    if b.may_quiet() { let _ = b.chores.jobs.send(.Lists { folder: lists_folder(), news: [] }) }
+}
+
+/// Reads what was packed. Lists that came, `news`, go into their files first, and then all of it is packed again.
+fn take_lists(folder: str, news: [(str, Vec<u8>)]) -> TakenLists needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if news.is_empty() {
+        let (rules, general) = (std.sys.Fs.read("$folder/rules") ?? [], std.sys.Fs.read("$folder/general") ?? [])
+        if blocker.Rules.from_bytes(rules) is .Some(r) && blocker.General.from_bytes(general).is_some() && (std.sys.Fs.exists("$folder/hides") ?? false) {
+            let age = std.num.max(std.sys.Clock.wall().ns - (std.sys.Fs.stat("$folder/rules") ?? return TakenLists {}).modified.ns, 0) / 1_000_000_000
+            return TakenLists { rules: .Some(r), general: move general, good_for: GOOD_FOR.saturating_sub(age.to_u64()) }
+        }
+    }
+    make_private(folder)
+    for (name, data) in news { std.sys.Fs.write_atomic("$folder/$name", data) ?? () }
+    let p = blocker.Packer.new()
+    let some = false
+    for (name, _) in LISTS {
+        let text = std.sys.Fs.read("$folder/$name") ?? []
+        some = some || text.len() > 0
+        p.read(std.text.from_utf8_lossy(text))
+    }
+    if !some { return TakenLists {} }
+    let (general, hides) = blocker.pack_hides(std.mem.take(mut p.hides))
+    let rules = p.pack()
+    // `rules` comes last, as its age is that of all.
+    let packed = general.to_bytes()
+    for (name, data) in [("hides", hides), ("general", packed.clone()), ("rules", rules.to_bytes())] { std.sys.Fs.write_atomic("$folder/$name", data) ?? () }
+    TakenLists { rules: .Some(move rules), general: move packed, good_for: if news.is_empty() { 0 } else { GOOD_FOR } }
+}
+
+fn Browser.hear_lists(mut b: Browser, move p: TakenLists) needs { Machine } {
+    let good_for = if b.shield.lacks { std.num.min(p.good_for, TRY_AGAIN) } else { p.good_for }
+    // Only a window that may leave something behind gets new ones.
+    if b.profile.folder != "" { b.shield.due = std.sys.Clock.now() + good_for * SECOND }
+    if p.rules.is_none() { return }
+    b.shield.rules = p.rules
+    b.shield.general = p.general
+}
+
+/// Asks for all lists, each as a visitor without cookies would.
+fn Browser.ask_for_lists(mut b: Browser) needs { Machine } {
+    b.shield.due = std.sys.Clock.now() + TRY_AGAIN * SECOND
+    if !b.may_quiet() || !b.profile.quiet.is_on || !b.shield.asks.is_empty() { return }
+    b.shield.came = []
+    b.shield.lacks = false
+    for i in 0..LISTS.len() {
+        let number = b.take_number()
+        b.shield.asks.push(ListAsked { number, list: i })
+        b.net.navigate(number, .None, typed(LISTS[i].1), net.Who { user: number, fresh: true })
+    }
+}
+
+/// Whether this is about one of them.
+fn Browser.hears_list(mut b: Browser, number: u32, m: page.In) -> bool needs { Machine } {
+    let i = b.shield.asks.find_index({ x => x.number == number }) ?? return false
+    let is_over = match m {
+        .Head(h) => h.status != 200
+        .Body { data, done, .. } => {
+            b.shield.asks[i].data.push_bytes(data)
+            done || b.shield.asks[i].data.len() > MOST_LIST
+        }
+        .Failed { .. } => true
+        _ => false
+    }
+    if !is_over { return true }
+    let x = b.shield.asks.try_remove(i) ?? return true
+    b.net.forget(number)
+    b.net.drop_user(number)
+    if m is .Body { done: true, .. } && is_list(x.data) { b.shield.came.push((LISTS[x.list].0.clone(), x.data)) } else { b.shield.lacks = true }
+    if b.shield.asks.is_empty() && !b.shield.came.is_empty() { let _ = b.chores.jobs.send(.Lists { folder: lists_folder(), news: std.mem.take(mut b.shield.came) }) }
+    true
+}
+
+/// Not the page of a network that wants a sign-in first, or of a server in trouble.
+priv fn is_list(data: [u8]) -> bool {
+    let start: str = std.text.from_utf8_lossy(data[..std.num.min(data.len, 2000)]).lower()
+    data.len > 1000 && !start.contains("<html") && !start.contains("<!doctype")
+}
+
+// --- Requests ------------------------------------------------------------------------------------
+
+/// How long the last part of a host is that nobody can have for themselves: 5 for `a.example.co.uk`.
+fn ending_of(host: str) -> u64 {
+    let own = url.registered(host)
+    let last: [u8] = own[(own.rfind(".") ?? return 0) + 1..]
+    if own.starts_with("[") || last.all({ c => c >= '0' && c <= '9' }) { 0 } else { own.len() - (own.find(".") ?? 0) - 1 }
+}
+
+priv fn host_name(address: str) -> str { (url.parse(address, .None) catch { url.BadUrl { .. } => return "" }).host ?? "" }
+
+/// What a filter calls something that a page asks for.
+priv fn type_of(purpose: page.Purpose, method: str) -> u32 {
+    match purpose {
+        .Document => blocker.FRAME
+        .Script => blocker.SCRIPT
+        .Style => blocker.STYLE
+        .Image => blocker.IMAGE
+        .Font => blocker.FONT
+        .Media | .Track => blocker.MEDIA
+        .Fetch => blocker.FETCH
+        .Json | .Text => blocker.OTHER
+        .Other => if method == "POST" { blocker.PING } else { blocker.OTHER }
+    }
+}
+
+/// What the lists say to something that a page at `by` asks for, or nothing as long as there are none.
+fn Shield.answer(s: Shield, address: str, by: str, method: str, type: u32) -> Option<blocker.Answer> {
+    let .Some(rules) = s.rules else { return .None }
+    if !(address.starts_with("http") || address.starts_with("ws")) || address.len() > 20_000 { return .Some(blocker.Answer {}) }
+    let host = host_name(by)
+    .Some(rules.ask(blocker.Asked.new(address, host, ending_of(host), type, url.registered(host) != website_of(address), method)))
+}
+
+// --- What doesn't show ---------------------------------------------------------------------------
+
+/// What the lists hide in page `number`, which opens at this address.
+fn Browser.hides_at(b: Browser, number: u32, address: str) -> page.Hides needs { std.os.Libc, std.sys.Env } {
+    if b.shield.rules is .Some(rules) && b.guards(number).is_some() && address.starts_with("http") {
+        let host = host_name(address)
+        let ending = ending_of(host)
+        let off = rules.switches(blocker.Asked.new(address, host, ending, blocker.DOCUMENT, false))
+        if off & blocker.NO_HIDING != 0 { return page.Hides {} }
+        let own = if off & blocker.NO_SPECIAL_HIDING != 0 { blocker.Own {} } else {
+            let map = std.os.mmap_ro("${lists_folder()}/hides") catch { std.os.Errno { .. } => return page.Hides {} }
+            let bytes = map.view_of()
+            let own = if std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len, blocker.MARK.len())]) == blocker.MARK { blocker.own_rules(host, ending) { at, len => if at + len <= bytes.len { bytes[at..at + len].to_vec() } else { [] } } } else { blocker.Own {} }
+            map.close() ?? ()
+            move own
+        }
+        return page.Hides { is_on: true, is_general: off & blocker.NO_GENERAL_HIDING == 0, own: [x.clone() for x in own.selectors if blocker.is_selector(x)], not: own.not.clone() }
+    }
+    page.Hides {}
+}
+
+/// The process of a page that opens hears what is hidden everywhere, unless it knows that from the page that it began with.
+fn Browser.tell_lists(mut b: Browser, i: u64) {
+    if b.pages[i].host == 0 && !b.shield.general.is_empty() && b.guards(b.pages[i].number).is_some() { b.pages[i].send(.General(b.shield.general.clone())) }
+}
+
+/// Whether page `number` wants to open an advertisement in a tab of its own.
+fn Browser.pops_up(mut b: Browser, number: u32, address: str) -> bool { address.starts_with("http") && b.leaves_out(number, address, "GET", .Document, blocker.POPUP).is_some() }
