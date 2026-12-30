@@ -1,0 +1,270 @@
+/// Machine code for arm64: what the instructions are called that `compile.blood` needs, and which numbers the processor has for them. Those are from the Arm Architecture Reference
+/// Manual, part C6 and C7.
+namespace jit
+
+/// A register for whole numbers and addresses: 0 to 30. 31 is always zero, or in an address the stack.
+pub const ZERO: u32 = 31
+pub const LINK: u32 = 30
+
+/// What a comparison said, for jumps. After one of fractions a NaN makes only these true: `NotEqual`, `Unordered`, `NotLess` (HS), `Higher`, `Less` (LT) and `LessOrSame` (LE).
+@derive(Copy, Eq)
+pub enum When { Equal, NotEqual, NotLower, Lower, Minus, Plus, Unordered, Ordered, Higher, LowerOrSame, NotLess, Less, Greater, LessOrSame }
+
+priv fn When.number(w: When) -> u32 { match w { .Equal => 0, .NotEqual => 1, .NotLower => 2, .Lower => 3, .Minus => 4, .Plus => 5, .Unordered => 6, .Ordered => 7, .Higher => 8, .LowerOrSame => 9, .NotLess => 10, .Less => 11, .Greater => 12, .LessOrSame => 13 } }
+
+/// A place in the code that jumps go to, which may still be to come.
+@derive(Copy, Eq)
+pub struct Label { i: u32 }
+
+/// Where a jump is, and how many bits it has for the way: 26, 19 or 14.
+@derive(Copy)
+priv struct Jump { at: u32, to: u32, bits: u32 }
+
+/// Code that is being written.
+pub struct Asm {
+    pub words: Vec<u32> = []
+    /// Where each label is, or `NOWHERE`.
+    priv places: Vec<u32> = []
+    priv jumps: Vec<Jump> = []
+    /// Something didn't fit into an instruction. Then all of it is of no use.
+    pub fails: bool = false
+}
+
+priv const NOWHERE: u32 = 0xFFFF_FFFF
+
+pub fn Asm.clear(mut a: Asm) {
+    a.words.clear()
+    a.places.clear()
+    a.jumps.clear()
+    a.fails = false
+}
+
+pub fn Asm.len(a: Asm) -> u32 { a.words.len().to_u32() }
+
+pub fn Asm.label(mut a: Asm) -> Label {
+    a.places.push(NOWHERE)
+    Label { i: a.places.len().to_u32() - 1 }
+}
+
+/// The label is here.
+pub fn Asm.place(mut a: Asm, l: Label) { a.places[l.i] = a.words.len().to_u32() }
+
+pub fn Asm.is_placed(a: Asm, l: Label) -> bool { a.places[l.i] != NOWHERE }
+
+/// Where it is, in words from the start.
+pub fn Asm.place_of(a: Asm, l: Label) -> u32 { a.places[l.i] }
+
+/// Gives all jumps their way. Answers whether that is possible.
+pub fn Asm.finish(mut a: Asm) -> bool {
+    for j in a.jumps {
+        let to = a.places[j.to]
+        let way = to.to_i64() - j.at.to_i64()
+        let most = 1i64 << (j.bits - 1).to_i64()
+        if to == NOWHERE || way >= most || way < -most { return false }
+        let bits = (way & (2 * most - 1)).to_u64().to_u32()
+        a.words[j.at] |= if j.bits == 26 { bits } else { bits << 5 }
+    }
+    a.jumps.clear()
+    !a.fails
+}
+
+@inline(always)
+priv fn Asm.put(mut a: Asm, word: u32) { a.words.push(word) }
+
+priv fn Asm.jump(mut a: Asm, word: u32, to: Label, bits: u32) {
+    a.jumps.push(Jump { at: a.words.len().to_u32(), to: to.i, bits })
+    a.put(word)
+}
+
+/// A number that goes into so many bits of an instruction, after `size` divides it.
+priv fn Asm.fit(mut a: Asm, n: u32, size: u32, bits: u32) -> u32 {
+    if n % size != 0 || n / size >= 1u32 << bits { a.fails = true }
+    n / size & ((1u32 << bits) - 1)
+}
+
+// --- Jumps --------------------------------------------------------------------------------------
+
+pub fn Asm.b(mut a: Asm, to: Label) { a.jump(0x1400_0000, to, 26) }
+pub fn Asm.bl(mut a: Asm, to: Label) { a.jump(0x9400_0000, to, 26) }
+pub fn Asm.b_if(mut a: Asm, w: When, to: Label) { a.jump(0x5400_0000 | w.number(), to, 19) }
+/// If a register is 0, or isn't. The first two look at all 64 bits, the others at 32.
+pub fn Asm.cbz(mut a: Asm, r: u32, to: Label) { a.jump(0xB400_0000 | r, to, 19) }
+pub fn Asm.cbnz(mut a: Asm, r: u32, to: Label) { a.jump(0xB500_0000 | r, to, 19) }
+pub fn Asm.cbz32(mut a: Asm, r: u32, to: Label) { a.jump(0x3400_0000 | r, to, 19) }
+pub fn Asm.cbnz32(mut a: Asm, r: u32, to: Label) { a.jump(0x3500_0000 | r, to, 19) }
+/// If this bit of a register is 0, or isn't.
+pub fn Asm.tbz(mut a: Asm, r: u32, bit: u32, to: Label) { a.jump(0x3600_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | r, to, 14) }
+pub fn Asm.tbnz(mut a: Asm, r: u32, bit: u32, to: Label) { a.jump(0x3700_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | r, to, 14) }
+pub fn Asm.br(mut a: Asm, r: u32) { a.put(0xD61F_0000 | r << 5) }
+pub fn Asm.ret(mut a: Asm) { a.put(0xD65F_03C0) }
+/// Stops the process: nothing ever comes here.
+pub fn Asm.never(mut a: Asm) { a.put(0xD420_0000) }
+
+// --- Whole numbers ------------------------------------------------------------------------------
+
+/// Any number in a register, in as few instructions as it takes.
+pub fn Asm.set(mut a: Asm, r: u32, n: u64) {
+    let (zeros, ones) = (0u32, 0u32)
+    for i in 0..4u32 {
+        let part = n >> (16 * i) & 0xFFFF
+        if part == 0 { zeros += 1 }
+        if part == 0xFFFF { ones += 1 }
+    }
+    let (whole, first) = (if ones > zeros { 0xFFFFu64 } else { 0 }, true)
+    for i in 0..4u32 {
+        let part = n >> (16 * i) & 0xFFFF
+        if part == whole { continue }
+        if first { a.put((if whole == 0 { 0xD280_0000u32 } else { 0x9280_0000 }) | i << 21 | (part ^ whole).to_u32() << 5 | r) } else { a.put(0xF280_0000 | i << 21 | part.to_u32() << 5 | r) }
+        first = false
+    }
+    if first { a.put((if whole == 0 { 0xD280_0000u32 } else { 0x9280_0000 }) | r) }
+}
+
+pub fn Asm.mov(mut a: Asm, to: u32, from: u32) { a.put(0xAA00_03E0 | from << 16 | to) }
+/// The lower half, with zeros above it.
+pub fn Asm.mov32(mut a: Asm, to: u32, from: u32) { a.put(0x2A00_03E0 | from << 16 | to) }
+
+/// With a number below 4096. The ones that end in 32 only work with the lower halves, and leave zeros above them.
+pub fn Asm.add_n(mut a: Asm, to: u32, x: u32, n: u32) { let i = a.fit(n, 1, 12); a.put(0x9100_0000 | i << 10 | x << 5 | to) }
+pub fn Asm.sub_n(mut a: Asm, to: u32, x: u32, n: u32) { let i = a.fit(n, 1, 12); a.put(0xD100_0000 | i << 10 | x << 5 | to) }
+pub fn Asm.add32_n(mut a: Asm, to: u32, x: u32, n: u32) { let i = a.fit(n, 1, 12); a.put(0x1100_0000 | i << 10 | x << 5 | to) }
+pub fn Asm.sub32_n(mut a: Asm, to: u32, x: u32, n: u32) { let i = a.fit(n, 1, 12); a.put(0x5100_0000 | i << 10 | x << 5 | to) }
+/// With one below 2^24, in one or two steps.
+pub fn Asm.add_far(mut a: Asm, to: u32, x: u32, n: u32) {
+    if n >> 24 != 0 { a.fails = true }
+    let from = x
+    if n >> 12 != 0 || n == 0 && to != x {
+        a.put(0x9140_0000 | (n >> 12 & 0xFFF) << 10 | x << 5 | to)
+        from = to
+    }
+    if n & 0xFFF != 0 { a.put(0x9100_0000 | (n & 0xFFF) << 10 | from << 5 | to) }
+}
+pub fn Asm.cmp_n(mut a: Asm, x: u32, n: u32) { let i = a.fit(n, 1, 12); a.put(0xF100_001F | i << 10 | x << 5) }
+pub fn Asm.cmp32_n(mut a: Asm, x: u32, n: u32) { let i = a.fit(n, 1, 12); a.put(0x7100_001F | i << 10 | x << 5) }
+
+/// `y` can go to the left by so many bits first.
+pub fn Asm.add(mut a: Asm, to: u32, x: u32, y: u32, left: u32 = 0) { a.put(0x8B00_0000 | y << 16 | left << 10 | x << 5 | to) }
+pub fn Asm.sub(mut a: Asm, to: u32, x: u32, y: u32, left: u32 = 0) { a.put(0xCB00_0000 | y << 16 | left << 10 | x << 5 | to) }
+pub fn Asm.add32(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x0B00_0000 | y << 16 | x << 5 | to) }
+pub fn Asm.sub32(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x4B00_0000 | y << 16 | x << 5 | to) }
+/// Of `y` only the lower half counts, and it can go to the left by up to 4 bits.
+pub fn Asm.add_half(mut a: Asm, to: u32, x: u32, y: u32, left: u32) { a.put(0x8B20_4000 | y << 16 | left << 10 | x << 5 | to) }
+pub fn Asm.cmp(mut a: Asm, x: u32, y: u32) { a.put(0xEB00_001F | y << 16 | x << 5) }
+pub fn Asm.cmp32(mut a: Asm, x: u32, y: u32) { a.put(0x6B00_001F | y << 16 | x << 5) }
+/// With `y >> right`.
+pub fn Asm.cmp_right(mut a: Asm, x: u32, y: u32, right: u32) { a.put(0xEB40_001F | y << 16 | right << 10 | x << 5) }
+
+pub fn Asm.and(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x8A00_0000 | y << 16 | x << 5 | to) }
+pub fn Asm.or(mut a: Asm, to: u32, x: u32, y: u32, left: u32 = 0) { a.put(0xAA00_0000 | y << 16 | left << 10 | x << 5 | to) }
+pub fn Asm.xor(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0xCA00_0000 | y << 16 | x << 5 | to) }
+pub fn Asm.and32(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x0A00_0000 | y << 16 | x << 5 | to) }
+pub fn Asm.or32(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x2A00_0000 | y << 16 | x << 5 | to) }
+pub fn Asm.xor32(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x4A00_0000 | y << 16 | x << 5 | to) }
+pub fn Asm.not32(mut a: Asm, to: u32, x: u32) { a.put(0x2A20_03E0 | x << 16 | to) }
+
+/// The numbers whose bits are one row of ones between zeros, from bit `low` on: where they are, and how many. `n` is 32 or 64.
+priv fn run_of(bits: u64, n: u32) -> Option<(u32, u32)> {
+    if bits == 0 { return .None }
+    let low = bits.trailing_zeros().to_u32()
+    let above = bits >> low
+    let count = (~above).trailing_zeros().to_u32()
+    if count >= n || low + count > n || above >> count != 0 { .None } else { .Some((low, count)) }
+}
+
+/// How an instruction names such a number.
+priv fn Asm.mask(mut a: Asm, bits: u64, n: u32) -> u32 {
+    let .Some((low, count)) = run_of(bits, n) else {
+        a.fails = true
+        return 0
+    }
+    (if n == 64 { 1u32 << 22 } else { 0 }) | (n - low) % n << 16 | (count - 1) << 10
+}
+pub fn Asm.and_n(mut a: Asm, to: u32, x: u32, bits: u64) { let m = a.mask(bits, 64); a.put(0x9200_0000 | m | x << 5 | to) }
+pub fn Asm.and32_n(mut a: Asm, to: u32, x: u32, bits: u32) { let m = a.mask(bits.to_u64(), 32); a.put(0x1200_0000 | m | x << 5 | to) }
+/// Whether they have any of these bits: `NotEqual` then.
+pub fn Asm.test32_n(mut a: Asm, x: u32, bits: u32) { let m = a.mask(bits.to_u64(), 32); a.put(0x7200_001F | m | x << 5) }
+
+pub fn Asm.left(mut a: Asm, to: u32, x: u32, by: u32) { a.put(0xD340_0000 | (64 - by) % 64 << 16 | (63 - by) << 10 | x << 5 | to) }
+pub fn Asm.right(mut a: Asm, to: u32, x: u32, by: u32) { a.put(0xD340_FC00 | by << 16 | x << 5 | to) }
+pub fn Asm.left32(mut a: Asm, to: u32, x: u32, by: u32) { a.put(0x5300_0000 | (32 - by) % 32 << 16 | (31 - by) << 10 | x << 5 | to) }
+pub fn Asm.right32(mut a: Asm, to: u32, x: u32, by: u32) { a.put(0x5300_7C00 | by << 16 | x << 5 | to) }
+/// With copies of the sign coming in.
+pub fn Asm.right32_signed(mut a: Asm, to: u32, x: u32, by: u32) { a.put(0x1300_7C00 | by << 16 | x << 5 | to) }
+/// By what is in the lowest five bits of `by`.
+pub fn Asm.left32_by(mut a: Asm, to: u32, x: u32, by: u32) { a.put(0x1AC0_2000 | by << 16 | x << 5 | to) }
+pub fn Asm.right32_by(mut a: Asm, to: u32, x: u32, by: u32) { a.put(0x1AC0_2400 | by << 16 | x << 5 | to) }
+pub fn Asm.right32_signed_by(mut a: Asm, to: u32, x: u32, by: u32) { a.put(0x1AC0_2800 | by << 16 | x << 5 | to) }
+/// The lower half of `x` with zeros above it, so many bits to the left.
+pub fn Asm.half_left(mut a: Asm, to: u32, x: u32, left: u32) { a.put(0xD340_0000 | (64 - left) % 64 << 16 | 31 << 10 | x << 5 | to) }
+/// `count` bits of `x` from bit `low` on.
+pub fn Asm.bits_of(mut a: Asm, to: u32, x: u32, low: u32, count: u32) { a.put(0xD340_0000 | low << 16 | (low + count - 1) << 10 | x << 5 | to) }
+
+/// `x` or `y`.
+pub fn Asm.choose(mut a: Asm, to: u32, w: When, x: u32, y: u32) { a.put(0x9A80_0000 | y << 16 | w.number() << 12 | x << 5 | to) }
+/// 1 or 0.
+pub fn Asm.is(mut a: Asm, to: u32, w: When) { a.put(0x9A9F_07E0 | (w.number() ^ 1) << 12 | to) }
+
+// --- Memory -------------------------------------------------------------------------------------
+
+/// `n` is counted in bytes, and has to be a multiple of the size.
+pub fn Asm.load(mut a: Asm, to: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 8, 12); a.put(0xF940_0000 | i << 10 | at << 5 | to) }
+pub fn Asm.store(mut a: Asm, x: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 8, 12); a.put(0xF900_0000 | i << 10 | at << 5 | x) }
+pub fn Asm.load32(mut a: Asm, to: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 4, 12); a.put(0xB940_0000 | i << 10 | at << 5 | to) }
+pub fn Asm.store32(mut a: Asm, x: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 4, 12); a.put(0xB900_0000 | i << 10 | at << 5 | x) }
+pub fn Asm.load16(mut a: Asm, to: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 2, 12); a.put(0x7940_0000 | i << 10 | at << 5 | to) }
+pub fn Asm.load8(mut a: Asm, to: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 1, 12); a.put(0x3940_0000 | i << 10 | at << 5 | to) }
+pub fn Asm.store8(mut a: Asm, x: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 1, 12); a.put(0x3900_0000 | i << 10 | at << 5 | x) }
+/// Two beside each other.
+pub fn Asm.load_two(mut a: Asm, to: u32, other: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 8, 6); a.put(0xA940_0000 | i << 15 | other << 10 | at << 5 | to) }
+pub fn Asm.store_two(mut a: Asm, x: u32, other: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 8, 6); a.put(0xA900_0000 | i << 15 | other << 10 | at << 5 | x) }
+pub fn Asm.load32_two(mut a: Asm, to: u32, other: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 4, 6); a.put(0x2940_0000 | i << 15 | other << 10 | at << 5 | to) }
+pub fn Asm.store32_two(mut a: Asm, x: u32, other: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 4, 6); a.put(0x2900_0000 | i << 15 | other << 10 | at << 5 | x) }
+/// The one with this number in a list, of whose number only the lower half counts.
+pub fn Asm.load_at(mut a: Asm, to: u32, list: u32, i: u32) { a.put(0xF860_5800 | i << 16 | list << 5 | to) }
+pub fn Asm.store_at(mut a: Asm, x: u32, list: u32, i: u32) { a.put(0xF820_5800 | i << 16 | list << 5 | x) }
+pub fn Asm.load32_at(mut a: Asm, to: u32, list: u32, i: u32) { a.put(0xB860_5800 | i << 16 | list << 5 | to) }
+pub fn Asm.load16_at(mut a: Asm, to: u32, list: u32, i: u32) { a.put(0x7860_5800 | i << 16 | list << 5 | to) }
+pub fn Asm.load8_at(mut a: Asm, to: u32, list: u32, i: u32) { a.put(0x3860_4800 | i << 16 | list << 5 | to) }
+
+// --- Fractions ----------------------------------------------------------------------------------
+
+pub fn Asm.load_f(mut a: Asm, to: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 8, 12); a.put(0xFD40_0000 | i << 10 | at << 5 | to) }
+pub fn Asm.store_f(mut a: Asm, x: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 8, 12); a.put(0xFD00_0000 | i << 10 | at << 5 | x) }
+pub fn Asm.load_f_at(mut a: Asm, to: u32, list: u32, i: u32) { a.put(0xFC60_5800 | i << 16 | list << 5 | to) }
+pub fn Asm.add_f(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x1E60_2800 | y << 16 | x << 5 | to) }
+pub fn Asm.sub_f(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x1E60_3800 | y << 16 | x << 5 | to) }
+pub fn Asm.mul_f(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x1E60_0800 | y << 16 | x << 5 | to) }
+pub fn Asm.div_f(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x1E60_1800 | y << 16 | x << 5 | to) }
+pub fn Asm.neg_f(mut a: Asm, to: u32, x: u32) { a.put(0x1E61_4000 | x << 5 | to) }
+pub fn Asm.mov_f(mut a: Asm, to: u32, x: u32) { a.put(0x1E60_4000 | x << 5 | to) }
+pub fn Asm.cmp_f(mut a: Asm, x: u32, y: u32) { a.put(0x1E60_2000 | y << 16 | x << 5) }
+pub fn Asm.cmp_f_zero(mut a: Asm, x: u32) { a.put(0x1E60_2008 | x << 5) }
+/// The same bits as a whole number, and back.
+pub fn Asm.bits_from_f(mut a: Asm, to: u32, x: u32) { a.put(0x9E66_0000 | x << 5 | to) }
+pub fn Asm.f_from_bits(mut a: Asm, to: u32, x: u32) { a.put(0x9E67_0000 | x << 5 | to) }
+/// Without what is behind the point, and the nearest one that fits. NaN gives 0.
+pub fn Asm.whole32(mut a: Asm, to: u32, x: u32) { a.put(0x1E78_0000 | x << 5 | to) }
+pub fn Asm.whole32_unsigned(mut a: Asm, to: u32, x: u32) { a.put(0x1E79_0000 | x << 5 | to) }
+/// As `ToInt32` has it. Not every processor knows this one: FEAT_JSCVT.
+pub fn Asm.whole32_js(mut a: Asm, to: u32, x: u32) { a.put(0x1E7E_0000 | x << 5 | to) }
+pub fn Asm.f_from_whole32(mut a: Asm, to: u32, x: u32) { a.put(0x1E62_0000 | x << 5 | to) }
+pub fn Asm.f_from_whole32_unsigned(mut a: Asm, to: u32, x: u32) { a.put(0x1E63_0000 | x << 5 | to) }
+
+/// The numbers that fit into the instruction itself: up to 31, in steps that double, and their halves down to an eighth.
+priv fn small_f(v: f64) -> Option<u32> {
+    let bits = v.to_bits()
+    if bits & 0x0000_FFFF_FFFF_FFFF != 0 { return .None }
+    let high = (bits >> 48).to_u32()
+    // The exponent has one bit, then eight times the opposite, then two more.
+    let (sign, top, middle) = (high >> 15, high >> 14 & 1, high >> 6 & 0xFF)
+    if middle != (if top == 0 { 0xFFu32 } else { 0 }) { return .None }
+    .Some(sign << 7 | (top ^ 1) << 6 | high & 0x3F)
+}
+
+/// Any number.
+pub fn Asm.set_f(mut a: Asm, to: u32, v: f64, room: u32) {
+    if small_f(v) is .Some(n) { return a.put(0x1E60_1000 | n << 13 | to) }
+    if v.to_bits() == 0 { return a.f_from_bits(to, ZERO) }
+    a.set(room, v.to_bits())
+    a.f_from_bits(to, room)
+}
