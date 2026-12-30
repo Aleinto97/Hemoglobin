@@ -88,7 +88,7 @@ pub const LOOK: u64 = 4
 pub fn because(why: u64, pc: u64) -> u64 { why << 32 | pc }
 
 // Which `Helper` does what: any instruction, a call, the end of one, a getter, those that make something, and those that only some values need. And how many there are.
-const HELPS: u64 = 18
+const HELPS: u64 = 19
 const ANY: u32 = 0
 const CALLS: u32 = 1
 const RETURNS: u32 = 2
@@ -108,6 +108,8 @@ const BUILTINS: u32 = 15
 const SAMES: u32 = 16
 /// Not like the others: this one does a quick builtin. It gets the place of its first register on the stack, with the number of arguments above that, and answers the bits of what that gives.
 const QUICKLY: u32 = 17
+/// The function that runs has done so often enough for a second look: `look_again`.
+const RISES: u32 = 18
 
 // Registers that keep what they have, also while Blood does something. The address of `Page.vm`:
 const VM: u32 = 19
@@ -157,6 +159,8 @@ pub struct Layout {
     view_kind: u32 = 0
     buffer: u32 = 0
     bytes: u32 = 0
+    /// Of a `js.Code`: how often it still has to run.
+    heat: u32 = 0
     /// Of a text: its length and its name.
     text: u32 = 0
     text_len: u32 = 0
@@ -235,6 +239,14 @@ pub struct Machine {
     /// So many calls, or rounds of a loop, make a function worth it.
     pub hot: u16 = 30
     pub hot_loop: u64 = 1000
+    /// And so many of both, once it has machine code, are worth a second look: `keen.blood`. 0: nothing is.
+    pub warm: u16 = 300
+    /// This often that code may go on in the first one before it gets another look, and four times as often after each.
+    pub leaves: u32 = 60
+    keens: Vec<Keen> = []
+    /// How often such code was wrong about what comes to an instruction.
+    strikes: Map<u32, u8> = Map.new()
+    pub keen_made: u64 = 0
     /// For the text of each script, by its hash, a bit for each of its functions that was worth it. The next page that brings the same text has them made at once.
     worth: Map<u64, Vec<u64>> = Map.new()
     /// How many functions there are, how many of them got too large, and how often the room was full.
@@ -280,6 +292,8 @@ pub fn open(mut p: page.Page, door: Door, size: u32) {
 /// Lets go of all machine code: instructions went away or lie somewhere else. No call of it goes on, since there is never one while Blood code runs.
 pub fn Machine.forget(mut m: Machine, mut codes: Vec<js.Code>) {
     if m.ranges.is_empty() { return }
+    m.keens.clear()
+    m.strikes.clear()
     for (from, to) in m.ranges { for i in from..to { m.places[i].store(0, .Relaxed) } }
     m.ranges.clear()
     m.used = m.first
@@ -294,6 +308,8 @@ pub fn Machine.forget_from(mut m: Machine, pc: u64) {
     if !m.ranges.any({ r => r.1.to_u64() > pc }) { return }
     for (from, to) in m.ranges { if to.to_u64() > pc { for i in from..to { m.places[i].store(0, .Relaxed) } } }
     m.ranges.retain({ r => r.1.to_u64() <= pc })
+    m.keens.retain({ k => k.to.to_u64() <= pc })
+    m.strikes.clear()
 }
 
 /// Makes room in `places` for that many instructions.
@@ -358,21 +374,25 @@ pub fn compile(mut x: js.Exec, code: u32) {
     if x.machine.used + n <= x.machine.size {
         // Calls of what all functions share depend on where the code lies.
         maker.a.link(x.machine.used, x.machine.stubs)
-        if x.machine.mimics { x.machine.write(x.machine.used, maker.a.words) } else { let _ = put(x.machine.used.to_u64(), maker.a.words) }
+        x.machine.put_words(x.machine.used, maker.a.words)
         x.machine.reach(to.to_u64())
         for (pc, place) in maker.starts { x.machine.places[pc].store(x.machine.used + place, .Relaxed) }
         x.machine.ranges.push((from, to))
         x.machine.used += n
         x.machine.made += 1
         x.codes[code].is_native = true
+        x.codes[code].heat = std.num.max(x.machine.warm, 1)
         note_worth(mut x, code)
     }
     x.machine.maker = move maker
 }
 
+/// Puts words into the room, to run from there.
+fn Machine.put_words(mut m: Machine, at: u32, words: [u32]) { if m.mimics { m.write(at, words) } else { let _ = put(at.to_u64(), words) } }
+
 /// Runs machine code from the instruction at `Exec.pc` on, which has some. Afterwards that is the one where it stopped. Answers why.
 @inline(always)
-pub fn run(mut p: page.Page, commons: Option<view js.Commons>, helpers: [Helper; 18]) -> u64 {
+pub fn run(mut p: page.Page, commons: Option<view js.Commons>, helpers: [Helper; 19]) -> u64 {
     p.vm.exec.machine.globals = p.vm.exec.lexical.len()
     enter(mut p, commons, helpers, p.vm.exec.machine.stubs[ENTER].to_u64())
 }
@@ -708,7 +728,11 @@ priv fn look_flat(d: Door, mut lay: Layout) -> bool {
     let frames: Vec<js.Frame> = [js.Frame { code: 1, f: js.Object { id: 2 }, pc: 3, to: 4, base: 5, top: 6, count: 7, kind: .Near, realm: 9 }]
     let frame = bytes_of(d, frames, d.frames, 32)
     lay.near = frame[28].to_u32()
-    let codes: Vec<js.Code> = [js.Code { start: 1, registers: 2, params: 3, filled: 4, flags: 5, name: js.Key { bits: 6 }, length: 7, source: 8, from: 9, to: 10, positions: 11, handlers: 12, handler_count: 13, hidden: 14 }]
+    let codes: Vec<js.Code> = [js.Code { start: 1, registers: 2, params: 3, filled: 4, flags: 5, name: js.Key { bits: 6 }, length: 7, source: 8, from: 9, to: 10, positions: 11, handlers: 12, handler_count: 13, hidden: 14, heat: 0x1234 }]
+    let one = bytes_of(d, codes, d.codes, 64)
+    let heat: Option<u32> = .None
+    for k in 28..32u32 { if one[k * 2] == 0x34 && one[k * 2 + 1] == 0x12 { heat = .Some(k * 2) } }
+    lay.heat = heat ?? return false
     let sites: Vec<js.Site> = [js.Site { key: js.Key { bits: 1 }, last: js.Cache { shape: 2, slot: 3, holder: js.Object { id: 4 }, epoch: 5 }, before: js.Cache { shape: 6, slot: 7, holder: js.Object { id: 8 }, epoch: 9 }, misses: 10 }]
     counts(frame, 7) && frame[29] == 9 && counts(bytes_of(d, codes, d.codes, 64), 14) && counts(bytes_of(d, sites, d.sites, 40), 10)
 }

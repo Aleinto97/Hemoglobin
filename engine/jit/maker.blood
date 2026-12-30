@@ -11,8 +11,7 @@ pub struct Maker {
     labels: Vec<Option<Label>> = []
     /// Each instruction, and where its machine code begins.
     starts: Vec<(u32, u32)> = []
-    /// Where it leaves, with which instruction Blood goes on then, and who does that.
-    exits: Vec<(Label, u32, u32, u32)> = []
+    exits: Vec<Exit> = []
     /// Pieces that hardly ever run, and so stand behind the others.
     asides: Vec<Aside> = []
     lay: Layout = Layout {}
@@ -23,14 +22,24 @@ pub struct Maker {
     out: Option<Label> = .None
     who: u32 = 0
     fails: bool = false
+    /// The function, in `Exec.codes`, and whether it counts how often it runs.
+    code: u32 = 0
+    counts: bool = false
+    /// This is the second look at it: `keen.blood`.
+    keen: bool = false
+    look: Look = Look {}
 }
+
+/// Where an instruction leaves, of how many words it is, and who does it then. `first`: that is the first machine code that this function got.
+@derive(Copy)
+priv struct Exit { at: Label, pc: u32, size: u32, who: u32, first: bool }
 
 /// Asks one of the shared pieces from `at` on, and goes on at `back`, or at `out` if that doesn't know. `with`: in which register it gets which one of the script, if any, and `number` in which one a
 /// number for the script.
 @derive(Copy)
 priv struct Aside { at: Label, asks: u32, with: Option<(u32, u16)> = .None, number: Option<(u32, f64)> = .None, back: Label, out: Label }
 
-fn Maker.make(mut m: Maker, x: js.Exec, code: u32, from: u32, to: u32) {
+fn Maker.begin(mut m: Maker, x: js.Exec, code: u32, from: u32, to: u32) {
     m.a.clear()
     m.starts.clear()
     m.exits.clear()
@@ -41,12 +50,19 @@ fn Maker.make(mut m: Maker, x: js.Exec, code: u32, from: u32, to: u32) {
     m.to = to
     m.fails = false
     m.lay = x.machine.lay
+    m.code = code
+    m.counts = x.machine.warm > 0
+}
+
+fn Maker.make(mut m: Maker, x: js.Exec, code: u32, from: u32, to: u32) {
+    m.begin(x, code, from, to)
     let pc = from
     while pc < to && !m.fails {
         m.pc = pc
         m.out = .None
         m.who = ANY
         m.starts.push((pc, m.a.len()))
+        if pc == from { m.count(pc) }
         let l = m.label_of(pc)
         m.a.place(l)
         let w = x.code[pc]
@@ -57,26 +73,50 @@ fn Maker.make(mut m: Maker, x: js.Exec, code: u32, from: u32, to: u32) {
     }
     // What comes after the last one is another function.
     m.leave_at(to)
+    m.finish_pieces(x.machine)
+}
+
+/// Makes what stands behind the others.
+fn Maker.finish_pieces(mut m: Maker, of: Machine) {
     for s in m.asides {
         m.a.place(s.at)
-        if s.with is .Some((to, r)) { m.get(to, r) }
+        if s.with is .Some((to, r)) { m.a.load(to, REGS, r.to_u32() * 8) }
         if s.number is .Some((to, n)) { m.a.set(to, n.to_bits()) }
         m.a.ask(s.asks)
         m.a.b_if(.NotEqual, s.out)
         m.a.b(s.back)
     }
-    for (l, pc, size, who) in m.exits {
-        m.a.place(l)
-        m.a.set(9, pc.to_u64())
-        m.a.set(10, (who * 16 + size).to_u64())
+    for e in m.exits {
+        m.a.place(e.at)
+        m.a.set(9, e.pc.to_u64())
+        if e.first {
+            m.a.set(10, m.code.to_u64() * 64)
+            let first = of.place(e.pc.to_u64())
+            if first == 0 { m.fails = true }
+            m.a.set(11, first.to_u64())
+            m.a.go(EXIT)
+            continue
+        }
+        m.a.set(10, (e.who * 16 + e.size).to_u64())
         m.a.ask(ASK)
-        if pc + size < to { m.a.b(m.label_of(pc + size)) } else { m.leave_at(to) }
+        if e.pc + e.size < m.to { m.a.b(m.plain_label(e.pc + e.size)) } else { m.leave_at(m.to) }
     }
     if m.a.len() > 1 << 20 { m.fails = true }
 }
 
-/// The label of an instruction. One outside of the function is a mistake.
-priv fn Maker.label_of(mut m: Maker, pc: u32) -> Label {
+/// Counts that the function runs, or goes round a loop to this instruction. Once that happened often enough, it goes on there in other code.
+priv fn Maker.count(mut m: Maker, pc: u32) {
+    if !m.counts { return }
+    m.a.set(9, pc.to_u64())
+    m.a.set(10, m.code.to_u64() * 64)
+    m.a.ask(COUNT)
+}
+
+/// The label of an instruction that a jump goes to.
+priv fn Maker.label_of(mut m: Maker, pc: u32) -> Label { if !m.keen { m.plain_label(pc) } else if m.look.plainly { m.bare_road(pc) } else { m.road(pc) } }
+
+/// One outside of the function is a mistake.
+fn Maker.plain_label(mut m: Maker, pc: u32) -> Label {
     if pc < m.from || pc >= m.to {
         m.fails = true
         return Label { i: 0 }
@@ -88,12 +128,12 @@ priv fn Maker.label_of(mut m: Maker, pc: u32) -> Label {
     l
 }
 
-/// Where the instruction at hand goes if this here can't do it: Blood does all of it then.
-priv fn Maker.out(mut m: Maker) -> Label {
+/// Where the instruction at hand goes if this here can't do it: Blood does all of it then, or the first code of this function.
+fn Maker.out(mut m: Maker) -> Label {
     if m.out is .Some(l) { return l }
     let l = m.a.label()
     m.out = .Some(l)
-    m.exits.push((l, m.pc, m.size, m.who))
+    m.exits.push(Exit { at: l, pc: m.pc, size: m.size, who: m.who, first: m.keeps() })
     l
 }
 
@@ -104,7 +144,7 @@ priv fn Maker.known(mut m: Maker) {
     m.a.b_if(.Equal, out)
 }
 
-priv fn Maker.leave_at(mut m: Maker, pc: u32) {
+fn Maker.leave_at(mut m: Maker, pc: u32) {
     m.a.set(9, pc.to_u64())
     m.a.set(0, LOOK)
     m.a.go(LEAVE)
@@ -118,17 +158,42 @@ priv fn Maker.help(mut m: Maker, how: u32) {
 }
 
 /// In 14: the instruction at hand, and who does it if a shared piece can't.
-priv fn Maker.or_help(mut m: Maker, how: u32) { m.a.set(14, m.pc.to_u64() | (how * 16 + m.size).to_u64() << 32) }
+fn Maker.or_help(mut m: Maker, how: u32) { m.a.set(14, m.pc.to_u64() | (how * 16 + m.size).to_u64() << 32) }
 
 // --- Registers of the script --------------------------------------------------------------------
 
-priv fn Maker.get(mut m: Maker, to: u32, r: u16) { m.a.load(to, REGS, r.to_u32() * 8) }
-priv fn Maker.put(mut m: Maker, x: u32, r: u16) { m.a.store(x, REGS, r.to_u32() * 8) }
-priv fn Maker.get_f(mut m: Maker, to: u32, r: u16) { m.a.load_f(to, REGS, r.to_u32() * 8) }
-priv fn Maker.put_f(mut m: Maker, x: u32, r: u16) { m.a.store_f(x, REGS, r.to_u32() * 8) }
+/// Whether what is known of them goes on from one instruction to the next.
+priv fn Maker.keeps(m: Maker) -> bool { m.keen && !m.look.plainly }
+
+priv fn Maker.get(mut m: Maker, to: u32, r: u16) {
+    if m.keeps() {
+        let x = m.value(r.to_u32())
+        m.a.mov(to, x)
+    } else { m.a.load(to, REGS, r.to_u32() * 8) }
+}
+fn Maker.put(mut m: Maker, x: u32, r: u16) {
+    if m.keeps() {
+        let to = m.take()
+        m.a.mov(to, x)
+        m.give(r.to_u32(), to)
+    } else { m.a.store(x, REGS, r.to_u32() * 8) }
+}
+priv fn Maker.get_f(mut m: Maker, to: u32, r: u16) {
+    if m.keeps() {
+        let x = m.value_f(r.to_u32())
+        m.a.mov_f(to, x)
+    } else { m.a.load_f(to, REGS, r.to_u32() * 8) }
+}
+priv fn Maker.put_f(mut m: Maker, x: u32, r: u16) {
+    if m.keeps() {
+        let to = m.take_f()
+        m.a.mov_f(to, x)
+        m.give_f(r.to_u32(), to)
+    } else { m.a.store_f(x, REGS, r.to_u32() * 8) }
+}
 
 /// One of the values beside `true`: `undefined` is 0.
-priv fn Maker.special(mut m: Maker, to: u32, n: u32) { if n < 3 { m.a.sub_n(to, YES, 3 - n) } else { m.a.add_n(to, YES, n - 3) } }
+fn Maker.special(mut m: Maker, to: u32, n: u32) { if n < 3 { m.a.sub_n(to, YES, 3 - n) } else { m.a.add_n(to, YES, n - 3) } }
 
 /// Leaves if 9 is `EMPTY`. Uses 8.
 priv fn Maker.not_empty(mut m: Maker) {
@@ -139,7 +204,7 @@ priv fn Maker.not_empty(mut m: Maker) {
 }
 
 /// 1 or 0 in 8 becomes a truth value in 9.
-priv fn Maker.bool_from(mut m: Maker) {
+fn Maker.bool_from(mut m: Maker) {
     m.a.sub_n(9, YES, 1)
     m.a.add(9, 9, 8)
 }
@@ -167,20 +232,21 @@ priv fn Maker.object(mut m: Maker) {
 
 // --- Jumps --------------------------------------------------------------------------------------
 
-/// Goes to another instruction. Back takes some of the fuel, and leaves when that is gone. Uses 8.
-priv fn Maker.go_to(mut m: Maker, to: u32) {
+/// Goes to another instruction. Back takes some of the fuel, and leaves when that is gone. Uses 8, and to count 9, 10 and 14.
+fn Maker.go_to(mut m: Maker, to: u32) {
     let l = m.label_of(to)
     if to <= m.pc {
         let out = m.out()
         m.a.sub_n(8, FUEL, 1)
         m.a.cbz(8, out)
         m.a.mov(FUEL, 8)
+        if !m.keen { m.count(to) }
     }
     m.a.b(l)
 }
 
 /// The same if that holds.
-priv fn Maker.go_if(mut m: Maker, w: When, to: u32) {
+fn Maker.go_if(mut m: Maker, w: When, to: u32) {
     if to > m.pc {
         let l = m.label_of(to)
         return m.a.b_if(w, l)
@@ -199,7 +265,7 @@ fn When.other(w: When) -> When {
 }
 
 /// Where a comparison jumps to: so many words behind it, or far away.
-priv fn target(x: js.Exec, pc: u32, w: js.Word) -> u32 {
+fn target(x: js.Exec, pc: u32, w: js.Word) -> u32 {
     let words = w.c.to_i16().to_i64()
     if words == 0 { x.far.get_cloned(pc) ?? 0 } else { (pc.to_i64() + 1 + words).to_u32() }
 }
@@ -265,7 +331,7 @@ priv fn Maker.give_whole(mut m: Maker, x: u32, r: u16) {
     m.put_f(0, r)
 }
 
-priv fn signed(x: u16) -> f64 { x.to_i16().to_f64() }
+fn signed(x: u16) -> f64 { x.to_i16().to_f64() }
 
 priv enum Bits { And, Or, Xor, Left, Right, RightUnsigned }
 
@@ -378,7 +444,7 @@ priv fn Maker.elements(mut m: Maker, other: Label) {
 // --- One after the other ------------------------------------------------------------------------
 
 /// Makes the machine code for one instruction. One that does two things is two here: the second one stands behind it as if there were nothing before.
-priv fn Maker.one(mut m: Maker, x: js.Exec, w: js.Word, more: js.Word) {
+fn Maker.one(mut m: Maker, x: js.Exec, w: js.Word, more: js.Word) {
     match w.kind() {
         .Load => {
             m.a.set(9, more.bits())
