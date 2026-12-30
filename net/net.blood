@@ -177,6 +177,8 @@ struct Job {
     is_socket: bool = false
     warming: bool = false
     started: bool = false
+    /// Still to ask for a free connection, in the order of `choose`.
+    picking: bool = false
     stopped: bool = false
     /// Only a fetch response can wait for a reader of its own.
     unread: Option<bool> = .None
@@ -1361,8 +1363,8 @@ priv fn Net.warm(n: Net, mut h: Hand, to: url.Url, from: Space) needs { Outside 
 }
 
 /// A connection that is open already, at most `age` old in its idleness.
-fn Net.idle_conn(n: Net, q: Quest, from: Space, age: u64, signed: str = "") -> Option<Conn> from {} needs { Outside } {
-    n.free_conn("${n.destination(q.to, q.circle())}$signed", from, age)
+fn Net.idle_conn(n: Net, q: Quest, from: Space, age: u64, key: u64, signed: str = "") -> Option<Conn> from {} needs { Outside } {
+    n.free_conn("${n.destination(q.to, q.circle())}$signed", from, age, key)
 }
 
 /// The same by its destination. `key`: the job for which one may be kept.
@@ -1530,6 +1532,7 @@ fn State.choose(mut s: State) -> Vec<u64> {
             // Both requests run. The second can use the first answer only if the cache says so.
             if s.jobs[i].script.is_some() && s.jobs.view_linear().any({ j => j.started && !j.stopped && j.tab == tab && j.script == s.jobs[i].script }) { continue }
             s.jobs[i].started = true
+            s.jobs[i].picking = !lasting && s.jobs[i].work is .Some(.Load(q)) && q.method == "GET" && is_network(q.to)
             ready.push(s.jobs[i].key)
         }
     }
@@ -1660,15 +1663,51 @@ priv fn Tab.note(mut t: Tab, e: Entry, most: u64) {
 
 /// `key` has the first right to the one that is kept for it, and nobody else has any while that job is there.
 priv fn State.take_idle(mut s: State, to: str, from: Space, oldest: u64, key: u64) -> Option<Conn> {
+    // The threads may arrive out of order. Leave one for each request ahead, and dial rather than wait.
+    let ahead: u64 = 0
+    if key != 0 && s.job(key) is .Some(k) && s.jobs[k].picking {
+        s.jobs[k].picking = false
+        let own: view Job = s.jobs[k]
+        if s.idle.len_linear() != 0 {
+            for j in s.jobs.view_linear() {
+                if j.picking && !j.stopped && j.tab == own.tab && j.host == own.host && (j.rank < own.rank || j.rank == own.rank && j.key < key) { ahead += 1 }
+            }
+        }
+    }
     let found: Option<u64> = .None
     let idle = s.idle.view_linear()
     for i in 0..idle.len() {
         let c: view Conn = idle[i]
         if c.to != to || c.space < from || c.since < oldest || c.saved_for != 0 && c.saved_for != key && s.job(c.saved_for).is_some() { continue }
+        if ahead != 0 && c.saved_for != key { ahead -= 1; continue }
         found = .Some(i)
         if c.saved_for != 0 && c.saved_for == key { break }
     }
     s.pop_idle(found ?? return .None)
+}
+
+test "the free connections go first to the sheet and then to the older script even if the threads arrive backwards" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let net = Net.new(poller.waker(CALL)?, "Tester/1.0", [])
+        defer net.close()
+        let q = Quest.document(trip("http://a.example/"), .None, .None)?
+        let (ready, got) = std.sync.Shared.with_mutex(net.state, { mut s =>
+            for (key, purpose) in [(12u64, page.Purpose.Script), (11, .Script), (13, .Style)] {
+                q.purpose = purpose
+                s.jobs.push_linear(Job { key, tab: 1, id: 0, host: "a.example", work: .Some(.Load(q.clone())), rank: q.rank(), lasting: false, size: 0 })
+            }
+            for _ in 0..2 { s.idle.push_linear(Conn { line: .Closed, to: "here", space: .Public }) }
+            let ready = s.choose()
+            let got: Vec<u64> = []
+            for key in [12u64, 11, 13] {
+                if move s.take_idle("here", .Public, 0, key) is .Some(c) { c.close(); got.push(key) }
+            }
+            (ready, got)
+        })
+        assert ready == [13, 11, 12] && got == [11, 13]
+    }
 }
 
 priv fn State.pop_idle(mut s: State, i: u64) -> Option<Conn> {
