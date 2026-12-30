@@ -1,0 +1,93 @@
+/// What the short way reads is what the whole parser reads.
+namespace htm
+
+/// A tree as text: each node with what the document knows of it.
+priv fn tree_told(d: dom.Dom, root: dom.NodeId) -> str {
+    let out = ""
+    let n = d.following(root, root)
+    while n.is_some() {
+        let x: view dom.Node = d.nodes[n.i]
+        let depth = 0u64
+        let at = x.parent
+        while at.is_some() && at != root {
+            depth += 1
+            at = d.nodes[at.i].parent
+        }
+        out.push("$depth ${d.kind(n) == .Text} ${d.tag_name(n)} '${x.text}' #${d.words.text(x.id)}")
+        for c in x.classes { out.push(" .${d.words.text(c)}") }
+        for a in x.attrs { out.push(" [${a.name}=${a.value}]") }
+        out.push(" ${x.named} ${x.dirty == .All} ${x.doc == dom.DOCUMENT} ${x.prev.is_some()} ${x.next.is_some()} ${x.tag == .Input && d.is_checked(n)}\n")
+        n = d.following(n, root)
+    }
+    out
+}
+
+/// Both ways, if the short one takes it: `Some` tree of that, and the tree of the whole parser.
+priv fn both(text: str, around: str) -> (Option<str>, str) {
+    let d = dom.Dom.new()
+    let context = d.new_element(around)
+    assert is_plain_around(d, context)
+    let quick = read_plain(mut d, text, dom.DOCUMENT)
+    let whole = parse_inside(mut d, context, text, false, true, mut Set.new())
+    (if quick is .Some(root) { .Some(tree_told(d, root)) } else { .None }, tree_told(d, whole))
+}
+
+test "what is plain enough for the short way is the same there" {
+    for text in [
+        "", "Words", " \n ", "a &amp; b&lt;c&copy d &nope; &#65;&#x42 &", "<p>One</p><p class='a b  c' id=\"d\">Two<br>three<br/></p>",
+        "<li class=\"done\" data-id=\"7\">\n <div class=\"view\">\n<input class=\"toggle\" type=\"checkbox\" checked>\n<label>A &quot;b&quot;</label><button class=\"destroy\"></button></div><input class=\"edit\" value=\"x &amp; 'y'\"></li>\n",
+        "<ul><li>1<ul><li>2</li></ul></li><li><div>3</div></li></ul>", "<dl><dt>a</dt><dd>b</dd></dl>", "<a href=\"?a=1&copy=2&amp;c\"><b><i>x</i></b></a><a>y</a>", "<div><p>open", "<button><p>x</p><div></div></button>",
+        "<input type='radio' name='n' checked><input type=\"radio\" name=\"n\" checked>", "<h1>a</h1><h2>b<span>c</span></h2><hr>", "<img src=\"x.png\" alt=''><wbr>", "<div @click=\"a\" :b='c' v-on:d.e=\"f\" onclick=\"g()\" open disabled></div>",
+        "<p><button><p>x</p></button></p>", "<div a=\"1\"b=\"2\"></div>", "<section><h3 title=\"\">\u{e9}\u{1F600}</h3></section>", "<b><b><b><b>x</b></b></b></b>y",
+        "a<!--b-->c<!----><!-- - -->", "<style media=\"x\">a > b { content: '<!--' }</style><style></style>", "<p><style>x</style></p>", "<!--?lit-1--><li .value-lit=\"x\"></li>",
+    ] {
+        let (quick, whole) = both(text, "div")
+        assert "$text\n${quick ?? "none"}" == "$text\n$whole"
+    }
+}
+
+test "what isn't plain is for the whole parser" {
+    for text in [
+        "<p>a<p>b", "<p><div></div></p>", "<li>a<li>b", "<li><div><li></li></div></li>", "<b>x</i></b>", "</div>", "<div></div></div>", "<table></table>", "<td>x</td>", "<style>a</b></style>", "<style>a</STYLE>", "<style>a", "<style>a</style >", "<script></script>", "<svg></svg>", "<x-y></x-y>", "<DIV></DIV>",
+        "<div CLASS=\"a\"></div>", "<div a=b></div>", "<div a='1' a='2'></div>", "<div/>", "<!-- c -- d -->", "<!-->x-->", "<!--->x-->", "<!--a--!>", "<!--a", "<!--a--", "<!a>", "<!doctype html>", "<?a?>", "<!--a>b-->", "a < b", "<", "<div", "<div a", "<div a=", "<div a=\"b", "</", "</div", "x\ry", "x\u{0}y", "<h1><h2></h2></h1>", "<a><a></a></a>", "<button><button></button></button>",
+        "<dd><dt></dt></dd>", "<div is=\"a-b\"></div>", "<div a =\"b\"></div>", "<div a= \"b\"></div>", "<div \"></div>", "<div a\"></div>", "<div-x></div-x>", "<select><option></select>", "<br></br>", "<p></p >", "<template></template>", "<textarea>\n</textarea>",
+        "<form></form>", "<image>", "<pre>\n</pre>", "<iframe></iframe>", "<div =\"\"></div>", "<div a/></div>", "<span></SPAN>", "<option>a", "<p><hr></p>", "<nobr></nobr>",
+    ] {
+        let (quick, _) = both(text, "div")
+        assert "$text ${quick ?? "none"}" == "$text none"
+    }
+}
+
+/// Pieces that go together, now and then in an order that nobody would write.
+test "random pieces come out the same both ways" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let pieces = [
+        "<div>", "</div>", "<p>", "</p>", "<span class=\"a b\">", "</span>", "<li>", "</li>", "<ul>", "</ul>", "<b>", "</b>", "<a href='?x&amp;y'>", "</a>", "<button>", "</button>", "<h1>", "</h1>", "<dd>", "</dd>", "<dt>", "</dt>", "<br>", "<hr>", "<input type=\"radio\" name=\"r\" checked>",
+        "<input>", "<img src=\"i\">", "text", " ", "&amp;", "&notit;", "&", "\n", "<label for=\"q\" id=\"i\">", "</label>", "<section>", "</section>", "<address>", "</address>", "<em>", "</em>", "<menu>", "</menu>", "<!--c-->", "<style>p > q</style>", "<table>", "<x>", "<i a=1>",
+    ]
+    let taken = 0u64
+    for _ in 0..200 {
+        // What is open is closed more often than something else.
+        let (text, open): (str, Vec<str>) = ("", [])
+        for _ in 0..r.below(14) + 1 {
+            if !open.is_empty() && r.below(3) > 0 && r.below(2) == 0 {
+                text.push("</${open.pop() ?? ""}>")
+                continue
+            }
+            let x = pieces[r.below(if r.below(30) == 0 { pieces.len } else { pieces.len - 3 })].clone()
+            if x.starts_with("</") && r.below(20) > 0 { continue }
+            let end = x.find_byte_from(0, { c => c == ' ' || c == '>' }) ?? x.len()
+            if x.starts_with("<") && !x.starts_with("</") && !(x is "<br>" | "<hr>" | "<input>" || x.starts_with("<i") && x != "<i a=1>" || x.starts_with("<!") || x.starts_with("<s") && x.contains("q")) { open.push(x[1..end].clone()) }
+            text.push(x)
+        }
+        while r.below(8) > 0 && open.try_pop() is .Some(name) { text.push("</$name>") }
+        for around in ["div", "li", "p", "button", "a", "body", "span", "h1", "template", "x-y"] {
+            let (quick, whole) = both(text, around)
+            if quick is .Some(tree) {
+                taken += 1
+                assert "$around: $text\n$tree" == "$around: $text\n$whole"
+            }
+        }
+    }
+    assert taken > 200
+}

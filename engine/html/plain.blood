@@ -1,0 +1,188 @@
+/// HTML as scripts write most of it: each element ends where it should, and nothing says more than it seems to. One look at each letter is enough for that, while the rules of the standard are
+/// about all that can be out of place. Whatever isn't like that is for `Parser`, which begins anew then. What is read here is the same there: `plain_tests.blood`.
+namespace htm
+
+/// What the standard has a parser do with a start tag in a body, as far as that is for here.
+@derive(Copy, Eq)
+priv enum Role {
+    /// It goes where it stands.
+    Inline
+    /// It ends a paragraph that is open.
+    Block
+    /// It ends another one right around it as well.
+    Heading
+    /// It ends another one of its kind that is open.
+    Item, Term, Button, Link
+    /// Nothing can be in it. The second kind ends a paragraph.
+    Void, Rule
+    /// All up to its end tag is text.
+    Raw
+    Strange
+}
+
+priv fn role_of(tag: dom.Tag) -> Role {
+    match tag {
+        .Abbr | .B | .Bdi | .Bdo | .Big | .Cite | .Code | .Data | .Del | .Dfn | .Em | .Font | .I | .Ins | .Kbd | .Label | .Mark | .Meter | .Output | .Progress | .Q | .S | .Samp | .Small | .Span
+            | .Strike | .Strong | .Sub | .Sup | .Time | .Tt | .U | .Var => .Inline
+        .Address | .Article | .Aside | .Blockquote | .Center | .Details | .Dialog | .Dir | .Div | .Dl | .Fieldset | .Figcaption | .Figure | .Footer | .Header | .Hgroup | .Main | .Menu | .Nav | .Ol
+            | .P | .Search | .Section | .Summary | .Ul => .Block
+        .H1 | .H2 | .H3 | .H4 | .H5 | .H6 => .Heading
+        .Li => .Item
+        .Dd | .Dt => .Term
+        .Button => .Button
+        .A => .Link
+        .Br | .Img | .Input | .Wbr => .Void
+        .Hr => .Rule
+        .Style => .Raw
+        _ => .Strange
+    }
+}
+
+/// Whether what is read inside of an element of the document begins as in a body, or goes on like that with the first thing that is let through here.
+pub fn is_plain_around(d: dom.Dom, n: dom.NodeId) -> bool {
+    d.is_element(n) && d.nodes[n.i].space == .Html && (d.nodes[n.i].tag is .Body | .Other | .Template || !(role_of(d.nodes[n.i].tag) is .Strange | .Void | .Rule | .Raw))
+}
+
+/// Whether a start tag ends nothing that is open.
+priv fn fits(d: dom.Dom, role: Role, open: [(dom.NodeId, dom.Tag)]) -> bool {
+    match role {
+        .Inline | .Void | .Raw => return true
+        .Button => return !open.any({ x => x.1 == .Button })
+        .Link => return !open.any({ x => x.1 == .A })
+        .Heading if role_of(open[open.len() - 1].1) == .Heading => return false
+        _ => {}
+    }
+    let i = open.len()
+    while i > 1 {
+        i -= 1
+        if open[i].1 == .P { return false }
+        if open[i].1 == .Button { break }
+    }
+    if !(role is .Item | .Term) { return true }
+    i = open.len()
+    while i > 1 {
+        i -= 1
+        let (n, tag) = open[i]
+        if role_of(tag) == role { return false }
+        if is_special(d, n) && !(tag is .Address | .Div | .P) { break }
+    }
+    true
+}
+
+// shortcut: elements that are deeper than this go the long way, where that has a limit of its own
+priv const DEEPEST: u64 = 100
+
+/// Whether a letter can be in the name of an attribute without anything to say about it.
+@inline(always)
+priv fn is_plain_letter(c: u8) -> bool { c > ' ' && c != '/' && c != '>' && c != '=' && c != '"' && c != '\'' && c != '<' && !std.text.is_ascii_upper(c) }
+
+/// What stands from `from` to `to`, with the letters for its references. `None` if one of them ends too early to tell.
+priv fn spelled(text: str, from: u64, to: u64, in_attribute: bool) -> str {
+    let b: [u8] = text
+    let and = std.bytes.find_byte(b, from, to, '&')
+    let out = text[from..and].clone()
+    while and < to {
+        let next = and + read_reference(text, and, in_attribute, true, mut out)
+        and = std.bytes.find_byte(b, next, to, '&')
+        out.push(text[next..and])
+    }
+    out
+}
+
+/// The attributes of the tag whose name ends at `at`, and where it ends. `None` if there is something about them that isn't for here.
+priv fn read_attrs(text: str, from: u64, is_void: bool, mut attrs: Vec<dom.Attr>) -> Option<u64> {
+    let b: [u8] = text
+    let at = from
+    loop {
+        at = skip_spaces(b, at)
+        if at >= b.len() { return .None }
+        if b[at] == '>' { return .Some(at + 1) }
+        if b[at] == '/' { return if is_void && peek(b, at + 1) == '>' { .Some(at + 2) } else { .None } }
+        let start = at
+        while at < b.len() && is_plain_letter(b[at]) { at += 1 }
+        let name: str = text[start..at].clone()
+        if at == start || name is "is" | "customelementregistry" || attrs.any({ a => a.name == name }) { return .None }
+        if peek(b, at) != '=' {
+            at = skip_spaces(b, at)
+            // Its value can stand behind blanks.
+            if !(peek(b, at) == '>' || peek(b, at) == '/' || is_plain_letter(peek(b, at))) { return .None }
+            attrs.push(dom.Attr { name: move name, value: "" })
+            continue
+        }
+        let quote = peek(b, at + 1)
+        if quote != '"' && quote != '\'' { return .None }
+        let end = std.bytes.find_byte(b, at + 2, b.len(), quote)
+        if end == b.len() { return .None }
+        attrs.push(dom.Attr { name: move name, value: spelled(text, at + 2, end, true) })
+        at = end + 1
+    }
+}
+
+/// A fragment with what `text` means inside an element that `is_plain_around` something, or `None` if that takes a whole parser.
+pub fn read_plain(mut d: dom.Dom, text: str, doc: dom.NodeId) -> Option<dom.NodeId> {
+    let b: [u8] = text
+    let at: u64 = 0
+    if std.bytes.find_byte2(b, 0, b.len(), '\r', 0) < b.len() { return .None }
+    let root = d.add(.Fragment)
+    let (open, inside): (Vec<(dom.NodeId, dom.Tag)>, dom.NodeId) = ([(root, .Other)], root)
+    while at < b.len() {
+        if b[at] != '<' {
+            let end = std.bytes.find_byte(b, at, b.len(), '<')
+            let n = d.new_text(spelled(text, at, end, false))
+            d.append_new(inside, n)
+            at = end
+            continue
+        }
+        if peek(b, at + 1) == '/' {
+            let name = open[open.len() - 1].1.text()
+            let end = at + 2 + name.len()
+            if name == "" || peek(b, end) != '>' || !text.matches_at(at + 2, name) { return .None }
+            open.truncate(open.len() - 1)
+            inside = open[open.len() - 1].0
+            at = end + 1
+            continue
+        }
+        if text.matches_at(at, "<!--") {
+            // One that holds nothing which could end it in another way.
+            let end = std.bytes.find_byte2(b, at + 4, b.len(), '-', '>')
+            while end < b.len() && b[end] == '-' && peek(b, end + 1) != '-' { end = std.bytes.find_byte2(b, end + 1, b.len(), '-', '>') }
+            if peek(b, end) != '-' || peek(b, end + 2) != '>' { return .None }
+            let n = d.new_comment(text[at + 4..end].clone())
+            d.append_new(inside, n)
+            at = end + 3
+            continue
+        }
+        let start = at + 1
+        at = start
+        while at < b.len() && std.text.is_ascii_alnum(b[at]) { at += 1 }
+        if !(peek(b, at) == '>' || peek(b, at) == '/' || is_space(peek(b, at))) { return .None }
+        // A name in other letters is none that this knows.
+        let tag = d.tag(text[start..at])
+        let role = role_of(tag)
+        if role == .Strange || open.len() > DEEPEST || !fits(d, role, open) { return .None }
+        let (is_void, attrs): (bool, Vec<dom.Attr>) = (role is .Void | .Rule, [])
+        at = read_attrs(text, at, is_void, mut attrs)?
+        let n = d.add(.Element)
+        d.nodes[n.i].tag = tag
+        for a in move attrs { d.give_attr(n, move a) }
+        d.append_new(inside, n)
+        if doc == dom.DOCUMENT && tag is .Img | .Input && d.loads_apart(n) { d.news.push(n) }
+        if role == .Raw {
+            let end = std.bytes.find_byte(b, at, b.len(), '<')
+            while end < b.len() && peek(b, end + 1) != '/' { end = std.bytes.find_byte(b, end + 1, b.len(), '<') }
+            let after = end + 3 + tag.text().len()
+            if !text.matches_at(end + 2, tag.text()) || peek(b, after - 1) != '>' { return .None }
+            if end > at {
+                let words = d.new_text(text[at..end].clone())
+                d.append_new(n, words)
+            }
+            at = after
+        } else if !is_void {
+            open.push((n, tag))
+            inside = n
+        }
+    }
+    d.tree_version += 1
+    d.version += 1
+    .Some(root)
+}
