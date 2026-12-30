@@ -3,12 +3,12 @@
 set -eu
 kind=tar.gz sums='shasum -a 256'
 case $(uname -sm) in
-    'Linux x86_64') for=linux-x86_64 sum=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
-    'Linux aarch64') for=linux-arm64 sum=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
-    'Darwin arm64') for=macos-arm64 sum=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
-    MINGW*x86_64) for=windows-x86_64 sum=99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb kind=zip sums=sha256sum ;;
+    'Linux x86_64') for=linux-x86_64 sum=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
+    'Linux aarch64') for=linux-arm64 sum=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;;
+    'Darwin arm64') for=macos-arm64 sum=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
+    MINGW*x86_64) for=windows-x86_64 sum=096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b kind=zip sums=sha256sum ;;
 esac
-version=0.0.26
+version=0.0.28
 grep -q "toolchain: \"$version\"" workspace.blood
 mkdir "$RUNNER_TEMP/blood"
 cd "$RUNNER_TEMP/blood"
