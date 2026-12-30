@@ -1,0 +1,82 @@
+/// Only for a lab: a room for machine code for whoever tests the engine.
+namespace jit
+
+pub shareable extern service LabCodes {
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+    fn ftruncate(fd: i32, size: i64) -> i32 = "ftruncate"
+    fn mmap(at: u64, size: u64, access: i32, how: i32, fd: i32, from: i64) -> u64 = "mmap"
+    fn mprotect(at: u64, size: u64, access: i32) -> i32 = "mprotect"
+    fn close(fd: i32) -> i32 = "close"
+    fn clear_cache(from: u64, to: u64) = "__clear_cache"
+}
+
+priv fn lab_lead(function: u64, to: u64) needs { std.Unsafe, LabCodes } {
+    let from = function
+    for _ in 0..3 {
+        let first = std.ffi.Ptr.from_raw<u32>(from).read()
+        if first >> 26 != 5 { break }
+        from = from.wrapping_add(((first << 6).to_i32() >> 4).to_i64().to_u64())
+    }
+    let (begin, end) = (from / 65536 * 65536, (from + 16 + 65535) / 65536 * 65536)
+    // The program may not go so far.
+    if LabCodes.mprotect(from / 4096 * 4096, (from + 16 + 4095) / 4096 * 4096 - from / 4096 * 4096, 7) != 0 { assert "mprotect, $begin $end" == "" }
+    std.ffi.MutPtr.from_raw<u32>(from).write(0x5800_0050)
+    std.ffi.MutPtr.from_raw<u32>(from + 4).write(0xD61F_0200)
+    std.ffi.MutPtr.from_raw<u32>(from + 8).write(to.to_u32())
+    std.ffi.MutPtr.from_raw<u32>(from + 12).write((to >> 32).to_u32())
+    LabCodes.clear_cache(from, from + 16)
+}
+
+pub fn open_lab(mut p: page.Page) needs { std.Unsafe, LabCodes } {
+    let size: u64 = 8 << 20
+    let code = door_code()
+    let fd = LabCodes.memfd_create(c"code", 1)
+    let _ = LabCodes.ftruncate(fd, size.to_i64())
+    let (write, run) = (LabCodes.mmap(0, size, 3, 1, fd, 0), LabCodes.mmap(0, size, 5, 1, fd, 0))
+    let _ = LabCodes.close(fd)
+    assert write != std.u64.MAX && run != std.u64.MAX
+    let n = code.words.len()
+    for i in 0..n { std.ffi.MutPtr.from_raw<u32>(write + i * 4).write(code.words[i]) }
+    std.ffi.MutPtr.from_raw<u64>(write + code.address.to_u64() * 4).write(write)
+    LabCodes.clear_cache(run, run + n * 4)
+    let desk = write + (n * 4 + 15) / 16 * 16
+    std.ffi.MutPtr.from_raw<Ways>(desk).write(ways_in())
+    let ways = [std.ffi.Ptr.from_raw<u64>(desk + i * 16).read() for i in 0..2u64]
+    for w in ways { let _ = dbg(std.text.join([std.text.fmt_hex_u64(std.ffi.Ptr.from_raw<u32>(w + i * 4).read().to_u64(), 8) for i in 0..24u64], " ")) }
+    lab_lead(ways[0], run + code.enter.to_u64() * 4)
+    lab_lead(ways[1], run + code.put.to_u64() * 4)
+    for i in 0..code.starts.len {
+        std.ffi.MutPtr.from_raw<u64>(desk + i * 16).write(run + code.starts[i].to_u64() * 4)
+        std.ffi.MutPtr.from_raw<u64>(desk + i * 16 + 8).write(0)
+    }
+    let d = std.ffi.Ptr.from_raw<Door>(desk).read()
+    let some: [u32; 3] = [0xD503_201F, 0xD503_201F, 0xD503_201F]
+    let _ = dbg("put ${std.text.fmt_hex_u64(put(600_000, some), 1)}")
+    open(mut p, d, (size / 4).to_u32())
+    if !p.vm.exec.machine.is_on() { let _ = dbg(lab_why(d, mut p)); assert false }
+}
+
+/// Says what isn't found.
+priv fn lab_why(d: Door, mut p: page.Page) -> str {
+    p.vm.exec.machine.places = Vec.zeroed_atomic_u32(1 << 16)
+    let lay = Layout {}
+    let out = "cells ${look_cells(d, mut lay)} others ${look_others(d, mut lay)} flat ${look_flat(d, mut lay)} vm ${look_vm(d, mut p, mut lay.of_vm)}"
+    let x = lay.of_vm
+    out.push(" objs ${x.objs} slots ${x.slots} strs ${x.strs} shapes ${x.shapes} lookups ${x.lookups} kept ${x.kept} stack ${x.stack} frames ${x.frames} words ${x.words} codes ${x.codes} sites ${x.sites} places ${x.places} pc ${x.pc} base ${x.base} top ${x.top} depth ${x.depth} fuel ${x.fuel} epoch ${x.epoch} debt ${x.debt} ${x.limit} globals ${x.globals} realm ${x.realm} itself ${x.itself}, large ${std.mem.size_of<js.Vm>()}")
+    let was = p.vm.realm
+    p.vm.realm = 0x5A
+    let one = bytes_of_vm(d, p.vm)
+    p.vm.realm = 0x5B
+    let two = bytes_of_vm(d, p.vm)
+    p.vm.realm = was
+    for k in 0..one.len() { if one[k] != two[k] { out.push(" realm at $k: ${one[k]} ${two[k]}") } }
+    let bytes = bytes_of_vm(d, p.vm)
+    let (of_values, of_words, of_lookups, of_numbers, of_places, of_vm, of_page) = (d.values, d.words, d.lookups, d.numbers, d.places, d.vm, d.page)
+    let (of_cells, of_texts, of_shapes, of_frames, of_codes, of_sites) = (d.cells, d.texts, d.shapes, d.frames, d.codes, d.sites)
+    for (name, a) in [("objs", of_cells(p.vm.objs)), ("slots", of_values(p.vm.slots)), ("strs", of_texts(p.vm.strs)), ("shapes", of_shapes(p.vm.shapes)), ("lookups", of_lookups(p.vm.lookups)), ("kept", of_numbers(p.vm.kept.changed.words)), ("stack", of_values(p.vm.exec.stack)), ("frames", of_frames(p.vm.exec.frames)), ("words", of_words(p.vm.exec.code)), ("codes", of_codes(p.vm.exec.codes)), ("sites", of_sites(p.vm.exec.sites)), ("places", of_places(p.vm.exec.machine.places)), ("vm", of_vm(p.vm)), ("page", of_page(p))] {
+        let n = 0u32
+        for k in 0..bytes.len() / 8 { if std.bytes.load_u64_le(bytes, k * 8) == a { n += 1 } }
+        out.push("; $name at ${std.text.fmt_hex_u64(a, 1)} $n times")
+    }
+    out
+}

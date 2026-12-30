@@ -1,0 +1,1 @@
+sh labdoor/change.sh 1 3; git diff --stat | tail -5; time blood test engine/js -k 'a switch asks its cases in order' --timeout 20 2>&1 | tee lab-out/one.txt | tail -20; time timeout 3000 blood test engine/js --release --timeout 20 2>&1 | tee lab-out/test.txt | tail -200
