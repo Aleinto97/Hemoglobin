@@ -93,6 +93,8 @@ struct Lab {
     wishes: Vec<(u32, CredentialAsk)> = []
     /// Where they said that they went without another document.
     moves: Vec<str> = []
+    /// Where they went in the place of what was there in the history.
+    replaced: Vec<str> = []
     /// What assistive programs hear.
     told: Vec<AccessNews> = []
     /// The pictures for its tab.
@@ -301,6 +303,7 @@ fn Lab.unpack(mut l: Lab) -> bool {
 
 /// The answer to a child, or to a tab, that belongs into the process of the page that wants it.
 fn Lab.open_near(mut l: Lab, by: u32, c: Child, is_tab: bool) {
+    if c.replace { l.replaced.push(c.url.clone()) }
     l.frames += 1
     let number = l.frames
     l.numbers.push((by, c.id, number))
@@ -450,7 +453,10 @@ fn Lab.hear(mut l: Lab) {
             .Typed(all) => { l.typed = all }
             .Locate { on, stays } => l.said.push("locate $on $stays")
             .CutOpener(id) => l.said.push("cut the opener of $id by $by")
-            .Navigate(n) => l.said.push("${n.method} ${n.url}${if n.lent.is_empty() { "" } else { " lending ${n.lent.len()}" }}${if n.target != "" { " for ${n.target}" } else { "" }}${if n.window != 0 { " in ${n.window}" } else { "" }}${if n.source is .Some(m) { " with ${m.type}" } else { "" }}${if n.policy != "" { " as ${n.policy}" } else { "" }}${if n.size is .Some((width, height)) { ", ${width.to_u32()} x ${height.to_u32()}" } else { "" }}")
+            .Navigate(n) => {
+                if n.replace { l.replaced.push(n.url.clone()) }
+                l.said.push("${n.method} ${n.url}${if n.lent.is_empty() { "" } else { " lending ${n.lent.len()}" }}${if n.target != "" { " for ${n.target}" } else { "" }}${if n.window != 0 { " in ${n.window}" } else { "" }}${if n.source is .Some(m) { " with ${m.type}" } else { "" }}${if n.policy != "" { " as ${n.policy}" } else { "" }}${if n.size is .Some((width, height)) { ", ${width.to_u32()} x ${height.to_u32()}" } else { "" }}")
+            }
             .ReferrerPolicy(policy) => l.said.push("referrer policy $policy")
             .GoTo(key) => l.said.push("go to $key")
             .History { url, .. } => l.moves.push(url.clone())
@@ -7013,6 +7019,23 @@ test "an observer with a root and a margin tells of what is in there, and has no
     let _ = l.eval("told = []; c.remove(); box.scrollTop = 45")
     l.run(200.0)
     assert l.eval("told.join('; ')") == "\"b,true,0.5625,0 35 50 80,0 35 50 45,0 -10 100 90\""
+}
+
+test "observers with several roots and margins look at the same elements in turns, each with what counts for it" {
+    let l = played("""
+        <style>body { margin: 0 } .r { width: 100px; height: 100px; overflow: auto } .r div { height: 80px }</style>
+        <div class=r id=r><div id=a></div><div id=b></div><div id=c></div></div><div class=r id=s><div id=d></div></div><div style="height: 2000px"></div><p id=e>x</p><script>
+        let told = [];
+        const watch = (name, how, ...all) => { const o = new IntersectionObserver(list => told.push(name + list.map(x => ' ' + x.target.id + +x.isIntersecting).join('')), how); for (const x of all) o.observe(x) };
+        watch('page', {}, a, b, c, d, e); watch('r', { root: r }, a, b, c, d); watch('s', { root: s }, a, d); watch('near', { root: r, rootMargin: '0px 0px 100px' }, a, b, c);
+        watch('far', { scrollMargin: '100px' }, c, e); watch('again', {}, c, d)</script>
+        """)
+    l.run(100.0)
+    let said = "told.splice(0).join('; ')"
+    assert l.eval(said) == "\"page a1 b1 c0 d1 e0; r a1 b1 c0 d0; s a0 d1; near a1 b1 c1; far c1 e0; again c0 d1\""
+    let _ = l.eval("r.scrollTop = 100")
+    l.run(100.0)
+    assert l.eval(said) == "\"page a0 c1; r a0 c1; near a0; again c1\""
 }
 
 test "`scrollMargin` is around the root of an observer as well, if that scrolls, and adds to `rootMargin`" {
