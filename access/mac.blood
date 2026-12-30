@@ -245,10 +245,7 @@ fn Access.facts(a: Access, b: hemo.Browser, p: desk.Place) -> Vec<(str, desk.Fac
     }
     if t.flow is .Some(f) && (x.role == "page" || text.is_some()) {
         out.append_move([("AXStartTextMarker", desk.Fact.Mark(f.mark(p.page, 0))), ("AXEndTextMarker", .Mark(f.mark(p.page, f.letters.len().to_u32())))])
-        if t.caret is .Some((item, letter)) && f.find(desk.Mark { page: p.page, item, letter }) is .Some(to) {
-            let from = if t.from is .Some((item, letter)) { f.find(desk.Mark { page: p.page, item, letter }) ?? to } else { to }
-            out.push(("AXSelectedTextMarkerRange", f.marks(p.page, std.num.min(from, to), std.num.max(from, to))))
-        }
+        if t.marked() is .Some(range) { out.push(("AXSelectedTextMarkerRange", range)) }
         sets.push("AXSelectedTextMarkerRange")
         asks.append_move(mark_names())
     }
@@ -259,6 +256,22 @@ fn Access.facts(a: Access, b: hemo.Browser, p: desk.Place) -> Vec<(str, desk.Fac
     does.push("AXScrollToVisible")
     out.append_move([(HOW[0].clone(), .Texts(sets)), (HOW[1].clone(), .Texts(does)), (HOW[2].clone(), .Texts(asks))])
     out
+}
+
+/// The caret or what is selected, once the text of the page is read.
+fn Tree.marked(t: Tree) -> Option<desk.Fact> {
+    let .Some(f) = t.flow else { return .None }
+    let caret = t.caret?
+    let ends: Vec<(u32, desk.Mark)> = []
+    for (item, letter) in [t.from ?? caret, caret] {
+        let own = desk.Mark { page: t.page, item, letter }
+        if f.find(own) is .Some(at) {
+            // Where an empty field is or one ends, the next thing may begin.
+            ends.push((at, if t.at(item) is .Some(x) && holds_text(x) { own } else { f.mark(t.page, at) }))
+        }
+    }
+    let (first, last) = (ends.get_cloned(0)?, ends.get_cloned(ends.len() - 1)?)
+    .Some(if first.0 <= last.0 { .Marks { from: first.1, to: last.1 } } else { .Marks { from: last.1, to: first.1 } })
 }
 
 /// What the three more are called.
@@ -564,7 +577,7 @@ fn Access.lead_in(mut a: Access, b: hemo.Browser, i: u64) needs { std.sys.Clock 
         if p.piece != 0 || is_one(x) || x.role is "heading" | "link" {
             a.trees[i].is_led = true
             a.lead = .Some((at, p, std.sys.Clock.now() + LEADS))
-            a.orders.push(.Happens { id: a.window, of: p, what: "AXFocusedUIElementChanged", text: "" })
+            a.orders.push(.Happens { id: a.window, of: p, what: "AXFocusedUIElementChanged", text: "", with: [] })
             return
         }
         let all = a.parts(b, p)
@@ -625,9 +638,39 @@ pub fn Access.hear_wish(mut a: Access, mut b: hemo.Browser, of: desk.Place, name
     }
 }
 
+/// The field that something stands in, such as a line of an editor.
+priv fn Access.field_of(a: Access, x: Thing) -> Option<desk.Place> {
+    let .Item(number, id) = x else { return .None }
+    let t: view Tree = a.trees[a.tree(number)?]
+    while !(t.at(id) is .Some(y) && holds_text(y)) { id = (t.up.get_cloned(id)?).0 }
+    .Some(desk.Place { page: number, item: id })
+}
+
+/// What went from a text and what came, by the numbers that Chrome sends: 1 is deleted, 2 put there and 3 typed. With both it would read out all that was selected before the letter that took its place.
+fn Access.tell_typed(mut a: Access, x: Thing, gone: str, came: str) {
+    if a.tell_part(x, "TextChanged", if came == "" { "delete" } else { "insert" }) { return }
+    let p = a.field_of(x) ?? return
+    let (how, text): (i64, str) = if came == "" { (1, gone.clone()) } else { (if came.char_count() > 1 { 2 } else { 3 }, came.clone()) }
+    // The place of a new paragraph is a new line to whoever types.
+    a.tell_text(p, "AXValueChanged", [("AXTextStateChangeType", .Int(1)), ("AXTextEditType", .Int(how)), ("AXTextChangeValue", .Text(text.replace("\u{FFFC}", "\n")))])
+}
+
+/// In a page VoiceOver reads out what was typed, deleted or selected only if the news say so, to the field and to the page, as those of Safari and Chrome do. In the rest of the window it finds out by itself.
+priv fn Access.tell_text(mut a: Access, p: desk.Place, what: str, move with: Vec<(str, desk.Fact)>) {
+    if p.page == a.sight.face || a.focus != .Item(p.page, p.item) { return a.orders.push(.Happens { id: a.window, of: p, what: what.clone(), text: "", with: [] }) }
+    with.push(("AXTextChangeElement", .Thing(p)))
+    for item in [p.item, page.FIRST_ITEM] { a.orders.push(.Happens { id: a.window, of: beside(p, item), what: what.clone(), text: "", with: with.clone() }) }
+}
+
 /// What a signal of `tell` is on a Mac: the name of a notification, or how to read a text out.
 fn Access.tell_mac(mut a: Access, x: Thing, member: str, detail: str, first: i32, any: Any) {
     if a.tell_part(x, member, detail) { return }
+    if member == "TextCaretMoved" && a.field_of(x) is .Some(p) {
+        // It asks where the caret is now, and says what it passed, unless that was by typing. A field that gets the focus it reads with what is selected in there.
+        let last = if a.orders.len() > 0 && a.orders[a.orders.len() - 1] is .Happens { of, what, .. } && of.page == p.page { what.clone() } else { "" }
+        if last == "AXFocusedUIElementChanged" { return }
+        return a.tell_text(p, "AXSelectedTextChanged", [("AXTextStateChangeType", .Int(if last == "AXValueChanged" { 1 } else { 0 }))])
+    }
     let p = x.place()
     let what = match (member, detail) {
         ("StateChanged", "focused") => if first == 1 { "AXFocusedUIElementChanged" } else { "" }
@@ -635,8 +678,8 @@ fn Access.tell_mac(mut a: Access, x: Thing, member: str, detail: str, first: i32
         ("StateChanged", "expanded") => if a.item(x) is .Some(i) && i.role is "row" | "treeitem" { if first == 1 { "AXRowExpanded" } else { "AXRowCollapsed" } } else { "AXExpandedChanged" }
         ("StateChanged", "busy") => "AXElementBusyChanged"
         ("StateChanged", "invalid-entry") => "AXInvalidStatusChanged"
-        ("TextCaretMoved" | "TextSelectionChanged", _) => "AXSelectedTextChanged"
-        ("TextChanged", _) => if a.item(x) is .Some(i) && holds_text(i) { "AXValueChanged" } else { "" }
+        // The caret in the text of a page is a matter of all of that.
+        ("TextCaretMoved", _) => { p.item = page.FIRST_ITEM; "AXSelectedTextChanged" }
         ("PropertyChange", "accessible-value") => "AXValueChanged"
         ("SelectionChanged", _) => "AXSelectedChildrenChanged"
         ("LoadComplete", _) => "AXLoadComplete"
@@ -644,9 +687,7 @@ fn Access.tell_mac(mut a: Access, x: Thing, member: str, detail: str, first: i32
         _ => ""
     }
     if what == "" { return }
-    // The caret in the text of a page is a matter of all of that.
-    if what == "AXSelectedTextChanged" && !(a.item(x) is .Some(i) && holds_text(i)) { p.item = page.FIRST_ITEM }
-    let said: desk.Order = .Happens { id: a.window, of: p, what: what.clone(), text: if any is .Text(t) { t.clone() } else { "" } }
+    let said: desk.Order = .Happens { id: a.window, of: p, what: what.clone(), text: if any is .Text(t) { t.clone() } else { "" }, with: [] }
     if !(what is "polite" | "assertive") && a.orders.len() > 0 && a.orders[a.orders.len() - 1] is .Happens { of, what: last, .. } && of == p && last == what { return }
     a.orders.push(said)
 }
