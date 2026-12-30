@@ -1,0 +1,234 @@
+/// Pictures that another thread paints while the pages of this process go on. For that a frame only writes down what there is to paint (`paint.Notes`), and gives that away with all that it
+/// takes: what the last picture was painted on, what the browser has of it, and letters. Until that is back there is no other frame. Frames in a page are painted first, and the page around
+/// them shows what became of them, all in one go. What scrolls, plays a film or can't be written down the page paints by itself, and so does everybody without other threads.
+namespace page
+
+/// What is to be painted of one page, and then what became of it.
+pub struct Order {
+    /// Stands for the picture as long as it isn't there: `Bitmap.order`.
+    number: u32 = 0
+    /// Whose it is. Once this is back another page may be in that place.
+    realm: u8 = 0
+    seat: u32 = 0
+    /// `Page.picture_around`
+    around: Option<(u8, u32)> = .None
+    canvas: paint.Canvas
+    notes: paint.Notes = paint.Notes.new()
+    /// `Page.lent_fonts`
+    fonts: font.Fonts
+    stage: [u64; 10] = [0; 10]
+    /// The parts that are new, or all of it, and what the browser has.
+    parts: Option<Vec<paint.Area>> = .None
+    prints: Prints = Prints {}
+    news: News = News { moves: false, hole: .None }
+    /// Pictures of frames that the page has, and nobody painted now.
+    lent: Vec<(u32, paint.Bitmap)> = []
+    /// Of the picture of a frame, whether anything showed through it, and from which pixel on that is to be looked for: `Page.look_through`.
+    opaque: bool = false
+    hole: u64 = 0
+    /// What the browser has to get.
+    changes: Vec<paint.Area> = []
+    /// How many milliseconds that took. 0 if nobody says.
+    pub took: f64 = 0.0
+}
+
+priv fn nothing() -> Order { Order { canvas: paint.Canvas.new(0, 0), fonts: font.Fonts.nothing() } }
+
+/// For fewer pixels nobody is woken.
+const LITTLE_TO_PAINT: u64 = 2000
+
+/// Whether somebody else can paint the next picture of this page, and those of the pages around it that show it, as far as anybody knows before it is written down.
+priv fn Page.can_order(p: Page) -> bool {
+    let at = p.realm
+    loop {
+        let x: view Page = p.of_realm(at)
+        if x.paints_alone() { return false }
+        let .Some((home, id)) = x.around else { return at == 0 && x.opening.kind == .Page }
+        if !p.near.seats[home].held || x.opening.kind != .Frame || !p.is_known(at) || p.of_realm(home).node_of_child(id).is_none() { return false }
+        at = home
+    }
+}
+
+/// Whether there is something about its next picture that only the page itself can paint.
+priv fn Page.paints_alone(p: Page) -> bool {
+    p.view.paper || p.view.night || p.screen.rough || p.goes_nearer() || p.now < p.screen.alone_until || p.belt.node.is_some() || p.films.below.hole.is_some() || p.screen.ahead.is_some()
+        || p.scroll_pixels() != p.screen.at || p.pane_at() != p.screen.pane || p.fonts.weight() > MANY_LETTERS
+}
+
+/// Writes down what there is to paint, for somebody else to do that. `false`: the page has to do it by itself, and nothing has happened yet. Not so if a frame in it was ordered: then
+/// it goes along with that or waits.
+fn Page.order(mut p: Page, parts: Option<Vec<paint.Area>>, left: f32, top: f32, caret: bool, has_glass: bool, news: News) -> bool {
+    let must = !p.near.orders.is_empty()
+    if !must && (p.near.hands < 2 || p.near.is_ordered || has_glass || news.moves || news.hole.is_some() || p.much_in(parts) < LITTLE_TO_PAINT || !p.can_order()) { return false }
+    if has_glass || news.hole.is_some() {
+        p.screen.changed = true
+        return true
+    }
+    let (width, height) = (p.screen.prints.width, p.screen.prints.height)
+    let notes = paint.Canvas.for_notes(width, height, std.mem.replace(mut p.screen.notes, paint.Notes.new()))
+    let lent = p.lend_frames()
+    if parts is .Some(areas) { for a in areas {
+        notes.save()
+        notes.clip_rect(a.rect())
+        p.draw(mut notes, left, top, p.view.scale, caret, false)
+        notes.restore()
+    } } else { p.draw(mut notes, left, top, p.view.scale, caret, false) }
+    let n = notes.take_notes()
+    if n.fails || must && !can_do(p.near.orders, n, lent) {
+        p.take_frames(move lent)
+        p.screen.notes = move n
+        p.stay_alone()
+        // Then there is no picture before those are back, that this one shows.
+        if must { p.screen.changed = true }
+        return must
+    }
+    // What wasn't in it is needed here.
+    let used: Vec<(u32, paint.Bitmap)> = []
+    for (order, b) in move lent { if n.has_order(order) { used.push((order, move b)) } else { let _ = p.take_frame(order, move b) } }
+    let canvas = std.mem.replace(mut p.screen.canvas, paint.Canvas.new(0, 0))
+    if (canvas.bitmap.width, canvas.bitmap.height) != (width, height) { canvas = paint.Canvas.new(width, height) }
+    let around = p.picture_around()
+    let was_opaque = false
+    if move p.take_from_around(width, height) is .Some(b) {
+        was_opaque = b.opaque
+        canvas.take_up(move b)
+    }
+    if canvas.bitmap.pixels.is_empty() { canvas = paint.Canvas.new(width, height) }
+    let (fonts, stage) = p.lent_fonts()
+    p.near.last_order += 1
+    let number = p.near.last_order
+    p.screen.banded = false
+    p.screen.painted = p.now
+    p.screen.much = 0
+    let o = Order {
+        number, realm: p.realm, seat: p.near.seats[p.realm].number, around, canvas: move canvas, notes: move n, fonts: move fonts, stage, parts: parts.clone(), prints: std.mem.replace(mut p.screen.prints, Prints { width, height }),
+        news, lent: move used, opaque: was_opaque, hole: if around is .Some((home, id)) { p.of_realm(home).hole_of(id) } else { 0 },
+    }
+    p.near.orders.push(move o)
+    // The page around it goes on with a picture that has no pixels yet.
+    if around is .Some((home, id)) {
+        p.give_around(home, id, paint.Bitmap { width, height, pixels: [], opaque: was_opaque, order: number }, parts ?? [p.screen.prints.area()])
+        p.say_painted()
+        p.choose_below()
+    }
+    true
+}
+
+/// Whether all pictures of frames are there that these notes ask for.
+priv fn can_do(orders: Vec<Order>, n: paint.Notes, lent: Vec<(u32, paint.Bitmap)>) -> bool { n.pictures.all({ b => b.order == 0 || orders.any({ o => o.number == b.order }) || lent.any({ x => x.0 == b.order }) }) }
+
+/// Takes the pictures of the frames that live here away from the page, and leaves others without pixels in their place. Nobody else draws on them before the next frame.
+priv fn Page.lend_frames(mut p: Page) -> Vec<(u32, paint.Bitmap)> {
+    let out: Vec<(u32, paint.Bitmap)> = []
+    for i in 0..p.children.all.len() {
+        let n = p.children.all[i].node
+        if n.is_none() || p.near_child(p.children.all[i].id).is_none() { continue }
+        let b = p.images.nodes.remove(n.i) ?? continue
+        if b.order != 0 || b.pixels.is_empty() {
+            p.images.nodes.insert(n.i, move b)
+            continue
+        }
+        p.near.last_order += 1
+        p.images.nodes.insert(n.i, b.promise(p.near.last_order))
+        out.push((p.near.last_order, move b))
+    }
+    out
+}
+
+/// Puts them back, wherever they are wanted by now.
+priv fn Page.take_frames(mut p: Page, move lent: Vec<(u32, paint.Bitmap)>) { for (number, b) in move lent { let _ = p.take_frame(number, move b) } }
+
+/// The same for one of them. Answers which of `Children.all` that is, unless it is gone, or has another picture by now.
+priv fn Page.take_frame(mut p: Page, number: u32, move b: paint.Bitmap) -> Option<u64> {
+    let i = p.children.all.find_index({ c => c.node.is_some() && p.images.nodes.get_view(c.node.i) is .Some(x) && x.order == number })?
+    let n = p.children.all[i].node.i
+    if p.images.nodes.get_view(n) is .Some(x) {
+        b.density = x.density
+        b.left = x.left
+        b.top = x.top
+    }
+    p.images.nodes.insert(n, move b)
+    .Some(i)
+}
+
+/// What the pages here want painted, once all of them have done their part of the frame.
+pub fn Page.take_orders(mut p: Page) -> Vec<Order> {
+    if p.near.orders.is_empty() { return [] }
+    for i in 0..p.near.seats.len() { if p.near.seats[i].held && p.of_realm(i.to_u8()).screen.step != .Rest { return [] } }
+    p.near.is_ordered = true
+    p.screen.ordered = true
+    for q in mut p.near.away { q.screen.ordered = true }
+    std.mem.take(mut p.near.orders)
+}
+
+/// Paints one of them. Those before it are done.
+pub fn paint_order(mut all: Vec<Order>, i: u64) {
+    let o = std.mem.replace(mut all[i], nothing())
+    // What frames show changes places with what stands for it.
+    for k in 0..o.notes.pictures.len() {
+        let number = o.notes.pictures[k].order
+        if number == 0 { continue }
+        if all.find_index({ x => x.number == number }) is .Some(j) { all[j].canvas.bitmap.trade(mut o.notes.pictures[k]) }
+        else if o.lent.find_index({ x => x.0 == number }) is .Some(j) { o.lent[j].1.trade(mut o.notes.pictures[k]) }
+    }
+    o.canvas.play(o.notes, mut o.fonts)
+    for k in 0..o.notes.pictures.len() {
+        let number = o.notes.pictures[k].order
+        if number == 0 { continue }
+        if all.find_index({ x => x.number == number }) is .Some(j) { all[j].canvas.bitmap.trade(mut o.notes.pictures[k]) }
+        else if o.lent.find_index({ x => x.0 == number }) is .Some(j) { o.lent[j].1.trade(mut o.notes.pictures[k]) }
+    }
+    o.changes = o.prints.painted(o.canvas.bitmap, o.parts)
+    if o.around.is_some() {
+        let hole = o.canvas.bitmap.hole_now(o.opaque, o.hole, o.parts ?? [o.canvas.bitmap.area()])
+        o.canvas.bitmap.opaque = hole.is_none()
+        o.hole = hole ?? 0
+    } else { o.canvas.bitmap.opaque = false }
+    all[i] = move o
+}
+
+/// They are painted: the browser gets what is new, and there can be other frames.
+pub fn Page.orders_done(mut p: Page, move all: Vec<Order>) {
+    p.near.is_ordered = false
+    p.screen.ordered = false
+    for q in mut p.near.away { q.screen.ordered = false }
+    let home = p.realm
+    for o in move all {
+        // The page around a frame shows its last picture until there is another one, also if the page in there is gone.
+        if o.around is .Some((realm, id)) && is_held(p, realm) {
+            js.turn(mut p, realm)
+            let b = o.canvas.put_down()
+            let (is_opaque, all) = (b.opaque, b.area())
+            if p.take_frame(o.number, move b) is .Some(i) {
+                p.children.all[i].hole = o.hole
+                // This page was painted as if nothing had changed about that.
+                if is_opaque != o.opaque { p.note_patch(id, all.rect()) }
+            }
+        }
+        if o.realm.to_u64() >= p.near.seats.len() || !p.near.seats[o.realm].held || p.near.seats[o.realm].number != o.seat { continue }
+        js.turn(mut p, o.realm)
+        p.order_done(move o)
+    }
+    js.turn(mut p, home)
+}
+
+priv fn Page.order_done(mut p: Page, move o: Order) {
+    let Order { around, canvas, notes, fonts, stage, parts, prints, news, lent, changes, took, .. } = move o
+    let is_same = fonts.stage() == stage
+    p.screen.lent.push((move fonts, if is_same { stage } else { [std.u64.MAX; 10] }))
+    p.screen.notes = move notes
+    p.take_frames(move lent)
+    // Letters were missing, and only the page can ask for them.
+    if !is_same {
+        p.screen.changed = true
+        p.stay_alone()
+    }
+    let much = if parts is .Some(areas) { areas.fold(0u64, { sum, a => sum + pixels_in(a) }) } else { pixels_in(prints.area()) }
+    if took > 0.0 && much >= MUCH_TO_PAINT { p.screen.alone[kind_of_picture(much)] = Alone { took, much } }
+    let is_wanted = p.screen.prints.all.is_empty() && (p.screen.prints.width, p.screen.prints.height) == (prints.width, prints.height)
+    // Somebody wants all of the next picture in any case if not.
+    if is_wanted { p.screen.prints = move prints }
+    p.screen.painted = p.now
+    p.screen.canvas = move canvas
+    if around.is_none() && is_wanted && p.screen.picture != .None { p.hand_over(changes, news) }
+}

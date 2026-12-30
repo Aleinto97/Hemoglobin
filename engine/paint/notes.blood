@@ -1,0 +1,275 @@
+/// Drawing that somebody else does. A canvas that takes notes has no pixels: it writes down what it is asked for, and `Canvas.play` does all of that on another
+/// one, in another thread if need be, while whoever asked goes on. It keeps its transforms and its clips up to date, since whoever draws asks for these. Of a
+/// clip it only knows the box around what is left, so what is written down may still show nothing.
+namespace paint
+
+/// What a canvas was asked for.
+pub struct Notes {
+    priv all: Vec<Note> = []
+    /// The letters of all texts, one after the other.
+    priv letters: Vec<font.Glyph> = []
+    /// The pictures, or what of them is needed. One with a `Bitmap.order` is still to be painted: whoever plays this puts it here first.
+    pub pictures: Vec<Bitmap> = []
+    /// Where each `save` lies in `all` that is still open, and how many there were after the last one that shows something.
+    priv open: Vec<u64> = []
+    priv shown: u64 = 0
+    /// How many pixels were copied for that.
+    priv held: u64 = 0
+    /// Something can't be written down, or takes too much room.
+    pub fails: bool = false
+    pub grid: Grid = Grid {}
+}
+
+/// One thing that somebody asked for: what the function of that name does.
+priv enum Note {
+    Save
+    Restore
+    Transform(Matrix)
+    Translate(f32, f32)
+    ClipRect(Rect)
+    ClipRounded(Rect, Radii)
+    ClipOut(Rect, Radii)
+    ClipPath(Path, FillRule)
+    ClipGrown { path: Path, rule: FillRule, by: f32, outside: bool }
+    Clear(css.Color)
+    LayOn(css.Color)
+    /// The mask with this key, if the canvas still has it. Then it goes on from that place in `Notes.all`, behind what draws it.
+    Recall(u64, u64)
+    Wipe
+    Hollow(Rect, Option<css.Color>)
+    Rect(Rect, Brush)
+    Rounded(Rect, Radii, Brush)
+    Ring { outer: Rect, outer_radii: Radii, inner: Rect, inner_radii: Radii, brush: Brush }
+    /// `own`: the transform of the brush. `is_line`: only what the pen covers that goes along it, and with `flat` as if the canvas had no transform. `crisp`: without soft edges.
+    Shape { path: Path, rule: FillRule, brush: Brush, own: Matrix, pen: Option<Stroke>, flat: bool, crisp: bool }
+    Shadow { r: Rect, radii: Radii, blur: f32, color: css.Color, inset: bool }
+    /// `i`: its place in `Notes.pictures`.
+    Picture { i: u32, from: Rect, to: Rect, opacity: f32, crisp: bool }
+    Tiled { i: u32, x: f32, y: f32, across: u64, down: u64 }
+    Paved { i: u32, to: Rect, opacity: f32 }
+    Layer { opacity: f32, effects: Vec<Effect>, place: Matrix, ground: Ground }
+    PopMixed(u64)
+    PopMask(bool, u64)
+    JoinMasks(css.Composite, bool)
+    FilterBelow { r: Rect, radii: Radii, effects: Vec<Effect>, own: bool }
+    /// From one place in `Notes.letters` up to another. With a `width` that is above 0 only their edges, and with `flat` in one colour.
+    Letters { from: u64, to: u64, size: f32, x: f32, y: f32, width: f32, color: css.Color, flat: bool }
+}
+
+/// So many of them, and so many pixels of pictures for them: with more it is as quick to paint at once.
+const MANY_NOTES: u64 = 100_000
+const MANY_HELD: u64 = 4_000_000
+/// A picture with fewer pixels is copied as a whole, also if only a part of it is needed.
+const LITTLE_PICTURE: u64 = 1 << 14
+
+pub fn Notes.new() -> Notes { Notes {} }
+
+/// Whether they show the picture that somebody else has with this number: `Bitmap.order`.
+pub fn Notes.has_order(n: Notes, order: u32) -> bool { n.pictures.any({ b => b.order == order }) }
+
+/// One that only takes notes, in the room that `last` had. As large as the canvas that plays them.
+pub fn Canvas.for_notes(width: u32, height: u32, move last: Notes) -> Canvas {
+    let c = Canvas.new(0, 0)
+    c.bitmap.width = width
+    c.bitmap.height = height
+    c.now.clip = c.bitmap.area()
+    let Notes { all, letters, pictures, .. } = move last
+    all.clear()
+    letters.clear()
+    pictures.clear()
+    c.notes = Notes { all: move all, letters: move letters, pictures: move pictures }
+    c.takes_notes = true
+    c
+}
+
+/// What it has written down.
+pub fn Canvas.take_notes(mut c: Canvas) -> Notes {
+    c.notes.grid = c.grid
+    std.mem.replace(mut c.notes, Notes {})
+}
+
+/// Writes something down that shows, if the clip leaves room for anything.
+fn Canvas.note(mut c: Canvas, move n: Note) {
+    if c.now.clip.is_empty() { return }
+    c.notes.add(move n)
+    c.notes.shown = c.notes.all.len()
+}
+
+priv fn Notes.add(mut n: Notes, move what: Note) { if n.all.len() < MANY_NOTES { n.all.push(move what) } else { n.fails = true } }
+
+/// The same for what goes over all of it, whatever the clip.
+fn Canvas.note_all(mut c: Canvas, move n: Note) {
+    c.notes.add(move n)
+    c.notes.shown = c.notes.all.len()
+}
+
+/// The same for what only counts for others.
+fn Canvas.note_way(mut c: Canvas, move n: Note) { c.notes.add(move n) }
+
+fn Canvas.note_save(mut c: Canvas) {
+    c.notes.open.push(c.notes.all.len())
+    c.notes.add(.Save)
+}
+
+/// Nothing showed since the last `save`: so that and all after it is as if it had never been.
+fn Canvas.note_restore(mut c: Canvas) {
+    let from = c.notes.open.try_pop() ?? return
+    if c.notes.shown > from { c.notes.add(.Restore) } else { c.notes.all.truncate(from) }
+}
+
+/// Whether nothing of a box can show.
+fn Canvas.misses(c: Canvas, r: Rect) -> bool { touched(c.now.matrix.bounds(r), c.now.clip).is_empty() }
+
+/// A shape, or with a `pen` the line around it.
+fn Canvas.note_shape(mut c: Canvas, path: Path, rule: FillRule, brush: Brush, own: Matrix, move pen: Option<Stroke>, flat: bool, crisp: bool) {
+    let m = if flat { IDENTITY } else { c.now.matrix }
+    let r = path.bounds()
+    if pen is .Some(s) { r = r.grow(s.width * 0.5 * if s.join == .Miter { s.miter_limit.max(1.5) } else { 1.5 }) }
+    if touched(m.bounds(r), c.now.clip).is_empty() { return }
+    c.note(.Shape { path: path.clone(), rule, brush: brush.clone(), own, pen: move pen, flat, crisp })
+}
+
+/// The place of a picture among the others, all of it.
+fn Canvas.hold(mut c: Canvas, image: Bitmap) -> u32 {
+    if image.stamp != 0 && c.notes.pictures.find_index({ x => x.stamp == image.stamp }) is .Some(i) { return i.to_u32() }
+    c.notes.held += image.pixels.len()
+    if c.notes.held > MANY_HELD { c.notes.fails = true } else { c.notes.pictures.push(image.clone()) }
+    c.notes.pictures.len().to_u32() - 1
+}
+
+/// Writes down that a picture is drawn on this area, from where `back` leads to its pixels.
+fn Canvas.note_picture(mut c: Canvas, image: Bitmap, from: Rect, to: Rect, opacity: f32, crisp: bool, back: Matrix, seen: Area) {
+    // Those beside it count, too, and more of them where it gets smaller.
+    let around = 4.0 + 2.0 * (back.a.abs() + back.c.abs()).max(back.b.abs() + back.d.abs())
+    let area = touched(back.bounds(seen.rect()).grow(around), image.area())
+    if area.is_empty() { return }
+    // A part of one that is turned would come out a little different, and so would one with hard edges.
+    if image.order != 0 || image.pixels.len() <= LITTLE_PICTURE || area.width() * area.height() * 2 > image.pixels.len() || !back.is_upright() || crisp {
+        let i = c.hold(image)
+        return c.note(.Picture { i, from, to, opacity, crisp })
+    }
+    let (n, wide) = (area.width(), image.width.to_u64())
+    c.notes.held += n * area.height()
+    if c.notes.held > MANY_HELD {
+        c.notes.fails = true
+        return
+    }
+    let part = Bitmap { width: n.to_u32(), height: area.height().to_u32(), pixels: Vec.filled<u32>(n * area.height(), 0), stamp: 0, file: 0, ..image.bare() }
+    for y in 0..area.height() {
+        let at = (area.y0.to_u64() + y) * wide + area.x0.to_u64()
+        let _ = std.slice.copy_from(mut part.pixels.slice_mut(y * n, (y + 1) * n), image.pixels.view_of()[at..at + n])
+    }
+    c.notes.pictures.push(move part)
+    let i = c.notes.pictures.len().to_u32() - 1
+    c.note(.Picture { i, from: Rect { x: from.x - area.x0.to_f32(), y: from.y - area.y0.to_f32(), ..from }, to, opacity, crisp })
+}
+
+/// Everything about a picture but its pixels.
+fn Bitmap.bare(b: Bitmap) -> Bitmap { Bitmap { width: b.width, height: b.height, pixels: [], opaque: b.opaque, density: b.density, secret: b.secret, file: b.file, turned: b.turned, left: b.left, top: b.top, stamp: b.stamp, bright: b.bright } }
+
+fn Canvas.note_letters(mut c: Canvas, glyphs: [font.Glyph], size: f32, x: f32, y: f32, width: f32, color: css.Color, flat: bool) {
+    let (m, clip) = (c.now.matrix, c.now.clip)
+    if premultiply(color) == 0 || clip.is_empty() || !(size > 0.0) || glyphs.len == 0 { return }
+    if m.is_upright() {
+        // Letters are far less than twice as high as they are large.
+        let (at, far) = (m.f + m.d * y, ((2.0 * size + width) * m.d.abs()).min(1.0e6))
+        if at + far < clip.y0.to_f32() - far || at - far > clip.y1.to_f32() + far { return }
+    }
+    let from = c.notes.letters.len()
+    for g in glyphs { c.notes.letters.push(g) }
+    c.note(.Letters { from, to: from + glyphs.len, size, x, y, width, color, flat })
+}
+
+/// `Canvas.open_layer` without pixels.
+fn Canvas.note_layer(mut c: Canvas, opacity: f32, move effects: Vec<Effect>, place: Matrix, ground: Ground) {
+    c.saved.push(State { masks: 0, ..c.now })
+    let (m, clip) = c.before(place)
+    let (area, k) = set_aside(clip, effects, m, std.num.max(MAX_LAYER, enough(clip)))
+    if area.is_empty() || !(opacity > 0.0) { area = NO_AREA }
+    let below = std.mem.replace(mut c.bitmap, Bitmap { width: size_at(area.width(), k).to_u32(), height: size_at(area.height(), k).to_u32(), pixels: [], opaque: false })
+    c.layers.push(Layer { below: move below, drawn: NO_AREA, opacity, effects: [], x: area.x0, y: area.y0, k, place, saved: c.saved.len(), group: false, picture: .None, ground, filled: false })
+    c.now = State { matrix: into_layer(area, k).after(m), clip: c.bitmap.area(), masked: false, masks: 0 }
+    // What ends a layer has to find it, also if there is nothing in it.
+    c.notes.open.push(c.notes.all.len())
+    c.notes.add(.Layer { opacity, effects: move effects, place, ground })
+    c.notes.shown = c.notes.all.len()
+}
+
+/// Goes back to what is below a layer.
+fn Canvas.note_end(mut c: Canvas, move how: Note) {
+    let layer = c.layers.try_pop() ?? return
+    c.bitmap = std.mem.replace(mut layer.below, Bitmap { width: 0, height: 0, pixels: [], opaque: false })
+    c.notes.open.truncate(layer.saved)
+    let _ = c.notes.open.try_pop()
+    c.saved.truncate(layer.saved)
+    if c.saved.try_pop() is .Some(s) { c.now = s }
+    if how is .PopMask(_, key) && key != 0 {
+        let i = c.notes.all.len()
+        while i > 0 {
+            i -= 1
+            if c.notes.all[i] is .Recall(k, 0) && k == key {
+                c.notes.all[i] = .Recall(key, c.notes.all.len() + 1)
+                break
+            }
+        }
+    }
+    c.note_all(move how)
+}
+
+/// Does all that was written down.
+pub fn Canvas.play(mut c: Canvas, n: Notes, mut fonts: font.Fonts) {
+    c.grid = n.grid
+    let i: u64 = 0
+    while i < n.all.len() {
+        i += 1
+        match n.all[i - 1] {
+            .Save => c.save()
+            .Restore => c.restore()
+            .Transform(m) => c.transform(m)
+            .Translate(x, y) => c.translate(x, y)
+            .ClipRect(r) => c.clip_rect(r)
+            .ClipRounded(r, radii) => c.clip_rounded(r, radii)
+            .ClipOut(r, radii) => c.clip_out(r, radii)
+            .ClipPath(path, rule) => c.clip_path(path, rule)
+            .ClipGrown { path, rule, by, outside } => c.clip_grown(path, rule, by, outside)
+            .Clear(color) => c.clear(color)
+            .LayOn(color) => c.lay_on(color)
+            .Wipe => c.wipe()
+            .Hollow(r, ground) => c.hollow(r, ground)
+            .Rect(r, brush) => c.fill_rect(r, brush)
+            .Rounded(r, radii, brush) => c.fill_rounded(r, radii, brush)
+            .Ring { outer, outer_radii, inner, inner_radii, brush } => c.fill_ring(outer, outer_radii, inner, inner_radii, brush)
+            .Shape { path, rule, brush, own, pen, flat, crisp } => c.play_shape(path, rule, brush, own, pen, flat, crisp)
+            .Shadow { r, radii, blur, color, inset } => c.draw_shadow(r, radii, blur, color, inset)
+            .Picture { i, from, to, opacity, crisp } => c.draw_bitmap(n.pictures[i], from, to, opacity, crisp)
+            .Tiled { i, x, y, across, down } => c.draw_tiled(n.pictures[i], x, y, across, down)
+            .Paved { i, to, opacity } => { let _ = c.pave(n.pictures[i], to, opacity) }
+            .Layer { opacity, effects, place, ground } => c.push_effects(opacity, effects.clone(), place, ground)
+            .PopMixed(how) => c.pop_mixed(how)
+            .PopMask(bright, key) => c.pop_mask(bright, key)
+            .Recall(key, behind) => if behind > i && c.recall_mask(key) { i = behind }
+            .JoinMasks(how, bright) => c.join_masks(how, bright)
+            .FilterBelow { r, radii, effects, own } => c.filter_below(r, radii, effects.clone(), own)
+            .Letters { from, to, size, x, y, width, color, flat } => {
+                let glyphs = n.letters.view_of()[from..to]
+                if width > 0.0 { c.stroke_glyphs(mut fonts, glyphs, size, x, y, width, color) } else { c.put_glyphs(mut fonts, glyphs, size, x, y, color, flat) }
+            }
+        }
+    }
+    c.restore_all()
+}
+
+priv fn Canvas.play_shape(mut c: Canvas, path: Path, rule: FillRule, brush: Brush, own: Matrix, pen: Option<Stroke>, flat: bool, crisp: bool) {
+    let before = c.now.matrix
+    c.raster.crisp = crisp
+    let loaded = if pen is .Some(stroke) {
+        if flat { c.now.matrix = IDENTITY }
+        load_stroke(mut c, path, stroke)
+    } else { load(mut c, path) }
+    if loaded {
+        c.now.matrix = before.after(own)
+        fill_raster(mut c, rule, brush)
+    }
+    c.now.matrix = before
+    c.raster.crisp = false
+}

@@ -1,0 +1,62 @@
+namespace page
+
+/// The same with somebody else who paints.
+priv fn ordering(source: str, view: View = LAB_VIEW) -> Lab {
+    let l = lab_of([("https://a.example/", source.clone())], Opening.blank(), view)
+    l.p.near.hands = 2
+    l.is_near = true
+    l.run(1000.0)
+    l
+}
+
+test "another thread paints what changes, also in a frame, and the browser has the same picture as if the page had done it" {
+    let page = """
+        <!DOCTYPE html><style>body { margin: 0; font: 20px sans-serif } p { margin: 9px; padding: 4px; border: 1px solid; border-radius: 6px; box-shadow: 0 2px 5px #0008 } iframe { position: absolute; left: 300px; top: 40px; width: 300px; height: 400px; border: 3px solid } .on { opacity: 0.6; background: linear-gradient(red, blue) }</style>
+        <p id=a>One</p><p id=b>Two</p><iframe id=f srcdoc="<!DOCTYPE html><style>li { padding: 5px; border-bottom: 1px solid } .on { color: red; transform: rotate(3deg) }</style><ul id=u></ul>"></iframe><p id=c>Three</p>
+        """
+    for scale in [1.0f32, 2.0] {
+        let l = ordering(page, View { scale, ..LAB_VIEW })
+        assert l.ordered > 0 && l.wrong_pixels() == 0
+        let steps = [
+            "a.textContent = 'Something else'", "b.className = 'on'", "for (let i = 0; i < 9; i++) u.append(Object.assign(d.createElement('li'), { textContent: 'Row ' + i }))", "u.children[3].className = 'on'; c.className = 'on'",
+            "u.children[4].remove(); a.style.height = '80px'", "f.style.width = '280px'", "u.style.background = 'yellow'; b.style.position = 'absolute'; b.style.left = '330px'; b.style.top = '100px'", "b.remove()", "d.body.style.background = '#cdf'", "u.replaceChildren()", "f.style.display = 'none'", "f.style.display = ''",
+        ]
+        for i in 0..steps.len {
+            let before = l.ordered
+            let _ = l.eval("var d = f.contentDocument, u = d && d.getElementById('u'); ${steps[i]}; 0", 0.0)
+            l.run(200.0)
+            assert "$scale $i: ${l.wrong_pixels()} wrong, by ${if l.ordered > before { "another" } else { "itself" }}" == "$scale $i: 0 wrong, by another"
+        }
+    }
+}
+
+test "scripts and other pages go on while somebody paints, and the next picture waits for that" {
+    let l = ordering("<!DOCTYPE html><style>body { margin: 0 } div { width: 400px; height: 400px; background: red }</style><div id=a></div><script>const seen = []</script>")
+    l.slow = 100.0
+    let _ = l.eval("a.style.background = 'blue'; requestAnimationFrame(() => { seen.push('one'); setTimeout(() => { a.style.background = 'lime'; seen.push('timer'); requestAnimationFrame(() => seen.push('two')) }) }); 0", 0.0)
+    l.run(60.0)
+    assert l.easel.is_some() && l.eval("seen.join()", 0.0) == "\"one,timer\""
+    l.run(500.0)
+    assert l.eval("seen.join()") == "\"one,timer,two\"" && l.wrong_pixels() == 0
+}
+
+test "a page that goes meanwhile takes nothing with it that others need" {
+    let l = ordering("<!DOCTYPE html><style>iframe { width: 300px; height: 300px }</style><iframe id=f srcdoc='<p>One'></iframe><iframe id=g srcdoc='<p>Two'></iframe>")
+    l.slow = 50.0
+    for script in ["f.contentDocument.body.style.background = 'red'; setTimeout(() => f.remove(), 40)", "g.contentDocument.body.style.background = 'red'; setTimeout(() => { g.srcdoc = '<p>Three' }, 40)", "g.contentDocument.body.style.background = 'blue'; setTimeout(() => { g.style.width = '200px'; g.contentDocument.open(); g.contentDocument.write('Four'); g.contentDocument.close() }, 40)"] {
+        let _ = l.eval("$script; 0", 0.0)
+        l.run(20.0)
+        assert l.easel.is_some()
+        l.run(700.0)
+        assert "$script: ${l.wrong_pixels()}" == "$script: 0"
+    }
+}
+
+test "what scrolls the page paints by itself" {
+    let l = ordering("<!DOCTYPE html><style>body { margin: 0 } div { height: 3000px }</style><p id=a>Words</p><iframe id=f srcdoc='<div style=height:900px>Tall</div>'></iframe><div></div>")
+    for script in ["scrollTo(0, 100)", "f.contentWindow.scrollTo(0, 50)", "scrollTo(0, 120); a.textContent = 'More'", "f.contentWindow.scrollTo(0, 0); f.contentDocument.body.style.color = 'red'; scrollTo(0, 0)"] {
+        let _ = l.eval("$script; 0", 0.0)
+        l.run(300.0)
+        assert "$script: ${l.wrong_pixels()}" == "$script: 0"
+    }
+}

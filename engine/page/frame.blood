@@ -28,6 +28,9 @@ pub struct Screen {
     sketched: Option<(u32, f64, Option<f64>)> = .None
     /// Fonts for whoever paints next, as they were at that stage.
     lent: Vec<(font.Fonts, [u64; 10])> = []
+    /// Another thread has what the pages here want painted, and their next frame waits for that. And room for writing the next one down: `orders.blood`.
+    ordered: bool = false
+    notes: paint.Notes = paint.Notes.new()
     /// How long the last frame took that did. And whether the last picture is a rough one, for fingers that make the page larger faster than it can be painted.
     paints: f64 = 0.0
     rough: bool = false
@@ -244,7 +247,7 @@ pub fn Page.is_slow(p: Page) -> bool {
 fn Page.may_show(p: Page) -> bool { !(p.is_unseen() || p.is_unsized() || p.opening.kind == .Worker || p.holds_picture().is_some() || p.web.cast.holds || p.is_held() || p.awaits_fonts()) }
 
 /// Whether the next frame waits until the browser has the last picture, or until others have painted what is in that.
-fn Page.is_held(p: Page) -> bool { p.screen.waits && (p.now < p.screen.late || !p.goes_beside()) || p.screen.left && web.awaits_scenes(p) }
+fn Page.is_held(p: Page) -> bool { p.screen.ordered || p.screen.waits && (p.now < p.screen.late || !p.goes_beside()) || p.screen.left && web.awaits_scenes(p) }
 
 /// Whether a picture can go to another place in the memory of the browser while that still reads the last one: `Sheet.step_aside`. Only where all is new each time, or it would copy more than it
 /// paints, and never while the page scrolls: the window goes on with that by itself, and rows ahead lie around the last picture. One that lies there already is enough.
@@ -734,8 +737,8 @@ fn Page.show(mut p: Page) {
     let caret = p.shows_caret()
     // Also if nothing in the view is another: the browser would go on over them.
     let news = News { moves: moves || slid.is_some() || p.screen.lost || has_belt, hole }
-    if glass.is_none() && !whole && !p.goes_nearer() && !p.screen.rough && p.plan_bands(parts, left, top, caret, news) { return }
-    p.show_alone(parts, left, top, caret, move glass, news)
+    if glass.is_none() && !whole && !p.goes_nearer() && !p.screen.rough && p.near.orders.is_empty() && p.plan_bands(parts, left, top, caret, news) { return }
+    if !p.order(parts, left, top, caret, glass.is_some(), news) { p.show_alone(parts, left, top, caret, move glass, news) }
 }
 
 /// Whether the caret is in the picture that comes now. Nobody but a picture for an agent shows a frame that nobody looks at: `screenshot`.
@@ -776,10 +779,8 @@ fn Page.show_alone(mut p: Page, parts: Option<Vec<paint.Area>>, left: f32, top: 
             canvas.clip_rect(a.rect())
             p.draw(mut canvas, left, top, p.view.scale, caret, false, [], p.shown_belt())
             canvas.restore()
-            // What is large is a film, or something else that is new each time. To know it is more work than to send it once too often.
-            if pixels_in(a) * 3 > pixels_in(all) { p.screen.prints.forget(a) } else { p.screen.prints.note(canvas.bitmap, a) }
         }
-        changes = areas.clone()
+        changes = p.screen.prints.painted(canvas.bitmap, parts)
     } else {
         // As long as fingers make it larger a new picture for each step of the screen is better than a sharp one now and then.
         p.screen.rough = p.goes_nearer() && (p.screen.rough || p.screen.paints > p.frame_time())
@@ -792,7 +793,7 @@ fn Page.show_alone(mut p: Page, parts: Option<Vec<paint.Area>>, left: f32, top: 
         if p.goes_nearer() {
             p.screen.prints = Prints.new(width, height)
             changes = [all]
-        } else { changes = p.screen.prints.changes(canvas.bitmap) }
+        } else { changes = p.screen.prints.painted(canvas.bitmap, .None) }
     }
     canvas.beneath = .None
     // What drawing says about that is true for these parts only.

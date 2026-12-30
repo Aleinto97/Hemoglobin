@@ -126,6 +126,9 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
     // Rows of WebGL that wait for somebody to paint them, those that are done, and a word from whoever did that at the end.
     let (waiting, painted): (std.sync.Channel<gl.Share>, std.sync.Channel<gl.Share>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
     let idle: std.sync.Channel<()> = std.sync.Channel.new(0)
+    // Pictures of the page that somebody else shall paint, and those that are done.
+    let ordered: std.sync.Channel<Vec<page.Order>> = std.sync.Channel.new(0)
+    let drawn: std.sync.Channel<Option<Vec<page.Order>>> = std.sync.Channel.new(0)
     let is_first = number == 0
     let has_reader = !is_first || std.os.target() is .Windows
     // Pictures that the page wants out of trays, and what is in them.
@@ -145,7 +148,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
     let events: Vec<std.sys.PollEvent> = []
     let (ticks, goes_first, has_places): (Ticks, Option<(bool, bool)>, bool) = (Ticks {}, .None, !is_first)
     scope {
-        let (hands, painters, others, wakers, readers): (Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear())
+        let (hands, painters, others, wakers, readers, drawers): (Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear())
         let (has_calls, has_tapes, is_read) = (false, false, !is_first)
         let is_heard = true
         while is_heard {
@@ -165,7 +168,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
             } }
             // Inside a scope Blood's Poll checks for cancellation every second. If only the browser can wake us, wait on its socket alone.
             let has_news = if !(std.os.target() is .Windows) && !has_reader && (timeout ?? std.u64.MAX) > SECOND
-                && crew.members.len_linear() + hands.len_linear() + painters.len_linear() + others.len_linear() + wakers.len_linear() + readers.len_linear() == 0 {
+                && crew.members.len_linear() + hands.len_linear() + painters.len_linear() + others.len_linear() + wakers.len_linear() + readers.len_linear() + drawers.len_linear() == 0 {
                 wait_alone(0, timeout)
             } else { wait(mut poll, mut events, mut ticks, bell, door, mut inbox, timeout, has_reader, pace) }
             // The computer slept, or somebody set the clock.
@@ -216,6 +219,9 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
             while read.try_recv() is .Ok(made) {
                 if move made is .Some(x) { p.has_read(move x) } else if move (try readers.pop_linear()).ok() is .Some(h) { h.join() }
             }
+            while drawn.try_recv() is .Ok(made) {
+                if move made is .Some(x) { p.orders_done(move x) } else if move (try drawers.pop_linear()).ok() is .Some(h) { h.join() }
+            }
             // The next one begins before the page goes on with what came first.
             for x in move std.mem.take(mut p.near.unread) { let _ = unread.try_send(move x) }
             if readers.len_linear() == 0 && unread.len() > 0 {
@@ -242,12 +248,14 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
                     status = .Busy
                 }
                 is_heard = is_heard && tell_browser(mut p, mut sheet, number, ahead, pen)
+                let orders = p.take_orders()
+                if !orders.is_empty() { let _ = ordered.try_send(move orders) }
                 if p.near.take_tidied() {
                     give_back(p.vm)
                     if is_first {
                         give_back_commons(p.vm.commons, crew.commons, page_time(ahead))
                         sheet.settle()
-                        rest_heap(heap, true, crew.members.len_linear() + hands.len_linear() + painters.len_linear() + others.len_linear() + wakers.len_linear() + readers.len_linear() == 0)
+                        rest_heap(heap, true, crew.members.len_linear() + hands.len_linear() + painters.len_linear() + others.len_linear() + wakers.len_linear() + readers.len_linear() + drawers.len_linear() == 0)
                         rests = true
                     }
                 } else if p.near.take_aired() {
@@ -308,6 +316,10 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
             }
             for (id, deed) in move std.mem.take(mut p.near.deeds) { let _ = deeds.try_send(.Deed(id, move deed)) }
             for x in move std.mem.take(mut p.near.sleepers) { let _ = asleep.try_send(move x) }
+            if drawers.len_linear() == 0 && ordered.len() > 0 {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { paint_beside(ordered, drawn, bell, door) }
+                drawers.push_linear(Hand { task: move task })
+            }
             if wakers.len_linear() == 0 && asleep.len() > 0 {
                 let task: std.tasks.Task<(), std.tasks.NoError> = fork { wake_pictures(asleep, woken, bell, door) }
                 wakers.push_linear(Hand { task: move task })
@@ -331,6 +343,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
         asks.close()
         asleep.close()
         unread.close()
+        ordered.close()
         tape.close()
         packed.close()
         deeds.close()
@@ -342,6 +355,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
         for h in move others { h.join() }
         for h in move wakers { h.join() }
         for h in move readers { h.join() }
+        for h in move drawers { h.join() }
     }
     packed.release()
     unpacked.release()
@@ -349,6 +363,8 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
     woken.release()
     unread.release()
     read.release()
+    ordered.release()
+    drawn.release()
     desk.release()
     deeds.release()
     said.release()
@@ -941,6 +957,24 @@ priv fn share<T: std.Portable>(mut items: [T], size: u64, many: bool, f: |u64, m
     if many { return std.tasks.par_for_chunks_mut(mut items, size, f) }
     let n = items.len
     for k in 0..(n + size - 1) / size { f(k, mut items[k * size..std.num.min(k * size + size, n)]) }
+}
+
+/// For so many nanoseconds it waits for another picture to paint. Then this thread ends, since with it the page looks once a second whether that goes on.
+const IDLE_DRAWERS: u64 = 2 * SECOND
+
+/// Paints what pages ordered, while they go on: `page/orders.blood`. It rings each time that something is done, and at the end for `None`.
+priv fn paint_beside(ordered: std.sync.Channel<Vec<page.Order>>, drawn: std.sync.Channel<Option<Vec<page.Order>>>, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>) needs { std.sys.Clock } {
+    while ordered.recv_timeout(IDLE_DRAWERS) is .Ok(all) {
+        for i in 0..all.len() {
+            let from = std.sys.Clock.now()
+            page.paint_order(mut all, i)
+            all[i].took = (std.sys.Clock.now() - from).to_f64() / 1.0e6
+        }
+        let _ = drawn.try_send(.Some(move all))
+        ring(bell, door)
+    }
+    let _ = drawn.try_send(.None)
+    ring(bell, door)
 }
 
 /// Reads the files of pictures in a few other threads, until none came for a tenth of a second. It rings for each picture, and at the end for `None`.

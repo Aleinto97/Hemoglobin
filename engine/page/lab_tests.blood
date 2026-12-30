@@ -13,6 +13,10 @@ struct Lab {
     picture: paint.Bitmap = paint.Bitmap { width: 0, height: 0, pixels: [], opaque: true }
     /// How many pictures were painted in bands.
     banded: u64 = 0
+    /// So many milliseconds another thread takes for each picture, where the page has two, what it has right now and when that is done, and how many it had.
+    slow: f64 = 0.3
+    easel: Option<(f64, Vec<Order>)> = .None
+    ordered: u64 = 0
     /// Changes to the storages since `eval` was asked last.
     kept: str = ""
     /// The last command, and the answer to it.
@@ -110,8 +114,12 @@ fn lab_with(files: [(str, str)]) -> Lab { lab_of(files, Opening.blank()) }
 
 const LAB_VIEW: View = View { width: 800.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false }
 
+/// How many threads paint. With 2, all of these tests are about `orders.blood` as well.
+const LAB_HANDS: u32 = 1
+
 fn lab_of(files: [(str, str)], o: Opening, view: View = LAB_VIEW) -> Lab {
     let l = Lab { p: Page.new(), files: files.to_vec() }
+    l.p.near.hands = LAB_HANDS
     l.p.hear(.Start { view, seed: [1, 2, 3], picture: .Frames, around: .None }, l.now)
     let url = files[0].0.clone()
     l.p.hear(.Open(Opening { url: url.clone(), local_shelf: "local", session_shelf: "session", ..o.clone() }), l.now)
@@ -179,6 +187,17 @@ fn Lab.run(mut l: Lab, ms: f64) {
             }
             l.p.join_bands(move bands)
         }
+        let orders = l.p.take_orders()
+        if !orders.is_empty() {
+            for i in 0..orders.len() { paint_order(mut orders, i) }
+            l.easel = .Some((l.now + l.slow, move orders))
+            l.ordered += 1
+        }
+        let until = if l.easel is .Some((at, _)) { at } else { std.f64.INFINITY }
+        if until <= l.now && std.mem.replace(mut l.easel, .None) is .Some((_, all)) {
+            l.p.orders_done(all)
+            status = .Busy
+        }
         let news = !l.p.out.is_empty() || !(l.p.near.sleepers.is_empty() && l.p.near.unread.is_empty()) && !l.reads_later || l.unpack()
         if !l.reads_later {
             for s in move std.mem.take(mut l.p.near.sleepers) { l.p.woken((move s).wake()) }
@@ -189,7 +208,8 @@ fn Lab.run(mut l: Lab, ms: f64) {
             .Busy => { l.now += 0.05 }
             .Idle(at) => {
                 if news { continue }
-                let next = at ?? return
+                let next = (at ?? std.f64.INFINITY).min(until)
+                if next == std.f64.INFINITY { return }
                 if next > end {
                     l.now = end
                     return

@@ -72,6 +72,8 @@ pub struct Bitmap {
     pub stamp: u32 = 0
     /// Some colours are brighter than their alpha says, as scripts leave them in WebGL. They add light to what is behind.
     pub bright: bool = false
+    /// Another thread still paints this one, which has that number for it. Until it is back there are no pixels, but `Notes` can have it all the same.
+    pub order: u32 = 0
 }
 
 /// A bitmap to draw on, with a stack of transforms, clips and layers.
@@ -125,6 +127,9 @@ pub struct Canvas {
     /// Where the drawing goes that it is at, and whether that has so many colours that only its lines and texts change.
     priv sheet: Rect = EVERYWHERE
     priv is_colorful: bool = false
+    /// It has no pixels, and only writes down what it is asked for: `notes.blood`.
+    pub takes_notes: bool = false
+    priv notes: Notes = Notes {}
 }
 
 /// A picture that a script draws for something with this style: `paint()`.
@@ -223,6 +228,22 @@ pub fn Bitmap.hole_in(b: Bitmap, parts: Vec<Area>) -> Option<u64> {
         for y in a.y0.to_u64()..a.y1.to_u64() { if b.hole(y * w + a.x0.to_u64(), y * w + a.x1.to_u64()) is .Some(i) { return .Some(i) } }
     }
     .None
+}
+
+/// The number of a pixel that something shows through, now that these parts are new. `was_opaque`: there was none before. If not, it was at `last`, and mostly it still is.
+pub fn Bitmap.hole_now(b: Bitmap, was_opaque: bool, last: u64, parts: Vec<Area>) -> Option<u64> {
+    if was_opaque { return b.hole_in(parts) }
+    let (n, at) = (b.pixels.len(), std.num.min(last, b.pixels.len()))
+    if b.hole(at, n) is .Some(k) { .Some(k) } else { b.hole(0, at) }
+}
+
+/// What stands for a picture as long as somebody else has it, who has that number for it.
+pub fn Bitmap.promise(b: Bitmap, order: u32) -> Bitmap { Bitmap { order, ..b.bare() } }
+
+/// The pixels of one become those of the other.
+pub fn Bitmap.trade(mut a: Bitmap, mut b: Bitmap) {
+    std.mem.swap(mut a.pixels, mut b.pixels)
+    std.mem.swap(mut a.opaque, mut b.opaque)
 }
 
 /// The first one from number `at` up to `end`.
@@ -330,6 +351,7 @@ test "a picture grows to twice its size" {
 
 /// Everything becomes this colour, whatever the clip.
 pub fn Canvas.clear(mut c: Canvas, color: css.Color) {
+    if c.takes_notes { return c.note_all(.Clear(color)) }
     if c.on_paper() {
         let state = c.now
         c.now = State { matrix: IDENTITY, clip: c.bitmap.area(), masked: false, masks: 0 }
@@ -347,6 +369,7 @@ pub fn Canvas.take_drawn(mut c: Canvas) -> Area { std.mem.replace(mut c.drawn, N
 
 /// Puts a colour behind all that was drawn.
 pub fn Canvas.lay_on(mut c: Canvas, color: css.Color) {
+    if c.takes_notes { return c.note_all(.LayOn(color)) }
     let below = premultiply(color)
     for p in mut c.bitmap.pixels { if p >> 24 != 255 { p = over(below, p) } }
     c.bitmap.opaque = color.rgba & 255 == 255
@@ -363,6 +386,7 @@ pub fn Canvas.take_up(mut c: Canvas, move b: Bitmap) {
 /// Makes what the clip covers transparent, up to its whole pixels.
 pub fn Canvas.wipe(mut c: Canvas) {
     if c.on_paper() { return }
+    if c.takes_notes { return c.note(.Wipe) }
     let a = c.now.clip
     let width = c.bitmap.width.to_i32()
     for y in a.y0..a.y1 {
@@ -378,6 +402,7 @@ pub fn Canvas.wipe(mut c: Canvas) {
 pub fn Canvas.hollow(mut c: Canvas, r: Rect, ground: Option<css.Color> = .None) {
     let area = touched(c.now.matrix.bounds(r), c.now.clip)
     if area.is_empty() || c.on_paper() { return }
+    if c.takes_notes { return c.note(.Hollow(r, ground)) }
     c.bitmap.opaque = false
     if ground is .Some(k) && current(c.masks, c.now) is .Some(m) {
         let (color, across) = (premultiply(k), c.bitmap.width.to_u64())
@@ -396,6 +421,7 @@ pub fn Canvas.hollow(mut c: Canvas, r: Rect, ground: Option<css.Color> = .None) 
 @inline(never)
 pub fn Canvas.save(mut c: Canvas) {
     c.saved.push(State { masks: c.masks.len(), ..c.now })
+    if c.takes_notes { c.note_save() }
     if c.on_paper() { c.write("q\n") }
 }
 
@@ -405,6 +431,7 @@ pub fn Canvas.restore(mut c: Canvas) {
     if c.saved.try_pop() is .Some(s) {
         c.now = s
         c.masks.truncate(s.masks)
+        if c.takes_notes { c.note_restore() }
         if c.on_paper() { c.write("Q\n") }
     }
 }
@@ -413,13 +440,17 @@ pub fn Canvas.restore(mut c: Canvas) {
 pub fn Canvas.restore_all(mut c: Canvas) { while !c.saved.is_empty() && c.layers.is_empty() { c.restore() } }
 
 /// Applies `m` before the current transform.
-pub fn Canvas.transform(mut c: Canvas, m: Matrix) { c.now.matrix = c.now.matrix.after(m) }
+pub fn Canvas.transform(mut c: Canvas, m: Matrix) {
+    c.now.matrix = c.now.matrix.after(m)
+    if c.takes_notes { c.note_way(.Transform(m)) }
+}
 
 pub fn Canvas.translate(mut c: Canvas, x: f32, y: f32) {
     if c.now.matrix.leans() { return c.transform(Matrix { e: x, f: y, ..IDENTITY }) }
     let (e, f) = c.now.matrix.apply(x, y)
     c.now.matrix.e = e
     c.now.matrix.f = f
+    if c.takes_notes { c.note_way(.Translate(x, y)) }
 }
 
 /// How wide a pixel is in the current coordinates.
@@ -482,6 +513,7 @@ pub fn Canvas.clip_bounds(c: Canvas) -> Rect {
 }
 
 pub fn Canvas.clip_rect(mut c: Canvas, r: Rect) {
+    if c.takes_notes { c.note_way(.ClipRect(r)) }
     let b = c.now.matrix.bounds(r)
     let area = touched(b, c.now.clip)
     if r.is_empty() || area.is_empty() {
@@ -511,6 +543,7 @@ pub fn Canvas.clip_rounded(mut c: Canvas, r: Rect, radii: Radii) {
         return
     }
     let area = touched(c.now.matrix.bounds(r), c.now.clip)
+    if c.takes_notes { c.note_way(.ClipRounded(r, radii)) }
     c.path.clear()
     c.path.add_rounded(r, fitted)
     c.clip_shape(area, .NonZero, false)
@@ -520,12 +553,16 @@ pub fn Canvas.clip_rounded(mut c: Canvas, r: Rect, radii: Radii) {
 pub fn Canvas.clip_out(mut c: Canvas, r: Rect, radii: Radii) {
     let area = c.now.clip
     if r.is_empty() || touched(c.now.matrix.bounds(r), area).is_empty() { return }
+    if c.takes_notes { c.note_way(.ClipOut(r, radii)) }
     c.path.clear()
     c.path.add_rounded(r, fit(r, radii))
     c.clip_shape(area, .NonZero, true)
 }
 
-pub fn Canvas.clip_path(mut c: Canvas, path: Path, rule: FillRule) { c.clip_by_path(path, rule, touched(c.now.matrix.bounds(path.bounds()), c.now.clip), false) }
+pub fn Canvas.clip_path(mut c: Canvas, path: Path, rule: FillRule) {
+    if c.takes_notes { c.note_way(.ClipPath(path.clone(), rule)) }
+    c.clip_by_path(path, rule, touched(c.now.matrix.bounds(path.bounds()), c.now.clip), false)
+}
 
 /// The same, or to what is outside of the path. `area` is all that can remain.
 fn Canvas.clip_by_path(mut c: Canvas, path: Path, rule: FillRule, area: Area, outside: bool) {
@@ -548,6 +585,7 @@ fn Canvas.clip_loaded(mut c: Canvas) {
 fn Canvas.clip_shape(mut c: Canvas, area: Area, rule: FillRule, outside: bool, loaded: bool = false) {
     if c.on_paper() { return c.write_clip(area, rule, outside) }
     c.now.clip = if area.is_empty() { NO_AREA } else { area }
+    if c.takes_notes { return }
     let (width, height) = (c.now.clip.width(), c.now.clip.height())
     let held: u64 = 0
     for m in c.masks { held += m.cover.len() }
@@ -609,6 +647,7 @@ pub fn Canvas.lay_paper(mut c: Canvas, r: Rect, color: Option<css.Color>) { if c
 
 pub fn Canvas.fill_rect(mut c: Canvas, r: Rect, brush: Brush) {
     if r.is_empty() { return }
+    if c.takes_notes { return if !c.misses(r) { c.note(.Rect(r, brush.clone())) } }
     let own = c.toned_brush(r, brush)
     let brush: view Brush = if own.is_empty() { brush } else { own[0] }
     if !c.now.matrix.is_upright() || c.on_paper() {
@@ -636,6 +675,7 @@ pub fn Canvas.fill_rounded(mut c: Canvas, r: Rect, radii: Radii, brush: Brush) {
         c.fill_rect(r, brush)
         return
     }
+    if c.takes_notes { return if !c.misses(r) { c.note(.Rounded(r, radii, brush.clone())) } }
     let own = c.toned_brush(r, brush)
     let brush: view Brush = if own.is_empty() { brush } else { own[0] }
     c.path.clear()
@@ -646,6 +686,7 @@ pub fn Canvas.fill_rounded(mut c: Canvas, r: Rect, radii: Radii, brush: Brush) {
 /// The area between two rounded rectangles: a border.
 pub fn Canvas.fill_ring(mut c: Canvas, outer: Rect, outer_radii: Radii, inner: Rect, inner_radii: Radii, brush: Brush) {
     if outer.is_empty() { return }
+    if c.takes_notes { return if !c.misses(outer) { c.note(.Ring { outer, outer_radii, inner, inner_radii, brush: brush.clone() }) } }
     let own = c.toned_brush(outer, brush)
     let brush: view Brush = if own.is_empty() { brush } else { own[0] }
     let area = touched(c.now.matrix.bounds(outer), c.now.clip)
@@ -669,6 +710,7 @@ pub fn Canvas.fill_ring(mut c: Canvas, outer: Rect, outer_radii: Radii, inner: R
 
 pub fn Canvas.fill_path(mut c: Canvas, path: Path, rule: FillRule, brush: Brush) {
     if c.on_paper() { return c.write_path(path, rule, brush, IDENTITY) }
+    if c.takes_notes { return c.note_shape(path, rule, brush, IDENTITY, .None, false, false) }
     let own = c.toned_brush(path.bounds(), brush)
     let brush: view Brush = if own.is_empty() { brush } else { own[0] }
     if load(mut c, path) { fill_raster(mut c, rule, brush) }
