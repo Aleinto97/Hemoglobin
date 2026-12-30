@@ -716,6 +716,8 @@ priv const IDEOGRAPH: u32 = EASTERN | 1
 /// What `LINE_CLASSES` says about a character.
 priv fn line_bits(c: u32) -> u32 {
     if c >= 0x4E00 && c < 0xA000 { return IDEOGRAPH }
+    // Latin with accents, Greek and Cyrillic: `.Letter`.
+    if c >= 0xC0 && c < 0x2C8 || c >= 0x388 && c < 0x55A { return 0 }
     LINE_CLASSES[LINE_CLASSES.partition_point({ x => x >> 8 <= c }) - 1]
 }
 
@@ -914,6 +916,15 @@ priv fn ascii_may_break(before: u32, a: u32, b: u32) -> bool {
 /// An ASCII letter or digit.
 @inline
 priv fn is_plain(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+/// How many bytes the letter or digit at `at` takes, or 0 if there is something else or if it isn't one of those between which no line ends and which take no accents
+/// from what comes behind: ASCII, Latin with accents, Greek and Cyrillic.
+@inline
+priv fn plain_size(text: str, at: u64, to: u64) -> u64 {
+    if at >= to { return 0 }
+    let b = text.byte(at)
+    if is_plain(b.to_u32()) { 1 } else if b >= 0xC3 && b <= 0xCA || b >= 0xCE && b <= 0xD1 { 2 } else { 0 }
+}
 
 // --- Shaping ------------------------------------------------------------------------------------
 
@@ -1431,11 +1442,21 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
         gap.apart = false
         gap.ended = false
         // Letters after letters, which is what most text is, take no thought.
-        let from = at
-        if how.word != .BreakAll && !anywhere { while at + 1 < to && is_plain(p.text.byte(at).to_u32()) && is_plain(p.text.byte(at + 1).to_u32()) { at += 1 } }
-        if at > from {
-            gap.before = if at > from + 1 { p.text.byte(at - 2).to_u32() } else { gap.last }
-            gap.last = p.text.byte(at - 1).to_u32()
+        if how.word != .BreakAll && !anywhere {
+            // The two before that, and how large this one is.
+            let (one, two, size) = (at, at, plain_size(p.text, at, to))
+            while size > 0 {
+                let next = plain_size(p.text, at + size, to)
+                if next == 0 { break }
+                two = one
+                one = at
+                at += size
+                size = next
+            }
+            if at > one {
+                gap.before = if one > two { char_at(p.text, two) } else { gap.last }
+                gap.last = char_at(p.text, one)
+            }
         }
         // The word goes on until a space, or until the line may end.
         while at < to {
