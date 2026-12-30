@@ -37,6 +37,8 @@ pub struct Variable {
     pub empty: bool
     /// Something other than a call gives it a value.
     pub written: bool
+    /// It has a value from the start, or each round of a loop has one of its own: a parameter, a class, a name in a pattern, in the head of a loop, or of what was thrown.
+    pub filled: bool = false
     /// For `arguments`: its elements are read, or it goes where anything may happen to them.
     pub read: bool
     pub loose: bool
@@ -278,8 +280,8 @@ priv fn Compiler.makes(mut c: Compiler, v: u32, f: u32, first: bool) { if v != 0
 /// The same for a variable that has no value yet and gets a function from an assignment: `var f; f = function () {}`.
 priv fn Compiler.makes_late(mut c: Compiler, v: u32, f: u32, at: NodeId) {
     let x = c.variables[v]
-    // A `var` in a body of its own begins with what the parameter of the same name is.
-    if v == 0 || v < c.tasks[c.task].inner || x.scope != c.scope || !(x.kind == .Let || x.kind == .Var && x.scope == c.tasks[c.task].scope) { return }
+    // A `var` in a body of its own begins with what the parameter of the same name is. And another script can give a `let` that is outside of everything something else.
+    if v == 0 || c.top == .Script && c.scope == c.tasks[0].scope || v < c.tasks[c.task].inner || x.filled || x.scope != c.scope || !(x.kind == .Let || x.kind == .Var && x.scope == c.tasks[c.task].scope) { return }
     c.variables[v].made = f + 1
     c.variables[v].late = true
     if x.given == at { c.arrives(v, true, c.calm) }
@@ -892,6 +894,7 @@ priv fn resolve_binding(mut c: Compiler, a: Ast, id: NodeId) {
         .Ident(name) => {
             let v = c.current[name.bits]
             c.refs[id.i] = v
+            c.variables[v].filled = true
             if v != 0 { c.variables[v].ready = true }
         }
         .Default { target, value } => {
@@ -1137,6 +1140,7 @@ priv fn resolve_node(mut c: Compiler, a: Ast, at: NodeId) {
                     let writes = c.writes
                     let first = a.node(target) is .Ident(name) && !c.variables[c.current[name.bits]].written
                     if kind == .Var { resolve_target(mut c, a, target) } else { resolve_binding(mut c, a, target) }
+                    if kind != .Var && a.node(target) is .Ident(name) { c.variables[c.current[name.bits]].filled = false }
                     if a.node(target) is .Ident(name) && a.node(value) is .Function(f) {
                         let v = c.current[name.bits]
                         c.variables[v].late = kind == .Var
@@ -1169,6 +1173,7 @@ priv fn resolve_node(mut c: Compiler, a: Ast, at: NodeId) {
                 let name = a.classes[k].name
                 let v = c.current[(if name == NO_KEY { Name.DefaultExport.key() } else { name }).bits]
                 resolve_class(mut c, a, id, k, v)
+                c.variables[v].filled = true
                 if v != 0 { c.variables[v].ready = true }
             }
             .ExportDefault(value) => {
@@ -1238,8 +1243,15 @@ priv fn resolve_loop(mut c: Compiler, a: Ast, id: NodeId) {
                 declare_all(mut c, a, list, if kind == .Let { .Let } else { .Const })
             }
             resolve(mut c, a, init)
-            // Each round has new ones, but a function in there stays with the first.
-            if a.node(init) is .Declare { kind: .Let, list } { for d in a.items(list) { if a.node(d) is .Declarator { target, .. } { c.variables[c.refs[target.i]].made = 0 } } }
+            // Each round has new ones, but a function in there stays with those of the round that made it.
+            if a.node(init) is .Declare { kind: .Let, .. } {
+                let v = c.scopes[c.scope].first
+                while v != 0 {
+                    c.variables[v].made = 0
+                    c.variables[v].filled = true
+                    v = c.variables[v].next
+                }
+            }
             resolve(mut c, a, cond)
             resolve(mut c, a, update)
             resolve(mut c, a, body)
