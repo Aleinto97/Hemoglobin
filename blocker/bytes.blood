@@ -1,0 +1,149 @@
+/// Rules as bytes: for a file, so that a browser that starts has them within a millisecond or two, and for the processes with pages. At the end stands a hash of all of it. Whatever isn't whole is nothing.
+namespace blocker
+
+/// Files from another version of this are made again.
+priv const VERSION: u32 = 1
+
+priv fn put_list(mut out: Vec<u8>, all: Vec<u32>) {
+    out.push_u32_le(all.len().to_u32())
+    for x in all { out.push_u32_le(x) }
+}
+
+priv fn put_text(mut out: Vec<u8>, text: [u8]) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(text)
+}
+
+priv fn sealed(move out: Vec<u8>) -> Vec<u8> {
+    let hash = std.hash.wyhash(out, VERSION.to_u64())
+    out.push_u64_le(hash)
+    out
+}
+
+/// What reads them back, as far as they go.
+priv struct Reading { bytes: Vec<u8>, at: u64 = 0, end: u64, fails: bool = false }
+
+/// Nothing unless all of it is there.
+priv fn opened(bytes: [u8]) -> Option<Reading> {
+    if bytes.len < 8 { return .None }
+    let end = bytes.len - 8
+    if std.hash.wyhash(bytes[..end], VERSION.to_u64()) != std.bytes.load_u64_le(bytes, end) { return .None }
+    .Some(Reading { bytes: bytes[..end].to_vec(), end })
+}
+
+priv fn Reading.number(mut r: Reading) -> u32 {
+    if r.at + 4 > r.end {
+        r.fails = true
+        return 0
+    }
+    r.at += 4
+    std.bytes.load_u32_le(r.bytes, r.at - 4)
+}
+
+priv fn Reading.list(mut r: Reading) -> Vec<u32> {
+    let n = r.number().to_u64()
+    if r.at + n * 4 > r.end {
+        r.fails = true
+        return []
+    }
+    let from = r.at
+    r.at += n * 4
+    [std.bytes.load_u32_le(r.bytes, from + i * 4) for i in 0..n]
+}
+
+priv fn Reading.text(mut r: Reading) -> Vec<u8> {
+    let n = r.number().to_u64()
+    if r.at + n > r.end {
+        r.fails = true
+        return []
+    }
+    r.at += n
+    r.bytes.slice(r.at - n, r.at)
+}
+
+priv fn put_index(mut out: Vec<u8>, x: Index) {
+    put_list(mut out, x.heads)
+    out.push_u32_le(x.loose)
+    out.push_u32_le(x.rules.len().to_u32())
+    for r in x.rules {
+        out.push_u32_le(r.at)
+        out.push_u32_le(r.len.to_u32() | r.kind.to_u32() << 16)
+        out.push_u32_le(r.more)
+        out.push_u32_le(r.flags.to_u32())
+    }
+}
+
+priv fn Reading.index(mut r: Reading) -> Index {
+    let (heads, loose, n) = (r.list(), r.number(), r.number())
+    let rules: Vec<Rule> = []
+    for _ in 0..n {
+        if r.fails { break }
+        let (at, sizes, more, flags) = (r.number(), r.number(), r.number(), r.number())
+        rules.push(Rule { at, len: (sizes & 0xFFFF).to_u16(), kind: (sizes >> 16).to_u16(), more, flags: flags.to_u8() })
+    }
+    Index { heads: move heads, rules: move rules, loose }
+}
+
+pub fn Rules.to_bytes(r: Rules) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(r.size() + 4096)
+    out.push_u32_le(r.count)
+    put_list(mut out, r.host_heads)
+    put_list(mut out, r.hosts)
+    let kinds: Vec<u32> = []
+    for k in r.kinds { kinds.append_copy([k.types, k.party.to_u32()]) }
+    put_list(mut out, kinds)
+    put_index(mut out, r.stops)
+    put_index(mut out, r.lets)
+    put_text(mut out, r.text)
+    put_list(mut out, r.more)
+    put_text(mut out, std.bytes.of_str(std.text.join(r.words, "\n")))
+    sealed(move out)
+}
+
+pub fn Rules.from_bytes(bytes: [u8]) -> Option<Rules> {
+    let r = opened(bytes)?
+    let (count, host_heads, hosts, kinds) = (r.number(), r.list(), r.list(), r.list())
+    let (stops, lets, text, more, words) = (r.index(), r.index(), r.text(), r.list(), r.text())
+    if r.fails || r.at != r.end { return .None }
+    .Some(Rules {
+        host_heads: move host_heads, hosts: move hosts, kinds: [Kind { types: kinds[i * 2], party: kinds[i * 2 + 1].to_u8() } for i in 0..kinds.len() / 2], stops: move stops, lets: move lets, text: move text, more: move more,
+        words: [w.clone() for w in std.text.from_utf8_lossy(words).split("\n")], count,
+    })
+}
+
+pub fn General.to_bytes(g: General) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_list(mut out, [x.to_u32() for x in g.heads])
+    put_list(mut out, g.names)
+    put_text(mut out, std.bytes.of_str(g.others))
+    sealed(move out)
+}
+
+pub fn General.from_bytes(bytes: [u8]) -> Option<General> {
+    let r = opened(bytes)?
+    let (heads, names, others) = (r.list(), r.list(), r.text())
+    if r.fails || r.at != r.end || !heads.is_empty() && (heads.len() != (1u64 << NAME_BITS) + 1 || heads.any({ x => x > names.len() })) { return .None }
+    .Some(General { heads: [x.to_u16() for x in heads], names: move names, others: std.text.from_utf8_lossy(others).clone() })
+}
+
+test "rules survive a file, and nothing else is taken for them" {
+    let p = Packer.new()
+    p.read("||ads.test^\n/ads/*$$script,domain=a.test|~b.a.test\n@@||ads.test/ok^\n||x.test/a.js$$redirect=noopjs\n##.ad\n##div > .x")
+    let hides = std.mem.take(mut p.hides)
+    let r = p.pack()
+    let bytes = r.to_bytes()
+    let Some(s) = Rules.from_bytes(bytes) else { assert false; return }
+    for (address, host) in [("https://ads.test/", "a.test"), ("https://ads.test/ok", "a.test"), ("https://c.test/ads/", "a.test"), ("https://c.test/ads/", "b.a.test"), ("https://x.test/a.js", "a.test")] {
+        let a = Asked.new(address, host, 4, SCRIPT, true)
+        assert r.ask(a) == s.ask(a) && s.ask(a).is_stopped == !(address.ends_with("ok") || host == "b.a.test")
+    }
+    let (g, _) = pack_hides(hides)
+    let Some(h) = General.from_bytes(g.to_bytes()) else { assert false; return }
+    assert h.has(name_hash('.', "ad")) && !h.has(name_hash('#', "ad")) && h.others == "div > .x"
+    for i in 0..40u64 {
+        let wrong = bytes.clone()
+        wrong[i * (bytes.len() - 1) / 39] ^= 1
+        assert Rules.from_bytes(wrong).is_none() && Rules.from_bytes(bytes.slice(0, i * bytes.len() / 40)).is_none()
+    }
+    assert General.from_bytes([]).is_none() && General.from_bytes(bytes).is_none() && General.from_bytes((General {}).to_bytes()).is_some()
+}
