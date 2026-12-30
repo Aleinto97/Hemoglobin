@@ -2217,7 +2217,7 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
             b.pages[i].storage = ""
             // Tests and agents alone have nobody to ask.
             let print: Option<str> = if message.contains("its certificate") && !is_form && b.is_seen(b.pages[i].number) && !b.is_driven { b.net.doubted_at(url) } else { .None }
-            b.pages[i].send_error(url, b.why_none(url, message), !is_form, print)
+            b.pages[i].send_error(url, b.why_none(url, message), !is_form, print, !b.net.has_proxy())
         }
         _ => {}
     }
@@ -2272,22 +2272,37 @@ fn text_head(url: str, media_type: str) -> page.Head {
 }
 
 /// Shows why there is no document. `again`: whether a link can ask for it once more. `print`: the fingerprint of a device at home that the user may
-/// let in.
-fn Page.send_error(mut p: Page, url: str, message: str, again: bool, print: Option<str> = .None) {
+/// let in. `direct`: the page of a tab without a proxy.
+fn Page.send_error(mut p: Page, url: str, message: str, again: bool, print: Option<str> = .None, direct: bool = false) {
     p.is_error = true
     p.send(.Head(page.Head {
         id: 0, url: url.clone(), redirected: false, status: 0, status_text: "", headers: [("content-type", "text/html;charset=utf-8")], visibility: .Basic,
     }))
-    p.send(.Body { id: 0, data: std.bytes.of_str(error_page(url, message, again, print)), done: true })
+    p.send(.Body { id: 0, data: std.bytes.of_str(error_page(url, message, again, print, direct)), done: true })
 }
 
 /// The four drops of `brand/mark.svg`, 512 wide and high.
 const MARK: str = "M248.9 281.3Q256 276.8 263.1 281.3L327.2 355.6C351.2 383.5 356.8 422.8 341.5 456.2C326.1 489.6 292.8 511 256 511C219.2 511 185.9 489.6 170.5 456.2C155.2 422.8 160.8 383.5 184.8 355.6ZM230.7 248.9Q235.2 256 230.7 263.1L156.4 327.2C128.5 351.2 89.2 356.8 55.8 341.5C22.4 326.1 1 292.8 1 256C1 219.2 22.4 185.9 55.8 170.5C89.2 155.2 128.5 160.8 156.4 184.8ZM263.1 230.7Q256 235.2 248.9 230.7L184.8 156.4C160.8 128.5 155.2 89.2 170.5 55.8C185.9 22.4 219.2 1 256 1C292.8 1 326.1 22.4 341.5 55.8C356.8 89.2 351.2 128.5 327.2 156.4ZM281.3 263.1Q276.8 256 281.3 248.9L355.6 184.8C383.5 160.8 422.8 155.2 456.2 170.5C489.6 185.9 511 219.2 511 256C511 292.8 489.6 326.1 456.2 341.5C422.8 356.8 383.5 351.2 355.6 327.2Z"
 
+/// A network that wants a sign-in first may answer for the website or refuse the connection.
+priv fn may_need_wifi(address: str, message: str, problem: Option<(str, str)>) -> bool {
+    let u = url.parse(address, .None) ?? return false
+    let host = u.host ?? return false
+    if u.scheme != "https" || u.port.is_some() || !net.is_public_name(host) { return false }
+    // The parser leaves out even a written :443.
+    let at = address.find("://") ?? return false
+    for i in at + 3..address.len() {
+        if address.byte(i) is '/' | '?' | '#' { break }
+        if address.byte(i) == ':' { return false }
+    }
+    message == "Could not connect to $host: connection refused" || problem is .Some((name, reason)) && name == host && reason == "name"
+}
+
 /// The page that says why there is none, in the colours of the interface.
-priv fn error_page(url: str, message: str, again: bool, print: Option<str> = .None) -> str {
+priv fn error_page(url: str, message: str, again: bool, print: Option<str> = .None, direct: bool = false) -> str {
     let u = page.escaped(url)
-    let (heading, what, hint) = if net.certificate_problem(message) is .Some((host, reason)) {
+    let problem = net.certificate_problem(message)
+    let (heading, what, hint) = if problem is .Some((host, reason)) {
         let (why, help) = certificate_advice(host, reason)
         ("This connection isn't safe", why, help)
     } else { ("This page can't be opened", message.clone(), advice(message)) }
@@ -2295,6 +2310,8 @@ priv fn error_page(url: str, message: str, again: bool, print: Option<str> = .No
     if print is .Some(x) {
         hint = "Routers and printers often make their own certificates. Compare this code with the one on your device. Choose “Open it anyway” only if they match. Hemoglobin will remember your choice until you quit."
         link = "<p class=soft>${page.escaped(x)}$link <a class=second href=\"$LET_IN\">Open it anyway</a>"
+    } else if direct && again && may_need_wifi(url, message, problem) {
+        hint.push("<p class=soft>On public Wi-Fi, check your computer's Wi-Fi settings for a sign-in request, then try again here.")
     }
     """
         <!doctype html><html lang=en><meta name=viewport content="width=device-width"><meta name=color-scheme content="light dark"><title>Can't open $u</title><style>
@@ -2356,6 +2373,20 @@ test "why there is no page, and what to do about it" {
     assert refused.contains("connection refused.<p class=soft>Is the server running") && refused.contains("href=\"http://localhost:3000/?a=&quot;&lt;b>\"")
     assert !error_page("http://a.example/", "The server doesn't answer", false).contains("<a href") && !error_page("javascript:1", "x", true).contains("<a href")
     assert advice("There is no server called a.example. This computer finds its proxy $BY_SCRIPT (http://b.example/a.pac), which macOS couldn't run").contains("address of the proxy")
+    let site = "https://trip.example.org/"
+    let why = "Could not connect to trip.example.org: connection refused"
+    assert error_page(site, why, true, .None, true).contains("is the port right?<p class=soft>On public Wi-Fi")
+    let wrong = "Could not connect to trip.example.org: its certificate is for another name"
+    assert error_page(site, wrong, true, .None, true).contains("don't sign in or pay here.<p class=soft>On public Wi-Fi")
+    assert !error_page(site, wrong, true, .None, false).contains("Wi-Fi")
+    assert !error_page(site, wrong, true, .Some("0A:1B"), true).contains("Wi-Fi")
+    assert !error_page(site, "Could not connect to trip.example.org: its certificate has expired", true, .None, true).contains("Wi-Fi")
+    for host in ["localhost", "a.localhost", "printer", "printer.local.", "desk.home.arpa", "a.internal", "192.0.2.1", "[::1]"] {
+        assert !error_page("https://$host/", "Could not connect to $host: connection refused", true, .None, true).contains("Wi-Fi")
+    }
+    for address in ["http://trip.example.org/", "https://trip.example.org:8443/", "https://trip.example.org:443/", "https://first.example/"] {
+        assert !error_page(address, wrong, true, .None, true).contains("Wi-Fi")
+    }
 }
 
 test "the certificate warning names the site that failed and says what to do" {
