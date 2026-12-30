@@ -95,7 +95,11 @@ priv fn is_one(x: page.Item) -> bool { x.role is "button" | "checkbox" | "radio"
 /// The text that a place has, and with which character of its item that begins.
 fn Access.text_at(a: Access, p: desk.Place) -> Option<(str, u32)> {
     let x = a.item(.Item(p.page, p.item))?
-    if p.piece == 0 { return if holds_text(x) { .Some((x.text.clone(), 0)) } else { .None } }
+    if p.piece == 0 {
+        if !holds_text(x) { return .None }
+        let t: view Tree = a.trees[a.tree(p.page)?]
+        return .Some((if t.stretch(p.item) is .Some((from, to)) && t.flow is .Some(f) { f.text(from, to) } else { x.text.clone() }, 0))
+    }
     let all = pieces(x.text)
     if p.piece.to_u64() > all.len() { return .None }
     let (from, to) = all[(p.piece - 1).to_u64()]
@@ -163,15 +167,17 @@ fn Access.facts(a: Access, b: hemo.Browser, p: desk.Place) -> Vec<(str, desk.Fac
         out.push(("AXNumberOfCharacters", .Int(units(said, std.u32.MAX).to_i64())))
         // The caret or the selection, as far as it is in here.
         let count = said.char_count().to_u32()
-        let (from, to) = t.selected_in(p.item) ?? {
-            let at = std.num.max(t.caret_in(p.item), 0).to_u32()
-            (at, at)
+        let (from, to) = if t.stretch(p.item) is .Some((start, _)) && t.ends() is .Some((x, y)) { (x.0.saturating_sub(start), y.0.saturating_sub(start)) } else {
+            t.selected_in(p.item) ?? {
+                let at = std.num.max(t.caret_in(p.item), 0).to_u32()
+                (at, at)
+            }
         }
         let (from, to) = (std.num.clamp(from, first, first + count) - first, std.num.clamp(to, first, first + count) - first)
         out.push(("AXSelectedTextRange", span(said, from, to)))
         out.push(("AXSelectedText", .Text(letters(said, from, to))))
         out.push(("AXVisibleCharacterRange", span(said, 0, count)))
-        out.push(("AXInsertionPointLineNumber", .Int(line_of(lines_in(x, first, count), to).to_i64())))
+        out.push(("AXInsertionPointLineNumber", .Int(line_of(t.lines_in(x, first, count), to).to_i64())))
         asks.append_move(["AXStringForRange", "AXAttributedStringForRange", "AXLineForIndex", "AXRangeForLine", "AXRangeForIndex", "AXBoundsForRange", "AXRangeForPosition"])
         sets.push("AXSelectedTextRange")
     }
@@ -245,7 +251,7 @@ fn Access.facts(a: Access, b: hemo.Browser, p: desk.Place) -> Vec<(str, desk.Fac
     }
     if t.flow is .Some(f) && (x.role == "page" || text.is_some()) {
         out.append_move([("AXStartTextMarker", desk.Fact.Mark(f.mark(p.page, 0))), ("AXEndTextMarker", .Mark(f.mark(p.page, f.letters.len().to_u32())))])
-        if t.marked() is .Some(range) { out.push(("AXSelectedTextMarkerRange", range)) }
+        if t.ends() is .Some((from, to)) { out.push(("AXSelectedTextMarkerRange", .Marks { from: from.1, to: to.1 })) }
         sets.push("AXSelectedTextMarkerRange")
         asks.append_move(mark_names())
     }
@@ -258,8 +264,19 @@ fn Access.facts(a: Access, b: hemo.Browser, p: desk.Place) -> Vec<(str, desk.Fac
     out
 }
 
-/// The caret or what is selected, once the text of the page is read.
-fn Tree.marked(t: Tree) -> Option<desk.Fact> {
+/// From where to where an editor goes in the text of the page, once that is read, if there are paragraphs or pictures in it: its own text has only places for them.
+fn Tree.stretch(t: Tree, id: u64) -> Option<(u32, u32)> {
+    let .Some(f) = t.flow else { return .None }
+    if (t.at(id)?).inside.is_empty() { .None } else { f.spans.get_cloned(id) }
+}
+
+/// The places between two letters of such an editor.
+priv fn Tree.marks_in(t: Tree, id: u64, from: u32, to: u32) -> desk.Fact {
+    if t.stretch(id) is .Some((start, end)) && t.flow is .Some(f) { f.marks(t.page, std.num.min(start + from, end), std.num.min(start + to, end)) } else { .Nothing }
+}
+
+/// Where the caret is or what is selected begins and ends in the text of the page, once that is read.
+fn Tree.ends(t: Tree) -> Option<((u32, desk.Mark), (u32, desk.Mark))> {
     let .Some(f) = t.flow else { return .None }
     let caret = t.caret?
     let ends: Vec<(u32, desk.Mark)> = []
@@ -271,7 +288,7 @@ fn Tree.marked(t: Tree) -> Option<desk.Fact> {
         }
     }
     let (first, last) = (ends.get_cloned(0)?, ends.get_cloned(ends.len() - 1)?)
-    .Some(if first.0 <= last.0 { .Marks { from: first.1, to: last.1 } } else { .Marks { from: last.1, to: first.1 } })
+    .Some(if first.0 <= last.0 { (first, last) } else { (last, first) })
 }
 
 /// What the three more are called.
@@ -333,9 +350,10 @@ priv fn Tree.rows(t: Tree, id: u64) -> Vec<u64> {
 priv fn span(text: str, from: u32, to: u32) -> desk.Fact { .Span { at: units(text, from), length: units(letters(text, from, to), std.u32.MAX) } }
 
 /// The characters with which the lines of a text begin that is a piece of an item, the first one included.
-priv fn lines_in(x: page.Item, first: u32, count: u32) -> Vec<u32> {
+priv fn Tree.lines_in(t: Tree, x: page.Item, first: u32, count: u32) -> Vec<u32> {
     let out: Vec<u32> = [0]
-    for at in x.lines { if at > first && at <= first + count { out.push(at - first) } }
+    let (from, lines): (u32, [u32]) = if t.stretch(x.id) is .Some((start, _)) && t.flow is .Some(f) { (start, f.lines) } else { (first, x.lines) }
+    for at in lines { if at > from && at <= from + count { out.push(at - from) } }
     out
 }
 
@@ -493,14 +511,15 @@ priv fn Access.reply(mut a: Access, mut b: hemo.Browser, q: Ask) -> Option<Vec<(
     }
     if q.of.page == 0 { return .Some(if q.name == "" { [("AXChildren", .Things(a.parts(b, q.of)))] } else { [] }) }
     if !a.is_there(q.of) { return .Some([]) }
-    let (i, text) = (a.tree(q.of.page)?, a.text_at(q.of))
-    if q.name == "" {
-        if q.of.item == page.FIRST_ITEM || text.is_some() && q.of.piece == 0 { a.trees[i].read() }
-        return .Some(a.facts(b, q.of))
-    }
-    if q.name.contains("TextMarker") {
+    let i = a.tree(q.of.page)?
+    if q.of.piece == 0 && (q.of.item == page.FIRST_ITEM && q.name == "" || a.trees[i].at(q.of.item) is .Some(x) && holds_text(x)) { a.trees[i].read() }
+    let text = a.text_at(q.of)
+    if q.name == "" { return .Some(a.facts(b, q.of)) }
+    if q.name.contains("TextMarker") || q.name == "AXBoundsForRange" && a.trees[i].stretch(q.of.item).is_some() {
         a.trees[i].read()
-        if q.name == "AXBoundsForTextMarkerRange" && with is .Marks { from, to } && from.page == q.of.page {
+        // Letters of an editor are in its paragraphs.
+        if q.name == "AXBoundsForRange" { with = if with is .Span { at, length } && text is .Some((said, _)) { a.trees[i].marks_in(q.of.item, signs(said, at), signs(said, at.saturating_add(length))) } else { .Nothing } }
+        if q.name is "AXBoundsForTextMarkerRange" | "AXBoundsForRange" && with is .Marks { from, to } && from.page == q.of.page {
             let parts = a.trees[i].between(from, to)
             // The caret has nothing between.
             if parts.is_empty() {
@@ -538,7 +557,7 @@ priv fn Access.reply(mut a: Access, mut b: hemo.Browser, q: Ask) -> Option<Vec<(
     }
     let (said, first) = text ?? return .Some([])
     let count = said.char_count().to_u32()
-    let lines = if a.item(.Item(q.of.page, q.of.item)) is .Some(x) { lines_in(x, first, count) } else { [] }
+    let lines = if a.item(.Item(q.of.page, q.of.item)) is .Some(x) { a.trees[i].lines_in(x, first, count) } else { [] }
     match (q.name, with) {
         ("AXStringForRange" | "AXAttributedStringForRange", .Span { at, length }) => one(.Text(letters(said, signs(said, at), signs(said, at.saturating_add(length)))))
         ("AXLineForIndex", .Int(at)) => one(.Int(line_of(lines, signs(said, std.num.clamp(at, 0, 1 << 31).to_u32())).to_i64()))
@@ -553,6 +572,9 @@ priv fn Access.reply(mut a: Access, mut b: hemo.Browser, q: Ask) -> Option<Vec<(
         }
         ("AXRangeForPosition", .Area { x, y, .. }) => {
             let (found, letter) = a.look_at(mut b, x, y)?
+            if a.trees[i].stretch(q.of.item) is .Some((start, end)) && a.trees[i].flow is .Some(f) && found is .Item(number, item) && number == q.of.page && f.find(desk.Mark { page: number, item, letter: letter ?? 0 }) is .Some(k) && k >= start && k <= end {
+                return one(span(said, k - start, std.num.min(k - start + 1, count)))
+            }
             let at = if found == .Item(q.of.page, q.of.item) && letter is .Some(k) && k >= first { std.num.min(k - first, count) } else { return .Some([]) }
             one(span(said, at, std.num.min(at + 1, count)))
         }
@@ -593,6 +615,8 @@ priv fn has_words(text: str) -> bool {
 
 /// The text in a place that has this character.
 fn Access.piece_at(a: Access, b: hemo.Browser, p: desk.Place, letter: Option<u32>) -> desk.Place {
+    // The paragraphs of an editor are no things of their own on a Mac.
+    if !a.on_windows && a.field_of(.Item(p.page, p.item)) is .Some(q) { return q }
     if p.page == a.sight.face && p.item == page.FIRST_ITEM { return desk.Place {} }
     let at = letter ?? return p
     let x = a.item(.Item(p.page, p.item)) ?? return p
@@ -607,6 +631,7 @@ pub fn Access.hear_wish(mut a: Access, mut b: hemo.Browser, of: desk.Place, name
     if a.on_windows { return a.hear_wish_windows(mut b, of, name, with) }
     let i = a.tree(of.page) ?? return
     if !a.is_there(of) { return }
+    if name == "AXSelectedTextRange" { a.trees[i].read() }
     let (id, text) = (of.item, a.text_at(of))
     let range: Option<page.ItemValue> = if a.trees[i].at(id) is .Some(x) { x.value } else { .None }
     match (name, with) {
@@ -632,7 +657,12 @@ pub fn Access.hear_wish(mut a: Access, mut b: hemo.Browser, of: desk.Place, name
         }
         ("AXSelectedTextRange", .Span { at, length }) => {
             let (said, first) = text ?? return
-            a.choose(mut b, i, id, first + signs(said, at), first + signs(said, at.saturating_add(length)))
+            let (from, to) = (signs(said, at), signs(said, at.saturating_add(length)))
+            if a.trees[i].marks_in(id, from, to) is .Marks { from: x, to: y } {
+                let (item, first, last) = a.trees[i].around_both(x, y)
+                return a.choose(mut b, i, item, first, last)
+            }
+            a.choose(mut b, i, id, first + from, first + to)
         }
         _ => {}
     }
