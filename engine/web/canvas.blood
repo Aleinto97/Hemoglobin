@@ -386,6 +386,7 @@ pub fn lend_canvases(mut p: page.Page) {
 priv fn take_back(mut p: page.Page, id: u32) {
     if !std.mem.replace(mut p.web.api.drawing.boards.cells[id].lent, false) { return }
     let n = p.web.api.drawing.boards.cells[id].node
+    if p.images.nodes.get_view(n.i) is .Some(b) && b.order != 0 { p.await_orders() }
     let b = p.images.nodes.remove(n.i) ?? paint.Bitmap.default()
     let (width, height) = (p.web.api.drawing.boards.cells[id].canvas.bitmap.width, p.web.api.drawing.boards.cells[id].canvas.bitmap.height)
     // Somebody may have let go of them.
@@ -1236,25 +1237,9 @@ pub fn draw_rows(p: page.Page, id: u32, rows: paint.Area, mut c: paint.Canvas, m
 
 pub fn join_rows(mut p: page.Page, id: u32, all: Vec<page.Band>) {
     take_back(mut p, id)
-    let (b, still): (Board, Vec<Later>) = (std.mem.take(mut p.web.api.drawing.boards.cells[id]), [])
-    // Of what it was told, only what holds from now on is left: what is clipped, and what `save` keeps.
-    for x in move std.mem.take(mut b.later) {
-        if x is .Shape { .. } | .Text { .. } { continue }
-        if !(x is .Restore) {
-            still.push(move x)
-            continue
-        }
-        while still.try_pop() is .Some(last) {
-            if last is .Clear(open) { still.push(.Clear(open.saturating_sub(1))) }
-            if !(last is .Clip { .. }) { break }
-        }
-    }
-    for x in still {
-        if x is .Clear(open) {
-            b.canvas.restore_all()
-            for _ in 0..open { b.canvas.save() }
-        } else { draw_one(mut b.canvas, mut p.fonts, x, b.opaque) }
-    }
+    let b = std.mem.take(mut p.web.api.drawing.boards.cells[id])
+    let later = std.mem.take(mut b.later)
+    b.go_on_after(mut p.fonts, later)
     for x in all {
         let at = x.area.y0.to_u64() * x.area.width()
         let _ = std.slice.copy_from(mut b.canvas.bitmap.pixels.slice_mut(at, at + x.canvas.bitmap.pixels.len()), x.canvas.bitmap.pixels)
@@ -1262,6 +1247,93 @@ pub fn join_rows(mut p: page.Page, id: u32, all: Vec<page.Band>) {
     b.waiting = 0
     b.note(b.canvas.bitmap.area())
     p.web.api.drawing.boards.cells[id] = move b
+}
+
+/// Somebody else has drawn that, from its beginning on, where all is empty. Of it only what holds from now on is for this canvas: what is clipped, and what `save` keeps.
+priv fn Board.go_on_after(mut b: Board, mut fonts: font.Fonts, later: Vec<Later>) {
+    let still: Vec<u64> = []
+    // How many calls of `save` the last `Clear` leaves open.
+    let open: u64 = 0
+    for i in 0..later.len() {
+        match later[i] {
+            .Shape { .. } | .Text { .. } => {}
+            .Clear(n) => {
+                still.clear()
+                open = n
+            }
+            .Restore => {
+                while still.get(still.len().saturating_sub(1)) is .Some(k) && later[k] is .Clip { .. } { let _ = still.try_pop() }
+                if still.try_pop().is_none() { open = open.saturating_sub(1) }
+            }
+            _ => still.push(i)
+        }
+    }
+    b.canvas.restore_all()
+    for _ in 0..open { b.canvas.save() }
+    for i in still { draw_one(mut b.canvas, mut fonts, later[i], b.opaque) }
+}
+
+// --- By another thread --------------------------------------------------------------------------
+
+/// What a canvas has to show, for another thread to draw: `page/orders.blood`.
+pub struct Sketch { pub id: u32, pub node: dom.NodeId, priv later: Vec<Later>, priv waiting: u64, priv opaque: bool }
+
+/// Nobody is woken for fewer numbers, nor for a canvas that takes one thread longer than so many milliseconds: several draw that at once.
+const LEAST_SKETCH: u64 = 300
+const LONG_SKETCH: f64 = 8.0
+
+/// The canvases on the page that start over and have something to draw that another thread could.
+pub fn canvases_to_order(mut p: page.Page) -> Vec<u32> {
+    clear_canvases(mut p)
+    let out: Vec<u32> = []
+    for i in 0..p.web.api.drawing.boards.cells.len() {
+        let b: view Board = p.web.api.drawing.boards.cells[i]
+        if b.fresh && b.waiting >= LEAST_SKETCH && b.later.get_view(0) is .Some(.Clear(_)) && b.alone < LONG_SKETCH && b.canvas.bitmap.width > 0 && p.dom.is_connected(b.node) { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// Gives away what waits for a canvas, with the pixels, which go into `c`. Something with this number stands for them until they are back.
+pub fn give_sketch(mut p: page.Page, id: u32, number: u32, mut c: paint.Canvas) -> Sketch {
+    take_back(mut p, id)
+    let b = std.mem.take(mut p.web.api.drawing.boards.cells[id])
+    let later = std.mem.take(mut b.later)
+    b.go_on_after(mut p.fonts, later)
+    let (w, h) = (b.canvas.bitmap.width, b.canvas.bitmap.height)
+    if (c.bitmap.width, c.bitmap.height) != (w, h) { c = paint.Canvas.new(w, h) }
+    c.grid = b.canvas.grid
+    c.take_up(b.canvas.put_down())
+    p.images.nodes.insert(b.node.i, c.bitmap.promise(number))
+    let d = Sketch { id, node: b.node, later: move later, waiting: b.waiting, opaque: b.opaque }
+    b.waiting = 0
+    b.lent = true
+    b.fresh = false
+    b.unseen = false
+    b.is_new = false
+    b.parts = []
+    p.web.api.drawing.boards.cells[id] = move b
+    d
+}
+
+/// Draws it, in whatever thread.
+pub fn draw_sketch(d: Sketch, mut c: paint.Canvas, mut fonts: font.Fonts) {
+    for x in d.later { draw_one(mut c, mut fonts, x, d.opaque) }
+    c.restore_all()
+    let _ = c.take_drawn()
+}
+
+/// It is drawn, and the page has the pixels again: `took` so many milliseconds. If letters were missing the page draws all of it once more by itself.
+pub fn sketch_done(mut p: page.Page, move d: Sketch, took: f64, lacks: bool) {
+    // Another canvas may have its number by now.
+    if d.id.to_u64() >= p.web.api.drawing.boards.cells.len() || p.web.api.drawing.boards.cells[d.id].node != d.node { return }
+    p.web.api.drawing.boards.cells[d.id].alone = took
+    if !lacks { return }
+    let Sketch { id, later, waiting, .. } = move d
+    for x in move std.mem.take(mut p.web.api.drawing.boards.cells[id].later) { later.push(move x) }
+    p.web.api.drawing.boards.cells[id].later = move later
+    p.web.api.drawing.boards.cells[id].waiting += waiting
+    p.web.api.drawing.boards.cells[id].is_new = true
+    p.web.api.drawing.boards.cells[id].changed()
 }
 
 /// Whether drawing does no more than to put colours on top of what is there.

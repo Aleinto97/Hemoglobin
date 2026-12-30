@@ -28,6 +28,8 @@ pub struct Order {
     hole: u64 = 0
     /// What the browser has to get.
     changes: Vec<paint.Area> = []
+    /// Or it is no page, but what a script drew on a canvas in one.
+    sketch: Option<web.Sketch> = .None
     /// How many milliseconds that took. 0 if nobody says.
     pub took: f64 = 0.0
 }
@@ -60,16 +62,30 @@ priv fn Page.paints_alone(p: Page) -> bool {
 /// a frame in it that was ordered.
 fn Page.awaits_orders(p: Page) -> bool {
     if p.near.orders.is_empty() { return false }
-    for o in p.near.orders { if o.realm == p.realm { return true } }
+    for o in p.near.orders { if o.realm == p.realm && o.sketch.is_none() { return true } }
     if p.shows_ordered() && !p.can_order() { return true }
     let (home, id) = p.picture_around() ?? return false
     p.of_realm(home).has_ordered(id)
 }
 
-/// Whether there is a frame in it that was ordered.
+/// Whether there is a frame or a canvas in it that was ordered.
 priv fn Page.shows_ordered(p: Page) -> bool {
-    for o in p.near.orders { if o.around is .Some((home, _)) && home == p.realm { return true } }
+    for o in p.near.orders { if o.around is .Some((home, _)) && home == p.realm || o.sketch.is_some() && o.realm == p.realm { return true } }
     false
+}
+
+/// Has somebody else draw what scripts want on the canvases of this page, before its next picture. Only where the page can wait for them: a script may want to read one.
+fn Page.order_canvases(mut p: Page) {
+    if p.near.studio == 0 && p.near.hands > 1 && !p.web.api.drawing.boards.cells.is_empty() { p.near.wants_studio = true }
+    if p.near.studio == 0 || p.screen.picture == .None || !p.can_order() { return }
+    for id in web.canvases_to_order(mut p) {
+        p.near.last_order += 1
+        let (number, canvas) = (p.near.last_order, p.screen.drafts.try_remove(0) ?? paint.Canvas.new(0, 0))
+        let sketch = web.give_sketch(mut p, id, number, mut canvas)
+        let (fonts, stage) = p.lent_fonts()
+        p.note_pieces(sketch.node, [])
+        p.near.orders.push(Order { number, realm: p.realm, seat: p.near.seats[p.realm].number, canvas: move canvas, fonts: move fonts, stage, sketch: .Some(move sketch) })
+    }
 }
 
 /// Whether somebody else has the picture of that frame.
@@ -185,6 +201,11 @@ pub fn Page.take_orders(mut p: Page) -> Vec<Order> {
 /// Paints one of them. Those before it are done.
 pub fn paint_order(mut all: Vec<Order>, i: u64) {
     let o = std.mem.replace(mut all[i], nothing())
+    if o.sketch is .Some(d) {
+        web.draw_sketch(d, mut o.canvas, mut o.fonts)
+        all[i] = move o
+        return
+    }
     // What frames show changes places with what stands for it.
     for k in 0..o.notes.pictures.len() {
         let number = o.notes.pictures[k].order
@@ -230,13 +251,72 @@ pub fn Page.orders_done(mut p: Page, move all: Vec<Order>) {
         }
         if o.realm.to_u64() >= p.near.seats.len() || !p.near.seats[o.realm].held || p.near.seats[o.realm].number != o.seat { continue }
         js.turn(mut p, o.realm)
-        p.order_done(move o)
+        if o.sketch.is_some() { p.canvas_done(move o) } else { p.order_done(move o) }
     }
     if std.mem.replace(mut p.near.asked, .None) is .Some(realm) && realm < p.near.seats.len() && p.near.seats[realm].held {
         js.turn(mut p, realm)
         p.paint_all()
     }
     js.turn(mut p, home)
+}
+
+/// A canvas is drawn: its pixels go where something stands for them, if that is still there.
+priv fn Page.canvas_done(mut p: Page, move o: Order) {
+    let Order { number, canvas, fonts, stage, sketch, took, .. } = move o
+    let .Some(d) = move sketch else { return }
+    let is_same = fonts.stage() == stage
+    p.screen.lent.push((move fonts, if is_same { stage } else { [std.u64.MAX; 10] }))
+    if p.images.nodes.get_view(d.node.i) is .Some(b) && b.order == number { p.images.nodes.insert(d.node.i, canvas.put_down()) }
+    p.screen.drafts.push(move canvas)
+    web.sketch_done(mut p, move d, took, !is_same)
+}
+
+/// The page's end of the two channels between it and whoever paints: what is still to be taken, and what is done. A page can't hold on to that, only to its number, which is `Near.studio`.
+priv struct Studio { ordered: std.sync.Receiver<Vec<Order>>, drawn: std.sync.Receiver<Option<Vec<Order>>> }
+
+/// 0 if there can't be one.
+pub fn new_studio(ordered: std.sync.Channel<Vec<Order>>, drawn: std.sync.Channel<Option<Vec<Order>>>) -> u64 {
+    let made = std.hot.try_box_new_shared(Studio { ordered: ordered.with_receiver({ r => r.share() }), drawn: drawn.with_receiver({ r => r.share() }) })
+    match move made {
+        .Ok(key) => key
+        .Err(s) => {
+            s.release()
+            0
+        }
+    }
+}
+
+pub fn drop_studio(key: u64) { if move std.hot.try_box_into_inner<Studio>(key) is .Some(s) { s.release() } }
+
+priv fn Studio.release(move s: Studio) {
+    let Studio { ordered, drawn } = move s
+    ordered.release()
+    drawn.release()
+}
+
+/// Waits until everything is there that pages here ordered. What nobody has taken yet it paints itself: that thread may just have ended.
+pub fn Page.await_orders(mut p: Page) {
+    if !p.near.orders.is_empty() { return p.paint_orders(std.mem.take(mut p.near.orders)) }
+    while p.near.is_ordered {
+        let found = std.hot.try_box_take<Studio>(p.near.studio)
+        let s = match move found { .Some(s) => s, .None => return }
+        let left = (try s.ordered.try_recv()).ok()
+        let done: Option<Vec<Order>> = .None
+        let is_over = false
+        if left.is_none() { match move (try s.drawn.recv()) {
+            .Ok(got) => if move got is .Some(all) { done = .Some(move all) } else { p.near.has_left = true }
+            .Err(_) => { is_over = true }
+        } }
+        std.hot.box_put(p.near.studio, move s)
+        if move left is .Some(all) { p.paint_orders(move all) }
+        if move done is .Some(all) { p.orders_done(move all) }
+        if is_over { return }
+    }
+}
+
+priv fn Page.paint_orders(mut p: Page, move all: Vec<Order>) {
+    for i in 0..all.len() { paint_order(mut all, i) }
+    p.orders_done(move all)
 }
 
 priv fn Page.order_done(mut p: Page, move o: Order) {
