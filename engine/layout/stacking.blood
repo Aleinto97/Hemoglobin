@@ -1201,7 +1201,7 @@ fn Stage.line(mut g: Stage, t: Tree, c: css.Css, b: BoxId, mut others: Vec<BoxId
         let (x, s): (view Box, view css.Style) = (t.boxes[at.i], c.styles[style_number(t, c, at)])
         if at != b && stands_alone(s, x.kind) && x.node.is_some() { continue }
         g.marks[at.i].lined = lined_by(s, x, at, g.marks[x.parent.i].lined)
-        if at == b || x.lines.len > 0 { others.push(at) }
+        if at == b || x.lines.len > 0 || x.kind == .Inline { others.push(at) }
         if at != b && g.marks[at.i].role == .Lifted { apart.push(at) }
         let inner = x.first
         while inner.is_some() {
@@ -1420,7 +1420,7 @@ priv fn Stack.reach(s: Stack, b: BoxId) -> Area {
     if s.panes[seat.inner].slides == .Scroll(b) { inside = s.panes[s.window(b)].clip } else if seat.inner != seat.pane { inside = inside.meet(s.panes[seat.inner].clip) }
     if s.t.drawn is .Some(all) && all.get_cloned(b.i) is .Some(a) { inside = inside.join(a.moved(seat.x, seat.y)) }
     let style: view css.Style = s.c.styles[style_number(s.t, s.c, b)]
-    let out = reach_of(s.c, style, s.t.boxes[b.i], seat, inside)
+    let out = reach_of(s.c, style, s.t.boxes[b.i], seat, inside, s.room_for_lines(b))
     if s.marks[b.i].has_outline && !s.is_outlined_later(b) { for a in s.outlined_parts(b) { out = out.join(a.grow(line_beside(style).max(0.0))) } }
     out
 }
@@ -1428,14 +1428,14 @@ priv fn Stack.reach(s: Stack, b: BoxId) -> Area {
 /// How far the outline of a box goes from it. The ring around what has the focus is always as wide.
 priv fn line_beside(s: css.Style) -> f32 { s.outline_offset + match s.outline_style { .None | .Hidden => 0.0f32, .Auto => 2.0 * s.zoom, _ => s.outline_width } }
 
-/// How far a box with `inside` in it reaches with what is drawn around it.
-priv fn reach_of(c: css.Css, s: css.Style, x: Box, seat: Seat, inside: Area) -> Area {
+/// How far a box with `inside` in it reaches with what is drawn around it. `lines`: `room_for_lines`.
+priv fn reach_of(c: css.Css, s: css.Style, x: Box, seat: Seat, inside: Area, lines: f32 = 0.0) -> Area {
     let frame = Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }
     let shape = Shape { outer: frame, radii: paint.SQUARE, border: x.border, inner: inset(frame, x.border), inner_radii: paint.SQUARE, content: inset(inset(frame, x.border), x.padding) }
     if bend_of(c, s, x, shape) is .Some(bend) { frame = frame.join(bend.outer.bounds()) }
     let out = inside.join(frame)
-    // The text of an inline element is in the lines of another box, but the lines under it are its own.
-    if x.kind == .Inline && s.text_decoration != 0 { out = out.grow(line_room(c, s)) }
+    // The text of an inline element is in the lines of another box, but what goes under it is painted with it.
+    if x.kind == .Inline { out = out.grow(lines) }
     if s.text_shadow != 0 {
         let text = out
         for shadow in c.shadows[s.text_shadow] { out = out.join(cast(text, shadow)) }
@@ -1460,15 +1460,17 @@ priv fn run_area(t: Tree, seat: Seat, line: u32, run: u32) -> Area {
 }
 
 /// The same with all that is drawn around its letters: shadows, and lines, however thick or far away these are.
-priv fn Stack.ink(s: Stack, seat: Seat, line: u32, run: u32) -> Area {
-    let room = 0.0f32
-    let at = s.marks[s.t.runs[run].parent.i].lined
+priv fn Stack.ink(s: Stack, seat: Seat, line: u32, run: u32) -> Area { ink_area(s.t, s.c, seat, line, run, s.room_for_lines(s.t.runs[run].parent)) }
+
+/// How far from the letters in a box the lines get that go under or over them, its own and those of what is around it.
+priv fn Stack.room_for_lines(s: Stack, b: BoxId) -> f32 {
+    let (room, at) = (0.0f32, s.marks[b.i].lined)
     while at.is_some() {
         let x: view css.Style = s.c.styles[style_number(s.t, s.c, at)]
         room = room.max(line_room(s.c, x))
         at = if stands_alone(x, s.t.boxes[at.i].kind) { NO_BOX } else { s.marks[s.t.boxes[at.i].parent.i].lined }
     }
-    ink_area(s.t, s.c, seat, line, run, room)
+    room
 }
 
 fn ink_area(t: Tree, c: css.Css, seat: Seat, line: u32, run: u32, room: f32) -> Area {
@@ -1562,7 +1564,7 @@ priv fn Stack.extent(s: Stack, b: BoxId) -> Area {
             for run in runs.from..runs.from + runs.len { inside = inside.join(run_area(s.t, seat, line, run)) }
         }
         inside = seen_from(s.panes, inside, seat.inner, seat.pane)
-        let part = seen_from(s.panes, reach_of(s.c, s.c.styles[style_number(s.t, s.c, i)], x, seat, inside), seat.pane, s.seats[b.i].pane)
+        let part = seen_from(s.panes, reach_of(s.c, s.c.styles[style_number(s.t, s.c, i)], x, seat, inside, s.room_for_lines(i)), seat.pane, s.seats[b.i].pane)
         if part.left < part.right && part.top < part.bottom { out = out.join(part) }
         let at = x.first
         while at.is_some() {
