@@ -1277,8 +1277,12 @@ priv fn separates_words(text: str, at: u64) -> bool {
     b == ' ' || b == 0xC2 && text.byte(at + 1) == 0xA0
 }
 
-/// Spaces after which a line may end, and which hang there: all that Unicode has, but for those that don't break.
+/// Spaces after which a line may end: all that Unicode has, but for those that don't break.
 fn is_spacing(c: u32) -> bool { c == ' ' || c >= 0x1680 && (c is 0x1680 | 0x205F | 0x3000 || c >= 0x2000 && c <= 0x200A && c != 0x2007) }
+
+/// Those that hang there. As in Chrome the others take room like letters.
+@inline
+fn hangs_at_end(c: u32) -> bool { c is ' ' | 0x3000 }
 
 /// Whether a line may end between a box and this character beside it: only what joins on purpose keeps them together.
 priv fn parts_from_box(c: u32) -> bool { c is 0xA0 | '"' | '\'' || ALL_CLASSES[line_bits(c) & 15] != .Glue }
@@ -1394,7 +1398,7 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
         // As in Chrome, a line may end before a space where nothing wraps, if that comes behind a box or behind two elements that ended.
         let steps_down = c == ' ' && !wraps && at == item.from.to_u64() && (gap.last == BOX || gap.ended && !(gap.last is 0 | ' ')) && wraps_lines(w.white_space(p, gap.style))
         // Wide spaces after an ordinary one may begin a line, as in Chrome.
-        let begins = if steps_down { true } else if gap.last == 0 && !gap.free || hangs && is_spacing(c) { gap.last == ' ' && c != ' ' && wraps }
+        let begins = if steps_down { true } else if gap.last == 0 && !gap.free || hangs && hangs_at_end(c) { gap.last == ' ' && c != ' ' && wraps }
             else if c == ' ' { (gap.last == ' ' || anywhere || gap.last == BOX && space == .BreakSpaces) && wraps || gap.free && !hangs }
             else if gap.free { !is_line_end(c) }
             else if gap.last == ' ' || !wraps_lines(w.white_space(p, side)) { false }
@@ -1424,7 +1428,7 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
         // The word goes on until a space, or until the line may end.
         while at < to {
             let d = char_at(p.text, at)
-            if hangs && is_spacing(d) { break }
+            if hangs && hangs_at_end(d) { break }
             at = if d < 128 && (at + 1 == to || p.text.byte(at + 1) < 128) { at + 1 } else { std.num.min(std.text.next_grapheme(p.text, at), to) }
             gap.before = gap.last
             gap.last = d
@@ -1434,7 +1438,7 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
             if !wraps { continue }
             // A joiner at the end keeps what comes next.
             if d >= 128 && at >= 3 && p.text.matches_at(at - 3, "\u{200D}") && !anywhere { continue }
-            if d == ' ' || anywhere || d >= 0x1680 && space == .BreakSpaces && is_spacing(d) { break }
+            if d == ' ' || anywhere || space == .BreakSpaces && hangs_at_end(d) { break }
             if e != ' ' && (may_break(gap.before, d, e, scalar_after(p.text, at), how) || starts_syllable(p.text, at, e, thai)) { break }
         }
         let word = Word { space: 0, end: 0, width: 0.0, gap: 0.0, trim: NOWHERE, before: begins && !goes_on, tied: goes_on, joined }
@@ -1448,19 +1452,19 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
         word.width = wide.to_f32()
         // A letter that has no glyph of its own, such as the second one of a ligature, begins no word.
         let next = if g < w.t.glyphs.len() { std.num.min(w.t.glyphs[g].at.to_u64(), to) } else { to }
-        while at < next && !(hangs && is_spacing(char_at(p.text, at))) {
+        while at < next && !(hangs && hangs_at_end(char_at(p.text, at))) {
             gap.before = gap.last
             gap.last = char_at(p.text, at)
             at = std.num.min(std.text.next_grapheme(p.text, at), next)
         }
         word.space = g.to_u32()
         // Before a space a bracket stays as it is.
-        if font.is_half(gap.last) || font.is_half(c) { w.fit_signs(item, c, if at < to && is_spacing(char_at(p.text, at)) { 0 } else { gap.last }, mut word, begin, g, is_first) }
+        if font.is_half(gap.last) || font.is_half(c) { w.fit_signs(item, c, if at < to && hangs_at_end(char_at(p.text, at)) { 0 } else { gap.last }, mut word, begin, g, is_first) }
         if parted { word.lead = -room }
-        if wraps && at < to && g > begin && (item.exact || !is_spacing(char_at(p.text, at))) { word.free = w.let_go(p, item, (g - 1).to_u32()) }
-        if hangs && at < to && is_spacing(char_at(p.text, at)) {
+        if wraps && at < to && g > begin && (item.exact || !hangs_at_end(char_at(p.text, at))) { word.free = w.let_go(p, item, (g - 1).to_u32()) }
+        if hangs && at < to && hangs_at_end(char_at(p.text, at)) {
             let (is_wide, last) = (false, 0u32)
-            while at < to && is_spacing(char_at(p.text, at)) {
+            while at < to && hangs_at_end(char_at(p.text, at)) {
                 last = char_at(p.text, at)
                 let is_plain = last == ' '
                 at = if is_plain { at + 1 } else { std.text.next_grapheme(p.text, at) }
@@ -1469,7 +1473,8 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
             }
             while g < w.t.glyphs.len() && w.t.glyphs[g].at < at {
                 word.gap += w.t.glyphs[g].advance
-                word.trim = if space == .PreWrap { NOWHERE } else if p.text.byte(w.t.glyphs[g].at.to_u64()) != ' ' { HANGING } else { std.num.min(word.trim, g.to_u32()) }
+                // As in Chrome nothing vanishes behind a wide one.
+                word.trim = if space == .PreWrap { NOWHERE } else if word.trim == HANGING || p.text.byte(w.t.glyphs[g].at.to_u64()) != ' ' { HANGING } else { std.num.min(word.trim, g.to_u32()) }
                 g += 1
             }
             // Behind a wide one a line may end as behind a hyphen, and not before a quote or `!`.
@@ -1477,7 +1482,7 @@ priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: 
             gap.last = last
         }
         // Behind a `<wbr>` and a space a line may end even where text doesn't wrap.
-        if gap.last == ' ' || space == .BreakSpaces && is_spacing(gap.last) { gap.free = wraps || hangs && stood.free && word.space == begin }
+        if gap.last == ' ' || space == .BreakSpaces && hangs_at_end(gap.last) { gap.free = wraps || hangs && stood.free && word.space == begin }
         word.end = g.to_u32()
         p.words.push(word)
         gap.side = side_of(gap.last, item.stand, chinese)
