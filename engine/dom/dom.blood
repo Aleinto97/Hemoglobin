@@ -263,6 +263,8 @@ pub struct Dom {
     pub named_version: u64 = 0
     /// Goes up only when a custom element may belong to another form, or may be off or on now.
     pub ties: u64 = 0
+    /// How often in a row HTML from scripts was nothing for `htm.read_plain`.
+    pub strange: u32 = 0
     /// Goes up only when something changes that layout reads by itself: text, what is in controls, and
     /// attributes that aren't just for selectors.
     pub content_version: u64
@@ -509,7 +511,9 @@ pub fn Dom.add(mut d: Dom, kind: NodeKind) -> NodeId {
     d.debt += NODE_SIZE
     let n = NodeId { i: d.free.try_pop() ?? d.nodes.len().to_u32() }
     if n.i < d.nodes.len() {
-        d.nodes[n.i] = Node { turn: d.nodes[n.i].turn, ..blank(kind) }
+        // As `free_tree` left it.
+        d.nodes[n.i].kind = kind
+        d.nodes[n.i].dirty = .All
         // Another node had this number.
         d.touch_boxes(n)
     } else {
@@ -596,9 +600,11 @@ pub fn Dom.free_tree(mut d: Dom, n: NodeId) {
             work.push(c)
             c = d.nodes[c.i].next
         }
-        work.push(d.nodes[x.i].content)
-        work.push(d.nodes[x.i].shadow)
-        for i in 0..d.nodes[x.i].attrs.len() { work.push(d.nodes[x.i].attrs[i].node) }
+        if d.nodes[x.i].kind == .Element {
+            if d.nodes[x.i].content.is_some() { work.push(d.nodes[x.i].content) }
+            if d.nodes[x.i].shadow.is_some() { work.push(d.nodes[x.i].shadow) }
+            for i in 0..d.nodes[x.i].attrs.len() { if d.nodes[x.i].attrs[i].node.is_some() { work.push(d.nodes[x.i].attrs[i].node) } }
+        }
         let control = d.nodes[x.i].control
         if control != 0 {
             d.controls[control] = Control.new()
@@ -1237,6 +1243,16 @@ pub fn Dom.set_state(mut d: Dom, n: NodeId, name: str, on: bool) {
 
 pub fn Dom.append(mut d: Dom, parent: NodeId, n: NodeId) { d.insert(parent, n, NONE) }
 
+/// The same for one that is new and has nothing in it, if `parent` is new as well: nobody knows either of them yet.
+pub fn Dom.append_new(mut d: Dom, parent: NodeId, n: NodeId) {
+    let last = d.nodes[parent.i].last
+    d.nodes[n.i].parent = parent
+    d.nodes[n.i].prev = last
+    if last.is_some() { d.nodes[last.i].next = n } else { d.nodes[parent.i].first = n }
+    d.nodes[parent.i].last = n
+    if d.nodes[n.i].tag == .Input { d.join_radios(n) }
+}
+
 /// Puts `n` into `parent` before `next`, or at the end when `next` is `NONE`. It leaves the place
 /// it had. A fragment hands over its children instead. The caller made sure that `n` isn't an
 /// ancestor of `parent`.
@@ -1469,11 +1485,26 @@ pub fn Dom.element_before(d: Dom, n: NodeId) -> NodeId {
     }
 }
 
+/// Whether it means nothing to anybody that elements with this tag come or go, if they have no special attribute.
+@inline(always)
+priv fn Tag.is_quiet(t: Tag) -> bool {
+    !(t is .Input | .Script | .Style | .Link | .Img | .Iframe | .Frame | .Video | .Audio | .Source | .Track | .Object | .Embed | .Base | .Meta | .Marquee | .Details | .Selectedcontent | .Option | .Other)
+}
+
 /// Notes that `n` and everything inside came into a document or left it.
 pub fn Dom.mark_connected(mut d: Dom, n: NodeId, on: bool) {
     let inputs: Vec<NodeId> = []
     let at = n
+    // Most nodes are texts, or elements that nothing here is about.
+    let quick = !d.moving && d.animators.is_empty() && d.registries.is_empty() && !d.hides_nonces && !d.guards_styles && d.is_names.is_empty()
+    let autofocus = attr_bit("autofocus")
     while at.is_some() {
+        let x: view Node = d.nodes[at.i]
+        if quick && x.control == 0 && (x.kind is .Text | .Comment || x.kind == .Element && x.space == .Html && x.tag.is_quiet() && x.named & autofocus == 0) {
+            if on { d.nodes[at.i].flags |= CONNECTED } else { d.nodes[at.i].flags &= ~CONNECTED }
+            at = d.following_deep(at, n)
+            continue
+        }
         if d.nodes[at.i].tag == .Input {
             if on { inputs.push(at) }
             if !on && d.is_checked(at) || d.has_attr(at, "required") { d.stir_group(at) }
@@ -1606,6 +1637,26 @@ pub fn Dom.add_attr(mut d: Dom, n: NodeId, move a: Attr) {
     let name = if d.having.is_empty() { "" } else { a.name.clone() }
     d.nodes[n.i].attrs.push(move a)
     if name != "" { d.note_having(n, name) }
+}
+
+/// Gives an element that is new, and that nobody knows yet, one of its attributes. What it means for others is up to where the element goes.
+pub fn Dom.give_attr(mut d: Dom, n: NodeId, move a: Attr) {
+    let is_html = d.nodes[n.i].space == .Html
+    if is_html && a.name == "class" {
+        for part in a.value.split_whitespace() {
+            let word = d.words.loose_word(part)
+            d.nodes[n.i].classes.push(word)
+        }
+        d.add_attr(n, move a)
+        d.index_classes(n)
+        d.named_version += 1
+    } else if is_html && a.name == "id" {
+        d.nodes[n.i].id = d.words.loose_word(a.value)
+        d.add_attr(n, move a)
+        d.index_id(n)
+        d.named_version += 1
+        d.ties += 1
+    } else if a.name is "id" | "class" | "name" | "form" | "open" | "autofocus" | "pattern" || a.name.starts_with("on") { d.set_attr(n, a.name, a.value.clone()) } else { d.add_attr(n, move a) }
 }
 
 /// What stands for the name of an attribute in `Node.named`.
