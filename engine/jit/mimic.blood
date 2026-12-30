@@ -25,23 +25,29 @@ priv const IN_BUFFERS: u64 = 19
 priv const IN_BYTES: u64 = 20
 priv const IN_LETTERS: u64 = 21
 priv const IN_LEFT: u64 = 22
+priv const IN_FREE: u64 = 23
+priv const IN_FREE_SLOTS: u64 = 24
+priv const IN_BLOCKS: u64 = 25
+priv const IN_USED: u64 = 26
+priv const IN_MADE: u64 = 27
 /// Where a call comes back to that began it all.
 priv const AT_END: u64 = 18
 
 /// How things lie here. Blood says something else about most of them.
 priv const MIMICKED: Layout = Layout {
-    items: 0, kind: 24, code: 28, scope: 32, home: 36, parent: 28, shape: 48, class: 57, flags: 58, realm: 59, array: 2, function: 5, accessor: 35, native: 34, bound: 6, proxy: 7, scopes: 24,
+    items: 0, kind: 24, code: 28, scope: 32, home: 36, parent: 28, scope_names: 32, shape: 48, class: 57, flags: 58, realm: 59, array: 2, function: 5, accessor: 35, native: 34, bound: 6, proxy: 7, scopes: 24,
     view: 36, view_data: 36, view_offset: 40, view_len: 44, view_kind: 33, buffer: 72, bytes: 8, plain: 40, quick: 60, get: 32,
     text: 48, text_len: 32, text_key: 36, letters: 8, ascii: 1, wide: 2, part: 4, form: 56, proto: 24, names: 28, near: 1, each: 2, construct: 3, heat: 58, room: 56,
     of_vm: InVm {
         objs: 0, slots: 8, strs: 16, shapes: 24, lookups: 32, kept: 40, stack: 48, frames: 56, words: 64, codes: 72, sites: 80, pc: 96, base: 100, top: 104, epoch: 108, depth: 112, fuel: 120,
-        debt: 128, limit: 136, globals: 144, realm: 152, places: 160, buffers: 176, bare_proto: 184, bare_epoch: 188, silent_proto: 192, silent_epoch: 196, new_target: 200, left: 208, leaving: 216, itself: 0x5008,
+        debt: 128, limit: 136, globals: 144, realm: 152, places: 160, buffers: 176, bare_proto: 184, bare_epoch: 188, silent_proto: 192, silent_epoch: 196, new_target: 200, left: 208, leaving: 216, free_objs: 224, free_slots: 240, used_objs: 256, waits: 264, ahead: 272, made: 280, itself: 0x5008,
     },
 }
 
 /// Has the scripts of this page run in machine code that nobody but `mimic` ever runs.
 pub fn open_mimic(mut p: page.Page) {
     let lay = Layout { singles: p.vm.ascii_strs[0].id, types: names_of_types(p.vm), ..MIMICKED }
+    p.vm.stock_for_machine()
     let m = Machine { places: Vec.zeroed_atomic_u32(1 << 16), left: Vec.filled(1 << 13, 0u64), lay, size: 1 << 20, mimics: true }
     let (words, stubs) = shared_code(lay, 2)
     m.stubs = move stubs
@@ -66,7 +72,7 @@ priv struct Chip {
     carry: bool = false
     over: bool = false
     /// What is on the stack.
-    own: [u64; 32] = [0; 32]
+    own: [u64; 64] = [0; 64]
     /// Whose elements or bytes the last addresses of some are.
     items: [u32; 64] = [0; 64]
     lent: u64 = 0
@@ -136,7 +142,7 @@ fn mimic(mut p: page.Page, commons: Option<view js.Commons>, helpers: [Helper], 
     c.x[3] = helpers.len
     c.x[4] = start
     c.x[30] = AT_END << 48
-    c.x[31] = IN_OWN << 48 | 256
+    c.x[31] = IN_OWN << 48 | 512
     for i in 0..32u64 { c.f[i] = 1.0e300 }
     let kept = c.x
     let at = start
@@ -169,7 +175,7 @@ fn mimic(mut p: page.Page, commons: Option<view js.Commons>, helpers: [Helper], 
             let to = c.get(w >> 5)
             if to >> 48 != IN_HELPERS || c.x[0] != IN_PAGE << 48 || c.x[1] != 0xC0_0000 { wrong("it calls", to) }
             let go = helpers[to & 0xFFFF].go
-            if to & 0xFFFF != QUICKLY.to_u64() && c.x[2] >> 32 != 0 { wrong("it asks for help with", c.x[2]) }
+            if !(to & 0xFFFF is 17 | 20 | 21) && c.x[2] >> 32 != 0 { wrong("it asks for help with", c.x[2]) }
             let answer = go(mut p, commons, c.x[2])
             for i in 1..19u64 { c.x[i] = 0xBEEF_0000_0000_0000 + i }
             c.x[30] = 0xBEEF_0000_0000_0000
@@ -517,7 +523,17 @@ priv fn Chip.load(mut c: Chip, p: page.Page, at: u64, size: u64) -> u64 {
             [s.key.bits, s.last.shape, s.last.slot, s.last.holder.id, s.last.epoch, s.before.shape, s.before.slot, s.before.holder.id, s.before.epoch, s.misses][i % 40 / 4].to_u64()
         }
         IN_PLACES => x.machine.place(only(place_in(at, size, x.machine.places.len() * 4), size, 4, at)).to_u64()
-        IN_OWN => c.own[only(place_in(at, size, 256), size, 8, at)]
+        IN_OWN => c.own[only(place_in(at, size, 512), size, 8, at)]
+        IN_FREE => p.vm.free_objs[only(place_in(at, size, p.vm.free_objs.len() * 4), size, 4, at)].to_u64()
+        IN_FREE_SLOTS => {
+            let i = only(place_in(at, size, p.vm.free_slots.len() * 24), size, 8, at)
+            match i % 3 { 0 => IN_BLOCKS << 48 | i / 3 << 40, 1 => p.vm.free_slots[i / 3].len(), _ => nothing_there(at) }
+        }
+        IN_BLOCKS => {
+            let all: view Vec<u32> = p.vm.free_slots[at >> 40 & 0xFF]
+            all[only(place_in(at & 0xFF_FFFF_FFFF, size, all.len() * 4), size, 4, at)].to_u64()
+        }
+        IN_USED => p.vm.used_objs.words[only(place_in(at, size, p.vm.used_objs.words.len() * 8), size, 8, at)]
         IN_ROOM => x.machine.room[only(place_in(at, size, x.machine.room.len() * 4), size, 4, at)].to_u64()
         IN_LEFT => x.machine.is_left(only(place_in(at, size, x.machine.left.len() * 8), size, 1, at).to_u32()).to_u64()
         IN_HELPERS => {
@@ -554,6 +570,15 @@ priv fn load_vm(vm: js.Vm, at: u64, size: u64) -> u64 {
         (196, 4) => vm.silent_epoch.to_u64()
         (200, 8) => vm.exec.new_target.bits
         (208, 8) => IN_LEFT << 48
+        (224, 8) => IN_FREE << 48
+        (232, 8) => vm.free_objs.len()
+        (240, 8) => IN_FREE_SLOTS << 48
+        (256, 8) => IN_USED << 48
+        (264, 1) => if vm.fresh.on { 1 } else { 0 }
+        (272, 8) => vm.ahead.len()
+        (280, 8) => IN_MADE << 48
+        (288, 8) => vm.fresh.made[0].len()
+        (296, 8) => vm.fresh.made[0].cap()
         (88, 8) => vm.exec.sites.len()
         (96, 4) => vm.exec.pc.to_u64()
         (100, 4) => vm.exec.base.to_u64()
@@ -579,6 +604,9 @@ priv fn Chip.store(mut c: Chip, mut p: page.Page, at: u64, size: u64, v: u64) {
             (120, 8) => { p.vm.exec.fuel = v }
             (128, 8) => { p.vm.debt = v }
             (216, 4) => { p.vm.exec.machine.leaving = v.to_u32() }
+            (232, 8) if v + 1 == p.vm.free_objs.len() => p.vm.free_objs.truncate(v)
+            // The number of the cell is there already.
+            (288, 8) => { if v != p.vm.fresh.made[0].len() { wrong("it changes how many new cells there are:", v) } }
             _ => wrong("it writes to", at)
         }
         IN_STACK => { p.vm.exec.stack[only(place_in(at, size, p.vm.exec.stack.len() * 8), size, 8, at)] = js.Value { bits: v } }
@@ -587,6 +615,27 @@ priv fn Chip.store(mut c: Chip, mut p: page.Page, at: u64, size: u64, v: u64) {
             let i = place_in(at, size, p.vm.objs.len() * 64)
             match (i % 64, size) {
                 (48, 4) => { p.vm.objs[i / 64].shape = v.to_u32() }
+                (52, 4) => { p.vm.objs[i / 64].base = v.to_u32() }
+                (57, 1) => { p.vm.objs[i / 64].class = v.to_u8() }
+                (58, 1) => { p.vm.objs[i / 64].flags = v.to_u8() }
+                (59, 1) => { p.vm.objs[i / 64].realm = v.to_u8() }
+                (60, 1) => { p.vm.objs[i / 64].quick = QUICKS[v & 0xFF] }
+                // Of a new one. What else its kind has comes behind this.
+                (24, 1) => {
+                    if !(p.vm.objs[i / 64].kind is .Free) { wrong("it changes the kind of", at) }
+                    p.vm.objs[i / 64].kind = match v & 0xFF { 40 => .Plain, 5 => .Function(js.Func { code: 0, scope: js.NO_OBJECT, home: js.NO_OBJECT }), 24 => .Scope { parent: js.NO_OBJECT, names: 0 }, _ => .Free }
+                }
+                (28, 4) | (32, 4) | (36, 4) => {
+                    let n = v.to_u32()
+                    p.vm.objs[i / 64].kind = match (p.vm.objs[i / 64].kind, i % 64) {
+                        (.Function(g), 28) => .Function(js.Func { code: n, ..g })
+                        (.Function(g), 32) => .Function(js.Func { scope: js.Object { id: n }, ..g })
+                        (.Function(g), 36) => .Function(js.Func { home: js.Object { id: n }, ..g })
+                        (.Scope { names, .. }, 28) => .Scope { parent: js.Object { id: n }, names }
+                        (.Scope { parent, .. }, 32) => .Scope { parent, names: n }
+                        _ => .Free
+                    }
+                }
                 // A new element is there already: see below.
                 (8, 8) => { if v != p.vm.objs[i / 64].items.len() { wrong("it changes how many elements there are:", v) } }
                 _ => wrong("it writes to", at)
@@ -630,7 +679,17 @@ priv fn Chip.store(mut c: Chip, mut p: page.Page, at: u64, size: u64, v: u64) {
             }
             p.vm.exec.frames[i / 32] = f
         }
-        IN_OWN => { c.own[only(place_in(at, size, 256), size, 8, at)] = v }
+        IN_OWN => { c.own[only(place_in(at, size, 512), size, 8, at)] = v }
+        IN_FREE_SLOTS => {
+            let i = only(place_in(at, size, p.vm.free_slots.len() * 24), size, 8, at)
+            if i % 3 != 1 || v + 1 != p.vm.free_slots[i / 3].len() { wrong("it writes to", at) }
+            p.vm.free_slots[i / 3].truncate(v)
+        }
+        IN_USED => { p.vm.used_objs.words[only(place_in(at, size, p.vm.used_objs.words.len() * 8), size, 8, at)] = v }
+        IN_MADE => {
+            if only(place_in(at, size, p.vm.fresh.made[0].cap() * 4), size, 4, at) != p.vm.fresh.made[0].len() { wrong("it writes to", at) }
+            p.vm.fresh.made[0].push(v.to_u32())
+        }
         _ => wrong("it writes to", at)
     }
 }

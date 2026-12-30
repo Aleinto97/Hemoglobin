@@ -25,13 +25,15 @@ pub struct Door {
     pub numbers: fn([u64]) -> u64
     pub places: fn([std.sync.Atomic<u32>]) -> u64
     pub buffers: fn([js.Buffer]) -> u64
+    pub ids: fn([u32]) -> u64
+    pub lists: fn([Vec<u32>]) -> u64
     pub vm: fn(js.Vm) -> u64
     pub page: fn(page.Page) -> u64
 }
 
 /// The code behind the door: where each of the functions of a `Door` begins, in their order, and what `enter` and `put` lead to, and where the address of the room goes at which it can be
 /// written, all counted in words.
-pub struct DoorCode { pub words: Vec<u32>, pub starts: [u32; 15], pub enter: u32, pub put: u32, pub address: u32 }
+pub struct DoorCode { pub words: Vec<u32>, pub starts: [u32; 17], pub enter: u32, pub put: u32, pub address: u32 }
 
 // --- The way in ---------------------------------------------------------------------------------
 
@@ -88,7 +90,7 @@ pub const LOOK: u64 = 4
 pub fn because(why: u64, pc: u64) -> u64 { why << 32 | pc }
 
 // Which `Helper` does what: any instruction, a call, the end of one, a getter, those that make something, and those that only some values need. And how many there are.
-const HELPS: u64 = 20
+const HELPS: u64 = 22
 const ANY: u32 = 0
 const CALLS: u32 = 1
 const RETURNS: u32 = 2
@@ -112,6 +114,10 @@ const QUICKLY: u32 = 17
 const RISES: u32 = 18
 /// Some that are frequent, and take more than a few instructions.
 const OFTEN: u32 = 19
+/// Like `QUICKLY` these two get something else than an instruction, and what they do changes nothing that machine code knows: there are free cells and slots of this class again, and the object whose
+/// number is in the lower half has room for so many properties.
+const STOCKS: u32 = 20
+const GROWS: u32 = 21
 
 // Registers that keep what they have, also while Blood does something. The address of `Page.vm`:
 const VM: u32 = 19
@@ -181,6 +187,8 @@ pub struct Layout {
     form: u32 = 0
     proto: u32 = 0
     names: u32 = 0
+    /// The names of a scope: `js.Kind.Scope`.
+    scope_names: u32 = 0
     /// `FrameKind.Near`, `.Each` and `.Construct`
     near: u32 = 0
     each: u32 = 0
@@ -222,6 +230,15 @@ struct InVm {
     /// `Machine.left` and `Machine.leaving`
     left: u32 = 0
     leaving: u32 = 0
+    /// Free cells, free slots by class and `Vm.used_objs`, with the length behind each of the first two. Whether a builtin waits for a script, and how many looks ahead there are: then new
+    /// cells are for Blood.
+    free_objs: u32 = 0
+    free_slots: u32 = 0
+    used_objs: u32 = 0
+    waits: u32 = 0
+    ahead: u32 = 0
+    /// The list of what came while a builtin waits: `js.Fresh.made`. How long it is and how long it can be come behind that.
+    made: u32 = 0
     /// `Machine.globals`
     globals: u32 = 0
     realm: u32 = 0
@@ -459,7 +476,7 @@ fn Machine.put_words(mut m: Machine, at: u32, words: [u32]) { if m.mimics { m.wr
 
 /// Runs machine code from the instruction at `Exec.pc` on, which has some. Afterwards that is the one where it stopped. Answers why.
 @inline(always)
-pub fn run(mut p: page.Page, commons: Option<view js.Commons>, helpers: [Helper; 20]) -> u64 {
+pub fn run(mut p: page.Page, commons: Option<view js.Commons>, helpers: [Helper; 22]) -> u64 {
     p.vm.exec.machine.globals = p.vm.exec.lexical.len()
     enter(mut p, commons, helpers, p.vm.exec.machine.stubs[ENTER].to_u64())
 }
@@ -553,9 +570,19 @@ priv fn look_vm(d: Door, mut p: page.Page, mut x: InVm) -> bool {
     p.vm.debt_limit = 0x1617_180B_1617_180C
     p.vm.exec.machine.globals = 0x1617_180D_1617_180E
     p.vm.realm = 0x5A
+    // Lists that machine code takes from have something in them, now and later.
+    p.vm.stock_for_machine()
+    let made = p.vm.fresh.made[0].len()
+    p.vm.fresh.made[0].push(0)
     let bytes = bytes_of_vm(d, p.vm)
     p.vm.realm = 0x5B
     let again = bytes_of_vm(d, p.vm)
+    let was_waiting = std.mem.replace(mut p.vm.fresh.on, true)
+    let waiting = bytes_of_vm(d, p.vm)
+    p.vm.fresh.on = was_waiting
+    p.vm.ahead.push(js.Marker.new(p.vm, false))
+    let looking = bytes_of_vm(d, p.vm)
+    let _ = p.vm.ahead.try_pop()
     p.vm.exec.pc = was.0
     p.vm.exec.base = was.1
     p.vm.exec.top = was.2
@@ -571,15 +598,18 @@ priv fn look_vm(d: Door, mut p: page.Page, mut x: InVm) -> bool {
     p.vm.silent_epoch = silent.1
     p.vm.exec.new_target = target
     let (of_values, of_words, of_lookups, of_numbers, of_places, of_vm, of_page) = (d.values, d.words, d.lookups, d.numbers, d.places, d.vm, d.page)
-    let (of_cells, of_texts, of_shapes, of_frames, of_codes, of_sites, of_buffers) = (d.cells, d.texts, d.shapes, d.frames, d.codes, d.sites, d.buffers)
-    let found: [Option<u32>; 29] = [
+    let (of_cells, of_texts, of_shapes, of_frames, of_codes, of_sites, of_buffers, of_ids, of_lists) = (d.cells, d.texts, d.shapes, d.frames, d.codes, d.sites, d.buffers, d.ids, d.lists)
+    let found: [Option<u32>; 33] = [
         find64(bytes, of_cells(p.vm.objs)), find64(bytes, of_values(p.vm.slots)), find64(bytes, of_texts(p.vm.strs)), find64(bytes, of_shapes(p.vm.shapes)), find64(bytes, of_lookups(p.vm.lookups)),
         find64(bytes, of_numbers(p.vm.kept.changed.words)), find64(bytes, of_values(p.vm.exec.stack)), find64(bytes, of_frames(p.vm.exec.frames)), find64(bytes, of_words(p.vm.exec.code)),
         find64(bytes, of_codes(p.vm.exec.codes)), find64(bytes, of_sites(p.vm.exec.sites)), find64(bytes, of_places(p.vm.exec.machine.places)),
         find32(bytes, 0x1617_1801), find32(bytes, 0x1617_1802), find32(bytes, 0x1617_1803), find32(bytes, 0x1617_1804), find64(bytes, 0x1617_1805_1617_1806), find64(bytes, 0x1617_1807_1617_1808),
         find64(bytes, 0x1617_1809_1617_180A), find64(bytes, 0x1617_180B_1617_180C), find64(bytes, 0x1617_180D_1617_180E), find64(bytes, of_buffers(p.vm.buffers.cells)),
         find32(bytes, 0x1617_180F), find32(bytes, 0x1617_1810), find32(bytes, 0x1617_1811), find32(bytes, 0x1617_1812), find64(bytes, 0x1617_1813_1617_1814), find64(bytes, of_numbers(p.vm.exec.machine.left)), find32(bytes, 0x1617_1815),
+        find64(bytes, of_ids(p.vm.free_objs)), find64(bytes, of_lists(p.vm.free_slots)), find64(bytes, of_numbers(p.vm.used_objs.words)), find64(bytes, of_ids(p.vm.fresh.made[0])),
     ]
+    let made_room = p.vm.fresh.made[0].cap()
+    p.vm.fresh.made[0].truncate(made)
     p.vm.buffers.cells.truncate(buffers)
     p.vm.exec.code.truncate(words)
     p.vm.exec.codes.truncate(codes)
@@ -590,6 +620,7 @@ priv fn look_vm(d: Door, mut p: page.Page, mut x: InVm) -> bool {
         objs: at[0], slots: at[1], strs: at[2], shapes: at[3], lookups: at[4], kept: at[5], stack: at[6], frames: at[7], words: at[8], codes: at[9], sites: at[10], places: at[11],
         pc: at[12], base: at[13], top: at[14], epoch: at[15], depth: at[16], fuel: at[17], debt: at[18], limit: at[19], globals: at[20], buffers: at[21], bare_proto: at[22], bare_epoch: at[23],
         silent_proto: at[24], silent_epoch: at[25], new_target: at[26], left: at[27], leaving: at[28],
+        free_objs: at[29], free_slots: at[30], used_objs: at[31], made: at[32],
         itself: (of_vm(p.vm) - of_page(p)).to_u32(),
     }
     let is_found = false
@@ -598,6 +629,16 @@ priv fn look_vm(d: Door, mut p: page.Page, mut x: InVm) -> bool {
         is_found = true
     } }
     // What an instruction can reach, and pages aren't larger than that by far. How long a list is stands behind its address.
+    let (waits, ahead): (Option<u32>, Option<u32>) = (.None, .None)
+    for k in 0..bytes.len() { if bytes[k] == 0 && waiting[k] == 1 && again[k] == 0 && waits.is_none() { waits = .Some(k.to_u32()) } }
+    for k in 0..bytes.len() / 8 { if ahead.is_none() && std.bytes.load_u64_le(bytes, k * 8) == 0 && std.bytes.load_u64_le(looking, k * 8) == 1 { ahead = .Some((k * 8).to_u32()) } }
+    x.waits = waits ?? return false
+    x.ahead = ahead ?? return false
+    // How many are in a list is behind its address, also in a list of lists.
+    let (lists, peek) = (of_lists(p.vm.free_slots), d.peek)
+    if std.bytes.load_u64_le(bytes, x.free_objs.to_u64() + 8) != p.vm.free_objs.len() || std.mem.size_of<Vec<u32>>() != 24 || p.vm.free_slots.len() < 5 { return false }
+    if std.bytes.load_u64_le(bytes, x.made.to_u64() + 8) != made + 1 || std.bytes.load_u64_le(bytes, x.made.to_u64() + 16) != made_room { return false }
+    for k in 1..5u64 { if peek(lists + k * 24) != of_ids(p.vm.free_slots[k]) || peek(lists + k * 24 + 8) != p.vm.free_slots[k].len() { return false } }
     is_found && bytes.len() <= 16_384 && x.itself < 1 << 24 && std.bytes.load_u64_le(bytes, x.places.to_u64() + 8) == p.vm.exec.machine.places.len()
 }
 
@@ -637,6 +678,7 @@ priv fn look_cells(d: Door, mut lay: Layout) -> bool {
     lay.scope = find32(all[5], 0x7272_7272) ?? return false
     lay.home = find32(all[5], 0x7373_7373) ?? return false
     lay.parent = find32(all[6], 0x7474_7474) ?? return false
+    lay.scope_names = find32(all[6], 0x7575_7575) ?? return false
     lay.items = find_items(d, cells, all) ?? return false
     let again = cells_as_bytes(d, samples()) ?? return false
     lay.kind = find_kind(lay, all, again) ?? return false

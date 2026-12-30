@@ -8,7 +8,7 @@ namespace jit
 
 /// What a value is for sure.
 @derive(Copy, Eq)
-priv enum Sort { Any, Number, Truth, Object }
+priv enum Sort { Any, Number, Truth, Object, Scope }
 
 /// In place of a register of the processor, or one of the script.
 priv const NO: u8 = 0xFF
@@ -42,6 +42,8 @@ priv struct Facts {
     /// `Vm.epoch` is what it was when this code was made, and so is `Machine.globals`.
     epoch: bool = false
     globals: bool = false
+    /// The realm at work is the one from then.
+    realm: bool = false
 }
 
 /// How an instruction is reached: only from the one before, by jumps, all of which know that much, or from anywhere, so that nothing is known there.
@@ -76,7 +78,13 @@ struct Look {
     reach: u32 = 0
     /// All of them, this one as well: which it is in `Exec.codes`, and from where to where its instructions are.
     parts: Vec<(u32, u32, u32)> = []
+    /// Where an object gets more room for its properties.
+    grows: Vec<Grow> = []
 }
+
+/// The object in `x` gets room for so many properties, and then `slots` has where they are. This stands behind the others.
+@derive(Copy)
+struct Grow { at: Label, back: Label, out: Label, x: u32, slots: u32, count: u32 }
 
 /// A function that has such code, which ends in `Exec.code` before `to`, and so do all that it counts on before `reach`. Where the first code is of the instructions that lead here now, and
 /// which of them have a door there: loops of the first code go round by themselves otherwise.
@@ -101,7 +109,7 @@ priv fn Facts.find(f: Facts, r: u32) -> Option<u64> {
 }
 
 priv fn Facts.is_bare(f: Facts) -> bool {
-    if f.epoch || f.globals { return false }
+    if f.epoch || f.globals || f.realm { return false }
     for k in f.rows { if k.r != NOBODY { return false } }
     true
 }
@@ -126,6 +134,7 @@ priv fn Facts.forget(mut f: Facts, r: u32) { if f.find(r) is .Some(i) { f.rows[i
 priv fn Facts.meet(mut f: Facts, other: Facts) {
     f.epoch = f.epoch && other.epoch
     f.globals = f.globals && other.globals
+    f.realm = f.realm && other.realm
     for i in 0..ROWS {
         let k = f.rows[i]
         if k.r == NOBODY { continue }
@@ -143,6 +152,11 @@ priv fn Facts.meet(mut f: Facts, other: Facts) {
 
 /// Objects of this shape may have another one now, and any object with `NO_SHAPE`.
 priv fn Facts.reshaped(mut f: Facts, shape: u32) { for k in mut f.rows { if shape == js.NO_SHAPE || k.shape == shape { k.shape = js.NO_SHAPE } } }
+
+/// The slots of an object of this shape may be somewhere else now, but for the ones that `slots` leads to.
+priv fn Facts.moved(mut f: Facts, shape: u32, slots: u32) {
+    for k in mut f.rows { if k.slots != NO && k.slots.to_u32() != slots && k.sort != .Scope && (k.shape == shape || k.shape == js.NO_SHAPE) { k.slots = NO } }
+}
 
 /// A register of the processor that is free, which the instruction at hand has then.
 fn Maker.take(mut m: Maker) -> u32 {
@@ -343,6 +357,17 @@ fn Maker.make_keen(mut m: Maker, vm: js.Vm, code: u32, from: u32, to: u32, scope
     }
     m.walk(vm, strikes)
     if !m.look.is_over { m.leave_at(to) }
+    for g in m.look.grows {
+        m.a.place(g.at)
+        m.a.mov(9, g.x)
+        m.a.set(10, g.count.to_u64())
+        m.a.ask(GROW)
+        m.a.b_if(.NotEqual, g.out)
+        m.a.cell(11, g.x)
+        m.a.load32(13, 11, m.lay.shape + 4)
+        m.a.add_half(g.slots, SLOTS, 13, 3)
+        m.a.b(g.back)
+    }
     m.finish_pieces(vm.exec.machine)
     m.keen = false
 }
@@ -585,7 +610,11 @@ priv fn Maker.keen_set_prop(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word, 
         m.a.b_if(.NotEqual, out)
         m.a.load8(9, 11, m.lay.class)
         m.a.cmp32_n(9, class)
-        m.a.b_if(.Lower, out)
+        let (grow, grown, moved) = (m.a.label(), m.a.label(), m.out_quietly())
+        m.a.b_if(.Lower, grow)
+        m.look.grows.push(Grow { at: grow, back: grown, out: moved, x, slots: b, count: c.slot + 1 })
+        m.a.place(grown)
+        m.look.now.moved(c.shape, b)
         m.a.set(9, c.holder.id.to_u64())
         m.a.store32(9, 11, m.lay.shape)
         m.a.store(v, b, c.slot * 8)
@@ -604,6 +633,127 @@ priv fn Maker.keen_set_prop(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word, 
     // It may be another one now, and so may whatever is the same object.
     m.look.now.reshaped(js.NO_SHAPE)
 }
+
+// --- What makes something -----------------------------------------------------------------------
+
+/// `Vm.realm` is what it is now. Uses 9.
+priv fn Maker.same_realm(mut m: Maker, vm: js.Vm) {
+    if m.look.now.realm { return }
+    let out = m.out()
+    m.a.realm(9, m.lay.of_vm)
+    m.a.cmp32_n(9, vm.realm.to_u32())
+    m.a.b_if(.NotEqual, out)
+    m.look.now.realm = true
+}
+
+/// The shape of an object with this prototype and nothing else, or 0 if nobody has made one.
+priv fn root_of(vm: js.Vm, proto: js.Object) -> u32 {
+    let s = vm.recent_roots[(proto.id & 63).to_u64()]
+    if s != 0 && vm.shapes[s].proto == proto { s } else { vm.root_shapes.get_cloned(proto.id) ?? 0 }
+}
+
+/// Makes an object of this shape with room for so many properties, up to 32: it is in 9 then, its cell in 11, and the address of its slots in 13.
+priv fn Maker.keen_make(mut m: Maker, vm: js.Vm, shape: u32, count: u32, flags: u32) {
+    let class = if count == 0 { 0u32 } else { 1 }
+    while class != 0 && count > 2u32 << class { class += 1 }
+    m.same_realm(vm)
+    let out = m.out_quietly()
+    m.a.set(12, shape.to_u64())
+    m.a.set(10, if class == 0 { 0 } else { (2u32 << class).to_u64() })
+    m.a.set(16, class.to_u64())
+    m.a.set(14, flags.to_u64())
+    m.a.ask(MAKE)
+    m.a.b_if(.NotEqual, out)
+}
+
+/// The register gets that object. Nobody has to tell the collector what becomes of a new one.
+priv fn Maker.give_made(mut m: Maker, r: u32, sort: Sort, shape: u32, has_slots: bool) {
+    let x = m.take()
+    m.a.mov(x, 9)
+    let slots = NO
+    if has_slots {
+        let b = m.take()
+        m.a.mov(b, 13)
+        slots = b.to_u8()
+    }
+    m.give(r, x, sort)
+    let i = m.look.now.row(r)
+    m.look.now.rows[i] = Known { r, x: x.to_u8(), sort, noted: true, slots, shape }
+}
+
+/// Stores what a register of the script has. That is all that the instruction at hand wants of it.
+priv fn Maker.store_value(mut m: Maker, r: u32, at: u32, n: u32) {
+    if m.look.now.find(r) is .Some(i) && m.look.now.rows[i].x == NO && m.look.now.rows[i].f != NO { return m.a.store_f(m.look.now.rows[i].f.to_u32(), at, n) }
+    let x = m.value(r)
+    m.a.store(x, at, n)
+    m.look.pins &= ~(1u32 << x)
+}
+
+/// `{ .. }`, `{}`, a scope or a function, if that can be done here.
+priv fn Maker.keen_new(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word) -> bool {
+    let (to, from) = (m.reg(w.a), m.reg(w.b))
+    match w.kind() {
+        .MakeObject => {
+            if more.bits() >= vm.exec.literals.len() { return false }
+            let l: view js.Literal = vm.exec.literals[more.bits()]
+            let (n, shape) = (l.names.len(), l.shape)
+            if shape == 0 || n > 32 || vm.shapes[shape].proto != vm.proto(.Object) { return false }
+            m.keen_make(vm, shape, n.to_u32(), js.EXTENSIBLE.to_u32())
+            m.a.set(8, m.lay.plain.to_u64())
+            m.a.store8(8, 11, m.lay.kind)
+            for i in 0..n.to_u32() { m.store_value(from + i, 13, i * 8) }
+            m.give_made(to, .Object, shape, n > 0)
+        }
+        .NewObject => {
+            // Most get some properties soon.
+            let shape = root_of(vm, vm.proto(.Object))
+            if shape == 0 { return false }
+            m.keen_make(vm, shape, 4, js.EXTENSIBLE.to_u32())
+            m.a.set(8, m.lay.plain.to_u64())
+            m.a.store8(8, 11, m.lay.kind)
+            m.give_made(to, .Object, shape, true)
+        }
+        .NewScope => {
+            let (n, names, shape) = (more.low(), more.high(), root_of(vm, js.NO_OBJECT))
+            if shape == 0 || n > 32 || w.c.to_u32() > n { return false }
+            m.keen_make(vm, shape, n, 0)
+            m.a.set(8, m.lay.scopes.to_u64())
+            m.a.store8(8, 11, m.lay.kind)
+            let parent = m.value(from)
+            m.a.store32(parent, 11, m.lay.parent)
+            m.a.set(8, names.to_u64())
+            m.a.store32(8, 11, m.lay.scope_names)
+            // Those that nobody may read yet.
+            if w.c != 0 { m.a.add_n(8, YES, 1) }
+            for i in n - w.c.to_u32()..n { m.a.store(8, 13, i * 8) }
+            m.give_made(to, .Scope, shape, n > 0)
+        }
+        _ => {
+            let (code, shape) = (more.low(), root_of(vm, vm.proto(.Function)))
+            if code.to_u64() >= vm.exec.codes.len() || shape == 0 { return false }
+            let flags = vm.exec.codes[code].flags
+            if flags & (js.CODE_ASYNC | js.CODE_GENERATOR) != 0 { return false }
+            let made = js.EXTENSIBLE | js.EXOTIC | js.LAZY | if flags & (js.CODE_ARROW | js.CODE_METHOD) == 0 { js.CONSTRUCTOR } else { 0 }
+            m.keen_make(vm, shape, 0, made.to_u32() | AS_SCRIPT << 8)
+            m.a.set(8, m.lay.function.to_u64())
+            m.a.store8(8, 11, m.lay.kind)
+            m.a.set(8, code.to_u64())
+            m.a.store32(8, 11, m.lay.code)
+            let scope = m.value(from)
+            m.a.store32(scope, 11, m.lay.scope)
+            if w.c == 0 { m.a.set(8, js.NO_OBJECT.id.to_u64()) } else {
+                let home = m.value(m.reg(w.c))
+                m.a.mov32(8, home)
+            }
+            m.a.store32(8, 11, m.lay.home)
+            m.give_made(to, .Object, shape, false)
+        }
+    }
+    true
+}
+
+/// `js.Quick.Script`, as `QUICKS` has it.
+priv const AS_SCRIPT: u32 = 1
 
 // --- Variables ----------------------------------------------------------------------------------
 
@@ -625,6 +775,7 @@ priv fn Maker.own_slots(mut m: Maker, r: u32) -> u32 {
     m.a.add_half(b, SLOTS, 12, 3)
     let i = m.look.now.row(r)
     m.look.now.rows[i].slots = b.to_u8()
+    m.look.now.rows[i].sort = .Scope
     b
 }
 
@@ -846,7 +997,8 @@ priv fn can_be_inner(vm: js.Vm, code: u32, strikes: Map<u32, u8>) -> bool {
                 | .AddInt | .SubInt | .MulInt | .BitAndInt | .BitOrInt | .ShlInt | .ShrInt | .UShrInt | .BitNot | .Inc | .Dec | .Numeric | .Plus | .Not | .IsType | .Eq | .NotEq | .Same | .NotSame | .Less | .LessEq | .Greater
                 | .GreaterEq | .Jump | .JumpIf | .JumpUnless | .JumpNullish | .JumpNotNullish | .JumpEqNull | .JumpNotEqNull | .JumpDefined | .JumpLess | .JumpLessEq | .JumpGreater | .JumpGreaterEq | .JumpEq | .JumpSame
                 | .JumpLessInt | .JumpLessEqInt | .JumpGreaterInt | .JumpGreaterEqInt | .JumpSameInt | .JumpEqInt | .JumpBits | .JumpSameText | .JumpSpecial | .JumpTypeOf | .GetProp | .GetMethod | .GetTwo | .GetPropTest
-                | .GetPropSet | .GetPropReturn | .GetLength | .GetLengthLess | .SetProp | .GetItem | .GetIndex | .SetItem | .SetItemStrict | .CoerceThis | .Return | .TypeOf | .SetOuter | .GetPrivate | .SetPrivate => true
+                | .GetPropSet | .GetPropReturn | .GetLength | .GetLengthLess | .SetProp | .GetItem | .GetIndex | .SetItem | .SetItemStrict | .CoerceThis | .Return | .TypeOf | .SetOuter | .GetPrivate | .SetPrivate
+                | .MakeObject | .NewObject | .NewScope | .Closure => true
             _ => false
         }
         let way = goes_to(vm.exec, pc, w, if size == 2 && pc + 1 < to { vm.exec.code[pc + 1] } else { js.Word.of(0) })
@@ -1063,6 +1215,7 @@ priv fn Maker.keen_one(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word, all_s
         .GetMethod | .GetMethodCall if strikes < 2 => m.keen_prop(vm, w, more, true, strikes)
         .SetProp if strikes < 2 => m.keen_set_prop(vm, w, more, strikes)
         .TypeOf | .SetOuter | .GetPrivate | .SetPrivate | .Callee | .Home | .NewTarget if strikes == 0 => m.one(vm.exec, w, more)
+        .MakeObject | .NewObject | .NewScope | .Closure if strikes == 0 => { if !m.keen_new(vm, w, more) { if m.look.inner.is_some() { m.leave_here() } else { m.plainly(vm, w, more) } } }
         .GetItem | .GetItemCall | .GetIndex | .SetItem | .SetItemStrict if strikes == 0 => {
             // All of them have to be there before the ways part.
             let _ = m.value(if w.kind() is .SetItem | .SetItemStrict { ra } else { rb })

@@ -30,7 +30,9 @@ const ENTERED: u32 = 22
 const UNFOLD: u32 = 23
 const TYPE_NAME: u32 = 24
 const APPEND: u32 = 25
-const STUBS: u64 = 26
+const MAKE: u32 = 26
+const GROW: u32 = 27
+const STUBS: u64 = 28
 
 /// The stack, where an instruction reads that.
 priv const SP: u32 = 31
@@ -120,11 +122,13 @@ priv const HELPERS: u32 = 104
 priv const PAGE: u32 = 112
 /// Where whoever asked for help goes on, and with which instruction there. Two more places follow for what a call needs behind a builtin.
 priv const BACK: u32 = 120
-priv const ROOM: u32 = 160
+/// Registers whose values somebody still wants, while Blood does something that changes nothing about them: `with_all_kept`.
+priv const KEPT: u32 = 160
+priv const ROOM: u32 = 432
 
 pub fn door_code() -> DoorCode {
     let a = Asm {}
-    let (room, address, starts) = (a.label(), a.label(), [0u32; 15])
+    let (room, address, starts) = (a.label(), a.label(), [0u32; 17])
     a.place(room)
     // `enter`: a list comes with its length behind it, and then the place where that begins.
     a.address(8, room)
@@ -276,13 +280,17 @@ fn shared_code(lay: Layout, at: u32) -> (Vec<u32>, Vec<u32>) {
     a.cbz32(14, rises)
     a.ret()
     // The second code goes on in the first one, with the instruction in 9 and at the place in 11. How often that still may happen to this instruction is a byte in `Machine.left`.
+    // With this bit in 10 it was no mistake of the second code: then nobody counts it.
     a.place(labels[EXIT])
+    let quietly = a.label()
+    a.tbnz(10, NOT_COUNTED.trailing_zeros().to_u32(), quietly)
     a.load(8, VM, x.left)
     a.add_half(8, 8, 9, 0)
     a.load8(14, 8)
     a.sub32_n(14, 14, 1)
     a.store8(14, 8)
     a.cbz32(14, rises)
+    a.place(quietly)
     a.address(8, room)
     a.add_half(8, 8, 11, 2)
     a.br(8)
@@ -311,6 +319,11 @@ fn shared_code(lay: Layout, at: u32) -> (Vec<u32>, Vec<u32>) {
     poke(mut a, lay)
     a.place(labels[APPEND])
     append(mut a, lay)
+    a.place(labels[MAKE])
+    make(mut a, lay)
+    a.place(labels[GROW])
+    a.with_all_kept(x, GROWS, { mut a => { a.mov32(2, 9); a.or(2, 2, 10, 32) } })
+    a.ret()
     a.place(labels[SET])
     set_prop(mut a, lay)
     a.place(labels[GLOBAL])
@@ -668,6 +681,136 @@ priv fn poke(mut a: Asm, lay: Layout) {
     a.place(kinds[AS_F64])
     a.store_f(0, 8)
     a.knows()
+    a.place(no)
+    a.knows_not()
+}
+
+/// In 10 for `EXIT`.
+const NOT_COUNTED: u64 = 1 << 32
+
+/// Has Blood do something that no value in a register depends on, and gives all of them back, but for 8, 9, 11, 13 and 17. `asks` puts what Blood gets into 2. Says whether all slots are still where they
+/// were: if not, nobody may use an address among them that he had before.
+priv fn Asm.with_all_kept(mut a: Asm, x: InVm, how: u32, asks: fn(mut Asm)) {
+    let fractions: [u32; 20] = [4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+    for i in 0..4u32 { a.store_two(2 * i, 2 * i + 1, SP, KEPT + 16 * i) }
+    a.store_two(10, 12, SP, KEPT + 64)
+    a.store_two(14, 16, SP, KEPT + 80)
+    a.store_two(LINK, 15, SP, KEPT + 96)
+    for i in 0..20u32 { a.store_f(fractions[i], SP, KEPT + 112 + 8 * i) }
+    asks(mut a)
+    a.load(8, SP, HELPERS)
+    a.load_two(16, 3, 8, how * 16)
+    a.load(0, SP, PAGE)
+    a.load(1, SP, COMMONS)
+    a.call(16)
+    a.load(OBJS, VM, x.objs)
+    a.mov(17, SLOTS)
+    a.load(SLOTS, VM, x.slots)
+    for i in 0..4u32 { a.load_two(2 * i, 2 * i + 1, SP, KEPT + 16 * i) }
+    a.load_two(10, 12, SP, KEPT + 64)
+    a.load_two(14, 16, SP, KEPT + 80)
+    a.load_two(LINK, 15, SP, KEPT + 96)
+    for i in 0..20u32 { a.load_f(fractions[i], SP, KEPT + 112 + 8 * i) }
+    a.cmp(17, SLOTS)
+}
+
+/// A byte of the `js.Vm`, which can be further away than an instruction reaches for one.
+priv fn Asm.byte_of_vm(mut a: Asm, to: u32, at: u32) {
+    if at < 4096 { return a.load8(to, VM, at) }
+    a.load32(to, VM, at / 4 * 4)
+    a.bits_of(to, to, at % 4 * 8, 8)
+}
+
+/// Makes an object. In: its shape in 12, how many slots it has in 10 and the class of that in 16, and its flags in 14, with its `Quick` in the byte above. Out, if that can be done here: the object in 9,
+/// its cell in 11, and the address of its slots in 13, which all are `undefined`. Of what kind it is, whoever wants it writes down. Uses 8, 15 and 17.
+priv fn make(mut a: Asm, lay: Layout) {
+    let (again, waits) = (a.label(), a.label())
+    a.place(again)
+    a.byte_of_vm(8, lay.of_vm.waits)
+    a.cbnz32(8, waits)
+    make_one(mut a, lay, again, false)
+    a.place(waits)
+    make_one(mut a, lay, again, true)
+}
+
+/// `waits`: a builtin waits for a script, so the number of the cell goes onto a list as well.
+priv fn make_one(mut a: Asm, lay: Layout, again: Label, waits: bool) {
+    let (no, bare, stock, fill, done, x) = (a.label(), a.label(), a.label(), a.label(), a.label(), lay.of_vm)
+    a.load(8, VM, x.ahead)
+    a.cbnz(8, no)
+    a.load(15, VM, x.debt)
+    a.add(15, 15, 10, 3)
+    a.add_n(15, 15, 64)
+    a.load(8, VM, x.limit)
+    a.cmp(15, 8)
+    a.b_if(.NotLower, no)
+    if waits {
+        a.load(13, VM, x.made + 8)
+        a.load(8, VM, x.made + 16)
+        a.cmp(13, 8)
+        a.b_if(.NotLower, stock)
+    }
+    a.load(17, VM, x.free_objs + 8)
+    a.cbz(17, stock)
+    a.cbz32(10, bare)
+    a.load(8, VM, x.free_slots)
+    a.add(8, 8, 16, 4)
+    a.add(8, 8, 16, 3)
+    a.load_two(9, 13, 8)
+    a.cbz(13, stock)
+    a.sub_n(13, 13, 1)
+    a.store(13, 8, 8)
+    a.load32_at(13, 9, 13)
+    a.place(bare)
+    a.store(15, VM, x.debt)
+    a.sub_n(17, 17, 1)
+    a.store(17, VM, x.free_objs + 8)
+    a.load(8, VM, x.free_objs)
+    a.load32_at(9, 8, 17)
+    if waits {
+        a.load(8, VM, x.made)
+        a.load(11, VM, x.made + 8)
+        a.add(8, 8, 11, 2)
+        a.store32(9, 8)
+        a.add_n(11, 11, 1)
+        a.store(11, VM, x.made + 8)
+    }
+    a.load(8, VM, x.used_objs)
+    a.right32(11, 9, 6)
+    a.add_half(8, 8, 11, 3)
+    a.load(11, 8)
+    a.set(17, 1)
+    a.left_by(17, 17, 9)
+    a.or(11, 11, 17)
+    a.store(11, 8)
+    a.cell(11, 9)
+    a.store32(12, 11, lay.shape)
+    a.store8(14, 11, lay.flags)
+    a.right32(8, 14, 8)
+    a.store8(8, 11, lay.quick)
+    a.realm(8, x)
+    a.store8(8, 11, lay.realm)
+    a.or(9, TAG, 9)
+    a.cbz32(10, done)
+    a.store32(13, 11, lay.shape + 4)
+    a.store8(16, 11, lay.class)
+    a.add_half(13, SLOTS, 13, 3)
+    a.sub_n(8, YES, 3)
+    a.add(17, 13, 10, 3)
+    a.place(fill)
+    a.sub_n(17, 17, 16)
+    a.store_two(8, 8, 17)
+    a.cmp(17, 13)
+    a.b_if(.NotEqual, fill)
+    a.place(done)
+    a.knows()
+    // Blood has more of them, unless it had none a moment ago.
+    a.place(stock)
+    a.tbnz(14, 16, no)
+    a.set(8, 1 << 16)
+    a.or(14, 14, 8)
+    a.with_all_kept(x, STOCKS, { mut a => a.mov32(2, 16) })
+    a.b_if(.Equal, again)
     a.place(no)
     a.knows_not()
 }
