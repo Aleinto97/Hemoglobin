@@ -443,9 +443,11 @@ struct Page {
     /// When the user last did something in it, and what they did with their hands: agents and frames count for `touched`, too.
     touched: u64 = 0
     used: u64 = 0
-    /// Whether they did, or in the page that led here: `page.Opening.acted`. Until its document is there, the origin of that one if they did.
+    /// Whether they did, or in the page that led here: `page.Opening.acted`.
     acted: bool = false
-    acted_at: str = ""
+    /// `page.Opening.may_sound`. Until its document is there, `led_by` is the origin of whoever led here, if that may be heard.
+    may_sound: bool = false
+    led_by: str = ""
     /// It had the mouse for itself and gave it back, so it may take it again without a click.
     gave_mouse: bool = false
     /// Where the user can type in it, or nowhere.
@@ -1554,6 +1556,7 @@ fn Browser.tell_shown(mut b: Browser, k: u64, shown: bool) {
     let window = b.fronts[k].id
     for t in 0..b.tabs.len() {
         if !(b.shows_at(k, t) || b.all_shown && b.tabs[t].window == window) { continue }
+        if shown { b.tabs[t].was_shown = true }
         for i in b.pages_in(t) { b.pages[i].send(.Shown(shown)) }
         // A window gives the keyboard to its page itself.
         if (!shown || b.fronts[k].is_behind) && b.page(b.tabs[t].live) is .Some(i) && b.pages[i].is_open { b.pages[i].send(.Focused(shown)) }
@@ -1809,6 +1812,9 @@ pub fn Browser.got_mouse(mut b: Browser, number: u32) { if b.page(number) is .So
 fn Browser.touch(mut b: Browser, i: u64) needs { std.sys.Clock } {
     b.pages[i].touched = std.sys.Clock.now()
     b.pages[i].acted = true
+    if !std.mem.replace(mut b.pages[i].may_sound, true) {
+        for n in b.children_of(b.pages[i].number) { if b.page(n) is .Some(k) && b.pages[k].is_open && b.lets_sound(n) { b.pages[k].send(.MaySound) } }
+    }
     if b.tab(b.tab_with(b.pages[i].number)) is .Some(t) { b.tabs[t].note_use() }
 }
 
@@ -1933,10 +1939,9 @@ fn Browser.load_now(mut b: Browser, id: u32, from: Option<u32>, move n: page.Nav
         b.pages[i].initiator = lead.clone()
         b.pages[i].sandbox = b.tabs[t].sandbox.clone()
         b.pages[i].came = if how is .To(at) { if at == b.tabs[t].at { .Again } else { .Back } } else { .Anew }
-        // Nobody else can say so: not a page around this one, one that sends a tab elsewhere that it opened before, or who typed the address. Nobody wants to hear
-        // a new tab before they see it.
-        let leads = from == .Some(live) || b.tabs[t].visits.is_empty() && from == .Some(b.tabs[t].opened_by) && b.is_shown(id)
-        if leads && !(how is .To(_)) && from is .Some(f) && b.page(f) is .Some(o) && b.pages[o].acted { b.pages[i].acted_at = b.pages[o].origin.clone() }
+        // Nobody else can say so: not a page around this one, one that sends a tab elsewhere that it opened before, or who typed the address.
+        let leads = from == .Some(live) || b.tabs[t].visits.is_empty() && from == .Some(b.tabs[t].opened_by)
+        if leads && !(how is .To(_)) && from is .Some(f) && b.page(f) is .Some(o) && b.pages[o].may_sound { b.pages[i].led_by = b.pages[o].origin.clone() }
         if way != 0 { b.pages[i].way = way }
     }
     if way == 0 { driver.note(mut b, number, "", .Starts) }
@@ -2401,7 +2406,9 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
     b.pages[i].is_open = true
     b.pages[i].url = address.clone()
     b.pages[i].origin = origin.clone()
-    b.pages[i].acted = url.is_same_site(b.pages[i].acted_at, origin)
+    b.pages[i].may_sound = url.is_same_site(b.pages[i].led_by, origin)
+    // In a new tab nobody did anything yet.
+    b.pages[i].acted = b.pages[i].may_sound && b.page(old) is .Some(o) && b.pages[o].acted
     b.pages[i].storage = b.storage_for(t, number, address, origin)
     b.pages[i].controller = if b.pages[i].reload_all { 0 } else { b.controller_for(b.pages[i].storage.clone(), address) }
     let storage = b.pages[i].storage.clone()
@@ -2422,6 +2429,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
     let v = b.tabs[t].visit()
     let costume = b.costume(t, i)
     let (entries, entry) = b.entries(t, number)
+    if b.is_shown(id) { b.tabs[t].was_shown = true }
     b.pages[i].send(.Open(page.Opening {
         entries, entry, before: entry_before(before, origin), replaces: g.how is .Replace,
         url: address.clone(), referrer, cookies: b.net.page_cookies(number),
@@ -2429,7 +2437,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
         history_length: b.tabs[t].visits.len().to_u32(), state: if v is .Some(x) { x.state.clone() } else { .None },
         scroll_y: if v is .Some(x) { x.scroll_y } else { 0.0 }, typed: move typed, restart_at, user_agent: costume.user_agent.clone(), languages: costume.languages.clone(),
         zone_offset: zone_minutes(), zone_name: costume.zone_name.clone(), costume, scripts: b.scripts_for(address), trusted: false,
-        waited: b.pages[i].waited(), came, acted: b.pages[i].acted, place: b.place_in(t), name: b.pages[i].name.clone(), has_opener: b.tabs[t].opener.is_some() && !b.tabs[t].is_cut, shows_screens: b.shows_screens && b.has_window(t), has_little: b.has_window(t),
+        waited: b.pages[i].waited(), came, acted: b.pages[i].acted, may_sound: b.pages[i].may_sound, is_behind: !b.tabs[t].was_shown && b.has_window(t), place: b.place_in(t), name: b.pages[i].name.clone(), has_opener: b.tabs[t].opener.is_some() && !b.tabs[t].is_cut, shows_screens: b.shows_screens && b.has_window(t), has_little: b.has_window(t),
         may_open: b.lets_pages_open(), has_keys: b.has_keys(), driven: driver.words_for(b, number), controller: b.controller_state(b.pages[i].controller),
         seen: if b.options.window && !b.is_driven && b.profile.folder != "" && is_ours(b.tabs[t].user) { .Some(b.profile.seen_from(origin)) } else { .None },
         top: number, sandbox: b.pages[i].sandbox.clone(), policies: b.pages[i].policies.clone(), isolated: b.pages[i].is_isolated,
