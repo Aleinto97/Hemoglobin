@@ -38,7 +38,7 @@ const TOOLS: str = r##"
 "##
 
 /// Who speaks to us.
-priv struct Client {
+struct Client {
     way: Way
     inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     /// They wait for each other: they are about the same page.
@@ -50,19 +50,35 @@ priv struct Client {
 /// Serves one client until it closes our standard input. The answer is the exit status.
 fn serve_mcp(mut way: Way) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } {
     let options = Options { may_show: true, ..way.options() }
-    let (c, input) = (Client { way: way.clone() }, if std.os.target() is .Windows { pipes_as_socket(0, 0) ?? return 1 } else { 0 })
+    let input = if std.os.target() is .Windows { pipes_as_socket(0, 0) ?? return 1 } else { 0 }
     let r = try with_browser(move options, { mut b =>
+        b.client = .Some(Client { way: way.clone() })
         b.look_at(input)
         while !b.host.is_over {
             for n in b.wait([], .None) {
-                if c.hear(mut b, n) { continue }
-                if n is .Opens(id) { ui.show(mut b, id, { mut b, move n => if c.hear(mut b, n) { .None } else { .Some(n) } }) catch { window.NoDisplay { why } => b.stay_in(why) } }
+                if b.tell_client(n) { continue }
+                if n is .Opens(id) && b.show_with_client(id) is .Some(why) { b.stay_in(why) }
             }
         }
         b.ends_all = true
     })
     if r is .Err(e) { return complain(if e.kind == .Exists { has_another(way.profile) } else { "The browser could not start: ${e.kind.message()}" }) }
     0
+}
+
+/// Shows its windows until it ends, beginning with this one. Answers why that can't be.
+// Apart from its caller, since a build for release with Blood 0.0.28 lets nobody write to `b` any more in a function that gave `ui.show` a closure which uses the system.
+priv fn Browser.show_with_client(mut b: Browser, id: u32) -> Option<str> needs { ui.Desk, std.sys.Unix, std.sys.Stdio } {
+    ui.show(mut b, id, { mut to, move n => if to.tell_client(n) { .None } else { .Some(n) } }) catch { window.NoDisplay { why } => return .Some(why) }
+    .None
+}
+
+/// Whether this was for the client.
+priv fn Browser.tell_client(mut b: Browser, n: News) -> bool needs { Machine, std.sys.Unix, std.sys.Stdio } {
+    let .Some(c) = move std.mem.replace(mut b.client, .None) else { return false }
+    let is_its = c.hear(mut b, n)
+    b.client = .Some(move c)
+    is_its
 }
 
 /// Takes what is for the client. When it is gone and has all its answers the browser is over.
