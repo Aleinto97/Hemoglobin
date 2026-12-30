@@ -535,6 +535,7 @@ test "a request goes out once more when its connection fell silent, and when the
     // Behind it: how long the system waits for an acknowledgement.
     for (method, was_used, tries, want, time) in [
         ("GET", false, 0u32, [true, true, false], REPEAT_TIME), ("GET", false, 1, [false, false, false], 0i32), ("GET", true, 0, [true, true, true], REPEAT_TIME), ("GET", true, 2, [true, true, true], REPEAT_TIME),
+        ("GET", true, 3, [false, false, false], OLD_CONN_TIME),
         ("DELETE", false, 0, [false, false, false], 0), ("DELETE", true, 0, [true, true, true], REPEAT_TIME),
         // Who knows whether the server acted on it?
         ("POST", false, 0, [false, false, false], 0), ("POST", true, 0, [false, false, false], OLD_CONN_TIME),
@@ -589,20 +590,28 @@ test "requests whose new connection gets no answer have others made for all of t
 
 test "a request that still dials when the computer comes to another network dials again at once" {
     provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
-        assert online { net, mut l, site, seen =>
-            let secure = site.replace("http:", "https:")
-            pretend(net, mut l, site, "$secure/", .Local)
-            let network = Network {}
-            network.note(net, SECOND, .Some([std.sys.Ipv4Addr.from_bits(1)]))
-            // The server speaks no TLS: this waits for its hello.
-            net.fetch(1, request(2, "$secure/say?body=2"))
-            for _ in 0..900 { if count(seen).1 >= 2 { break }; std.tasks.sleep(std.time.millis(1)) ?? () }
-            assert count(seen).1 == 2
-            network.note(net, SECOND, .Some([std.sys.Ipv4Addr.from_bits(2)]))
-            for _ in 0..500 { if count(seen).1 >= 3 { break }; std.tasks.sleep(std.time.millis(1)) ?? () }
-            assert count(seen).1 == 3
-            leave_one(net, site, secure)
-            assert finish(net, mut l, 1, 2).body == "2"
+        // Another address instead of the old one, and one more, once it has looked around for a free connection.
+        let ways: Vec<(Vec<u32>, i64)> = [([2], 10), ([1, 2], 1300)]
+        for (all, pause) in ways {
+            assert online { net, mut l, site, seen =>
+                let secure = site.replace("http:", "https:")
+                pretend(net, mut l, site, "$secure/", .Local)
+                let (network, look) = (Network {}, Network {})
+                network.note(net, SECOND, .Some([std.sys.Ipv4Addr.from_bits(1)]))
+                assert look.sample(net, SECOND) == 0
+                // The server speaks no TLS: this waits for its hello.
+                net.fetch(1, request(2, "$secure/say?body=2"))
+                for _ in 0..900 { if count(seen).1 >= 2 { break }; std.tasks.sleep(std.time.millis(1)) ?? () }
+                std.tasks.sleep(std.time.millis(pause)) ?? ()
+                // Nobody else asks for anything meanwhile, so somebody has to look.
+                assert look.sample(net, 2 * SECOND) == 3 * SECOND
+                let made = count(seen).1
+                network.note(net, SECOND, .Some([std.sys.Ipv4Addr.from_bits(a) for a in all]))
+                for _ in 0..500 { if count(seen).1 > made { break }; std.tasks.sleep(std.time.millis(1)) ?? () }
+                assert made >= 2 && count(seen).1 == made + 1
+                leave_one(net, site, secure)
+                assert finish(net, mut l, 1, 2).body == "2"
+            }
         }
     }
 }
