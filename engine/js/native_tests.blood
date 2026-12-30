@@ -286,6 +286,49 @@ test "objects, scopes and functions are the same when machine code makes them, a
     }
 }
 
+test "names that a script puts together are written in machine code as they are without it" {
+    let script = """
+        (() => {
+            const out = [], show = v => typeof v === 'function' ? 'f' + Object.keys(v) : typeof v !== 'object' || !v ? String(v) : '{' + Object.getOwnPropertyNames(v).filter(k => k !== 'callee').map(k => { const d = Object.getOwnPropertyDescriptor(v, k); return k + ':' + ('value' in d ? typeof d.value === 'object' ? 'o' : typeof d.value === 'function' ? 'f' : String(d.value) : 'get') + d.writable + d.enumerable }) + '}'
+            const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'length', 'x1', '0', '7', '-0', '1.5', 'constructor', 'toString', '__proto__', 'size', 'more']
+            const put = (o, k, v) => { o[k] = v; return o }, strictly = function (o, k, v) { 'use strict'; o[k] = v; return o }
+            const make = [() => ({}), () => ({ a: 1 }), () => ({ a: 1, b: 2, c: 3, d: 4 }), () => Object.freeze({ a: 1 }), () => Object.seal({ a: 1, b: 2 }), () => Object.preventExtensions({ a: 1 }), () => [1, 2], () => Object.create({ a: 1 }), () => Object.create({ set a(v) { out.push('set ' + v) }, get b() { return 1 } }),
+                () => Object.create(Object.freeze({ a: 1 })), () => Object.defineProperty({ b: 1 }, 'a', { value: 1, writable: false }), () => ({ get a() { return 5 }, set b(v) { this.z = v } }), () => function f() {}, () => new Uint8Array(3), () => new Proxy({}, { set(t, k, v) { t[k] = [v]; return true } }), () => new String('text'),
+                () => Object.create(null), () => (function () { return arguments })(1, 2), () => new Map(), () => new Date(0), () => class { static a = 1 }]
+            for (let round = 0; round < 9; round++) for (const m of make) for (const f of [put, strictly]) {
+                const o = m()
+                for (const k of names.slice(round % 4)) try { f(o, k, k === '__proto__' ? { up: round } : round) } catch (e) { out.push(e.name) }
+                out.push(show(o))
+            }
+            // What others inherit from gets a name, or loses one, and then these have a say in it.
+            const base = {}, over = () => Object.create(base)
+            for (let i = 0; i < 60; i++) {
+                if (i === 40) Object.defineProperty(base, 'q', { set(v) { out.push('up ' + v) }, configurable: true })
+                if (i === 50) delete base.q
+                out.push(show(put(put(over(), 'p', i), 'q', i)))
+            }
+            // With what a function knows of the objects by then, some of which are the same.
+            const mix = (k, l, v) => { const o = {}, p = o, q = { a: 1 }; o.a = v; o[k] = 2; p.z = o.a; q[l] = o; p[l] = q.a; q.a = 5; o.y = p.z; q[k] = o.y; p.w = 1; o.v = 2; return [o.a, p.z, q.a, o[k], p.y, o.w + p.v, Object.keys(o).join(''), Object.keys(q).join('')] }
+            for (let i = 0; i < 90; i++) out.push(mix(names[i % 11], names[(i * 7 + 3) % 13], i).map(v => typeof v === 'object' ? 'o' : v).join('/'))
+            const table = {}; for (let i = 0; i < 400; i++) put(table, 'n' + i % 150, i); out.push(Object.keys(table).length, table.n149)
+            const words = {}; for (const w of 'a b a c b a d e f g h i j k l a b c'.split(' ')) words[w] = (words[w] || 0) + 1; out.push(show(words))
+            return out.join(';;')
+        })()
+        """
+    for (hot, warm, leaves) in [(30u16, 300u16, 60u32), (2, 3, 1), (5, 1, 4)] {
+        let (quick, slow) = (page.Page.new(), page.Page.new())
+        jit.open_mimic(mut quick)
+        quick.vm.exec.machine.hot = hot
+        quick.vm.exec.machine.warm = warm
+        quick.vm.exec.machine.leaves = leaves
+        quick.vm.kept.is_doubted = true
+        quick.vm.debt_limit = 200_000
+        let (want, got) = (eval_all(mut slow, script).split(";;"), eval_all(mut quick, script).split(";;"))
+        assert want.len() == got.len() && want.len() > 1000 && quick.vm.exec.machine.made > 2 && quick.vm.kept.wrong == ""
+        for i in 0..want.len() { assert "$i: ${got[i]}" == "$i: ${want[i]}" }
+    }
+}
+
 test "global variables of several scripts are told apart in machine code" {
     let (quick, slow) = (page.Page.new(), page.Page.new())
     jit.open_mimic(mut quick)
