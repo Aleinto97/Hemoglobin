@@ -349,7 +349,7 @@ fn Maker.make_keen(mut m: Maker, vm: js.Vm, code: u32, from: u32, to: u32, scope
         if pc + size > to { break }
         let more = if size == 2 { vm.exec.code[pc + 1] } else { js.Word.of(0) }
         // Who asks Blood where to go comes there from outside.
-        if w.kind() == .Switch && more.bits() < vm.exec.switches.len() {
+        if w.kind() == .Switch && more.bits() < vm.exec.switches.len() && (strikes.contains(pc) || ways_of(vm, more).is_none()) {
             for way in vm.exec.switches[more.bits()].values_view() { if way >= from && way < to { m.look.roads[(way - from).to_u64()] = .Bare } }
             if pc + size < to { m.look.roads[(pc + size - from).to_u64()] = .Bare }
         }
@@ -413,6 +413,81 @@ priv fn Maker.plainly(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word) {
     let next = m.pc + m.size
     if next < m.to { let _ = m.bare_road(next) }
     m.one(vm.exec, w, more)
+}
+
+/// Where a `Switch` goes for whole numbers and for names.
+priv struct Choices { numbers: Vec<(u32, u32)>, names: Vec<(u32, u32)> }
+
+/// The numbers of a `Switch` are at most so far apart that each between them gets a place in a row, and there are so many names.
+priv const LONGEST_ROW: u32 = 400
+priv const MOST_NAMES: u64 = 40
+
+/// `None` if there is something else in its table, or too much. In their order, as a map has none.
+priv fn ways_of(vm: js.Vm, more: js.Word) -> Option<Choices> {
+    if more.bits() >= vm.exec.switches.len() { return .None }
+    let ways = Choices { numbers: [], names: [] }
+    for (bits, to) in vm.exec.switches[more.bits()].entries() {
+        let v = js.Value { bits }
+        if v.is_symbol() { ways.names.push((bits.to_u32(), to)) } else {
+            if !v.is_num() || !(v.as_num() >= 0.0 && v.as_num() < 1.0e9) || v.as_num() != v.as_num().to_u32().to_f64() { return .None }
+            ways.numbers.push((v.as_num().to_u32(), to))
+        }
+    }
+    ways.numbers.sort_by { a, b => a.0.cmp(b.0) }
+    ways.names.sort_by { a, b => a.0.cmp(b.0) }
+    let n = ways.numbers.len()
+    if ways.names.len() > MOST_NAMES || n > 0 && ways.numbers[n - 1].0 - ways.numbers[0].0 > LONGEST_ROW { .None } else { .Some(move ways) }
+}
+
+/// Goes where the table of a `Switch` says. Uses 8, 9 and 11.
+priv fn Maker.keen_switch(mut m: Maker, r: u32, ways: Choices) {
+    let (next, other) = (m.a.label(), m.a.label())
+    // Both have to be there before the ways part.
+    let (f, x) = (if ways.numbers.is_empty() { 0u32 } else { m.value_f(r) }, if ways.names.is_empty() { 0u32 } else { m.value(r) })
+    if !ways.numbers.is_empty() {
+        let (first, last, row) = (ways.numbers[0].0, ways.numbers[ways.numbers.len() - 1].0, m.a.label())
+        m.a.whole32(9, f)
+        m.a.f_from_whole32(0, 9)
+        m.a.cmp_f(0, f)
+        // What is no number is unordered, and goes there, too.
+        m.a.b_if(.NotEqual, other)
+        if first != 0 {
+            m.a.set(8, first.to_u64())
+            m.a.sub32(9, 9, 8)
+        }
+        m.a.cmp32_n(9, last - first)
+        m.a.b_if(.Higher, next)
+        m.a.address(8, row)
+        m.a.add_half(8, 8, 9, 2)
+        m.a.br(8)
+        m.a.place(row)
+        let k = 0u64
+        for n in first..last + 1 {
+            let l = if ways.numbers[k].0 == n {
+                k += 1
+                m.road(ways.numbers[k - 1].1)
+            } else { next }
+            m.a.b(l)
+        }
+    }
+    m.a.place(other)
+    if !ways.names.is_empty() {
+        let out = m.out()
+        m.a.right(8, x, 48)
+        m.a.set(9, js.STRING >> 48)
+        m.a.cmp32(8, 9)
+        m.a.b_if(.NotEqual, next)
+        m.a.text(11, x, m.lay)
+        m.a.load32(9, 11, m.lay.text_key)
+        // Nobody knows yet whether it is a name.
+        m.a.cbz32(9, out)
+        for (name, to) in ways.names {
+            let l = m.road(to)
+            m.a.cmp32_to(9, name, 8)
+            m.a.b_if(.Equal, l)
+        }
+    }
+    m.a.place(next)
 }
 
 // --- What instructions remember -----------------------------------------------------------------
@@ -1298,6 +1373,7 @@ priv fn Maker.keen_one(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word, all_s
             m.look.is_over = true
         }
         .Switch => {
+            if strikes == 0 && ways_of(vm, more) is .Some(ways) { return m.keen_switch(ra, ways) }
             m.look.plainly = true
             m.one(vm.exec, w, more)
             m.look.is_over = true
