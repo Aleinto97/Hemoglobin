@@ -647,11 +647,19 @@ priv fn Work.narrow(mut w: Work, p: Passage, from: Spot, end: Spot, rooms: Vec<(
     out.append_move(move lines)
 }
 
-/// Whether an element ends at item `i` that has nothing in it and began where the line can end. It stays on the line then.
+/// Whether an element ends at item `i` that has nothing in it, or only others like that, and began where the line can end. It stays on the line then.
 priv fn Passage.is_empty_pair(p: Passage, i: u32, mark: Spot) -> bool {
-    let at = i
-    while at > 1 && p.items[at - 1].kind == .Float { at -= 1 }
-    at > 0 && p.items[at - 1].kind == .Open && mark == Spot { item: at - 1, ..START }
+    let (at, inside) = (i, 1u32)
+    while at > mark.item && inside > 0 {
+        at -= 1
+        match p.items[at].kind {
+            .Open => inside -= 1
+            .Close => inside += 1
+            .Float => {}
+            _ => return false
+        }
+    }
+    inside == 0 && mark == Spot { item: at, ..START }
 }
 
 /// Whether an element that has nothing in it ends right before item `i`.
@@ -936,7 +944,8 @@ fn Work.fill_line(
     let mark_free = 0.0f32
     // How much of that has to fit: no spaces, and no edges after them.
     let solid = x
-    let begun = false
+    // `laden`: and something out of the flow or a text with a reading came in them.
+    let (begun, laden) = (false, false)
     let (hyphen, sign) = (false, 0u32)
     // Where the last word begins in the text of `p`: here, behind the last place where a line may end, or with the element that it goes on in.
     let begins = 0u32
@@ -967,6 +976,7 @@ fn Work.fill_line(
             .Open => {
                 x += w.edge(item.box, true)
                 tail += w.kept_edge(item.box)
+                laden = laden && begun
                 begun = true
                 continue
             }
@@ -987,12 +997,7 @@ fn Work.fill_line(
                     if loose is .Some(stop) { return Stop { late, ..stop } }
                     if moves && (l > left || r < right) { return Stop { to: from, width: 0.0, trim, hyphen: false, forced: false, narrow: true, late } }
                 }
-                if begun && p.is_empty_pair(i, mark) {
-                    begun = false
-                    mark = Spot { item: i + 1, ..START }
-                    mark_x = x
-                    if hang == 0.0 { solid = x }
-                }
+                begun = begun && !p.is_empty_pair(i, mark)
             }
             .Absolute => {
                 if goal == .Room && any && x - hang > room + slack && i >= kept {
@@ -1003,6 +1008,7 @@ fn Work.fill_line(
                     last_out = .Some(Stop { to: mark, width: w.ended(mark_x + mark_free, hang, trim, room) + mark_tail, trim, hyphen: false, forced: false, narrow: false, late: NOWHERE })
                 }
                 begun = (begun || p.is_behind_nothing(i)) && !p.is_behind_space(i)
+                laden = begun
             }
             .Base if p.opens(item) => {
                 let c = p.rubies[item.from]
@@ -1032,6 +1038,7 @@ fn Work.fill_line(
                 near = FAR_AWAY
                 hover = (0.0, 0.0)
                 begun = true
+                laden = true
                 if tight > 0 || c.short { tight += 1 }
                 continue
             }
@@ -1257,6 +1264,8 @@ fn Work.fill_line(
             }
             _ => {}
         }
+        // Where not even the spaces at its end had room, elements stay on it up to the last empty one or float that comes before anything else in them, as in Chrome: site/px-empty4.html.
+        if begun && !laden && any && item.kind is .Close | .Float && mark_x > room + slack { begun = false }
         if !begun {
             mark = Spot { item: i + 1, ..START }
             mark_x = x
