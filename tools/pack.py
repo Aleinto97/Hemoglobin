@@ -110,14 +110,14 @@ def clang_for_all(folder):
     # Of two such options the linker follows the last. And only what the profile knows to run seldom is made small: neither what it never saw, such as films,
     # nor all that isn't among the hottest, which LLVM makes small as well once a profile has more than 12,500 hot places. And in very large functions it
     # looks at what uses an address only up to 100 times, unless told otherwise: the interpreter of scripts read its largest lists by a detour by that.
-    more = '-Wl,-mllvm,-pgso-cold-code-only -Wl,-mllvm,-cgp-max-address-users-to-scan=100000' + ('' if MAC else ' -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting')
+    more = '-mcpu=apple-m1 -Wl,-mllvm,-pgso-cold-code-only -Wl,-mllvm,-cgp-max-address-users-to-scan=100000' + ('' if MAC else ' -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting')
     # The linker of a Mac takes the list of what a start runs, and then of what else ever ran, as it is. Nearly all of that is the same on Linux, only that each name
     # has a line in front here. A start from the disk reads 19 MB of the program with it, and 28 without.
     if MAC and fetched('hemo-linux-aarch64.order.xz', folder / 'order'):
         (folder / 'order').write_text(re.sub('^(?=.)', '_', (folder / 'order').read_text(), flags=re.M))
         more += ' -Wl,-order_file,"${0%/*}/order"'
     clang.write_text(f'''#!/bin/sh
-case " $* " in *" -c "*) exec clang "$@";; esac
+case " $* " in *" -c "*) for in; do :; done; sed -i 's/"target-cpu"="generic"/"target-cpu"="apple-m1"/' "$in"; exec clang "$@";; esac
 exec clang "$@" {more}
 ''')
     # The linker puts what runs most in front, by who calls whom. What it doesn't know that of, and what only a window needs, lies all over the other half of the
@@ -126,7 +126,7 @@ exec clang "$@" {more}
     # they come last by themselves. No path that changes may stand in here, as Blood names the parts of the program after this file.
     if not MAC and fetched(f'hemo-linux-{CPU}.order.xz', folder / 'order'):
         clang.write_text(f'''#!/bin/sh
-case " $* " in *" -c "*) exec clang "$@";; *" -flto=thin "*) ;; *) exec clang "$@" {more};; esac
+case " $* " in *" -c "*) for in; do :; done; sed -i 's/"target-cpu"="generic"/"target-cpu"="apple-m1"/' "$in"; exec clang "$@";; *" -flto=thin "*) ;; *) exec clang "$@" {more};; esac
 here=${{0%/*}}
 clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,-Map="$here/map" || exit
 sed -n 's/.*:(\\.text\\.\\(.*\\))$/\\1/p' "$here/map" > "$here/names"
