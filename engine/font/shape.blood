@@ -2,7 +2,7 @@
 /// as is remembered.
 namespace font
 
-/// Shaped words. Distances are in em's, so that one entry serves all sizes.
+/// Shaped words. Distances are in units of their fonts, so that one entry serves all sizes.
 pub struct Words {
     /// By a hash of the text and the stack.
     priv index: Map<u64, Word>
@@ -92,7 +92,7 @@ pub fn turn_around(mut glyphs: Vec<Glyph>, from: u64, to: u64) {
 /// to left, and then `turn_around` has to follow. Spacing properties and tabs are the caller's business.
 pub fn Fonts.shape(mut f: Fonts, q: Query, size: f32, text: str, from: u64, to: u64, back: bool, mut out: Vec<Glyph>) {
     let (first, stack) = (out.len(), f.shown_stack(q, size))
-    let (face, shown, unit, apart, low) = (NO_FACE, NO_FACE, 0.0f32, 0.0f32, 0.0f32)
+    let (face, shown, unit, apart, low) = (NO_FACE, NO_FACE, 0.0f64, 0.0f64, 0.0f32)
     let bytes: [u8] = text
     let end = std.num.min(to, bytes.len())
     // The part of a font that has the space isn't needed for text without one.
@@ -137,9 +137,8 @@ pub fn Fonts.shape(mut f: Fonts, q: Query, size: f32, text: str, from: u64, to: 
                 apart = if q.down { 0.0 } else { f.apart(face, size) }
             }
             // An accent has no width, and stays over its letter, which the pen has passed unless it goes from right to left.
-            let (wide, x) = if g.advance == 0.0 { (0.0f32, g.x * unit - if back { 0.0 } else { apart }) } else { (g.advance * unit + apart, g.x * unit) }
-            // Distances are whole 65536ths of a pixel, as in Chrome.
-            out.push(Glyph { face: shown, id: g.id, at: start.to_u32() + g.at, advance: (wide * 65536.0 + 0.5).floor() / 65536.0, x, y: g.y * unit + low })
+            let (wide, x) = if g.advance == 0.0 { (0.0f64, g.x.to_f64() * unit - if back { 0.0 } else { apart }) } else { (g.advance.to_f64() * unit + apart, g.x.to_f64() * unit) }
+            out.push(Glyph { face: shown, id: g.id, at: start.to_u32() + g.at, advance: f.rounded(wide), x: x.to_f32(), y: (g.y.to_f64() * unit).to_f32() + low })
         }
         at = stop
     }
@@ -153,17 +152,24 @@ fn cut_size(size: f32, grid: f32) -> f32 { (size * grid * 100.0).floor() / 100.0
 /// The font size that distances go by: whole 64ths of a pixel of that.
 fn measured(size: f32, grid: f32) -> f32 { whole_64ths(cut_size(size * grid, 1.0)) / grid }
 
-/// The same for text of this size where a face shows it, which may have its letters larger or smaller.
-fn Fonts.unit(f: Fonts, face: u32, size: f32) -> f32 {
-    let by = f.faces[face].look.adjust
-    if by > 0.0 { measured(size * by, f.grid) / by } else { size }
+/// How long a unit of a face's font is in text of this size. As in Chrome it is a whole number of 65536ths of a 64th of a pixel of the screen, and what the pen moves by is
+/// one of 65536ths: tools/letter_widths.html.
+fn Fonts.unit(f: Fonts, face: u32, size: f32) -> f64 {
+    let look = f.faces[face].look
+    if look.adjust <= 0.0 { return 0.0 }
+    let own = whole_64ths(cut_size(size * look.adjust * f.grid, 1.0)) * (look.scale / look.adjust)
+    (own.to_f64() * 64.0 * 65536.0 / f.fonts[look.font].units.to_f64()).round() / 64.0 / 65536.0 / f.grid.to_f64()
+}
+
+priv fn Fonts.rounded(f: Fonts, wide: f64) -> f32 {
+    let fine = 65536.0 * f.grid.to_f64()
+    ((wide * fine + 0.5).floor() / fine).to_f32()
 }
 
 /// `Font.tracking` of a face for text of this size.
-priv fn Fonts.apart(f: Fonts, face: u32, size: f32) -> f32 {
+priv fn Fonts.apart(f: Fonts, face: u32, size: f32) -> f64 {
     let look = f.faces[face].look
-    let font = f.fonts[look.font]
-    font.tracking(size * look.adjust) / font.units * look.scale * f.unit(face, size)
+    f.fonts[look.font].tracking(size * look.adjust).to_f64() * f.unit(face, size)
 }
 
 fn whole_64ths(x: f32) -> f32 { (x * 64.0).floor() / 64.0 }
@@ -200,9 +206,8 @@ priv fn Fonts.unknown(mut f: Fonts, stack: u64, size: f32, at: u64) -> Glyph {
 
 @inline
 fn Fonts.lone_glyph(f: Fonts, face: u32, id: u32, size: f32, at: u64) -> Glyph {
-    let look = f.faces[face].look
-    let font = f.fonts[look.font]
-    Glyph { face, id, at: at.to_u32(), advance: font.advance(f.faces[face], id) / font.units * look.scale * f.unit(face, size) + f.apart(face, size), x: 0.0, y: 0.0 }
+    let wide = f.fonts[f.faces[face].look.font].advance(f.faces[face], id).to_f64() * f.unit(face, size) + f.apart(face, size)
+    Glyph { face, id, at: at.to_u32(), advance: f.rounded(wide), x: 0.0, y: 0.0 }
 }
 
 @inline
@@ -425,14 +430,13 @@ priv fn Fonts.finish_run(mut f: Fonts, stack: u64, face: u32, script: u32, next:
     f.fonts[n].arrange(plan, f.faces[face], mut f.run)
     f.fonts[n].close_up(plan, f.faces[face], next, mut f.run)
     f.run.before = f.run.pieces[f.run.pieces.len() - 1].half
-    let k = f.faces[face].look.scale / f.fonts[n].units
     // What is left of these once it has doesn't show. The other one of Mongolian, U+180E, is a narrow space.
     let selectors: Vec<u32> = if script == tag("mong") { [f.fonts[n].glyph(c) for c in [0x180Bu32, 0x180C, 0x180D, 0x180F]] } else if f.fonts[n].colors != .None { [f.fonts[n].glyph(c) for c in [PICTURE, PLAIN, 0x200D]] } else { [] }
     let down = f.stacks[stack].query.down
     for p in f.run.pieces {
         // How far down the pen goes if that isn't as usual, as less than nothing, for `stand`.
         let advance = if down && p.blank != 0 { -f.fonts[n].blank(f.faces[face], p.blank, true) } else if down && p.fall != 0.0 { -p.fall - f.fonts[n].fall(f.faces[face], p.id, f.fonts[n].units).0 } else { p.advance }
-        if p.id == 0 || !selectors.contains(p.id) { f.words.glyphs.push(Glyph { face, id: p.id, at: p.at, advance: advance * k, x: p.x * k, y: -p.y * k }) }
+        if p.id == 0 || !selectors.contains(p.id) { f.words.glyphs.push(Glyph { face, id: p.id, at: p.at, advance, x: p.x, y: -p.y }) }
     }
     if !f.fonts[n].letters.short.is_empty() { f.bring(n.to_u64(), [p.id for p in f.run.pieces], down) }
     f.run.pieces.clear()
