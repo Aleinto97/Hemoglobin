@@ -2036,15 +2036,23 @@ priv fn keep_lines(mut p: page.Page, made: dom.NodeId, around: dom.NodeId) {
     }
 }
 
-/// The HTML of a fragment with whole addresses, since it goes to another place.
+/// The HTML of a fragment with whole addresses and without comments, since it goes to another place.
 priv fn for_elsewhere(mut p: page.Page, made: dom.NodeId) -> str {
     let n = p.dom.following(made, made)
     while n.is_some() {
-        for name in ["href", "src"] {
+        for name in ["href", "src", "poster", "data"] {
             let to = p.dom.attr_or_empty(n, name)
             if to != "" { p.dom.set_attr(n, name, full_url(p, to)) }
         }
-        n = p.dom.following(n, made)
+        if p.dom.has_attr(n, "srcset") {
+            // `small.jpg 480w, large.jpg 1080w`: an address comes first and behind each comma.
+            let words = p.dom.attr_or_empty(n, "srcset").split_whitespace()
+            for i in 0..words.len() { if i == 0 || words[i - 1].ends_with(",") { words[i] = full_url(p, words[i]) } }
+            p.dom.set_attr(n, "srcset", std.text.join(words, " "))
+        }
+        let next = p.dom.following(n, made)
+        if p.dom.kind(n) == .Comment { p.dom.remove(n) }
+        n = next
     }
     htm.serialize(p.dom, made, false)
 }
@@ -2063,11 +2071,14 @@ priv fn copy_what_shows(mut p: page.Page, n: dom.NodeId, copy: dom.NodeId, end: 
     if p.css.style(n).visibility != .Visible { for x in p.dom.children(copy) { if p.dom.kind(x) == .Text { p.dom.remove(x) } } }
     let (given, had) = (p.dom.children(n), p.dom.children(copy))
     // What a slot shows is elsewhere, too.
-    let shown = css.flat_children(p.dom, n)
-    if p.dom.nodes[n.i].shadow.is_none() && !(p.dom.is_tag(n, .Slot) && shown != given) || given.len() != had.len() { return }
+    let shown = children_shown(p, n)
+    if shown == given || given.len() != had.len() { return }
     for x in had { p.dom.remove(x) }
     for x in shown { copy_shadow(mut p, x, copy, given, had, end, depth + 1) }
 }
+
+/// What an element shows of the page: neither our buttons over a film nor its words for browsers without films.
+priv fn children_shown(p: page.Page, n: dom.NodeId) -> Vec<dom.NodeId> { if p.dom.nodes[n.i].tag is .Video | .Audio { [] } else { css.flat_children(p.dom, n) } }
 
 /// Copies what a shadow tree shows into `to`. `given` stands in front of the tree, and `had` are the copies of that.
 priv fn copy_shadow(mut p: page.Page, n: dom.NodeId, to: dom.NodeId, given: Vec<dom.NodeId>, had: Vec<dom.NodeId>, end: dom.NodeId, depth: u32) {
@@ -2078,7 +2089,7 @@ priv fn copy_shadow(mut p: page.Page, n: dom.NodeId, to: dom.NodeId, given: Vec<
     p.dom.append(to, copy)
     if !p.dom.is_element(n) { return }
     write_look(mut p, n, copy, end)
-    for x in css.flat_children(p.dom, n) { copy_shadow(mut p, x, copy, given, had, end, depth + 1) }
+    for x in children_shown(p, n) { copy_shadow(mut p, x, copy, given, had, end, depth + 1) }
     if !is_selectable(p, n) { p.dom.remove(copy) }
 }
 
