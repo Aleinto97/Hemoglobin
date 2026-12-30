@@ -290,10 +290,11 @@ test "a server that was silent for a while is asked whether it is there, and is 
     provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
         assert online { net, mut _l, _site, _seen =>
             // By how many seconds nothing came and how many requests wait for something: what happens to a new one that may go out twice and to one that may not.
-            for (quiet, waiting, want) in [(2u64, 0u32, "both"), (3, 0, "asks, both"), (5, 1, "asks, both"), (10, 0, "asks, both"), (20, 0, "asks, one"), (20, 1, "asks, one"), (300, 0, "gone"), (300, 1, "asks, one")] {
+            for (quiet, waiting, want) in [(2u64, 0u32, "both"), (3, 0, "asks, both"), (5, 1, "both"), (10, 0, "asks, both"), (10, 1, "both"), (20, 0, "asks, one"), (20, 1, "asks, one"), (300, 0, "gone"), (300, 1, "asks, one")] {
                 let t = bare_traffic(waiting)
                 for may_repeat in [true, false] { t.lanes.push_linear(Lane { job: 0, head: [http.H2Field.new(":method", "GET")], stream: std.sync.Shared.new_mutex(Stream {}), may_repeat }) }
                 let is_gone = t.is_lost(SECOND, quiet * SECOND)
+                t.watch_acks()
                 t.look_around(net)
                 let i = waiting.to_u64()
                 let (once, twice) = (t.lanes[i + 1].id != 0, t.lanes[i].id != 0)
@@ -306,15 +307,11 @@ test "a server that was silent for a while is asked whether it is there, and is 
                     assert t.lanes[i + 1].id != 0
                 }
                 if want == "both" {
-                    // They went at once. If nothing follows, ask once soon, not 45 seconds later.
-                    assert !t.is_lost(2 * SECOND, 3 * SECOND) && t.asked == 0
-                    assert !t.is_lost(3 * SECOND, 4 * SECOND) && t.asked == 3 * SECOND
-                    // There is an answer to the ping but still none to the requests. Give them all their time.
-                    t.heard_from(5 * SECOND)
-                    assert !t.is_lost(30 * SECOND, 31 * SECOND) && t.asked == 0
-                    assert !t.is_lost(51 * SECOND, 52 * SECOND) && t.asked == 51 * SECOND
-                    t.heard_from(53 * SECOND)
-                    assert !t.is_lost(70 * SECOND, 71 * SECOND) && t.asked == 0
+                    // They went at once, and the server may compute for long: whether it is there the system knows.
+                    assert !t.is_lost(30 * SECOND, 30 * SECOND) && t.asked == 0 && t.is_bound
+                    assert !t.is_lost(46 * SECOND, 46 * SECOND) && t.asked == 46 * SECOND
+                    t.heard_from(47 * SECOND)
+                    assert !t.is_lost(70 * SECOND, 70 * SECOND) && t.asked == 0
                 }
                 let Traffic { conn, lanes, .. } = move t
                 for l in move lanes { l.release() }
@@ -323,6 +320,17 @@ test "a server that was silent for a while is asked whether it is there, and is 
             // One that waits for something now and then asks by itself.
             let t = bare_traffic(1)
             assert !t.is_lost(SECOND, 30 * SECOND) && t.asked == 0 && !t.is_lost(SECOND, 50 * SECOND) && t.asked == SECOND
+            let Traffic { conn, lanes, .. } = move t
+            for l in move lanes { l.release() }
+            conn.close()
+            // A purchase alone isn't asked for early. While a body goes out the server may take its time to acknowledge.
+            let t = bare_traffic(0)
+            t.watch_acks()
+            assert t.is_bound
+            t.lanes.push_linear(Lane { job: 0, head: [http.H2Field.new(":method", "POST")], stream: std.sync.Shared.new_mutex(Stream {}), size: 3 })
+            t.watch_acks()
+            assert !t.is_lost(SECOND, 9 * SECOND) && t.asked == 0 && !t.is_bound
+            assert !t.is_lost(SECOND, 11 * SECOND) && t.asked == SECOND && t.holds_post
             let Traffic { conn, lanes, .. } = move t
             for l in move lanes { l.release() }
             conn.close()
