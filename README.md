@@ -35,12 +35,14 @@ If the terminal doesn't know `hemo` yet, use the path the installer printed. On 
 
 ## Share a tab with your agent
 
-Tell your agent about it once. From then on it starts `hemo mcp` by itself:
+At a terminal on this computer, run one of these lines once. From then on your agent starts `hemo mcp` itself:
 
     claude mcp add --scope user hemo -- hemo mcp    # Claude Code
-    codex mcp add hemo -- hemo mcp                  # Codex
+    codex mcp add hemo -- hemo mcp                  # Codex CLI
 
-Then open a page in Hemoglobin, and tell your agent something like "Use hemo. I'm on this page, and the total is wrong. Could you look?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
+In a new chat, `/mcp` shows whether `hemo` is there. [Other agents and editors, and what to do if it isn't](docs/agents.md#connect-your-agent).
+
+Open a page in Hemoglobin and ask your agent: "Use hemo to look at my front tab. Why is the total wrong?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
 
     = The user has selected "NaN" in e6 <span id="total">
     = The user has the mouse on button "Pay now" e5
@@ -181,7 +183,7 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
 - `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo styles e5` says why something looks as it does: its box, and the CSS rules that apply to it with their files and lines.
-- `hemo mcp` offers the same over MCP: `claude mcp add --scope user hemo -- hemo mcp`, or `codex mcp add hemo -- hemo mcp`.
+- [Connect your agent](docs/agents.md#connect-your-agent) for the same answers over MCP, with or without a window.
 - Selenium and WebdriverIO use `hemo driver`. Playwright, from 1.57 on, and Puppeteer start `hemo` themselves. Give its path, here `./hemo`:
 
       use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
