@@ -190,6 +190,24 @@ test "what a server refused goes out again, and what it may have done does not" 
     }
 }
 
+test "the requests on a broken trunk go over one new trunk, except the purchase that went out already" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let secure = site.replace("http:", "https:")
+            pretend(net, mut l, site, "$secure/", .Local)
+            lay(net, secure)
+            for i in 2u32..4 { net.fetch(1, request(i, "$secure/say?wait=once&body=$i")) }
+            assert hears(net, mut l, seen, 3)
+            let post = page.Request { method: "POST", body: std.bytes.of_str("buy"), ..request(4, "$secure/say?deaf=1") }
+            assert ask(net, mut l, post).failed == "The server closed the connection"
+            // This is the only trunk left. The server speaks no TLS, so no other dial can carry the requests.
+            lay(net, secure)
+            for i in 2u32..4 { assert finish(net, mut l, 1, i).body == "$i" }
+            assert count(seen).0 == 6 && last(seen).contains(" HTTP/2")
+        }
+    }
+}
+
 test "a server that keeps refusing is left alone, and one that wants the old way gets it" {
     provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
         assert online { net, mut l, site, seen =>
@@ -298,6 +316,28 @@ test "a server that was silent for a while is asked whether it is there, and is 
             for l in move lanes { l.release() }
             conn.close()
         }
+    }
+}
+
+test "the system ends a trunk on which nobody acknowledges only while all that wait there can go out again" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
+        let t = bare_traffic(0)
+        for has_answered in [false, true] {
+            t.has_answered = has_answered
+            // A page that can be asked for once more, a purchase, an answer that has begun, and a body that the server may take slowly, each with a page beside it.
+            for (may_repeat, begun, size, want) in [(true, false, 0u64, REPEAT_TIME), (false, false, 0, OLD_CONN_TIME), (true, true, 0, 0i32), (true, false, 3, 0)] {
+                t.watch_acks()
+                assert t.bound == 0
+                t.lanes.push_linear(Lane { job: 0, head: [], stream: std.sync.Shared.new_mutex(Stream {}), may_repeat, begun, size })
+                t.lanes.push_linear(Lane { job: 0, head: [], stream: std.sync.Shared.new_mutex(Stream {}), may_repeat: true })
+                t.watch_acks()
+                assert t.bound == (if has_answered { want } else { 0 })
+                for l in move std.mem.replace(mut t.lanes, Vec.new_linear()) { l.release() }
+            }
+        }
+        let Traffic { conn, lanes, .. } = move t
+        for l in move lanes { l.release() }
+        conn.close()
     }
 }
 

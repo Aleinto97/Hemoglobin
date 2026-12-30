@@ -285,6 +285,10 @@ struct Traffic {
     /// When something came last, by `wall_now`, and when we asked whether anybody is there, by `Clock.now`: 0 once something came.
     heard: u64 = 0
     asked: u64 = 0
+    /// It has answered something before.
+    has_answered: bool = false
+    /// The system ends it when nobody acknowledges for so many milliseconds what goes out, or with 0 in its own time: `watch_acks`.
+    bound: i32 = 0
 }
 
 struct Block {
@@ -371,6 +375,7 @@ priv fn Traffic.run(mut t: Traffic, n: Net, mut h: Hand) needs { Outside } fails
         })
         for l in move fresh { t.lanes.push_linear(move l) }
         if t.is_lost(std.sys.Clock.now(), wall_now()) { fail .Failed("The connection to the server is lost") }
+        t.watch_acks()
         t.look_around(n)
 
         let got = t.conn.collect(n)?
@@ -401,6 +406,18 @@ priv fn Traffic.run(mut t: Traffic, n: Net, mut h: Hand) needs { Outside } fails
 }
 
 priv fn Traffic.echo_time(t: Traffic) -> u64 { if t.lanes.view_linear().any({ l => l.sent > ROOM }) { SLOW_ECHO_TIME } else { ECHO_TIME } }
+
+/// On a dead line nobody acknowledges a request. The system of a server does, even while that computes for a minute and answers no ping. So ours may end this connection
+/// as soon as one of HTTP/1.1, but only while all that wait here can go out again on another, which takes an answer before (`Net.exchange`). An answer that has begun
+/// would break off in a tunnel, and a body may be taken slowly.
+fn Traffic.watch_acks(mut t: Traffic) needs { std.os.Libc } {
+    let time = if t.has_answered && t.lanes.len_linear() > 0 { REPEAT_TIME } else { 0 }
+    for l in t.lanes.view_linear() {
+        if l.begun || l.size > 0 { time = 0; break }
+        if time != 0 && !l.may_repeat { time = OLD_CONN_TIME }
+    }
+    if std.mem.replace(mut t.bound, time) != time { t.conn.bound(time) }
+}
 
 /// Asks the server whether it is still there, if there is doubt. Answers whether it is gone.
 fn Traffic.is_lost(mut t: Traffic, now: u64, wall: u64) -> bool {
@@ -761,5 +778,6 @@ priv fn Traffic.take_headers(mut t: Traffic, n: Net) fails { Error } {
     if a.status >= 100 && a.status < 200 && !b.last { return }
     if a.status < 200 { return t.break_lane(n, i, .Protocol) }
     t.lanes[i].begun = true
+    t.has_answered = true
     t.pass(n, i, b.last, { mut s => s.answer = .Some(a.clone()) })
 }
