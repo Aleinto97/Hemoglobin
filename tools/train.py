@@ -63,10 +63,11 @@ def main():
         subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', hemo], check=True, cwd=source)
         names = in_window(hemo, counts, merge) if platform.system() == 'Linux' else []
 
-        def train(url, *then, seconds):
-            """Answers what the browser said"""
+        def train(url, *then, seconds, code=False):
+            """Answers what the browser said. `code`: scripts get machine code."""
+            env = {**os.environ, **({'HEMO_CODE': '1'} if code else {})}
             try:
-                return subprocess.run([hemo, '--session', 'train', '--once', 'open', url, *then], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=seconds, restore_signals=False).stdout.decode(errors='replace')
+                return subprocess.run([hemo, '--session', 'train', '--once', 'open', url, *then], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=seconds, restore_signals=False, env=env).stdout.decode(errors='replace')
             except subprocess.TimeoutExpired:
                 print(f'{url} took too long', file=sys.stderr)
                 return ''
@@ -78,9 +79,12 @@ def main():
 
         # Most of what is learnt comes from here. On a machine with too much to do it can take longer, and half of it makes a bad profile. So it has to say itself
         # that it is through.
-        said = train(SPEEDOMETER, 'then', 'wait', 'script=benchmarkClient._hasResults', '1750000', 'then', 'eval', "'It went ' + benchmarkClient._measuredValuesList.length + ' rounds'", seconds=1800)
-        if 'It went 4 rounds' not in said:
-            sys.exit(f'Speedometer has no result, and a profile without it is worse than the last one: {said[-600:]}')
+        # Once with the interpreter alone, and once with machine code for scripts, which has other parts of the program do much.
+        for code in False, True:
+            said = train(SPEEDOMETER, 'then', 'wait', 'script=benchmarkClient._hasResults', '1750000', 'then', 'eval', "'It went ' + benchmarkClient._measuredValuesList.length + ' rounds'", seconds=1800, code=code)
+            print(said[-600:], flush=True)
+            if 'It went 4 rounds' not in said:
+                sys.exit('Speedometer has no result, and a profile without it is worse than the last one')
         # Once its page ended without writing down what it had counted, and releases with that profile were 5 % slower. The websites run three times as much, so
         # they would hide that. On 29 December 2026 the page counted 859 million of one function, and each time that the interpreter gets quicker it is less.
         said = subprocess.run([merge, 'show', merged()], stdout=subprocess.PIPE, check=True).stdout.decode()
