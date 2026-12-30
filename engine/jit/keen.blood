@@ -54,8 +54,6 @@ struct Look {
     /// For each word of the function.
     roads: Vec<Road> = []
     facts: Vec<Facts> = []
-    /// Where loops begin.
-    heads: Vec<u32> = []
     /// Registers of the processor that the instruction at hand works with.
     pins: u32 = 0
     pins_f: u32 = 0
@@ -79,8 +77,8 @@ struct Look {
 }
 
 /// A function that has such code, which ends in `Exec.code` before `to`, and so do all that it counts on before `reach`. Where the first code is of the instructions that lead here now, and
-/// whether that goes round loops which do.
-struct Keen { code: u32, to: u32, reach: u32, places: Vec<(u32, u32)>, has_doors: bool, unseen: Vec<u32>, times: u32 }
+/// which of them have a door there: loops of the first code go round by themselves otherwise.
+struct Keen { code: u32, to: u32, reach: u32, places: Vec<(u32, u32)>, heads: Vec<u32>, unseen: Vec<u32>, times: u32 }
 
 /// A small function whose instructions stand in the middle of the one that calls it: its number in `Exec.codes`, where its registers begin and how many it has, how many arguments it got, and where
 /// the caller goes on, with what it gives in which register. Nobody writes down that it runs. Only where it goes on in the first code, that comes to be as if it had been called: `UNFOLD`.
@@ -306,7 +304,7 @@ priv fn Maker.leave_here(mut m: Maker) {
 }
 
 /// Where a comparison or a jump with a place in its second word may go, or `NOBODY`.
-priv fn goes_to(x: js.Exec, pc: u32, w: js.Word, more: js.Word) -> u32 {
+fn goes_to(x: js.Exec, pc: u32, w: js.Word, more: js.Word) -> u32 {
     match w.kind() {
         .Jump | .JumpStep | .JumpIf | .JumpUnless | .JumpNullish | .JumpNotNullish | .JumpEqNull | .JumpNotEqNull | .JumpDefined => w.high()
         .JumpLess | .JumpLessEq | .JumpGreater | .JumpGreaterEq | .JumpEq | .JumpSame | .JumpLessInt | .JumpLessEqInt | .JumpGreaterInt | .JumpGreaterEqInt | .JumpSameInt | .JumpEqInt | .JumpBits | .JumpSameText
@@ -325,17 +323,14 @@ fn Maker.make_keen(mut m: Maker, vm: js.Vm, code: u32, from: u32, to: u32, scope
     m.look.guesses = Vec.filled(vm.exec.codes[code].registers.to_u64(), 0u64)
     m.guess_is(0, scope.bits)
     m.look.roads[0] = .Bare
+    m.find_heads(vm.exec)
+    for pc in m.heads { m.look.roads[(pc - from).to_u64()] = .Bare }
     let pc = from
     while pc < to {
         let w = vm.exec.code[pc]
         let size = if w.has_second() { 2u32 } else { 1 }
         if pc + size > to { break }
         let more = if size == 2 { vm.exec.code[pc + 1] } else { js.Word.of(0) }
-        let way = goes_to(vm.exec, pc, w, more)
-        if way != NOBODY && way <= pc && way >= from {
-            m.look.roads[(way - from).to_u64()] = .Bare
-            m.look.heads.push(way)
-        }
         // Who asks Blood where to go comes there from outside.
         if w.kind() == .Switch && more.bits() < vm.exec.switches.len() {
             for way in vm.exec.switches[more.bits()].values_view() { if way >= from && way < to { m.look.roads[(way - from).to_u64()] = .Bare } }
@@ -1208,23 +1203,20 @@ priv fn Machine.install(mut m: Machine, mut maker: Maker, code: u32, to: u32, ti
     m.used += n
     m.keen_made += 1
     m.inner_made += maker.look.count.to_u64()
-    let k = Keen { code, to, reach: std.num.max(to, maker.look.reach), places: [], has_doors: false, unseen: std.mem.take(mut maker.look.unseen), times }
+    let k = Keen { code, to, reach: std.num.max(to, maker.look.reach), places: [], heads: maker.heads.clone(), unseen: std.mem.take(mut maker.look.unseen), times }
     for (pc, place) in maker.starts {
-        let first = m.place(pc.to_u64())
-        k.places.push((pc, first))
+        k.places.push((pc, m.place(pc.to_u64())))
         m.places[pc].store(at + place, .Relaxed)
-        if first != 0 && maker.look.heads.contains(pc) {
-            // The first code goes round such a loop by itself: now it comes here, with a jump in place of what it began with.
-            let door: [u32; 1] = [0x1400_0000 | (at + place - first) & 0x03FF_FFFF]
-            m.put_words(first, door)
-            k.has_doors = true
+        if m.doors.get_cloned(pc) is .Some(d) {
+            let door: [u32; 1] = [0x1400_0000 | (at + place - d) & 0x03FF_FFFF]
+            m.put_words(d, door)
         }
     }
     m.keens.push(move k)
     true
 }
 
-/// Shapes get other numbers, so what this code took for certain isn't any more. Where the first code leads here, that goes as well: both come again once they are worth it.
+/// Shapes get other numbers, so what this code took for certain isn't any more. It comes again once a function is worth it.
 pub fn Machine.forget_keen(mut m: Machine, mut codes: Vec<js.Code>) {
     for k in move std.mem.take(mut m.keens) { m.drop_keen(mut codes, k) }
     m.strikes.clear()
@@ -1233,12 +1225,8 @@ pub fn Machine.forget_keen(mut m: Machine, mut codes: Vec<js.Code>) {
 priv fn Machine.drop_keen(mut m: Machine, mut codes: Vec<js.Code>, k: Keen) {
     codes[k.code].heat = std.num.max(m.warm, 1)
     for (pc, first) in k.places { m.places[pc].store(first, .Relaxed) }
-    if !k.has_doors { return }
-    let from = codes[k.code].start
-    for pc in from..k.to { m.places[pc].store(0, .Relaxed) }
-    m.ranges.retain({ r => r.0 != from })
-    codes[k.code].is_native = false
-    codes[k.code].heat = if m.hot > 1 { m.hot - 1 } else { 0 }
+    let closed: [u32; 1] = [NOTHING]
+    for pc in k.heads { if m.doors.get_cloned(pc) is .Some(d) { m.put_words(d, closed) } }
 }
 
 /// The functions that end behind this instruction go, and with them all such code that counts on one of them.
