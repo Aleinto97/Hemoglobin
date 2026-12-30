@@ -1,0 +1,1 @@
+sed -i 's/^const LAB_HANDS: u32 = 1/const LAB_HANDS: u32 = 2/' engine/page/lab_tests.blood; (time timeout 1000 blood check engine/page 2>&1 | tail -60) 2>&1 | tee lab-out/check.txt; (time timeout 1500 blood test engine/page -k canvas --timeout 60 2>&1 | tail -150) 2>&1 | tee lab-out/test.txt
