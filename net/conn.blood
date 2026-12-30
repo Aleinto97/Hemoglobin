@@ -307,7 +307,7 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u
 
 /// Connects to whichever address of a host answers first. `through`: what a proxy there shall go to. Only what a page in `from` may reach counts, whether the
 /// address came just now or is remembered. When none answers it looks once more, for all addresses that there are by then: `whole`.
-priv fn Net.reach(n: Net, mut h: Hand, goal: str, gate: u16, through: Option<str>, name: str, from: Space, until: u64, whole: bool) -> (std.os.Fd, std.sys.SocketAddr, Space) from {}
+priv fn Net.reach(n: Net, mut h: Hand, goal: str, gate: u16, through: Option<str>, name: str, from: Space, until: u64, whole: bool, move refused: Vec<std.sys.SocketAddr> = []) -> (std.os.Fd, std.sys.SocketAddr, Space) from {}
     needs { Outside } fails { Error } {
     let (begun, trouble) = (std.sys.Clock.now(), "")
     let places: Vec<(std.sys.SocketAddr, Space)> = []
@@ -322,14 +322,14 @@ priv fn Net.reach(n: Net, mut h: Hand, goal: str, gate: u16, through: Option<str
         }
         places.push((std.sys.SocketAddr.parse_ip(text, gate) catch { std.Malformed { .. } => continue }, space))
     }
-    let made: Result<(std.os.Fd, u64), Error> = if places.is_empty() { .Err(.Failed(trouble.clone())) } else { try n.race(mut h, [p.0 for p in places], until) }
+    let made: Result<(std.os.Fd, u64), Error> = if places.is_empty() { .Err(.Failed(trouble.clone())) } else { try n.race(mut h, [p.0 for p in places], until, mut refused) }
     match move made {
         .Ok((fd, i)) => (fd, places[i].0, places[i].1)
         .Err(.Aborted) => fail .Aborted
         .Err(.Failed(why)) => {
             let again = if places.is_empty() { !is_whole } else { n.forget_host(goal, is_whole, begun) }
             // After a dial used all the time, another lookup would blame the name server instead.
-            if again && !whole && std.sys.Clock.now() < until { return n.reach(mut h, goal, gate, through, name, from, until, true)? }
+            if again && !whole && std.sys.Clock.now() < until { return n.reach(mut h, goal, gate, through, name, from, until, true, move refused)? }
             fail .Failed("Could not connect to ${if through.is_some() && !places.is_empty() { "the proxy $goal:$gate" } else { name.clone() }}: $why")
         }
     }
@@ -379,8 +379,13 @@ priv fn knock(to: std.sys.SocketAddr, is_quick: bool) -> std.os.TcpConnectStart 
 
 /// Connects to whichever of these addresses answers first, and says which one that was. Each has a head start over the
 /// next: some lead nowhere, and only their silence tells. This is what RFC 8305 asks for.
-fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64) -> (std.os.Fd, u64) from {}
+/// If every turn got a refusal, keep the addresses just for the second lookup: another two seconds on Windows buys nothing there.
+fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64, mut refused: Vec<std.sys.SocketAddr>) -> (std.os.Fd, u64) from {}
     needs { Outside } fails { Error } {
+    let no = std.sys.IoKind.Other { code: std.os.ECONNREFUSED }
+    if !addresses.is_empty() && addresses.all({ a => refused.contains(a) }) { fail .Failed(lower_first(no.message())) }
+    refused.clear()
+    let refusals = 0u64
     let open: Vec<(u64, std.os.Fd)> = []
     // Which address, and whether it is quick. `localhost` is two of them, and most servers there listen on one alone.
     let turns: Vec<(u64, bool)> = [(i, std.os.windows() && space_of(addresses[i].ip().text()) is .Local) for i in 0..addresses.len()]
@@ -406,6 +411,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
                     }
                     .Err(e) => {
                         trouble = e.kind
+                        if trouble == no { refusals += 1 }
                         if turns[i].1 { turns.push((turns[i].0, false)) }
                     }
                 }
@@ -439,6 +445,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
                 let at = open.find_index({ o => o.0 + RACERS == h.events[k].token.raw }) ?? continue
                 if (try std.sys.Net.connect_finish(open[at].1)) is .Err(e) {
                     trouble = e.kind
+                    if trouble == no { refusals += 1 }
                     start = 0
                     let (i, fd) = open.swap_remove(at) ?? continue
                     h.let_go(move fd)
@@ -462,6 +469,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
             (fd, turns[i].0)
         }
         .None => {
+            if refusals == turns.len() { refused = addresses.clone() }
             let _ = done?
             fail .Failed(lower_first(trouble.message()))
         }
