@@ -127,8 +127,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
     let (waiting, painted): (std.sync.Channel<gl.Share>, std.sync.Channel<gl.Share>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
     let idle: std.sync.Channel<()> = std.sync.Channel.new(0)
     // Pictures of the page that somebody else shall paint, and those that are done.
-    let ordered: std.sync.Channel<Vec<page.Order>> = std.sync.Channel.new(0)
-    let drawn: std.sync.Channel<Option<Vec<page.Order>>> = std.sync.Channel.new(0)
+    let studio = Studio { ordered: std.sync.Channel.new(0), drawn: std.sync.Channel.new(0) }
     let is_first = number == 0
     let has_reader = !is_first || std.os.target() is .Windows
     // Pictures that the page wants out of trays, and what is in them.
@@ -148,7 +147,8 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
     let events: Vec<std.sys.PollEvent> = []
     let (ticks, goes_first, has_places): (Ticks, Option<(bool, bool)>, bool) = (Ticks {}, .None, !is_first)
     scope {
-        let (hands, painters, others, wakers, readers, drawers): (Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear())
+        let (hands, painters, others, wakers, readers): (Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear())
+        let drawers: Vec<Hand> = Vec.new_linear()
         let (has_calls, has_tapes, is_read) = (false, false, !is_first)
         let is_heard = true
         while is_heard {
@@ -219,7 +219,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
             while read.try_recv() is .Ok(made) {
                 if move made is .Some(x) { p.has_read(move x) } else if move (try readers.pop_linear()).ok() is .Some(h) { h.join() }
             }
-            while drawn.try_recv() is .Ok(made) {
+            while studio.drawn.try_recv() is .Ok(made) {
                 if move made is .Some(x) { p.orders_done(move x) } else if move (try drawers.pop_linear()).ok() is .Some(h) { h.join() }
             }
             // The next one begins before the page goes on with what came first.
@@ -248,8 +248,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
                     status = .Busy
                 }
                 is_heard = is_heard && tell_browser(mut p, mut sheet, number, ahead, pen)
-                let orders = p.take_orders()
-                if !orders.is_empty() { let _ = ordered.try_send(move orders) }
+                hand_on_orders(mut p, studio.ordered)
                 if p.near.take_tidied() {
                     give_back(p.vm)
                     if is_first {
@@ -316,8 +315,8 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
             }
             for (id, deed) in move std.mem.take(mut p.near.deeds) { let _ = deeds.try_send(.Deed(id, move deed)) }
             for x in move std.mem.take(mut p.near.sleepers) { let _ = asleep.try_send(move x) }
-            if drawers.len_linear() == 0 && ordered.len() > 0 {
-                let task: std.tasks.Task<(), std.tasks.NoError> = fork { paint_beside(ordered, drawn, bell, door) }
+            if drawers.len_linear() == 0 && studio.ordered.len() > 0 {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { paint_beside(studio.ordered, studio.drawn, bell, door) }
                 drawers.push_linear(Hand { task: move task })
             }
             if wakers.len_linear() == 0 && asleep.len() > 0 {
@@ -343,7 +342,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
         asks.close()
         asleep.close()
         unread.close()
-        ordered.close()
+        studio.ordered.close()
         tape.close()
         packed.close()
         deeds.close()
@@ -363,8 +362,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
     woken.release()
     unread.release()
     read.release()
-    ordered.release()
-    drawn.release()
+    studio.release()
     desk.release()
     deeds.release()
     said.release()
@@ -957,6 +955,19 @@ priv fn share<T: std.Portable>(mut items: [T], size: u64, many: bool, f: |u64, m
     if many { return std.tasks.par_for_chunks_mut(mut items, size, f) }
     let n = items.len
     for k in 0..(n + size - 1) / size { f(k, mut items[k * size..std.num.min(k * size + size, n)]) }
+}
+
+priv linear struct Studio { ordered: std.sync.Channel<Vec<page.Order>>, drawn: std.sync.Channel<Option<Vec<page.Order>>> }
+
+priv fn Studio.release(move s: Studio) {
+    let Studio { ordered, drawn } = move s
+    ordered.release()
+    drawn.release()
+}
+
+priv fn hand_on_orders(mut p: page.Page, ordered: std.sync.Channel<Vec<page.Order>>) {
+    let orders = p.take_orders()
+    if !orders.is_empty() { let _ = ordered.try_send(move orders) }
 }
 
 /// For so many nanoseconds it waits for another picture to paint. Then this thread ends, since with it the page looks once a second whether that goes on.
