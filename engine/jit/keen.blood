@@ -1,0 +1,1075 @@
+/// A second look at functions that run a lot. The machine code of `maker.blood` is right whatever comes, and each instruction there starts from nothing. By the time that a function ran some hundred
+/// times, its instructions remember what they saw (`js/cache.blood`), and what variables around it hold tells which functions it calls. So this code is for just that, and it knows from one
+/// instruction to the next what it found out already: which registers of the processor have a value of the script, that this is a number, or an object of that shape.
+///
+/// Where something else comes, it goes on in the first machine code, at the same instruction. All values are in `Exec.stack` before each instruction, so nothing has to be put back. The first code
+/// goes on here with the next loop, the next call, or the way back from one. If that happens too often, the function gets another look, and what was wrong about it is left to the shared pieces.
+namespace jit
+
+/// What a value is for sure.
+@derive(Copy, Eq)
+priv enum Sort { Any, Number, Truth, Object }
+
+/// In place of a register of the processor, or one of the script.
+priv const NO: u8 = 0xFF
+priv const NOBODY: u32 = 0xFFFF_FFFF
+
+/// Behind the registers of a script: the scope so many steps out from the one in register 0, and the global object.
+priv const OUTER: u32 = 0x1_0000
+priv const GLOBE: u32 = 0x2_0000
+
+/// What is known of a register of the script.
+@derive(Copy, Eq)
+priv struct Known {
+    r: u32 = NOBODY
+    /// Which registers of the processor have it, as bits and as a fraction.
+    x: u8 = NO
+    f: u8 = NO
+    sort: Sort = .Any
+    /// Of an object: whether the collector knows already that it changes, its shape, and the register with the address of its slots.
+    noted: bool = false
+    slots: u8 = NO
+    shape: u32 = js.NO_SHAPE
+}
+
+priv const ROWS: u64 = 12
+
+@derive(Copy)
+priv struct Facts {
+    rows: [Known; 12] = [Known {}; 12]
+    /// Which of them makes room next.
+    next: u64 = 0
+    /// `Vm.epoch` is what it was when this code was made, and so is `Machine.globals`.
+    epoch: bool = false
+    globals: bool = false
+}
+
+/// How an instruction is reached: only from the one before, by jumps, all of which know that much, or from anywhere, so that nothing is known there.
+@derive(Copy)
+priv enum Road { Straight, Knows(u32), Bare }
+
+/// What `Maker` needs for this.
+struct Look {
+    now: Facts = Facts {}
+    /// For each word of the function.
+    roads: Vec<Road> = []
+    facts: Vec<Facts> = []
+    /// Where loops begin.
+    heads: Vec<u32> = []
+    /// Registers of the processor that the instruction at hand works with.
+    pins: u32 = 0
+    pins_f: u32 = 0
+    /// What registers of the script most likely have, or 0.
+    guesses: Vec<u64> = []
+    /// Nothing leads to the next instruction, as far as was seen until now.
+    is_over: bool = false
+    /// The instruction at hand is made as in the first look: Blood does what it can't, and nothing is known behind it.
+    plainly: bool = false
+    /// Instructions that nobody ran before.
+    unseen: Vec<u32> = []
+}
+
+/// A function that has such code, which ends in `Exec.code` before `to`. Where the first code is of the instructions that lead here now, and whether that goes round loops which do.
+struct Keen { code: u32, to: u32, places: Vec<(u32, u32)>, has_doors: bool, unseen: Vec<u32>, times: u32 }
+
+/// Registers that the shared pieces leave alone, unless they ask Blood or call something: 0 to 7, and of the fractions 4 to 7 and 16 to 31.
+priv const FREE: u32 = 0xFF
+priv const FREE_F: u32 = 0xFFFF_00F0
+
+// --- What is known ------------------------------------------------------------------------------
+
+priv fn Facts.find(f: Facts, r: u32) -> Option<u64> {
+    for i in 0..ROWS { if f.rows[i].r == r { return .Some(i) } }
+    .None
+}
+
+priv fn Facts.is_bare(f: Facts) -> bool {
+    if f.epoch || f.globals { return false }
+    for k in f.rows { if k.r != NOBODY { return false } }
+    true
+}
+
+/// The row for a register, which may be a new one.
+@overflow(wrap)
+priv fn Facts.row(mut f: Facts, r: u32) -> u64 {
+    if f.find(r) is .Some(i) { return i }
+    let i = f.find(NOBODY) ?? ROWS
+    if i == ROWS {
+        i = f.next % ROWS
+        f.next += 1
+    }
+    f.rows[i] = Known { r }
+    i
+}
+
+/// The register gets another value.
+priv fn Facts.forget(mut f: Facts, r: u32) { if f.find(r) is .Some(i) { f.rows[i] = Known {} } }
+
+/// What both know.
+priv fn Facts.meet(mut f: Facts, other: Facts) {
+    f.epoch = f.epoch && other.epoch
+    f.globals = f.globals && other.globals
+    for i in 0..ROWS {
+        let k = f.rows[i]
+        if k.r == NOBODY { continue }
+        let Some(j) = other.find(k.r) else {
+            f.rows[i] = Known {}
+            continue
+        }
+        let o = other.rows[j]
+        f.rows[i] = Known {
+            r: k.r, x: if k.x == o.x { k.x } else { NO }, f: if k.f == o.f { k.f } else { NO }, sort: if k.sort == o.sort { k.sort } else { .Any }, noted: k.noted && o.noted,
+            slots: if k.slots == o.slots { k.slots } else { NO }, shape: if k.shape == o.shape { k.shape } else { js.NO_SHAPE },
+        }
+    }
+}
+
+/// Objects of this shape may have another one now, and any object with `NO_SHAPE`.
+priv fn Facts.reshaped(mut f: Facts, shape: u32) { for k in mut f.rows { if shape == js.NO_SHAPE || k.shape == shape { k.shape = js.NO_SHAPE } } }
+
+/// A register of the processor that is free, which the instruction at hand has then.
+fn Maker.take(mut m: Maker) -> u32 {
+    for _ in 0..2 * ROWS {
+        let used = m.look.pins
+        for k in m.look.now.rows {
+            if k.x != NO { used |= 1u32 << k.x.to_u32() }
+            if k.slots != NO { used |= 1u32 << k.slots.to_u32() }
+        }
+        let free = FREE & ~used
+        if free != 0 {
+            let x = free.trailing_zeros()
+            m.look.pins |= 1u32 << x
+            return x
+        }
+        let i = m.look.now.next % ROWS
+        m.look.now.next = (i + 1) % ROWS
+        let k = m.look.now.rows[i]
+        if k.x != NO && m.look.pins >> k.x.to_u32() & 1 == 0 { m.look.now.rows[i].x = NO }
+        if k.slots != NO && m.look.pins >> k.slots.to_u32() & 1 == 0 { m.look.now.rows[i].slots = NO }
+    }
+    m.fails = true
+    0
+}
+
+/// The same for a fraction.
+fn Maker.take_f(mut m: Maker) -> u32 {
+    for _ in 0..2 * ROWS {
+        let used = m.look.pins_f
+        for k in m.look.now.rows { if k.f != NO { used |= 1u32 << k.f.to_u32() } }
+        let free = FREE_F & ~used
+        if free != 0 {
+            let f = free.trailing_zeros()
+            m.look.pins_f |= 1u32 << f
+            return f
+        }
+        let i = m.look.now.next % ROWS
+        m.look.now.next = (i + 1) % ROWS
+        let k = m.look.now.rows[i]
+        if k.f != NO && m.look.pins_f >> k.f.to_u32() & 1 == 0 { m.look.now.rows[i].f = NO }
+    }
+    m.fails = true
+    4
+}
+
+/// The register of the processor that has a register of the script.
+fn Maker.value(mut m: Maker, r: u32) -> u32 {
+    let k = if m.look.now.find(r) is .Some(i) { m.look.now.rows[i] } else { Known {} }
+    if k.x != NO {
+        m.look.pins |= 1u32 << k.x.to_u32()
+        return k.x.to_u32()
+    }
+    let x = m.take()
+    if k.f != NO { m.a.bits_from_f(x, k.f.to_u32()) } else { m.a.load(x, REGS, r * 8) }
+    let i = m.look.now.row(r)
+    m.look.now.rows[i].x = x.to_u8()
+    x
+}
+
+/// The same as a fraction, whatever it is.
+fn Maker.value_f(mut m: Maker, r: u32) -> u32 {
+    let k = if m.look.now.find(r) is .Some(i) { m.look.now.rows[i] } else { Known {} }
+    if k.f != NO {
+        m.look.pins_f |= 1u32 << k.f.to_u32()
+        return k.f.to_u32()
+    }
+    let f = m.take_f()
+    if k.x != NO { m.a.f_from_bits(f, k.x.to_u32()) } else { m.a.load_f(f, REGS, r * 8) }
+    let i = m.look.now.row(r)
+    m.look.now.rows[i].f = f.to_u8()
+    f
+}
+
+/// A register of the script is what this one of the processor has, which came from `take`. From now on it is known as that.
+fn Maker.give(mut m: Maker, r: u32, x: u32, sort: Sort = .Any) {
+    m.a.store(x, REGS, r * 8)
+    m.look.now.forget(r)
+    let i = m.look.now.row(r)
+    m.look.now.rows[i] = Known { r, x: x.to_u8(), sort }
+    m.guess_is(r, 0)
+}
+
+/// The same for a number.
+fn Maker.give_f(mut m: Maker, r: u32, f: u32) {
+    m.a.store_f(f, REGS, r * 8)
+    m.look.now.forget(r)
+    let i = m.look.now.row(r)
+    m.look.now.rows[i] = Known { r, f: f.to_u8(), sort: .Number }
+    m.guess_is(r, 0)
+}
+
+priv fn Maker.sort_of(m: Maker, r: u32) -> Sort { if m.look.now.find(r) is .Some(i) { m.look.now.rows[i].sort } else { .Any } }
+
+priv fn Maker.sort_is(mut m: Maker, r: u32, sort: Sort) {
+    let i = m.look.now.row(r)
+    m.look.now.rows[i].sort = sort
+}
+
+priv fn Maker.guess_is(mut m: Maker, r: u32, bits: u64) { if r.to_u64() < m.look.guesses.len() { m.look.guesses[r] = bits } }
+
+priv fn Maker.guess(m: Maker, r: u32) -> js.Value { js.Value { bits: if r.to_u64() < m.look.guesses.len() { m.look.guesses[r] } else { 0 } } }
+
+/// Nothing is known any more: Blood did something, or another function.
+fn Maker.know_nothing(mut m: Maker) { m.look.now = Facts {} }
+
+// --- Ways ---------------------------------------------------------------------------------------
+
+/// The label of an instruction that a jump goes to from here, with what is known here.
+fn Maker.road(mut m: Maker, to: u32) -> Label {
+    if to >= m.from && to < m.to {
+        let i = (to - m.from).to_u64()
+        match m.look.roads[i] {
+            .Bare => {}
+            _ if to <= m.pc => { m.fails = true }
+            .Straight => {
+                m.look.roads[i] = .Knows(m.look.facts.len().to_u32())
+                m.look.facts.push(m.look.now)
+            }
+            .Knows(k) => m.look.facts[k].meet(m.look.now)
+        }
+    }
+    m.plain_label(to)
+}
+
+/// The same where nothing is known there.
+fn Maker.bare_road(mut m: Maker, to: u32) -> Label {
+    if to >= m.from && to < m.to {
+        let i = (to - m.from).to_u64()
+        if to <= m.pc && !(m.look.roads[i] is .Bare) { m.fails = true }
+        m.look.roads[i] = .Bare
+    }
+    m.plain_label(to)
+}
+
+/// Goes on in the first code, whatever is there.
+priv fn Maker.leave_here(mut m: Maker) {
+    let out = m.out()
+    m.a.b(out)
+    m.look.is_over = true
+}
+
+/// Where a comparison or a jump with a place in its second word may go, or `NOBODY`.
+priv fn goes_to(x: js.Exec, pc: u32, w: js.Word, more: js.Word) -> u32 {
+    match w.kind() {
+        .Jump | .JumpStep | .JumpIf | .JumpUnless | .JumpNullish | .JumpNotNullish | .JumpEqNull | .JumpNotEqNull | .JumpDefined => w.high()
+        .JumpLess | .JumpLessEq | .JumpGreater | .JumpGreaterEq | .JumpEq | .JumpSame | .JumpLessInt | .JumpLessEqInt | .JumpGreaterInt | .JumpGreaterEqInt | .JumpSameInt | .JumpEqInt | .JumpBits | .JumpSameText
+            | .JumpSpecial | .JumpTypeOf => target(x, pc, w)
+        .Step | .NextName => more.high()
+        _ => NOBODY
+    }
+}
+
+/// Makes the code of a function for the second time. `strikes`: how often an instruction was wrong about what comes.
+fn Maker.make_keen(mut m: Maker, vm: js.Vm, code: u32, from: u32, to: u32, strikes: Map<u32, u8>) {
+    m.begin(vm.exec, code, from, to)
+    m.keen = true
+    m.look = Look {}
+    m.look.roads = Vec.filled((to - from).to_u64(), Road.Straight)
+    m.look.guesses = Vec.filled(vm.exec.codes[code].registers.to_u64(), 0u64)
+    // The scope around the function, as the call has it that is under way.
+    m.guess_is(0, vm.exec.stack[vm.exec.base].bits)
+    m.look.roads[0] = .Bare
+    let pc = from
+    while pc < to {
+        let w = vm.exec.code[pc]
+        let size = if w.has_second() { 2u32 } else { 1 }
+        if pc + size > to { break }
+        let more = if size == 2 { vm.exec.code[pc + 1] } else { js.Word.of(0) }
+        let way = goes_to(vm.exec, pc, w, more)
+        if way != NOBODY && way <= pc && way >= from {
+            m.look.roads[(way - from).to_u64()] = .Bare
+            m.look.heads.push(way)
+        }
+        // Who asks Blood where to go comes there from outside.
+        if w.kind() == .Switch && more.bits() < vm.exec.switches.len() {
+            for way in vm.exec.switches[more.bits()].values_view() { if way >= from && way < to { m.look.roads[(way - from).to_u64()] = .Bare } }
+            if pc + size < to { m.look.roads[(pc + size - from).to_u64()] = .Bare }
+        }
+        pc += size
+    }
+    pc = from
+    while pc < to && !m.fails {
+        let w = vm.exec.code[pc]
+        m.pc = pc
+        m.size = if w.has_second() { 2u32 } else { 1 }
+        if pc + m.size > to { break }
+        match m.look.roads[(pc - from).to_u64()] {
+            .Straight if m.look.is_over => {
+                pc += m.size
+                continue
+            }
+            .Straight => {}
+            .Bare => m.know_nothing()
+            .Knows(k) => {
+                let known = m.look.facts[k]
+                if m.look.is_over { m.look.now = known } else { m.look.now.meet(known) }
+            }
+        }
+        m.look.is_over = false
+        m.look.pins = 0
+        m.look.pins_f = 0
+        m.look.plainly = false
+        m.out = .None
+        m.who = ANY
+        if m.look.now.is_bare() { m.starts.push((pc, m.a.len())) }
+        let l = m.plain_label(pc)
+        m.a.place(l)
+        m.keen_one(vm, w, if m.size == 2 { vm.exec.code[pc + 1] } else { js.Word.of(0) }, strikes.get_cloned(pc) ?? 0)
+        if m.look.plainly { m.know_nothing() }
+        pc += m.size
+    }
+    if !m.look.is_over { m.leave_at(to) }
+    m.finish_pieces(vm.exec.machine)
+    m.keen = false
+}
+
+/// An instruction as in the first look. Only what stands in `Exec.stack` counts, and whoever comes behind it knows nothing.
+priv fn Maker.plainly(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word) {
+    m.look.plainly = true
+    let next = m.pc + m.size
+    if next < m.to { let _ = m.bare_road(next) }
+    m.one(vm.exec, w, more)
+}
+
+// --- What instructions remember -----------------------------------------------------------------
+
+/// What one with a second word saw: the last two, and whether there were many others.
+@derive(Copy)
+priv struct Seen { first: js.Cache, second: js.Cache, many: bool }
+
+priv fn seen_by(x: js.Exec, w: js.Word, more: js.Word) -> Seen {
+    if w.c != js.HAS_SITE { return Seen { first: js.Cache { shape: more.high(), slot: w.c.to_u32(), ..js.NO_CACHE }, second: js.NO_CACHE, many: false } }
+    let s = x.sites[more.low()]
+    Seen { first: s.last, second: s.before, many: s.misses >= js.MANY }
+}
+
+/// Whether that is still so, and about an object with a property that is a value.
+priv fn holds(vm: js.Vm, c: js.Cache) -> bool { c.shape & js.GETTER_SHAPE == 0 && c.slot < 4096 && (c.holder.is_none() || c.epoch == vm.epoch) }
+
+/// Leaves unless a number of 32 bits is that. Uses 8.
+priv fn Maker.must_be(mut m: Maker, x: u32, n: u32) {
+    let out = m.out()
+    m.a.cmp32_to(x, n, 8)
+    m.a.b_if(.NotEqual, out)
+}
+
+/// The cell of an object in 11, its shape in 12, and its first slot in 13. Leaves if it is none. Answers which register of the processor has it.
+priv fn Maker.shape_of(mut m: Maker, r: u32) -> u32 {
+    let x = m.value(r)
+    if m.sort_of(r) != .Object {
+        let out = m.out()
+        m.a.cmp(x, TAG)
+        m.a.b_if(.Lower, out)
+        m.sort_is(r, .Object)
+    }
+    m.a.cell(11, x)
+    m.a.load32_two(12, 13, 11, m.lay.shape)
+    x
+}
+
+/// The register with the address of the slots of an object that has this shape. Leaves if it has another one.
+priv fn Maker.slots_of(mut m: Maker, r: u32, shape: u32) -> u32 {
+    let k = if m.look.now.find(r) is .Some(i) { m.look.now.rows[i] } else { Known {} }
+    if k.shape != shape || k.slots == NO {
+        let _ = m.shape_of(r)
+        if k.shape != shape { m.must_be(12, shape) }
+        let b = m.take()
+        m.a.add_half(b, SLOTS, 13, 3)
+        let i = m.look.now.row(r)
+        m.look.now.rows[i].shape = shape
+        m.look.now.rows[i].slots = b.to_u8()
+        return b
+    }
+    m.look.pins |= 1u32 << k.slots.to_u32()
+    k.slots.to_u32()
+}
+
+/// `Vm.epoch` is what it is now. Uses 8 and 9.
+priv fn Maker.same_epoch(mut m: Maker, vm: js.Vm) {
+    if m.look.now.epoch { return }
+    let out = m.out()
+    m.a.load32(9, VM, m.lay.of_vm.epoch)
+    m.a.cmp32_to(9, vm.epoch, 8)
+    m.a.b_if(.NotEqual, out)
+    m.look.now.epoch = true
+}
+
+/// The value that such an instruction finds, for an object whose first slot is in 13. Uses 8.
+priv fn Maker.found(mut m: Maker, to: u32, c: js.Cache) {
+    if c.holder.is_none() { m.a.add32_n(8, 13, c.slot) } else { m.a.set(8, c.slot.to_u64()) }
+    m.a.load_at(to, SLOTS, 8)
+}
+
+/// a = b.name, and with `keeps` a + 1 = b.
+priv fn Maker.keen_prop(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word, keeps: bool, strikes: u8) {
+    let (s, of, to) = (seen_by(vm.exec, w, more), w.b.to_u32(), w.a.to_u32())
+    if s.first.shape == js.NO_SHAPE {
+        m.look.unseen.push(m.pc)
+        return m.leave_here()
+    }
+    let known = if m.look.now.find(of) is .Some(i) { m.look.now.rows[i].shape } else { js.NO_SHAPE }
+    let (is_one, is_other) = (holds(vm, s.first), holds(vm, s.second))
+    let guess = js.Value { bits: 0 }
+    let x: u32 = 0
+    if strikes == 0 && !s.many && s.first.shape == js.PRIMITIVE_SHAPES + js.STRING_INDEX && s.second.shape == js.NO_SHAPE && s.first.slot < 4096 && s.first.epoch == vm.epoch {
+        // Of texts.
+        let (out, o) = (m.out(), m.value(of))
+        m.a.right(8, o, 48)
+        m.a.set(9, js.STRING >> 48)
+        m.a.cmp32(8, 9)
+        m.a.b_if(.NotEqual, out)
+        m.same_epoch(vm)
+        x = m.take()
+        m.a.load(x, SLOTS, s.first.slot * 8)
+        guess = vm.slots[s.first.slot]
+    } else if known != js.NO_SHAPE && (is_one && s.first.shape == known || is_other && s.second.shape == known) || strikes == 0 && !s.many && is_one && s.second.shape == js.NO_SHAPE && known == js.NO_SHAPE {
+        // It is an object of one shape.
+        let c = if is_other && s.second.shape == known { s.second } else { s.first }
+        if c.holder.is_none() {
+            let b = m.slots_of(of, c.shape)
+            x = m.take()
+            m.a.load(x, b, c.slot * 8)
+            let o = m.guess(of)
+            if o.is_obj() && o.index() < vm.objs.len() && vm.objs[o.index()].shape == c.shape { guess = vm.slots[vm.objs[o.index()].base + c.slot] }
+        } else {
+            if known == js.NO_SHAPE {
+                let _ = m.shape_of(of)
+                m.must_be(12, c.shape)
+                let i = m.look.now.row(of)
+                m.look.now.rows[i].shape = c.shape
+            } else { let _ = m.value(of) }
+            m.same_epoch(vm)
+            x = m.take()
+            if c.slot < 4096 { m.a.load(x, SLOTS, c.slot * 8) }
+            guess = vm.slots[c.slot]
+        }
+    } else if strikes == 0 && !s.many && is_one && is_other && known == js.NO_SHAPE {
+        // Of one of two.
+        if s.first.holder.is_some() || s.second.holder.is_some() { m.same_epoch(vm) }
+        let _ = m.shape_of(of)
+        let (other, done) = (m.a.label(), m.a.label())
+        x = m.take()
+        m.a.cmp32_to(12, s.first.shape, 8)
+        m.a.b_if(.NotEqual, other)
+        m.found(x, s.first)
+        m.a.b(done)
+        m.a.place(other)
+        m.must_be(12, s.second.shape)
+        m.found(x, s.second)
+        m.a.place(done)
+    } else {
+        // The shared piece knows more.
+        let (out, o) = (m.out(), m.value(of))
+        m.a.mov(9, o)
+        m.a.set(10, more.bits())
+        m.a.set(14, w.c.to_u64())
+        m.a.ask(PROP)
+        m.a.b_if(.NotEqual, out)
+        x = m.take()
+        m.a.mov(x, 9)
+    }
+    if keeps {
+        let (o, was) = (m.value(of), if m.look.now.find(of) is .Some(i) { m.look.now.rows[i] } else { Known {} })
+        m.a.store(o, REGS, to * 8 + 8)
+        let i = m.look.now.row(to + 1)
+        m.look.now.rows[i] = Known { r: to + 1, ..was }
+        m.guess_is(to + 1, m.guess(of).bits)
+    }
+    m.give(to, x)
+    m.guess_is(to, guess.bits)
+}
+
+/// Notes for the collector that the object in a register of the script refers to something else now, if it doesn't know. `x`: the register of the processor that has it.
+priv fn Maker.keen_note(mut m: Maker, r: u32, x: u32) {
+    let i = m.look.now.row(r)
+    if m.look.now.rows[i].noted { return }
+    m.a.note_of(m.lay, x)
+    m.look.now.rows[i].noted = true
+}
+
+/// a.name = b
+priv fn Maker.keen_set_prop(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word, strikes: u8) {
+    let (s, of) = (seen_by(vm.exec, w, more), w.a.to_u32())
+    if s.first.shape == js.NO_SHAPE {
+        m.look.unseen.push(m.pc)
+        return m.leave_here()
+    }
+    let known = if m.look.now.find(of) is .Some(i) { m.look.now.rows[i].shape } else { js.NO_SHAPE }
+    let v = if w.op & js.OF_SPECIAL != 0 {
+        let x = m.take()
+        m.special(x, w.b.to_u32())
+        x
+    } else if w.op & js.OF_INT != 0 {
+        let x = m.take()
+        m.a.set(x, signed(w.b).to_bits())
+        x
+    } else { m.value(w.b.to_u32()) }
+    let (is_one, is_other) = (holds(vm, s.first), holds(vm, s.second))
+    if known != js.NO_SHAPE && (is_one && s.first.shape == known || is_other && s.second.shape == known) || strikes == 0 && !s.many && is_one && s.second.shape == js.NO_SHAPE && known == js.NO_SHAPE {
+        let c = if is_other && s.second.shape == known { s.second } else { s.first }
+        if c.holder.is_none() {
+            let b = m.slots_of(of, c.shape)
+            m.a.store(v, b, c.slot * 8)
+            let x = m.value(of)
+            return m.keen_note(of, x)
+        }
+        // A new property, if there is room for it. See `js.slot_room`: twice as much for each class.
+        let b = m.slots_of(of, c.shape)
+        m.same_epoch(vm)
+        let (out, x, class) = (m.out(), m.value(of), 1u32)
+        while c.slot >= 2u32 << class { class += 1 }
+        m.a.cell(11, x)
+        m.a.load8(9, 11, m.lay.flags)
+        m.a.set(8, (js.EXTENSIBLE | js.USED_AS_PROTO | js.LAZY).to_u64())
+        m.a.and32(9, 9, 8)
+        m.a.cmp32_n(9, js.EXTENSIBLE.to_u32())
+        m.a.b_if(.NotEqual, out)
+        m.a.load8(9, 11, m.lay.class)
+        m.a.cmp32_n(9, class)
+        m.a.b_if(.Lower, out)
+        m.a.set(9, c.holder.id.to_u64())
+        m.a.store32(9, 11, m.lay.shape)
+        m.a.store(v, b, c.slot * 8)
+        m.look.now.reshaped(c.shape)
+        let i = m.look.now.row(of)
+        m.look.now.rows[i].shape = c.holder.id
+        return m.keen_note(of, x)
+    }
+    let (out, x) = (m.out(), m.shape_of(of))
+    m.a.mov(9, x)
+    m.a.mov(15, v)
+    m.a.set(10, more.bits())
+    m.a.set(14, w.c.to_u64())
+    m.a.ask(SET)
+    m.a.b_if(.NotEqual, out)
+    // It may be another one now, and so may whatever is the same object.
+    m.look.now.reshaped(js.NO_SHAPE)
+}
+
+// --- Variables ----------------------------------------------------------------------------------
+
+/// The register with the address of the slots of the scope in a register of the script. Uses 11 and 12.
+priv fn Maker.scope_slots(mut m: Maker, r: u32) -> u32 {
+    if m.look.now.find(r) is .Some(i) && m.look.now.rows[i].slots != NO {
+        m.look.pins |= 1u32 << m.look.now.rows[i].slots.to_u32()
+        return m.look.now.rows[i].slots.to_u32()
+    }
+    let x = m.value(r)
+    m.a.cell(11, x)
+    m.own_slots(r)
+}
+
+/// The same for the cell in 11, from now on under this name.
+priv fn Maker.own_slots(mut m: Maker, r: u32) -> u32 {
+    m.a.load32(12, 11, m.lay.shape + 4)
+    let b = m.take()
+    m.a.add_half(b, SLOTS, 12, 3)
+    let i = m.look.now.row(r)
+    m.look.now.rows[i].slots = b.to_u8()
+    b
+}
+
+/// The scope that many steps out from the one in register 0.
+priv fn Maker.outer_slots(mut m: Maker, steps: u32) -> u32 {
+    if steps == 0 { return m.scope_slots(0) }
+    if m.look.now.find(OUTER + steps) is .Some(i) && m.look.now.rows[i].slots != NO {
+        m.look.pins |= 1u32 << m.look.now.rows[i].slots.to_u32()
+        return m.look.now.rows[i].slots.to_u32()
+    }
+    let (out, x) = (m.out(), m.value(0))
+    for k in 0..steps {
+        m.a.cell(11, if k == 0 { x } else { 9 })
+        m.a.load8(8, 11, m.lay.kind)
+        m.a.cmp32_n(8, m.lay.scopes)
+        m.a.b_if(.NotEqual, out)
+        m.a.load32(9, 11, m.lay.parent)
+    }
+    m.a.cell(11, 9)
+    m.own_slots(OUTER + steps)
+}
+
+/// What that variable has now.
+priv fn outer_value(vm: js.Vm, scope: js.Value, steps: u32, slot: u32) -> js.Value {
+    if !scope.is_obj() { return js.Value { bits: 0 } }
+    let o = scope.as_obj()
+    for _ in 0..steps {
+        let .Scope { parent, .. } = vm.objs[o.id].kind else { return js.Value { bits: 0 } }
+        o = parent
+    }
+    if !(vm.objs[o.id].kind is .Scope { .. }) { return js.Value { bits: 0 } }
+    let at = vm.objs[o.id].base.to_u64() + slot.to_u64()
+    if at < vm.slots.len() { vm.slots[at] } else { js.Value { bits: 0 } }
+}
+
+/// a = a slot of these
+priv fn Maker.keen_slot(mut m: Maker, to: u32, slots: u32, slot: u32, may_be_empty: bool, guess: js.Value) {
+    let x = m.take()
+    m.a.load(x, slots, slot * 8)
+    if !may_be_empty {
+        let out = m.out()
+        m.a.add_n(8, YES, 1)
+        m.a.cmp(x, 8)
+        m.a.b_if(.Equal, out)
+    }
+    m.give(to, x)
+    m.guess_is(to, guess.bits)
+}
+
+/// a = the global variable with that name
+priv fn Maker.keen_global(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word) -> bool {
+    if w.c != js.HAS_SITE { return false }
+    let c = vm.exec.sites[more.low()].last
+    if c.holder.is_none() || c.slot >= 4096 || c.epoch.to_u64() != vm.exec.lexical.len() || c.epoch >= 4096 || vm.objs[c.holder.id].shape != c.shape || c.holder.id >= 1 << 18 { return false }
+    let k = if m.look.now.find(GLOBE) is .Some(i) { m.look.now.rows[i] } else { Known {} }
+    let b = k.slots.to_u32()
+    if k.slots == NO || k.shape != c.shape {
+        m.a.add_far(11, OBJS, c.holder.id * 64)
+        m.a.load32_two(12, 13, 11, m.lay.shape)
+        m.must_be(12, c.shape)
+        b = m.take()
+        m.a.add_half(b, SLOTS, 13, 3)
+        let i = m.look.now.row(GLOBE)
+        m.look.now.rows[i] = Known { r: GLOBE, shape: c.shape, slots: b.to_u8() }
+    } else { m.look.pins |= 1u32 << b }
+    if !m.look.now.globals {
+        let out = m.out()
+        m.a.load(8, VM, m.lay.of_vm.globals)
+        m.a.cmp_n(8, c.epoch)
+        m.a.b_if(.NotEqual, out)
+        m.look.now.globals = true
+    }
+    m.keen_slot(w.a.to_u32(), b, c.slot, false, vm.slots[vm.objs[c.holder.id].base + c.slot])
+    true
+}
+
+// --- Numbers ------------------------------------------------------------------------------------
+
+/// The numbers in two registers of the script, or what isn't one: then an operation with them gives a NaN, and comparing them says `Unordered`. `sure`: both are numbers.
+priv struct Two { x: u32, y: u32, sure: bool }
+
+priv fn Maker.two(mut m: Maker, x: u32, y: u32) -> Two {
+    let sure = m.sort_of(x) == .Number && m.sort_of(y) == .Number
+    Two { x: m.value_f(x), y: m.value_f(y), sure }
+}
+
+/// The same with a number that is known.
+priv fn Maker.with_number(mut m: Maker, x: u32, n: f64) -> Two {
+    let sure = m.sort_of(x) == .Number
+    let f = m.value_f(x)
+    m.a.set_f(1, n, 8)
+    Two { x: f, y: 1, sure }
+}
+
+/// r = that fraction, unless it is NaN because something was no number.
+priv fn Maker.keen_number(mut m: Maker, r: u32, f: u32, sure: bool, from: [u32]) {
+    if !sure {
+        let out = m.out()
+        m.a.cmp_f(f, f)
+        m.a.b_if(.Unordered, out)
+        for x in from { m.sort_is(x, .Number) }
+    }
+    m.give_f(r, f)
+}
+
+/// Jumps if a comparison of two numbers says so. `yes` and `no`: what it says then, and what it says otherwise, where a NaN is neither less nor more than anything.
+priv fn Maker.keen_ordered(mut m: Maker, vm: js.Vm, w: js.Word, two: Two, yes: When, no: When, from: [u32]) {
+    m.a.cmp_f(two.x, two.y)
+    if !two.sure {
+        let out = m.out()
+        m.a.b_if(.Unordered, out)
+        for x in from { m.sort_is(x, .Number) }
+    }
+    m.go_if(if w.op & js.UNLESS == 0 { yes } else { no }, target(vm.exec, m.pc, w))
+}
+
+// --- Calls --------------------------------------------------------------------------------------
+
+/// Calls a function whose code is known: `call` in `stubs.blood` with all that is the same each time worked out already.
+priv fn Maker.keen_call(mut m: Maker, vm: js.Vm, w: js.Word, code: u32) {
+    let (c, count, first, x) = (vm.exec.codes[code], w.c.to_u32(), w.b.to_u32(), m.lay.of_vm)
+    let (out, f) = (m.out(), m.value(first))
+    if m.sort_of(first) != .Object {
+        m.a.cmp(f, TAG)
+        m.a.b_if(.Lower, out)
+    }
+    m.a.cell(17, f)
+    m.a.load8(8, 17, m.lay.kind)
+    m.a.cmp32_n(8, m.lay.function)
+    m.a.b_if(.NotEqual, out)
+    m.a.load32(9, 17, m.lay.code)
+    m.must_be(9, code)
+    m.a.load8(9, 17, m.lay.realm)
+    m.a.realm(14, x)
+    m.a.cmp32(9, 14)
+    m.a.b_if(.NotEqual, out)
+    m.a.cmp_n(FUEL, 1)
+    m.a.b_if(.LowerOrSame, out)
+    m.a.load(16, VM, x.depth)
+    m.a.set(8, js.MAX_FRAMES)
+    m.a.cmp(16, 8)
+    m.a.b_if(.NotLower, out)
+    m.a.load(8, VM, x.stack)
+    m.a.sub(12, REGS, 8)
+    m.a.right(12, 12, 3)
+    m.a.add_far(13, 12, first + c.registers)
+    m.a.set(8, js.STACK_SIZE - js.STACK_RESERVE.to_u64())
+    m.a.cmp32(13, 8)
+    m.a.b_if(.Higher, out)
+    // From here on it is under way.
+    m.a.load(8, VM, x.frames)
+    m.a.add(8, 8, 16, 5)
+    m.a.set(9, code.to_u64())
+    m.a.store32_two(9, f, 8, 0)
+    m.a.set(9, (m.pc + m.size).to_u64())
+    m.a.set(10, w.a.to_u64())
+    m.a.store32_two(9, 10, 8, 8)
+    m.a.load32(9, VM, x.top)
+    m.a.store32_two(12, 9, 8, 16)
+    m.a.set(9, count.to_u64())
+    m.a.store32(9, 8, 24)
+    m.a.left32(9, 14, 8)
+    m.a.add32_n(9, 9, m.lay.near)
+    m.a.store16(9, 8, 28)
+    m.a.add_n(16, 16, 1)
+    m.a.store(16, VM, x.depth)
+    m.a.sub_n(FUEL, FUEL, 1)
+    m.a.store32(13, VM, x.top)
+    m.a.load32(9, 17, m.lay.scope)
+    m.a.or(9, TAG, 9)
+    if first != 0 { m.a.add_far(REGS, REGS, first * 8) }
+    m.a.store(9, REGS)
+    let from = js.FIRST_PARAMETER + std.num.min(count, c.params)
+    if count < c.params || c.flags & js.CODE_FILLED != 0 {
+        m.special(9, 0)
+        let i = from
+        while i < c.filled {
+            if i + 1 < c.filled && i < 60 {
+                m.a.store_two(9, 9, REGS, i * 8)
+                i += 2
+            } else {
+                m.a.store(9, REGS, i * 8)
+                i += 1
+            }
+        }
+    }
+    m.a.set(13, c.start.to_u64())
+    m.a.ask(ENTERED)
+}
+
+/// The function that this one most likely is, if machine code can call it at once.
+priv fn callee(vm: js.Vm, f: js.Value) -> Option<u32> {
+    if !f.is_obj() || f.index() >= vm.objs.len() { return .None }
+    let .Function(g) = vm.objs[f.index()].kind else { return .None }
+    let c = vm.exec.codes[g.code]
+    if c.flags & (js.CODE_CLASS | js.CODE_UNUSED | js.CODE_READER | js.CODE_TABLE) != 0 || c.filled > 40 { .None } else { .Some(g.code) }
+}
+
+// --- One after the other ------------------------------------------------------------------------
+
+/// `Maker.one` for the second look.
+priv fn Maker.keen_one(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word, strikes: u8) {
+    let (ra, rb, rc) = (w.a.to_u32(), w.b.to_u32(), w.c.to_u32())
+    match w.kind() {
+        .Load => {
+            let x = m.take()
+            m.a.set(x, more.bits())
+            m.give(ra, x, if (js.Value { bits: more.bits() }).is_num() { .Number } else { .Any })
+        }
+        .Text => {
+            let x = m.take()
+            m.a.set(x, js.STRING | w.high().to_u64())
+            m.give(ra, x)
+        }
+        .Int => {
+            let x = m.take()
+            m.a.set(x, signed(w.b).to_bits())
+            m.give(ra, x, .Number)
+        }
+        .Special => {
+            let x = m.take()
+            m.special(x, rb)
+            m.give(ra, x, if rb is 2 | 3 { .Truth } else { .Any })
+        }
+        .Move => {
+            let (was, guess) = (if m.look.now.find(rb) is .Some(i) { m.look.now.rows[i] } else { Known {} }, m.guess(rb))
+            if was.x == NO && was.f != NO { m.a.store_f(was.f.to_u32(), REGS, ra * 8) } else {
+                was.x = m.value(rb).to_u8()
+                m.a.store(was.x.to_u32(), REGS, ra * 8)
+            }
+            m.look.now.forget(ra)
+            let i = m.look.now.row(ra)
+            m.look.now.rows[i] = Known { r: ra, ..was }
+            m.guess_is(ra, guess.bits)
+        }
+
+        // --- Variables
+        .GetSlot | .GetSlotProp | .GetSlotCall | .GetSlotPropCall | .PeekSlot if rc < 4096 && strikes == 0 => {
+            let b = m.scope_slots(rb)
+            m.keen_slot(ra, b, rc, w.kind() == .PeekSlot, outer_value(vm, m.guess(rb), 0, rc))
+        }
+        .GetOuter if rc < 4096 && rb <= 16 && strikes == 0 => {
+            let b = m.outer_slots(rb)
+            m.keen_slot(ra, b, rc, false, outer_value(vm, m.guess(0), rb, rc))
+        }
+        .SetSlot | .InitSlot if rc < 4096 && strikes == 0 => {
+            let (b, v) = (m.scope_slots(rb), m.value(ra))
+            if w.kind() == .SetSlot {
+                let out = m.out()
+                m.a.load(9, b, rc * 8)
+                m.a.add_n(8, YES, 1)
+                m.a.cmp(9, 8)
+                m.a.b_if(.Equal, out)
+            }
+            m.a.store(v, b, rc * 8)
+            let o = m.value(rb)
+            m.keen_note(rb, o)
+        }
+        .GetGlobal | .PeekGlobal | .GetGlobalPropCall => { if strikes != 0 { m.plainly(vm, w, more) } else if !m.keen_global(vm, w, more) { m.one(vm.exec, w, more) } }
+
+        // --- Operators
+        .Add | .Sub | .Mul | .Div if strikes == 0 => {
+            let t = m.two(rb, rc)
+            let f = m.take_f()
+            match w.kind() { .Add => m.a.add_f(f, t.x, t.y), .Sub => m.a.sub_f(f, t.x, t.y), .Mul => m.a.mul_f(f, t.x, t.y), _ => m.a.div_f(f, t.x, t.y) }
+            m.keen_number(ra, f, t.sure, [rb, rc])
+        }
+        .AddInt | .SubInt | .MulInt | .Inc | .Dec if strikes == 0 => {
+            let t = m.with_number(rb, if w.kind() is .Inc | .Dec { 1.0 } else { signed(w.c) })
+            let f = m.take_f()
+            match w.kind() { .AddInt | .Inc => m.a.add_f(f, t.x, t.y), .MulInt => m.a.mul_f(f, t.x, t.y), _ => m.a.sub_f(f, t.x, t.y) }
+            m.keen_number(ra, f, t.sure, [rb])
+        }
+        .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr | .BitAndInt | .BitOrInt | .ShlInt | .ShrInt | .UShrInt | .BitNot if strikes == 0 => m.one(vm.exec, w, more)
+        .Numeric | .Plus | .Not | .IsType | .Eq | .NotEq | .Less | .LessEq | .Greater | .GreaterEq if strikes == 0 => {
+            if w.kind() is .Numeric | .Plus && m.sort_of(rb) == .Number {
+                let f = m.value_f(rb)
+                return m.give_f(ra, f)
+            }
+            m.one(vm.exec, w, more)
+            if w.kind() is .Numeric | .Plus { m.sort_is(ra, .Number) } else { m.sort_is(ra, .Truth) }
+        }
+        .Same | .NotSame if strikes == 0 => {
+            if m.sort_of(rb) is .Truth | .Object || m.sort_of(rc) is .Truth | .Object {
+                let (x, y) = (m.value(rb), m.value(rc))
+                m.a.cmp(x, y)
+                m.a.is(8, if w.kind() == .Same { .Equal } else { .NotEqual })
+                m.bool_from()
+                m.put(9, w.a)
+            } else { m.one(vm.exec, w, more) }
+            m.sort_is(ra, .Truth)
+        }
+
+        // --- Jumps
+        .Jump | .JumpStep => {
+            m.go_to(w.high())
+            m.look.is_over = true
+        }
+        .JumpIf | .JumpUnless if m.sort_of(ra) == .Truth => {
+            let x = m.value(ra)
+            m.a.cmp(x, YES)
+            m.go_if(if w.kind() == .JumpIf { .Equal } else { .NotEqual }, w.high())
+        }
+        .JumpIf | .JumpUnless | .JumpNullish | .JumpNotNullish | .JumpEqNull | .JumpNotEqNull | .JumpDefined | .JumpEq | .JumpBits | .JumpSameText | .JumpSpecial | .JumpTypeOf | .JumpSameInt if strikes == 0 => m.one(vm.exec, w, more)
+        .JumpSame if strikes == 0 => {
+            if m.sort_of(ra) is .Truth | .Object || m.sort_of(rb) is .Truth | .Object {
+                let (x, y) = (m.value(ra), m.value(rb))
+                m.a.cmp(x, y)
+                return m.go_if(if w.op & js.UNLESS == 0 { .Equal } else { .NotEqual }, target(vm.exec, m.pc, w))
+            }
+            m.one(vm.exec, w, more)
+        }
+        .JumpLess | .JumpLessEq | .JumpGreater | .JumpGreaterEq if strikes == 0 => {
+            let t = m.two(ra, rb)
+            let (yes, no): (When, When) = match w.kind() { .JumpLess => (.Minus, .Plus), .JumpLessEq => (.LowerOrSame, .Higher), .JumpGreater => (.Greater, .LessOrSame), _ => (.NotLess, .Less) }
+            m.keen_ordered(vm, w, t, yes, no, [ra, rb])
+        }
+        .JumpLessInt | .JumpLessEqInt | .JumpGreaterInt | .JumpGreaterEqInt | .JumpEqInt if strikes == 0 => {
+            let t = m.with_number(ra, signed(w.b))
+            let (yes, no): (When, When) = match w.kind() { .JumpLessInt => (.Minus, .Plus), .JumpLessEqInt => (.LowerOrSame, .Higher), .JumpGreaterInt => (.Greater, .LessOrSame), .JumpGreaterEqInt => (.NotLess, .Less), _ => (.Equal, .NotEqual) }
+            m.keen_ordered(vm, w, t, yes, no, [ra])
+        }
+
+        // --- Properties
+        .GetProp | .GetTwo | .GetPropTest | .GetPropSet | .GetPropCall | .GetPropReturn if strikes < 2 => m.keen_prop(vm, w, more, false, strikes)
+        .GetMethod | .GetMethodCall if strikes < 2 => m.keen_prop(vm, w, more, true, strikes)
+        .SetProp if strikes < 2 => m.keen_set_prop(vm, w, more, strikes)
+        .GetItem | .GetItemCall | .GetIndex | .SetItem | .SetItemStrict if strikes == 0 => {
+            // All of them have to be there before the ways part.
+            let _ = m.value(if w.kind() is .SetItem | .SetItemStrict { ra } else { rb })
+            if w.kind() is .SetItem | .SetItemStrict {
+                let _ = m.value_f(rb)
+                let _ = m.value(rc)
+            } else if w.kind() != .GetIndex { let _ = m.value_f(rc) }
+            m.one(vm.exec, w, more)
+        }
+        .GetLength | .GetLengthLess if strikes == 0 => {
+            // Of an array or a text.
+            let (out, x, text, done) = (m.out(), m.value(rb), m.a.label(), m.a.label())
+            m.a.cmp(x, TAG)
+            m.a.b_if(.Lower, text)
+            m.a.cell(11, x)
+            m.a.load8(8, 11, m.lay.kind)
+            m.a.cmp32_n(8, m.lay.array)
+            m.a.b_if(.NotEqual, out)
+            m.a.load32(9, 11, m.lay.items + 8)
+            m.a.b(done)
+            m.a.place(text)
+            m.a.right(8, x, 48)
+            m.a.set(9, js.STRING >> 48)
+            m.a.cmp32(8, 9)
+            m.a.b_if(.NotEqual, out)
+            m.a.text(11, x, m.lay)
+            m.a.load32(9, 11, m.lay.text_len)
+            m.a.place(done)
+            let f = m.take_f()
+            m.a.f_from_whole32_unsigned(f, 9)
+            m.give_f(ra, f)
+        }
+        .CoerceThis if strikes == 0 => {
+            if m.sort_of(js.THIS_REGISTER) == .Object { return }
+            let (out, x) = (m.out(), m.value(js.THIS_REGISTER))
+            m.a.cmp(x, TAG)
+            m.a.b_if(.Lower, out)
+            m.sort_is(js.THIS_REGISTER, .Object)
+        }
+
+        // --- Calls
+        .Call => {
+            if w.op & js.PLAIN != 0 {
+                m.special(9, 0)
+                m.a.store(9, REGS, rb * 8 + 8)
+                m.look.now.forget(rb + 1)
+            }
+            if w.op & js.WITH != 0 {
+                let from = [more.op, more.a, more.b, more.c]
+                for i in 0..4u32 { if from[i] != 0 {
+                    let x = m.value(from[i].to_u32())
+                    m.a.store(x, REGS, (rb + 2 + i) * 8)
+                    m.look.now.forget(rb + 2 + i)
+                    m.look.pins &= ~(1u32 << x)
+                } }
+            }
+            if strikes == 0 && callee(vm, m.guess(rb)) is .Some(code) { m.keen_call(vm, w, code) } else {
+                let f = m.value(rb)
+                m.a.mov(9, f)
+                m.a.add_far(10, REGS, rb * 8)
+                m.a.set(11, w.c.to_u64())
+                m.a.set(12, (m.pc + m.size).to_u64())
+                m.a.set(13, w.a.to_u64())
+                m.or_help(CALLS)
+                m.a.ask(CALL)
+            }
+            m.know_nothing()
+            m.back_here()
+        }
+        .Return => {
+            m.one(vm.exec, w, more)
+            m.look.is_over = true
+        }
+        .Switch => {
+            m.look.plainly = true
+            m.one(vm.exec, w, more)
+            m.look.is_over = true
+        }
+        _ => m.plainly(vm, w, more)
+    }
+}
+
+/// Whoever is called comes back to the next instruction by its number.
+priv fn Maker.back_here(mut m: Maker) {
+    let next = m.pc + m.size
+    if next < m.to { let _ = m.bare_road(next) }
+}
+
+// --- The room -----------------------------------------------------------------------------------
+
+/// So many words the function may have at most, and so often it gets such a look.
+priv const MOST_KEEN: u32 = 4000
+priv const MOST_LOOKS: u32 = 5
+
+/// The function that runs did so for the hundredth time, or left its second code for the first one once too often, at this instruction. It gets another one.
+@inline(never)
+pub fn look_again(mut vm: js.Vm, pc: u32) {
+    let code = vm.exec.called().code
+    let c = vm.exec.codes[code]
+    let to = if code.to_u64() + 1 < vm.exec.codes.len() { vm.exec.codes[code + 1].start } else { vm.exec.code.len().to_u32() }
+    let (i, times) = (vm.exec.machine.keens.find_index({ k => k.code == code }), 0u32)
+    if i is .Some(i) {
+        times = vm.exec.machine.keens[i].times
+        let is_new = vm.exec.machine.keens[i].unseen.contains(pc)
+        // One that still remembers nothing never will.
+        if !is_new || pc + 1 < to && vm.exec.code[pc].c != js.HAS_SITE && vm.exec.code[pc + 1].high() == js.NO_SHAPE {
+            vm.exec.machine.strikes.insert(pc, (vm.exec.machine.strikes.get_cloned(pc) ?? 0).saturating_add(if is_new { 2 } else { 1 }))
+        }
+    }
+    vm.exec.codes[code].heat = 0xFFFF
+    if !c.is_native || times >= MOST_LOOKS || to <= c.start || to - c.start > MOST_KEEN || c.flags & (js.CODE_ASYNC | js.CODE_GENERATOR) != 0 || pc < c.start || pc >= to { return }
+    if i is .Some(i) {
+        for (pc, first) in vm.exec.machine.keens[i].places { vm.exec.machine.places[pc].store(first, .Relaxed) }
+        let _ = try vm.exec.machine.keens.swap_remove(i)
+    }
+    let maker = std.mem.replace(mut vm.exec.machine.maker, Maker {})
+    maker.make_keen(vm, code, c.start, to, vm.exec.machine.strikes)
+    vm.exec.codes[code].heat = std.num.min(vm.exec.machine.leaves << (2 * times), 0xFFFF).to_u16()
+    if !vm.exec.machine.install(mut maker, code, to, times + 1) { vm.exec.machine.refused += 1 }
+    vm.exec.machine.maker = move maker
+}
+
+/// Puts that where it runs, and has everybody go there.
+@overflow(wrap)
+priv fn Machine.install(mut m: Machine, mut maker: Maker, code: u32, to: u32, times: u32) -> bool {
+    let (at, n) = (m.used, maker.a.words.len().to_u32())
+    if maker.fails || !maker.a.finish() || at + n > m.size { return false }
+    maker.a.link(at, m.stubs)
+    m.put_words(at, maker.a.words)
+    m.used += n
+    m.keen_made += 1
+    let k = Keen { code, to, places: [], has_doors: false, unseen: std.mem.take(mut maker.look.unseen), times }
+    for (pc, place) in maker.starts {
+        let first = m.place(pc.to_u64())
+        k.places.push((pc, first))
+        m.places[pc].store(at + place, .Relaxed)
+        if first != 0 && maker.look.heads.contains(pc) {
+            // The first code goes round such a loop by itself: now it comes here, with a jump in place of what it began with.
+            let door: [u32; 1] = [0x1400_0000 | (at + place - first) & 0x03FF_FFFF]
+            m.put_words(first, door)
+            k.has_doors = true
+        }
+    }
+    m.keens.push(move k)
+    true
+}
+
+/// Shapes get other numbers, so what this code took for certain isn't any more. Where the first code leads here, that goes as well: both come again once they are worth it.
+pub fn Machine.forget_keen(mut m: Machine, mut codes: Vec<js.Code>) {
+    for k in move std.mem.take(mut m.keens) {
+        codes[k.code].heat = std.num.max(m.warm, 1)
+        for (pc, first) in k.places { m.places[pc].store(if k.has_doors { 0 } else { first }, .Relaxed) }
+        if !k.has_doors { continue }
+        let from = codes[k.code].start
+        for pc in from..k.to { m.places[pc].store(0, .Relaxed) }
+        m.ranges.retain({ r => r.0 != from })
+        codes[k.code].is_native = false
+        codes[k.code].heat = if m.hot > 1 { m.hot - 1 } else { 0 }
+    }
+    m.strikes.clear()
+}
