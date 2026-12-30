@@ -1,0 +1,879 @@
+/// Makes machine code of the instructions of a function, one after the other. Each of them finds everything where the interpreter has it and leaves it there, so that either of the two can go
+/// on anywhere. What an instruction does here is what `js.run_quick` does with it, or less: the rest is left to that.
+namespace jit
+
+pub struct Maker {
+    a: Asm = Asm {}
+    /// Where the function begins and ends in `Exec.code`.
+    from: u32 = 0
+    to: u32 = 0
+    /// For each of its words, the label of the instruction there, once somebody asked for it. And whether its machine code is there.
+    labels: Vec<Option<Label>> = []
+    /// Each instruction, and where its machine code begins.
+    starts: Vec<(u32, u32)> = []
+    /// Where it leaves, with which instruction Blood goes on then, and who does that.
+    exits: Vec<(Label, u32, u32, u32)> = []
+    /// Pieces that hardly ever run, and so stand behind the others.
+    asides: Vec<Aside> = []
+    lay: Layout = Layout {}
+    /// The instruction at hand, the label with which it leaves, once it needs one, and who does it then.
+    pc: u32 = 0
+    /// How many words the instruction there has.
+    size: u32 = 1
+    out: Option<Label> = .None
+    who: u32 = 0
+    fails: bool = false
+}
+
+/// Asks one of the shared pieces from `at` on, and goes on at `back`, or at `out` if that doesn't know. `with`: in which register it gets which one of the script, if any, and `number` in which one a
+/// number for the script.
+@derive(Copy)
+priv struct Aside { at: Label, asks: u32, with: Option<(u32, u16)> = .None, number: Option<(u32, f64)> = .None, back: Label, out: Label }
+
+fn Maker.make(mut m: Maker, x: js.Exec, code: u32, from: u32, to: u32) {
+    m.a.clear()
+    m.starts.clear()
+    m.exits.clear()
+    m.asides.clear()
+    m.labels.clear()
+    for _ in from..to { m.labels.push(.None) }
+    m.from = from
+    m.to = to
+    m.fails = false
+    m.lay = x.machine.lay
+    let pc = from
+    while pc < to && !m.fails {
+        m.pc = pc
+        m.out = .None
+        m.who = ANY
+        m.starts.push((pc, m.a.len()))
+        let l = m.label_of(pc)
+        m.a.place(l)
+        let w = x.code[pc]
+        m.size = if w.has_second() { 2u32 } else { 1 }
+        if pc + m.size > to { break }
+        m.one(x, w, if m.size == 2 { x.code[pc + 1] } else { js.Word.of(0) })
+        pc += m.size
+    }
+    // What comes after the last one is another function.
+    m.leave_at(to)
+    for s in m.asides {
+        m.a.place(s.at)
+        if s.with is .Some((to, r)) { m.get(to, r) }
+        if s.number is .Some((to, n)) { m.a.set(to, n.to_bits()) }
+        m.a.ask(s.asks)
+        m.a.b_if(.NotEqual, s.out)
+        m.a.b(s.back)
+    }
+    for (l, pc, size, who) in m.exits {
+        m.a.place(l)
+        m.a.set(9, pc.to_u64())
+        m.a.set(10, (who * 16 + size).to_u64())
+        m.a.ask(ASK)
+        if pc + size < to { m.a.b(m.label_of(pc + size)) } else { m.leave_at(to) }
+    }
+    if m.a.len() > 1 << 20 { m.fails = true }
+}
+
+/// The label of an instruction. One outside of the function is a mistake.
+priv fn Maker.label_of(mut m: Maker, pc: u32) -> Label {
+    if pc < m.from || pc >= m.to {
+        m.fails = true
+        return Label { i: 0 }
+    }
+    let i = (pc - m.from).to_u64()
+    if m.labels[i] is .Some(l) { return l }
+    let l = m.a.label()
+    m.labels[i] = .Some(l)
+    l
+}
+
+/// Where the instruction at hand goes if this here can't do it: Blood does all of it then.
+priv fn Maker.out(mut m: Maker) -> Label {
+    if m.out is .Some(l) { return l }
+    let l = m.a.label()
+    m.out = .Some(l)
+    m.exits.push((l, m.pc, m.size, m.who))
+    l
+}
+
+/// Leaves if a shared piece didn't know: then there is a 2 in 8. That can be far away, and a jump that looks at one bit doesn't reach further than 32 KB.
+priv fn Maker.known(mut m: Maker) {
+    let out = m.out()
+    m.a.cmp32_n(8, 2)
+    m.a.b_if(.Equal, out)
+}
+
+priv fn Maker.leave_at(mut m: Maker, pc: u32) {
+    m.a.set(9, pc.to_u64())
+    m.a.set(0, LOOK)
+    m.a.go(LEAVE)
+}
+
+/// Has Blood do the instruction at hand, and goes on where it says. That is here as a rule, so nothing may come between this and the next one.
+priv fn Maker.help(mut m: Maker, how: u32) {
+    m.a.set(9, m.pc.to_u64())
+    m.a.set(10, (how * 16 + m.size).to_u64())
+    m.a.ask(ASK)
+}
+
+/// In 14: the instruction at hand, and who does it if a shared piece can't.
+priv fn Maker.or_help(mut m: Maker, how: u32) { m.a.set(14, m.pc.to_u64() | (how * 16 + m.size).to_u64() << 32) }
+
+// --- Registers of the script --------------------------------------------------------------------
+
+priv fn Maker.get(mut m: Maker, to: u32, r: u16) { m.a.load(to, REGS, r.to_u32() * 8) }
+priv fn Maker.put(mut m: Maker, x: u32, r: u16) { m.a.store(x, REGS, r.to_u32() * 8) }
+priv fn Maker.get_f(mut m: Maker, to: u32, r: u16) { m.a.load_f(to, REGS, r.to_u32() * 8) }
+priv fn Maker.put_f(mut m: Maker, x: u32, r: u16) { m.a.store_f(x, REGS, r.to_u32() * 8) }
+
+/// One of the values beside `true`: `undefined` is 0.
+priv fn Maker.special(mut m: Maker, to: u32, n: u32) { if n < 3 { m.a.sub_n(to, YES, 3 - n) } else { m.a.add_n(to, YES, n - 3) } }
+
+/// Leaves if 9 is `EMPTY`. Uses 8.
+priv fn Maker.not_empty(mut m: Maker) {
+    let out = m.out()
+    m.a.add_n(8, YES, 1)
+    m.a.cmp(9, 8)
+    m.a.b_if(.Equal, out)
+}
+
+/// 1 or 0 in 8 becomes a truth value in 9.
+priv fn Maker.bool_from(mut m: Maker) {
+    m.a.sub_n(9, YES, 1)
+    m.a.add(9, 9, 8)
+}
+
+/// The words of the instruction: its second one in 10, and its `c` in 14. Uses 8.
+priv fn Maker.words(mut m: Maker) {
+    let at = m.pc.to_u64() * 8
+    let (far, near) = (at >> 12 << 12, (at & 0xFFF).to_u32())
+    let base = if far == 0 { CODE } else { 8 }
+    if far >= 1 << 24 {
+        m.a.set(8, far)
+        m.a.add(8, CODE, 8)
+    } else if far != 0 { m.a.add_far(8, CODE, far.to_u32()) }
+    m.a.load(10, base, near + 8)
+    m.a.load16(14, base, near + 6)
+}
+
+/// Loads the cell of the object in 9 into 11, and leaves if it is none.
+priv fn Maker.object(mut m: Maker) {
+    let out = m.out()
+    m.a.cmp(9, TAG)
+    m.a.b_if(.Lower, out)
+    m.a.cell(11, 9)
+}
+
+// --- Jumps --------------------------------------------------------------------------------------
+
+/// Goes to another instruction. Back takes some of the fuel, and leaves when that is gone. Uses 8.
+priv fn Maker.go_to(mut m: Maker, to: u32) {
+    let l = m.label_of(to)
+    if to <= m.pc {
+        let out = m.out()
+        m.a.sub_n(8, FUEL, 1)
+        m.a.cbz(8, out)
+        m.a.mov(FUEL, 8)
+    }
+    m.a.b(l)
+}
+
+/// The same if that holds.
+priv fn Maker.go_if(mut m: Maker, w: When, to: u32) {
+    if to > m.pc {
+        let l = m.label_of(to)
+        return m.a.b_if(w, l)
+    }
+    let not = m.a.label()
+    m.a.b_if(w.other(), not)
+    m.go_to(to)
+    m.a.place(not)
+}
+
+fn When.other(w: When) -> When {
+    match w {
+        .Equal => .NotEqual, .NotEqual => .Equal, .NotLower => .Lower, .Lower => .NotLower, .Minus => .Plus, .Plus => .Minus, .Unordered => .Ordered, .Ordered => .Unordered, .Higher => .LowerOrSame,
+        .LowerOrSame => .Higher, .NotLess => .Less, .Less => .NotLess, .Greater => .LessOrSame, .LessOrSame => .Greater
+    }
+}
+
+/// Where a comparison jumps to: so many words behind it, or far away.
+priv fn target(x: js.Exec, pc: u32, w: js.Word) -> u32 {
+    let words = w.c.to_i16().to_i64()
+    if words == 0 { x.far.get_cloned(pc) ?? 0 } else { (pc.to_i64() + 1 + words).to_u32() }
+}
+
+/// Jumps if a comparison of two numbers says this, or with `UNLESS` if it doesn't. A NaN, which is also what everything has that is no number, leaves.
+priv fn Maker.go_ordered(mut m: Maker, x: js.Exec, w: js.Word, when: When) {
+    let out = m.out()
+    m.a.b_if(.Unordered, out)
+    m.go_if(if w.op & js.UNLESS == 0 { when } else { when.other() }, target(x, m.pc, w))
+}
+
+/// What a value in 9 counts as goes there: `yes` or not. Uses everything.
+priv fn Maker.go_true(mut m: Maker, yes: bool, to: u32) {
+    let (not, is) = (m.a.label(), m.a.label())
+    // `true` gives 0, `false` 1, `null` 2 and `undefined` 3.
+    m.a.sub(8, YES, 9)
+    if yes {
+        m.a.cbz(8, is)
+        m.a.cmp_n(8, 3)
+        m.a.b_if(.LowerOrSame, not)
+        m.a.ask(TRUTH)
+        m.known()
+        m.a.cbz32(8, not)
+        m.a.place(is)
+        m.go_to(to)
+    } else {
+        m.a.cbz(8, not)
+        m.a.cmp_n(8, 3)
+        m.a.b_if(.LowerOrSame, is)
+        m.a.ask(TRUTH)
+        m.known()
+        m.a.cbnz32(8, not)
+        m.a.place(is)
+        m.go_to(to)
+    }
+    m.a.place(not)
+}
+
+// --- Numbers ------------------------------------------------------------------------------------
+
+/// The fraction in 0, unless it is NaN: then it leaves, as something was no number.
+priv fn Maker.give_number(mut m: Maker, r: u16) {
+    let out = m.out()
+    m.a.cmp_f(0, 0)
+    m.a.b_if(.Unordered, out)
+    m.put_f(0, r)
+}
+
+/// The 32 bits of a register that `&` and its kin work with. Leaves if it is no number, or a very large one. Uses 8 and 1 of the fractions.
+priv fn Maker.bits(mut m: Maker, to: u32, r: u16) {
+    let out = m.out()
+    m.get(to, r)
+    // The exponent of NaN is the largest one.
+    m.a.bits_of(8, to, 52, 11)
+    m.a.cmp32_n(8, 1023 + 62)
+    m.a.b_if(.NotLower, out)
+    m.a.f_from_bits(1, to)
+    m.a.whole(to, 1)
+}
+
+priv fn Maker.give_whole(mut m: Maker, x: u32, r: u16) {
+    m.a.f_from_whole32(0, x)
+    m.put_f(0, r)
+}
+
+priv fn signed(x: u16) -> f64 { x.to_i16().to_f64() }
+
+priv enum Bits { And, Or, Xor, Left, Right, RightUnsigned }
+
+/// 9 and 10 become one, as such an operator has it.
+priv fn Maker.mix(mut m: Maker, how: Bits, r: u16) {
+    match how {
+        .And => m.a.and32(9, 9, 10)
+        .Or => m.a.or32(9, 9, 10)
+        .Xor => m.a.xor32(9, 9, 10)
+        .Left => m.a.left32_by(9, 9, 10)
+        .Right => m.a.right32_signed_by(9, 9, 10)
+        .RightUnsigned => {
+            m.a.right32_by(9, 9, 10)
+            m.a.f_from_whole32_unsigned(0, 9)
+            return m.put_f(0, r)
+        }
+    }
+    m.give_whole(9, r)
+}
+
+/// Whether two registers are the same, in 8 as 1 or 0. `strictly`: `===`.
+priv fn Maker.compare(mut m: Maker, x: u16, y: u16, strictly: bool) {
+    let done = m.a.label()
+    m.get(9, x)
+    m.get(10, y)
+    m.a.f_from_bits(0, 9)
+    m.a.f_from_bits(1, 10)
+    m.a.cmp_f(0, 1)
+    m.a.is(8, .Equal)
+    m.a.b_if(.Ordered, done)
+    m.a.ask(if strictly { SAME } else { EQUAL })
+    m.known()
+    m.a.place(done)
+}
+
+// --- Properties ---------------------------------------------------------------------------------
+
+/// a = b.name, and with `keeps` a + 1 = b.
+priv fn Maker.prop(mut m: Maker, w: js.Word, keeps: bool) {
+    let (out, slow, done) = (m.out(), m.a.label(), m.a.label())
+    m.get(9, w.b)
+    m.words()
+    if keeps { m.a.mov(15, 9) }
+    m.a.cmp(9, TAG)
+    m.a.b_if(.Lower, slow)
+    m.a.cell(11, 9)
+    m.a.load32_two(12, 13, 11, m.lay.shape)
+    m.a.cmp_right(12, 10, 32)
+    m.a.b_if(.NotEqual, slow)
+    m.a.add32(13, 13, 14)
+    m.a.load_at(9, SLOTS, 13)
+    m.a.place(done)
+    if keeps { m.a.store(15, REGS, w.a.to_u32() * 8 + 8) }
+    m.put(9, w.a)
+    m.asides.push(Aside { at: slow, asks: PROP, back: done, out })
+}
+
+/// a.name = b
+priv fn Maker.set_prop(mut m: Maker, w: js.Word) {
+    m.who = SETS
+    let (out, slow, done) = (m.out(), m.a.label(), m.a.label())
+    if w.op & js.OF_SPECIAL != 0 { m.special(15, w.b.to_u32()) } else if w.op & js.OF_INT != 0 { m.a.set(15, signed(w.b).to_bits()) } else { m.get(15, w.b) }
+    m.get(9, w.a)
+    m.words()
+    m.object()
+    m.a.load32_two(12, 13, 11, m.lay.shape)
+    m.a.cmp_right(12, 10, 32)
+    m.a.b_if(.NotEqual, slow)
+    m.a.add32(13, 13, 14)
+    m.a.store_at(15, SLOTS, 13)
+    m.a.note(m.lay)
+    m.a.place(done)
+    m.asides.push(Aside { at: slow, asks: SET, back: done, out })
+}
+
+/// Where the slots of the scope cell in the register `b` are in 11, with the cell itself in 9. Answers how far behind that the slot `c` is, in bytes. Uses 12.
+priv fn Maker.slot(mut m: Maker, b: u16, c: u16) -> u32 {
+    m.get(9, b)
+    m.a.cell(11, 9)
+    m.slot_of(c)
+}
+
+/// The same for the cell in 11.
+priv fn Maker.slot_of(mut m: Maker, c: u16) -> u32 {
+    m.a.load32(12, 11, m.lay.shape + 4)
+    m.a.add_half(11, SLOTS, 12, 3)
+    // No instruction reaches further.
+    let far = c.to_u32() >> 12 << 15
+    if far != 0 { m.a.add_far(11, 11, far) }
+    (c.to_u32() & 4095) * 8
+}
+
+/// The place in a list that the number in the register `r` stands for, in 10. Goes to `none` if it is none. Uses 0 and 1 of the fractions.
+priv fn Maker.index(mut m: Maker, r: u16, none: Label) {
+    m.get_f(0, r)
+    m.a.whole32_unsigned(10, 0)
+    m.a.f_from_whole32_unsigned(1, 10)
+    m.a.cmp_f(0, 1)
+    m.a.b_if(.NotEqual, none)
+}
+
+/// The elements of the array whose cell is in 11: where they are in 12, how many in 13. Goes to `other` if it is no array. Uses 8.
+priv fn Maker.elements(mut m: Maker, other: Label) {
+    m.a.load8(8, 11, m.lay.kind)
+    m.a.cmp32_n(8, m.lay.array)
+    m.a.b_if(.NotEqual, other)
+    m.a.load_two(12, 13, 11, m.lay.items)
+}
+
+// --- One after the other ------------------------------------------------------------------------
+
+/// Makes the machine code for one instruction. One that does two things is two here: the second one stands behind it as if there were nothing before.
+priv fn Maker.one(mut m: Maker, x: js.Exec, w: js.Word, more: js.Word) {
+    match w.kind() {
+        .Load => {
+            m.a.set(9, more.bits())
+            m.put(9, w.a)
+        }
+        .Text => {
+            m.a.set(9, js.STRING | w.high().to_u64())
+            m.put(9, w.a)
+        }
+        .Int => {
+            m.a.set(9, signed(w.b).to_bits())
+            m.put(9, w.a)
+        }
+        .Special => {
+            m.special(9, w.b.to_u32())
+            m.put(9, w.a)
+        }
+        .Move => {
+            m.get(9, w.b)
+            m.put(9, w.a)
+        }
+        .Clear => {
+            m.special(9, 0)
+            if w.b > 64 { return m.stop() }
+            for i in 0..w.b { m.put(9, w.a + i) }
+        }
+
+        // --- Variables
+        .GetSlot | .GetSlotProp | .GetSlotCall | .GetSlotPropCall => {
+            let at = m.slot(w.b, w.c)
+            m.a.load(9, 11, at)
+            m.not_empty()
+            m.put(9, w.a)
+        }
+        .PeekSlot => {
+            let at = m.slot(w.b, w.c)
+            m.a.load(9, 11, at)
+            m.put(9, w.a)
+        }
+        .SetSlot | .InitSlot => {
+            let at = m.slot(w.b, w.c)
+            if w.kind() == .SetSlot {
+                let out = m.out()
+                m.a.load(10, 11, at)
+                m.a.add_n(8, YES, 1)
+                m.a.cmp(10, 8)
+                m.a.b_if(.Equal, out)
+            }
+            m.get(10, w.a)
+            m.a.store(10, 11, at)
+            m.a.note(m.lay)
+        }
+        .GetOuter => {
+            if w.b > 16 { return m.stop() }
+            let out = m.out()
+            m.get(9, 0)
+            for _ in 0..w.b {
+                m.a.cell(11, 9)
+                m.a.load8(8, 11, m.lay.kind)
+                m.a.cmp32_n(8, m.lay.scopes)
+                m.a.b_if(.NotEqual, out)
+                m.a.load32(9, 11, m.lay.parent)
+            }
+            m.a.cell(11, 9)
+            let at = m.slot_of(w.c)
+            m.a.load(9, 11, at)
+            m.not_empty()
+            m.put(9, w.a)
+        }
+        .Check => {
+            m.get(9, w.a)
+            m.not_empty()
+        }
+        .GetGlobal | .PeekGlobal | .GetGlobalPropCall => {
+            let out = m.out()
+            m.words()
+            m.a.ask(GLOBAL)
+            m.a.b_if(.NotEqual, out)
+            m.put(9, w.a)
+        }
+
+        // --- Operators
+        .Add | .Sub | .Mul | .Div => {
+            if w.kind() == .Add { m.who = ADDS }
+            m.get_f(0, w.b)
+            m.get_f(1, w.c)
+            match w.kind() { .Add => m.a.add_f(0, 0, 1), .Sub => m.a.sub_f(0, 0, 1), .Mul => m.a.mul_f(0, 0, 1), _ => m.a.div_f(0, 0, 1) }
+            m.give_number(w.a)
+        }
+        .AddInt | .SubInt | .MulInt | .Inc | .Dec => {
+            if w.kind() == .AddInt { m.who = ADDS }
+            m.get_f(0, w.b)
+            m.a.set_f(1, if w.kind() is .Inc | .Dec { 1.0 } else { signed(w.c) }, 8)
+            match w.kind() { .AddInt | .Inc => m.a.add_f(0, 0, 1), .MulInt => m.a.mul_f(0, 0, 1), _ => m.a.sub_f(0, 0, 1) }
+            m.give_number(w.a)
+        }
+        .Mod => {
+            // Both are whole, the first isn't negative and the second is above 0. The first isn't -0, either.
+            let (out, fine) = (m.out(), m.a.label())
+            for (r, f, i) in [(w.b, 0u32, 9u32), (w.c, 1, 10)] {
+                m.get_f(f, r)
+                m.a.whole32(i, f)
+                m.a.f_from_whole32(2, i)
+                m.a.cmp_f(2, f)
+                m.a.b_if(.NotEqual, out)
+            }
+            m.a.cmp32_n(10, 0)
+            m.a.b_if(.LessOrSame, out)
+            m.a.cmp32_n(9, 0)
+            m.a.b_if(.Less, out)
+            m.a.cbnz32(9, fine)
+            m.a.bits_from_f(11, 0)
+            m.a.cmp_n(11, 0)
+            m.a.b_if(.Less, out)
+            m.a.place(fine)
+            m.a.div32(11, 9, 10)
+            m.a.mul_sub32(9, 11, 10, 9)
+            m.give_whole(9, w.a)
+        }
+        .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => {
+            m.bits(9, w.b)
+            m.bits(10, w.c)
+            m.mix(match w.kind() { .BitAnd => .And, .BitOr => .Or, .BitXor => .Xor, .Shl => .Left, .Shr => .Right, _ => .RightUnsigned }, w.a)
+        }
+        .BitAndInt | .BitOrInt | .ShlInt | .ShrInt | .UShrInt => {
+            m.bits(9, w.b)
+            m.a.set(10, w.c.to_i16().to_i32().to_u32().to_u64())
+            m.mix(match w.kind() { .BitAndInt => .And, .BitOrInt => .Or, .ShlInt => .Left, .ShrInt => .Right, _ => .RightUnsigned }, w.a)
+        }
+        .BitNot => {
+            m.bits(9, w.b)
+            m.a.not32(9, 9)
+            m.give_whole(9, w.a)
+        }
+        .Numeric | .Plus => {
+            let out = m.out()
+            m.get(9, w.b)
+            m.special(8, 0)
+            m.a.cmp(9, 8)
+            m.a.b_if(.NotLower, out)
+            m.put(9, w.a)
+        }
+        .Not => {
+            let out = m.out()
+            m.get(9, w.b)
+            m.a.ask(TRUTH)
+            m.known()
+            m.a.sub(9, YES, 8)
+            m.put(9, w.a)
+        }
+        .IsType => {
+            m.get(9, w.b)
+            m.a.ask(TYPE)
+            m.a.cmp32_n(8, w.c.to_u32())
+            m.a.is(8, if w.op & js.UNLESS == 0 { .Equal } else { .NotEqual })
+            m.bool_from()
+            m.put(9, w.a)
+        }
+        .Same | .NotSame | .Eq | .NotEq => {
+            m.compare(w.b, w.c, w.kind() is .Same | .NotSame)
+            if w.kind() is .NotSame | .NotEq { m.a.sub(9, YES, 8) } else { m.bool_from() }
+            m.put(9, w.a)
+        }
+        .Less | .LessEq | .Greater | .GreaterEq => {
+            let out = m.out()
+            m.get_f(0, w.b)
+            m.get_f(1, w.c)
+            m.a.cmp_f(0, 1)
+            m.a.b_if(.Unordered, out)
+            m.a.is(8, match w.kind() { .Less => .Less, .LessEq => .LessOrSame, .Greater => .Greater, _ => .NotLess })
+            m.bool_from()
+            m.put(9, w.a)
+        }
+
+        // --- Jumps
+        .Jump | .JumpStep => m.go_to(w.high())
+        .JumpIf | .JumpUnless => {
+            m.get(9, w.a)
+            m.go_true(w.kind() == .JumpIf, w.high())
+        }
+        .JumpNullish | .JumpNotNullish => {
+            m.get(9, w.a)
+            m.a.sub(8, YES, 9)
+            m.a.sub_n(8, 8, 2)
+            m.a.cmp_n(8, 1)
+            m.go_if(if w.kind() == .JumpNullish { .LowerOrSame } else { .Higher }, w.high())
+        }
+        .JumpEqNull | .JumpNotEqNull => {
+            // `document.all` counts as well.
+            let (is, not, wants) = (m.a.label(), m.a.label(), w.kind() == .JumpEqNull)
+            m.get(9, w.a)
+            m.a.sub(8, YES, 9)
+            m.a.sub_n(8, 8, 2)
+            m.a.cmp_n(8, 1)
+            if wants { m.a.b_if(.LowerOrSame, is) } else { m.a.b_if(.LowerOrSame, not) }
+            m.a.cmp(9, TAG)
+            if wants { m.a.b_if(.Lower, not) } else { m.a.b_if(.Lower, is) }
+            m.a.cell(11, 9)
+            m.a.load8(8, 11, m.lay.flags)
+            if wants { m.a.tbz(8, 7, not) } else { m.a.tbnz(8, 7, not) }
+            m.a.place(is)
+            m.go_to(w.high())
+            m.a.place(not)
+        }
+        .JumpDefined => {
+            m.get(9, w.a)
+            m.special(8, 0)
+            m.a.cmp(9, 8)
+            m.go_if(.NotEqual, w.high())
+        }
+        .JumpLess | .JumpLessEq | .JumpGreater | .JumpGreaterEq => {
+            m.get_f(0, w.a)
+            m.get_f(1, w.b)
+            m.a.cmp_f(0, 1)
+            m.go_ordered(x, w, match w.kind() { .JumpLess => .Less, .JumpLessEq => .LessOrSame, .JumpGreater => .Greater, _ => .NotLess })
+        }
+        .JumpLessInt | .JumpLessEqInt | .JumpGreaterInt | .JumpGreaterEqInt | .JumpEqInt => {
+            m.get_f(0, w.a)
+            m.a.set_f(1, signed(w.b), 8)
+            m.a.cmp_f(0, 1)
+            m.go_ordered(x, w, match w.kind() { .JumpLessInt => .Less, .JumpLessEqInt => .LessOrSame, .JumpGreaterInt => .Greater, .JumpGreaterEqInt => .NotLess, _ => .Equal })
+        }
+        .JumpSameInt => {
+            // What is no number is another one than that.
+            m.get_f(0, w.a)
+            m.a.set_f(1, signed(w.b), 8)
+            m.a.cmp_f(0, 1)
+            m.go_if(if w.op & js.UNLESS == 0 { .Equal } else { .NotEqual }, target(x, m.pc, w))
+        }
+        .JumpSame | .JumpEq => {
+            m.who = SAMES
+            m.compare(w.a, w.b, w.kind() == .JumpSame)
+            m.a.cmp32_n(8, 0)
+            m.go_if(if w.op & js.UNLESS == 0 { .NotEqual } else { .Equal }, target(x, m.pc, w))
+        }
+        .JumpBits => {
+            m.bits(9, w.a)
+            m.a.set(10, w.b.to_i16().to_i32().to_u32().to_u64())
+            m.a.and32(9, 9, 10)
+            m.a.cmp32_n(9, 0)
+            m.go_if(if w.op & js.UNLESS == 0 { .NotEqual } else { .Equal }, target(x, m.pc, w))
+        }
+        .JumpSameText => {
+            m.who = SAMES
+            let known = m.a.label()
+            m.get(9, w.a)
+            m.a.set(10, js.STRING | more.low().to_u64())
+            m.a.cmp(9, 10)
+            m.a.is(8, .Equal)
+            m.a.b_if(.Equal, known)
+            m.a.ask(SAME)
+            m.known()
+            m.a.place(known)
+            m.a.cmp32_n(8, 0)
+            m.go_if(if w.op & js.UNLESS == 0 { .NotEqual } else { .Equal }, target(x, m.pc, w))
+        }
+        .JumpSpecial => {
+            m.get(9, w.a)
+            m.special(8, w.b.to_u32())
+            m.a.cmp(9, 8)
+            m.go_if(if w.op & js.UNLESS == 0 { .Equal } else { .NotEqual }, target(x, m.pc, w))
+        }
+        .JumpTypeOf => {
+            m.get(9, w.a)
+            m.a.ask(TYPE)
+            m.a.cmp32_n(8, w.b.to_u32())
+            m.go_if(if w.op & js.UNLESS == 0 { .Equal } else { .NotEqual }, target(x, m.pc, w))
+        }
+
+        // --- Properties
+        .GetProp | .GetTwo | .GetPropTest | .GetPropSet | .GetPropCall | .GetPropReturn => m.prop(w, false)
+        .GetMethod | .GetMethodCall => m.prop(w, true)
+        .SetProp => m.set_prop(w)
+        .GetLength | .GetLengthLess => {
+            // Of an array or a text. Others may have one that is a property like any other.
+            let (out, text, slow, done) = (m.out(), m.a.label(), m.a.label(), m.a.label())
+            m.get(9, w.b)
+            m.a.cmp(9, TAG)
+            m.a.b_if(.Lower, text)
+            m.a.cell(11, 9)
+            m.a.load8(8, 11, m.lay.kind)
+            m.a.cmp32_n(8, m.lay.array)
+            m.a.b_if(.NotEqual, slow)
+            m.a.load32(9, 11, m.lay.items + 8)
+            m.a.f_from_whole32_unsigned(0, 9)
+            m.put_f(0, w.a)
+            m.a.b(done)
+            m.a.place(text)
+            m.a.right(8, 9, 48)
+            m.a.set(10, js.STRING >> 48)
+            m.a.cmp32(8, 10)
+            m.a.b_if(.NotEqual, out)
+            m.a.text(11, 9, m.lay)
+            m.a.load32(9, 11, m.lay.text_len)
+            m.a.f_from_whole32_unsigned(0, 9)
+            m.put_f(0, w.a)
+            m.a.b(done)
+            m.a.place(slow)
+            m.a.load8(8, 11, m.lay.flags)
+            m.a.test32_n(8, js.LAZY.to_u32())
+            m.a.b_if(.NotEqual, out)
+            m.prop(w, false)
+            m.a.place(done)
+        }
+        .GetItem | .GetItemCall => {
+            m.who = ITEMS
+            let (out, text, named, viewed, done) = (m.out(), m.a.label(), m.a.label(), m.a.label(), m.a.label())
+            m.get(9, w.b)
+            m.a.cmp(9, TAG)
+            m.a.b_if(.Lower, text)
+            m.a.cell(11, 9)
+            m.index(w.c, named)
+            m.elements(viewed)
+            m.a.cmp(10, 13)
+            m.a.b_if(.NotLower, out)
+            m.a.load_at(9, 12, 10)
+            m.not_empty()
+            m.a.place(done)
+            m.put(9, w.a)
+            m.asides.push(Aside { at: text, asks: LETTER, with: .Some((10, w.c)), back: done, out })
+            m.asides.push(Aside { at: named, asks: ITEM, with: .Some((10, w.c)), back: done, out })
+            m.asides.push(Aside { at: viewed, asks: VIEW, back: done, out })
+        }
+        .GetIndex => {
+            let (out, text, done) = (m.out(), m.a.label(), m.a.label())
+            m.get(9, w.b)
+            m.a.cmp(9, TAG)
+            m.a.b_if(.Lower, text)
+            m.a.cell(11, 9)
+            m.elements(out)
+            m.a.set(10, w.c.to_u64())
+            m.a.cmp(10, 13)
+            m.a.b_if(.NotLower, out)
+            m.a.load_at(9, 12, 10)
+            m.not_empty()
+            m.a.place(done)
+            m.put(9, w.a)
+            m.asides.push(Aside { at: text, asks: LETTER, number: .Some((10, w.c.to_f64())), back: done, out })
+        }
+        .SetItem | .SetItemStrict => {
+            // Only what is there already.
+            m.who = PUTS
+            let (out, viewed, done) = (m.out(), m.a.label(), m.a.label())
+            m.get(9, w.a)
+            m.object()
+            m.index(w.b, out)
+            m.elements(viewed)
+            m.a.cmp(10, 13)
+            m.a.b_if(.NotLower, out)
+            m.a.load8(8, 11, m.lay.flags)
+            for flag in [js.FROZEN, js.USED_AS_PROTO] {
+                m.a.test32_n(8, flag.to_u32())
+                m.a.b_if(.NotEqual, out)
+            }
+            m.a.load_at(14, 12, 10)
+            m.a.add_n(8, YES, 1)
+            m.a.cmp(14, 8)
+            m.a.b_if(.Equal, out)
+            m.get(14, w.c)
+            m.a.store_at(14, 12, 10)
+            m.a.note(m.lay)
+            m.a.place(done)
+            m.asides.push(Aside { at: viewed, asks: POKE, with: .Some((15, w.c)), back: done, out })
+        }
+        .Destructure | .DestructureProp => {
+            let out = m.out()
+            m.get(9, w.a)
+            m.a.sub(8, YES, 9)
+            m.a.sub_n(8, 8, 2)
+            m.a.cmp_n(8, 1)
+            m.a.b_if(.LowerOrSame, out)
+        }
+
+        // --- Calls
+        .Call => {
+            let first = w.b.to_u32() * 8
+            if w.op & js.PLAIN != 0 {
+                m.special(9, 0)
+                m.a.store(9, REGS, first + 8)
+            }
+            if w.op & js.WITH != 0 {
+                let from = [more.op, more.a, more.b, more.c]
+                for i in 0..4u32 { if from[i] != 0 {
+                    m.get(9, from[i])
+                    m.a.store(9, REGS, first + 16 + i * 8)
+                } }
+            }
+            m.a.load(9, REGS, first)
+            m.a.add_far(10, REGS, first)
+            m.a.set(11, w.c.to_u64())
+            m.a.set(12, (m.pc + if w.op & js.WITH != 0 { 2 } else { 1 }).to_u64())
+            m.a.set(13, w.a.to_u64())
+            m.or_help(CALLS)
+            m.a.ask(CALL)
+        }
+        .Return => {
+            if w.op & js.OF_SPECIAL == 0 { m.get(9, w.a) } else if w.op & js.OF_INT != 0 { m.a.set(9, signed(w.b).to_bits()) } else { m.special(9, w.b.to_u32()) }
+            m.a.set(14, m.pc.to_u64())
+            m.a.go(GIVE)
+        }
+        .CoerceThis => {
+            let out = m.out()
+            m.a.load(9, REGS, 8)
+            m.a.cmp(9, TAG)
+            m.a.b_if(.Lower, out)
+        }
+        .GetByGetter => {
+            m.get(9, w.b)
+            m.words()
+            m.a.mov32(11, 14)
+            m.a.set(12, m.pc.to_u64() + 2)
+            m.a.set(13, w.a.to_u64())
+            m.or_help(GETS)
+            m.a.ask(GETTER)
+        }
+        .New => m.help(NEWS)
+        .CallBuiltin => m.help(BUILTINS)
+
+        // --- Iteration
+        .Step => {
+            // The next element of an array: those who go through one have nothing in the register behind it.
+            let (out, end) = (m.out(), m.a.label())
+            m.a.load(9, REGS, w.b.to_u32() * 8 + 8)
+            m.a.add_n(8, YES, 1)
+            m.a.cmp(9, 8)
+            m.a.b_if(.NotEqual, out)
+            m.get(9, w.b)
+            m.object()
+            m.elements(out)
+            m.a.load_f(0, REGS, w.b.to_u32() * 8 + 16)
+            m.a.whole32_unsigned(10, 0)
+            m.a.cmp(10, 13)
+            m.a.b_if(.NotLower, end)
+            m.a.load_at(9, 12, 10)
+            m.not_empty()
+            m.put(9, w.a)
+            m.a.add32_n(10, 10, 1)
+            m.a.f_from_whole32_unsigned(0, 10)
+            m.a.store_f(0, REGS, w.b.to_u32() * 8 + 16)
+            let on = m.label_of(m.pc + 2)
+            m.a.b(on)
+            m.a.place(end)
+            m.special(9, 0)
+            m.put(9, w.a)
+            m.put(9, w.b)
+            m.go_to(more.high())
+        }
+
+        .NextName => {
+            // The object still has the shape that the list of names belongs to: then none is gone.
+            let (out, end, on) = (m.out(), m.a.label(), m.label_of(m.pc + 2))
+            m.get(9, w.b)
+            m.a.cell(11, 9)
+            m.a.load_two(12, 13, 11, m.lay.items)
+            m.a.load_f(0, REGS, w.b.to_u32() * 8 + 16)
+            m.a.whole32_unsigned(10, 0)
+            m.a.cmp(10, 13)
+            m.a.b_if(.NotLower, end)
+            m.a.load(14, REGS, w.b.to_u32() * 8 + 8)
+            m.a.cell(11, 14)
+            m.a.load32(14, 11, m.lay.shape)
+            m.a.set(8, m.lay.form.to_u64())
+            m.a.mul32(14, 14, 8)
+            m.a.load(8, VM, m.lay.of_vm.shapes)
+            m.a.add_half(8, 8, 14, 0)
+            m.a.load32(8, 8, m.lay.names)
+            m.a.cmp32(8, 9)
+            m.a.b_if(.NotEqual, out)
+            m.a.load_at(9, 12, 10)
+            m.put(9, w.a)
+            m.a.add32_n(10, 10, 1)
+            m.a.f_from_whole32_unsigned(0, 10)
+            m.a.store_f(0, REGS, w.b.to_u32() * 8 + 16)
+            m.a.b(on)
+            m.a.place(end)
+            m.go_to(more.high())
+        }
+        .Switch => {
+            m.a.set(9, m.pc.to_u64())
+            m.a.set(10, SWITCHES.to_u64() * 16)
+            m.a.go(HELP)
+        }
+
+        // --- What makes something
+        .Closure => m.help(CLOSES)
+        .MakeObject => m.help(MAKES)
+        .NewScope => m.help(SCOPES)
+        .MakeArray => m.help(LISTS)
+        .NewObject => m.help(EMPTIES)
+        _ => m.stop()
+    }
+}
+
+/// The instruction at hand is for the interpreter.
+priv fn Maker.stop(mut m: Maker) {
+    let out = m.out()
+    m.a.b(out)
+}
