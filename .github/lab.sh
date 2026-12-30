@@ -1,0 +1,1 @@
+export BLOOD_TEST_TIMEOUT_MS=120000; blood check hemo.main 2>&1 | tail -20; sed -i 's/^    pub stays: bool = false/    pub stays: bool = true/' engine/page/near.blood; time timeout 5000 blood test engine/page 2>&1 | tee lab-out/test3.txt | tail -90
