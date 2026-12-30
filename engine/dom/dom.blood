@@ -243,6 +243,8 @@ pub struct Dom {
     priv ids: Map<u32, Vec<NodeId>>
     /// Those with a class, by its word, as long as they are few. `[NONE]` for all others. Scripts look for some of them again and again, in pages with 10,000 elements.
     priv few_of: Map<u32, Vec<NodeId>> = Map.new()
+    /// Those with one of the attributes that somebody looked for by its value last: programs find the row of a table by its `data-id`, one after the other. See `with_attr`.
+    priv having: Vec<Having> = []
     /// Documents without a proper doctype use old rules for sizes and unitless lengths.
     pub quirks: bool
     /// There `<body>` stands for the page where it scrolls, unless it scrolls by itself: `web.scrolls_itself`.
@@ -1043,6 +1045,58 @@ pub fn Dom.with_class(d: Dom, class: Word, root: NodeId) -> Option<Vec<NodeId>> 
     .Some(out)
 }
 
+/// For `Dom.having`: the elements with an attribute.
+priv struct Having {
+    name: str
+    nodes: Vec<NodeId>
+    /// Once there are so many it is time to look which of them are gone, or there more than once.
+    most: u64
+}
+
+/// So many attributes are kept, the last ones that somebody looked for, and so many elements are few.
+const ATTRS_KEPT: u64 = 4
+const MOST_HAVING: u64 = 64
+
+/// The elements inside `root` with this attribute, and with this value if there is one, in document order. Only the first time all elements have to be looked at. Nothing if they
+/// are many: whoever goes through all of the tree has them as soon, and in order.
+pub fn Dom.with_attr(mut d: Dom, name: str, value: Option<str>, root: NodeId) -> Option<Vec<NodeId>> {
+    let i = d.having.find_index({ h => h.name == name }) ?? {
+        if d.having.len() == ATTRS_KEPT { let _ = d.having.try_remove(0) }
+        let bit = attr_bit(name)
+        let nodes = [NodeId { i: k.to_u32() } for k in 0..d.nodes.len() if d.nodes[k].named & bit != 0 && d.attr(NodeId { i: k.to_u32() }, name).is_some()]
+        d.having.push(Having { name: name.clone(), most: nodes.len() * 2 + 64, nodes })
+        d.having.len() - 1
+    }
+    let out: Vec<NodeId> = []
+    for k in 0..d.having[i].nodes.len() {
+        let n = d.having[i].nodes[k]
+        let .Some(v) = d.attr(n, name) else { continue }
+        if value is .Some(want) && v != want || !d.is_inside(n, root) || out.contains(n) { continue }
+        if out.len() == MOST_HAVING { return .None }
+        out.push(n)
+    }
+    if out.len() > 1 { out.sort_by { a, b => if d.is_before(a, b) { .Less } else { .Greater } } }
+    .Some(out)
+}
+
+/// Makes `with_attr` find `n` by an attribute that it has now.
+priv fn Dom.note_having(mut d: Dom, n: NodeId, name: str) {
+    let i = d.having.find_index({ h => h.name == name }) ?? return
+    d.having[i].nodes.push(n)
+    if d.having[i].nodes.len() < d.having[i].most { return }
+    let kept = [x for x in d.having[i].nodes if d.attr(x, name).is_some()]
+    kept.sort_by { a, b => a.i.cmp(b.i) }
+    kept.dedup()
+    d.having[i].most = kept.len() * 2 + 64
+    d.having[i].nodes = move kept
+}
+
+/// The same for a copy, with all that it has.
+fn Dom.index_having(mut d: Dom, n: NodeId) {
+    if d.having.is_empty() { return }
+    for k in 0..d.nodes[n.i].attrs.len() { d.note_having(n, d.nodes[n.i].attrs[k].name.clone()) }
+}
+
 /// Whether scripts find an element by this word on the window: by its id, and some by their name as well.
 pub fn Dom.is_called(d: Dom, n: NodeId, word: Word) -> bool {
     d.nodes[n.i].id == word || d.nodes[n.i].tag.goes_by_name() && d.attr(n, "name") is .Some(name) && name == d.words.text(word)
@@ -1549,7 +1603,9 @@ pub fn Dom.set_attr_in(mut d: Dom, n: NodeId, space: Word, name: str, move value
 /// Gives a node one more attribute, when nobody has to know of it.
 pub fn Dom.add_attr(mut d: Dom, n: NodeId, move a: Attr) {
     d.nodes[n.i].named |= attr_bit(a.name)
+    let name = if d.having.is_empty() { "" } else { a.name.clone() }
     d.nodes[n.i].attrs.push(move a)
+    if name != "" { d.note_having(n, name) }
 }
 
 /// What stands for the name of an attribute in `Node.named`.
