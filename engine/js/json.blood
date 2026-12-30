@@ -110,8 +110,8 @@ priv trait JsonText {
     fn at(t: Self, i: u64) -> u32
     /// Whether `word` stands at `at`.
     fn says(t: Self, at: u64, word: str) -> bool
-    /// A copy of what stands from `from` up to `to`.
-    fn cut(t: Self, from: u64, to: u64) -> Chars
+    /// A copy of what stands from `from` up to `to`, and whether that is all ASCII.
+    fn cut(t: Self, from: u64, to: u64, is_ascii: bool) -> Chars
     /// The number there, which is well formed.
     fn number(t: Self, from: u64, to: u64) -> f64
     fn is_end(t: Self, at: u64) -> bool
@@ -124,7 +124,7 @@ impl JsonText for Vec<u8> {
     @inline(always)
     fn says(t: Vec<u8>, at: u64, word: str) -> bool { std.bytes.starts_with(t.view_of()[at..], word) }
 
-    fn cut(t: Vec<u8>, from: u64, to: u64) -> Chars { .Ascii(std.bytes.to_str(t.view_of()[from..to]) ?? "") }
+    fn cut(t: Vec<u8>, from: u64, to: u64, _: bool) -> Chars { .Ascii(std.bytes.to_str(t.view_of()[from..to]) ?? "") }
 
     fn number(t: Vec<u8>, from: u64, to: u64) -> f64 {
         std.num.parse_f64_bytes(t.view_of()[from..to]) ?? std.f64.NAN
@@ -143,7 +143,14 @@ impl JsonText for Vec<u16> {
         true
     }
 
-    fn cut(t: Vec<u16>, from: u64, to: u64) -> Chars { .Wide(t.slice(from, to)) }
+    fn cut(t: Vec<u16>, from: u64, to: u64, is_ascii: bool) -> Chars {
+        let n = to - from
+        if !is_ascii || n > SHORT_STRING { return if is_ascii { packed_units(t.slice(from, to)) } else { .Wide(t.slice(from, to)) } }
+        // Most are short, and so need no memory of their own.
+        let bytes: [u8; 64] = [0; 64]
+        for i in 0..n { bytes[i] = (t[from + i] & 127).to_u8() }
+        .Ascii(std.bytes.to_str(bytes[..n]) ?? "")
+    }
 
     fn number(t: Vec<u16>, from: u64, to: u64) -> f64 {
         let bytes: Vec<u8> = [u.to_u8() for u in t.view_of()[from..to]]
@@ -152,6 +159,8 @@ impl JsonText for Vec<u16> {
 
     fn is_end(t: Vec<u16>, at: u64) -> bool { at + 1 == t.len() }
 }
+
+priv const SHORT_STRING: u64 = 64
 
 /// An array or object whose end hasn't come yet.
 @derive(Copy)
@@ -176,6 +185,10 @@ enum JsonKind {
     Own
 }
 
+/// The name that came after some shape the last time, as a text, and the shape that it led to.
+@derive(Copy)
+priv struct JsonRow { shape: u32 = 0, next: u32 = 0, name: u32 = 0 }
+
 struct JsonReader {
     at: u64
     /// The values of everything open, one after the other.
@@ -189,6 +202,8 @@ struct JsonReader {
     /// is in it.
     noted: bool
     notes: Vec<Value>
+    /// By the lowest bits of the shape: objects come in rows with the same names.
+    priv rows: [JsonRow; 16] = [JsonRow {}; 16]
 }
 
 /// `JSON.parse(s)`, or the note for it.
@@ -244,7 +259,9 @@ priv fn json_read<T: JsonText>(mut r: JsonReader, mut vm: Vm, t: T) -> Value fai
         }
         let note = EMPTY
         if r.noted {
-            let source = if v.is_obj() { vm.add_obj(NO_OBJECT, .Plain, EXTENSIBLE).value() } else { json_cut(mut vm, t, from, r.at).value() }
+            let all = 0u32
+            for i in from..r.at { all |= t.at(i) }
+            let source = if v.is_obj() { vm.add_obj(NO_OBJECT, .Plain, EXTENSIBLE).value() } else { json_cut(mut vm, t, from, r.at, all < 128).value() }
             note = vm.new_array([v, source]).value()
         }
         // Put it where it belongs. That may complete what it is in, and so on.
@@ -324,20 +341,11 @@ priv fn json_name<T: JsonText>(mut r: JsonReader, mut vm: Vm, t: T, missing: str
     if t.at(r.at) != '"' { fail JsonProblem { what: missing.clone(), at: r.at } }
     r.top.again = NO_SLOT
     let known: u64 = 0
-    if r.top.kind == .Shared {
-        // Objects come in rows with the same names. So look first whether what followed before
-        // follows again, and save finding out which name it is.
-        for i in 0..std.num.min(vm.shapes[r.top.shape].steps.len(), 3) {
-            let next = vm.shapes[r.top.shape].steps[i]
-            if next.flags != OPEN || next.key.is_index() || !vm.atoms[next.key.bits].plain { continue }
-            if vm.strs[vm.atoms[next.key.bits].text.id].chars is .Ascii(name) {
-                if t.says(r.at + 1, name) && t.at(r.at + 1 + name.len()) == '"' {
-                    known = name.len() + 2
-                    r.top.shape = next.shape
-                    break
-                }
-            }
-        }
+    // Look first whether what followed the last time follows again, and save finding out which name it is.
+    let row = r.rows[(r.top.shape & 15).to_u64()]
+    if r.top.kind == .Shared && row.next != 0 && row.shape == r.top.shape && vm.strs[row.name].chars is .Ascii(name) && t.says(r.at + 1, name) && t.at(r.at + 1 + name.len()) == '"' {
+        known = name.len() + 2
+        r.top.shape = row.next
     }
     if known != 0 {
         r.at += known
@@ -347,6 +355,7 @@ priv fn json_name<T: JsonText>(mut r: JsonReader, mut vm: Vm, t: T, missing: str
             r.top.again = vm.find_slot(r.top.shape, k)
             if r.top.again == NO_SLOT {
                 if vm.next_shape(r.top.shape, k, OPEN) is .Some(next) {
+                    if !k.is_index() && vm.atoms[k.bits].plain { r.rows[(r.top.shape & 15).to_u64()] = JsonRow { shape: r.top.shape, next, name: vm.atoms[k.bits].text.id } }
                     r.top.shape = next
                 } else {
                     r.top.kind = .Own
@@ -365,14 +374,15 @@ priv fn json_name<T: JsonText>(mut r: JsonReader, mut vm: Vm, t: T, missing: str
 /// Reads the string that starts at `r.at`.
 priv fn json_string<T: JsonText>(mut r: JsonReader, mut vm: Vm, t: T) -> Str fails { JsonProblem } {
     let from = r.at + 1
-    let at = from
+    let (at, all) = (from, 0u32)
     loop {
         let c = t.at(at)
         if c == '"' {
             r.at = at + 1
-            return json_cut(mut vm, t, from, at)
+            return json_cut(mut vm, t, from, at, all < 128)
         }
         if c == '\\' || c < ' ' { break }
+        all |= c
         at += 1
     }
     let units: Vec<u16> = [t.at(i).to_u16() for i in from..at]
@@ -412,13 +422,11 @@ priv fn json_string<T: JsonText>(mut r: JsonReader, mut vm: Vm, t: T) -> Str fai
     vm.new_wide(move units)
 }
 
-priv fn json_cut<T: JsonText>(mut vm: Vm, t: T, from: u64, to: u64) -> Str {
-    if to - from == 1 && t.at(from) < 128 { return vm.ascii_strs[t.at(from)] }
-    match move t.cut(from, to) {
-        .Ascii(text) => if to == from { vm.empty } else { vm.new_ascii(move text) }
-        .Wide(units) => vm.new_wide(move units)
-        _ => vm.empty
-    }
+priv fn json_cut<T: JsonText>(mut vm: Vm, t: T, from: u64, to: u64, is_ascii: bool) -> Str {
+    if to == from { return vm.empty }
+    if to - from == 1 && is_ascii { return vm.ascii_strs[t.at(from)] }
+    let chars = t.cut(from, to, is_ascii)
+    vm.add_str(move chars, to - from)
 }
 
 const POWERS_OF_TEN: [f64; 16] = [
