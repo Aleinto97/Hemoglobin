@@ -4,11 +4,12 @@ namespace js
 
 /// In the order of their numbers in `jit`.
 @inline(always)
-priv fn helpers() -> [jit.Helper; 19] {
+priv fn helpers() -> [jit.Helper; 20] {
     [
         jit.Helper { go: help }, jit.Helper { go: help_call }, jit.Helper { go: help_return }, jit.Helper { go: help_getter }, jit.Helper { go: help_closure }, jit.Helper { go: help_object }, jit.Helper { go: help_scope },
         jit.Helper { go: help_array }, jit.Helper { go: help_empty }, jit.Helper { go: help_item }, jit.Helper { go: help_put_item }, jit.Helper { go: help_add }, jit.Helper { go: help_switch },
         jit.Helper { go: help_set }, jit.Helper { go: help_new }, jit.Helper { go: help_builtin }, jit.Helper { go: help_same }, jit.Helper { go: help_quickly }, jit.Helper { go: help_rise },
+        jit.Helper { go: help_often },
     ]
 }
 
@@ -78,6 +79,36 @@ priv fn help_quickly(mut p: page.Page, commons: Option<view Commons>, what: u64)
     let at = what & 0xFFFF_FFFF
     let f = p.vm.objs[p.vm.exec.stack[at].obj_or_none().id].quick
     if f is .None | .Script | .Call | .Special { EMPTY.bits } else { quick_call(mut p.vm, f, at, what >> 32).bits }
+}
+
+/// Some that are frequent, without a look at all the others.
+@inline(never)
+@overflow(wrap)
+priv fn help_often(mut p: page.Page, commons: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base.to_u64())
+    let (to, v): (u64, Value) = (base + w.a.to_u64(), EMPTY)
+    match w.kind() {
+        .In => { v = seen_in(p.vm.objs, p.vm.strs, p.vm.shapes, p.vm.lookups, p.vm.exec.stack[base + w.b.to_u64()], p.vm.exec.stack[base + w.c.to_u64()]) }
+        .InstanceOf => { v = seen_instance(p.vm.objs, p.vm.slots, p.vm.shapes, p.vm.lookups, p.vm.exec.stack[base + w.b.to_u64()], p.vm.exec.stack[base + w.c.to_u64()]) }
+        .Collect => {
+            p.vm.collect_arguments(w.a.to_u32(), w.b.to_u32(), w.c.to_u32())
+            return at + 1
+        }
+        .Concat => { if p.vm.join_short(base + w.b.to_u64(), w.c.to_u64(), to) { return at + 1 } }
+        .Iterate => {
+            let x = p.vm.exec.stack[base + w.b.to_u64()]
+            if w.c.to_u32() & (ITERATE_ASYNC | ITERATE_ALL) == 0 && p.vm.is_plain_list(x) {
+                p.vm.exec.stack[to] = x
+                p.vm.exec.stack[to + 1] = EMPTY
+                p.vm.exec.stack[to + 2] = ZERO
+                return at + 1
+            }
+        }
+        _ => {}
+    }
+    if v == EMPTY { return help(mut p, commons, at) }
+    p.vm.exec.stack[to] = v
+    at + 1
 }
 
 /// Not an instruction: the function that runs gets other machine code, and goes on with it at this one.

@@ -88,7 +88,7 @@ pub const LOOK: u64 = 4
 pub fn because(why: u64, pc: u64) -> u64 { why << 32 | pc }
 
 // Which `Helper` does what: any instruction, a call, the end of one, a getter, those that make something, and those that only some values need. And how many there are.
-const HELPS: u64 = 19
+const HELPS: u64 = 20
 const ANY: u32 = 0
 const CALLS: u32 = 1
 const RETURNS: u32 = 2
@@ -110,6 +110,8 @@ const SAMES: u32 = 16
 const QUICKLY: u32 = 17
 /// The function that runs has done so often enough for a second look: `look_again`.
 const RISES: u32 = 18
+/// Some that are frequent, and take more than a few instructions.
+const OFTEN: u32 = 19
 
 // Registers that keep what they have, also while Blood does something. The address of `Page.vm`:
 const VM: u32 = 19
@@ -135,6 +137,7 @@ pub struct Layout {
     kind: u32 = 0
     code: u32 = 0
     scope: u32 = 0
+    home: u32 = 0
     parent: u32 = 0
     shape: u32 = 0
     class: u32 = 0
@@ -159,8 +162,9 @@ pub struct Layout {
     view_kind: u32 = 0
     buffer: u32 = 0
     bytes: u32 = 0
-    /// Of a `js.Code`: how often it still has to run.
+    /// Of a `js.Code`: how often it still has to run, and how much room what `new` made of it needed.
     heat: u32 = 0
+    room: u32 = 0
     /// Of a text: its length and its name.
     text: u32 = 0
     text_len: u32 = 0
@@ -177,9 +181,12 @@ pub struct Layout {
     form: u32 = 0
     proto: u32 = 0
     names: u32 = 0
-    /// `FrameKind.Near` and `.Each`
+    /// `FrameKind.Near`, `.Each` and `.Construct`
     near: u32 = 0
     each: u32 = 0
+    construct: u32 = 0
+    /// The texts of `js.TypeName`, by their numbers.
+    types: [u32; 8] = [0; 8]
     of_vm: InVm = InVm {}
 }
 
@@ -211,6 +218,7 @@ struct InVm {
     bare_epoch: u32 = 0
     silent_proto: u32 = 0
     silent_epoch: u32 = 0
+    new_target: u32 = 0
     /// `Machine.globals`
     globals: u32 = 0
     realm: u32 = 0
@@ -394,7 +402,7 @@ fn Machine.put_words(mut m: Machine, at: u32, words: [u32]) { if m.mimics { m.wr
 
 /// Runs machine code from the instruction at `Exec.pc` on, which has some. Afterwards that is the one where it stopped. Answers why.
 @inline(always)
-pub fn run(mut p: page.Page, commons: Option<view js.Commons>, helpers: [Helper; 19]) -> u64 {
+pub fn run(mut p: page.Page, commons: Option<view js.Commons>, helpers: [Helper; 20]) -> u64 {
     p.vm.exec.machine.globals = p.vm.exec.lexical.len()
     enter(mut p, commons, helpers, p.vm.exec.machine.stubs[ENTER].to_u64())
 }
@@ -471,7 +479,8 @@ priv fn look_vm(d: Door, mut p: page.Page, mut x: InVm) -> bool {
     p.vm.exec.codes.push(js.Code { start: 0, registers: 0, params: 0, filled: 0, flags: 0, name: js.Key { bits: 0 }, length: 0, source: 0, from: 0, to: 0, positions: 0, handlers: 0, handler_count: 0, hidden: 0 })
     p.vm.exec.sites.push(js.Site { key: js.Key { bits: 0 }, last: js.Cache { shape: 0, slot: 0, holder: js.Object { id: 0 }, epoch: 0 }, before: js.Cache { shape: 0, slot: 0, holder: js.Object { id: 0 }, epoch: 0 }, misses: 0 })
     let was = (p.vm.exec.pc, p.vm.exec.base, p.vm.exec.top, p.vm.exec.depth, p.vm.exec.fuel, p.vm.epoch, p.vm.debt, p.vm.debt_limit, p.vm.realm)
-    let (bare, silent) = ((p.vm.bare_proto, p.vm.bare_epoch), (p.vm.silent_proto, p.vm.silent_epoch))
+    let (bare, silent, target) = ((p.vm.bare_proto, p.vm.bare_epoch), (p.vm.silent_proto, p.vm.silent_epoch), p.vm.exec.new_target)
+    p.vm.exec.new_target = js.Value { bits: 0x1617_1813_1617_1814 }
     p.vm.silent_proto = js.Object { id: 0x1617_1811 }
     p.vm.silent_epoch = 0x1617_1812
     p.vm.bare_proto = js.Object { id: 0x1617_180F }
@@ -502,15 +511,16 @@ priv fn look_vm(d: Door, mut p: page.Page, mut x: InVm) -> bool {
     p.vm.bare_epoch = bare.1
     p.vm.silent_proto = silent.0
     p.vm.silent_epoch = silent.1
+    p.vm.exec.new_target = target
     let (of_values, of_words, of_lookups, of_numbers, of_places, of_vm, of_page) = (d.values, d.words, d.lookups, d.numbers, d.places, d.vm, d.page)
     let (of_cells, of_texts, of_shapes, of_frames, of_codes, of_sites, of_buffers) = (d.cells, d.texts, d.shapes, d.frames, d.codes, d.sites, d.buffers)
-    let found: [Option<u32>; 26] = [
+    let found: [Option<u32>; 27] = [
         find64(bytes, of_cells(p.vm.objs)), find64(bytes, of_values(p.vm.slots)), find64(bytes, of_texts(p.vm.strs)), find64(bytes, of_shapes(p.vm.shapes)), find64(bytes, of_lookups(p.vm.lookups)),
         find64(bytes, of_numbers(p.vm.kept.changed.words)), find64(bytes, of_values(p.vm.exec.stack)), find64(bytes, of_frames(p.vm.exec.frames)), find64(bytes, of_words(p.vm.exec.code)),
         find64(bytes, of_codes(p.vm.exec.codes)), find64(bytes, of_sites(p.vm.exec.sites)), find64(bytes, of_places(p.vm.exec.machine.places)),
         find32(bytes, 0x1617_1801), find32(bytes, 0x1617_1802), find32(bytes, 0x1617_1803), find32(bytes, 0x1617_1804), find64(bytes, 0x1617_1805_1617_1806), find64(bytes, 0x1617_1807_1617_1808),
         find64(bytes, 0x1617_1809_1617_180A), find64(bytes, 0x1617_180B_1617_180C), find64(bytes, 0x1617_180D_1617_180E), find64(bytes, of_buffers(p.vm.buffers.cells)),
-        find32(bytes, 0x1617_180F), find32(bytes, 0x1617_1810), find32(bytes, 0x1617_1811), find32(bytes, 0x1617_1812),
+        find32(bytes, 0x1617_180F), find32(bytes, 0x1617_1810), find32(bytes, 0x1617_1811), find32(bytes, 0x1617_1812), find64(bytes, 0x1617_1813_1617_1814),
     ]
     p.vm.buffers.cells.truncate(buffers)
     p.vm.exec.code.truncate(words)
@@ -521,7 +531,7 @@ priv fn look_vm(d: Door, mut p: page.Page, mut x: InVm) -> bool {
     x = InVm {
         objs: at[0], slots: at[1], strs: at[2], shapes: at[3], lookups: at[4], kept: at[5], stack: at[6], frames: at[7], words: at[8], codes: at[9], sites: at[10], places: at[11],
         pc: at[12], base: at[13], top: at[14], epoch: at[15], depth: at[16], fuel: at[17], debt: at[18], limit: at[19], globals: at[20], buffers: at[21], bare_proto: at[22], bare_epoch: at[23],
-        silent_proto: at[24], silent_epoch: at[25],
+        silent_proto: at[24], silent_epoch: at[25], new_target: at[26],
         itself: (of_vm(p.vm) - of_page(p)).to_u32(),
     }
     let is_found = false
@@ -567,6 +577,7 @@ priv fn look_cells(d: Door, mut lay: Layout) -> bool {
     lay.realm = find8(all[0..8], [0x51u8, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58]) ?? return false
     lay.code = find32(all[5], 0x7171_7171) ?? return false
     lay.scope = find32(all[5], 0x7272_7272) ?? return false
+    lay.home = find32(all[5], 0x7373_7373) ?? return false
     lay.parent = find32(all[6], 0x7474_7474) ?? return false
     lay.items = find_items(d, cells, all) ?? return false
     let again = cells_as_bytes(d, samples()) ?? return false
@@ -684,8 +695,16 @@ priv fn look_letters(d: Door, vm: js.Vm, mut lay: Layout) -> bool {
     lay.wide = cells[2][which].to_u32()
     lay.part = cells[4][which].to_u32()
     lay.singles = vm.ascii_strs[0].id
+    lay.types = names_of_types(vm)
     // They have to be there until here: some were looked at by their addresses.
     vm.ascii_strs.len() == 128 && place(texts) != 0
+}
+
+/// `Layout.types`
+fn names_of_types(vm: js.Vm) -> [u32; 8] {
+    let out = [0u32; 8]
+    for i in 0..out.len { out[i] = vm.atoms[js.TypeName.at(i).word().key().bits].text.id }
+    out
 }
 
 const VIEW_KINDS: [js.ViewKind; 13] = [.Data, .I8, .U8, .U8Clamped, .I16, .U16, .I32, .U32, .F16, .F32, .F64, .I64, .U64]
@@ -732,11 +751,15 @@ priv fn look_flat(d: Door, mut lay: Layout) -> bool {
     lay.near = frame[28].to_u32()
     let round: Vec<js.Frame> = [js.Frame { kind: .Each, ..frames[0] }]
     lay.each = bytes_of(d, round, d.frames, 32)[28].to_u32()
-    let codes: Vec<js.Code> = [js.Code { start: 1, registers: 2, params: 3, filled: 4, flags: 5, name: js.Key { bits: 6 }, length: 7, source: 8, from: 9, to: 10, positions: 11, handlers: 12, handler_count: 13, hidden: 14, heat: 0x1234 }]
+    let new: Vec<js.Frame> = [js.Frame { kind: .Construct, ..frames[0] }]
+    lay.construct = bytes_of(d, new, d.frames, 32)[28].to_u32()
+    let codes: Vec<js.Code> = [js.Code { start: 1, registers: 2, params: 3, filled: 4, flags: 5, name: js.Key { bits: 6 }, length: 7, source: 8, from: 9, to: 10, positions: 11, handlers: 12, handler_count: 13, hidden: 14, room: 0x77, heat: 0x1234 }]
     let one = bytes_of(d, codes, d.codes, 64)
     let heat: Option<u32> = .None
     for k in 28..32u32 { if one[k * 2] == 0x34 && one[k * 2 + 1] == 0x12 { heat = .Some(k * 2) } }
     lay.heat = heat ?? return false
+    for k in 56..64u32 { if one[k] == 0x77 { lay.room = k } }
+    if lay.room == 0 { return false }
     let sites: Vec<js.Site> = [js.Site { key: js.Key { bits: 1 }, last: js.Cache { shape: 2, slot: 3, holder: js.Object { id: 4 }, epoch: 5 }, before: js.Cache { shape: 6, slot: 7, holder: js.Object { id: 8 }, epoch: 9 }, misses: 10 }]
     counts(frame, 7) && frame[29] == 9 && counts(bytes_of(d, codes, d.codes, 64), 14) && counts(bytes_of(d, sites, d.sites, 40), 10)
 }

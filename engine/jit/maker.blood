@@ -515,6 +515,27 @@ fn Maker.one(mut m: Maker, x: js.Exec, w: js.Word, more: js.Word) {
             m.not_empty()
             m.put(9, w.a)
         }
+        .SetOuter => {
+            if w.b > 16 { return m.stop() }
+            let out = m.out()
+            m.get(9, 0)
+            for _ in 0..w.b {
+                m.a.cell(11, 9)
+                m.a.load8(8, 11, m.lay.kind)
+                m.a.cmp32_n(8, m.lay.scopes)
+                m.a.b_if(.NotEqual, out)
+                m.a.load32(9, 11, m.lay.parent)
+            }
+            m.a.cell(11, 9)
+            let at = m.slot_of(w.c)
+            m.a.load(10, 11, at)
+            m.a.add_n(8, YES, 1)
+            m.a.cmp(10, 8)
+            m.a.b_if(.Equal, out)
+            m.get(10, w.a)
+            m.a.store(10, 11, at)
+            m.a.note(m.lay)
+        }
         .Check => {
             m.get(9, w.a)
             m.not_empty()
@@ -594,6 +615,11 @@ fn Maker.one(mut m: Maker, x: js.Exec, w: js.Word, more: js.Word) {
             m.a.ask(TRUTH)
             m.known()
             m.a.sub(9, YES, 8)
+            m.put(9, w.a)
+        }
+        .TypeOf => {
+            m.get(9, w.b)
+            m.a.ask(TYPE_NAME)
             m.put(9, w.a)
         }
         .IsType => {
@@ -719,6 +745,34 @@ fn Maker.one(mut m: Maker, x: js.Exec, w: js.Word, more: js.Word) {
         .GetProp | .GetTwo | .GetPropTest | .GetPropSet | .GetPropCall | .GetPropReturn => m.prop(w, false)
         .GetMethod | .GetMethodCall => m.prop(w, true)
         .SetProp => m.set_prop(w)
+        .GetPrivate | .SetPrivate => {
+            // What the last object had whose shape it was, if that is the same name.
+            let (out, reads) = (m.out(), w.kind() == .GetPrivate)
+            m.get(9, if reads { w.b } else { w.a })
+            m.get(15, if reads { w.c } else { w.b })
+            if !reads { m.get(17, w.c) }
+            m.words()
+            m.a.load(8, VM, m.lay.of_vm.sites + 8)
+            m.a.cmp(10, 8)
+            m.a.b_if(.NotLower, out)
+            m.a.site(16)
+            m.object()
+            m.a.load32_two(12, 13, 11, m.lay.shape)
+            m.a.load32_two(8, 14, 16, LAST)
+            m.a.cmp32(8, 12)
+            m.a.b_if(.NotEqual, out)
+            m.a.load32(8, 16, LAST + 12)
+            m.a.cmp32(8, 15)
+            m.a.b_if(.NotEqual, out)
+            m.a.add32(13, 13, 14)
+            if reads {
+                m.a.load_at(9, SLOTS, 13)
+                m.put(9, w.a)
+            } else {
+                m.a.store_at(17, SLOTS, 13)
+                m.a.note(m.lay)
+            }
+        }
         .GetLength | .GetLengthLess => {
             // Of an array or a text. Others may have one that is a property like any other.
             let (out, text, slow, done) = (m.out(), m.a.label(), m.a.label(), m.a.label())
@@ -863,6 +917,54 @@ fn Maker.one(mut m: Maker, x: js.Exec, w: js.Word, more: js.Word) {
         }
         .New => m.help(NEWS)
         .CallBuiltin => m.help(BUILTINS)
+        .Callee | .Home | .NewTarget => {
+            // Of the frame that this call has.
+            m.a.load(8, VM, m.lay.of_vm.depth)
+            m.a.sub_n(8, 8, 1)
+            m.a.load(10, VM, m.lay.of_vm.frames)
+            m.a.add(10, 10, 8, 5)
+            if w.kind() == .NewTarget {
+                m.a.load8(8, 10, 28)
+                m.a.load(9, VM, m.lay.of_vm.new_target)
+                m.special(11, 0)
+                m.a.cmp32_n(8, m.lay.construct)
+                m.a.choose(9, .Equal, 9, 11)
+                return m.put(9, w.a)
+            }
+            m.a.load32(9, 10, 4)
+            if w.kind() == .Home {
+                m.a.cell(11, 9)
+                m.a.load32(10, 11, m.lay.home)
+                m.special(8, 0)
+                m.a.or(9, TAG, 10)
+                m.a.cmp32_n(10, 0)
+                m.a.choose(9, .Equal, 8, 9)
+            } else { m.a.or(9, TAG, 9) }
+            m.put(9, w.a)
+        }
+        .ReturnThis => {
+            // An object, or what `super` made, unless that needed more room than the ones before.
+            let (out, is_there) = (m.out(), m.a.label())
+            m.get(9, w.a)
+            m.a.cmp(9, TAG)
+            m.a.b_if(.NotLower, is_there)
+            m.special(8, 0)
+            m.a.cmp(9, 8)
+            m.a.b_if(.NotEqual, out)
+            m.get(9, w.b)
+            m.object()
+            m.a.load8(8, 11, m.lay.class)
+            m.a.load(10, VM, m.lay.of_vm.codes)
+            m.a.set(12, m.code.to_u64() * 64)
+            m.a.add(10, 10, 12)
+            m.a.load8(10, 10, m.lay.room)
+            m.a.cmp32(8, 10)
+            m.a.b_if(.Higher, out)
+            m.a.place(is_there)
+            m.a.set(14, m.pc.to_u64())
+            m.a.go(GIVE)
+        }
+        .In | .InstanceOf | .Collect | .Concat | .Iterate => m.help(OFTEN)
 
         // --- Iteration
         .Step => {
