@@ -1877,6 +1877,13 @@ fn Browser.rest_mouse(mut b: Browser, i: u64, x: f32, y: f32, tells: bool = true
     if tells { b.pages[i].send(.MouseRests { x, y }) }
 }
 
+/// Something of ours is closed that a page heard nothing of. If it had the mouse before, that is there now, or not in it any more.
+fn Browser.give_mouse_back(mut b: Browser, number: u32, at: Option<(f32, f32)>) needs { std.sys.Clock } {
+    let i = b.page(number) ?? return
+    if !b.pages[i].has_mouse { return }
+    if at is .Some((x, y)) { b.rest_mouse(i, x, y) } else { b.send(number, .MouseLeft) }
+}
+
 /// Answers what a tab asks; `None` cancels it. `password`: together with the name that a server wants.
 pub fn Browser.answer(mut b: Browser, id: u32, text: Option<str>, password: str = "") needs { Machine } {
     let t = b.tab(id) ?? return
@@ -2173,11 +2180,20 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
     let .Tab(id) = b.pages[at].role else { return }
     match move m {
         .Head(h) => {
+            if (try url.parse(h.url, .None)) is .Ok(from) && net.outside_of(h.status, h.headers, from) is .Some(address) {
+                driver.note(mut b, number, h.url, .Fails("The server leads to another program"))
+                return b.led_outside(id, number, from.origin(), address)
+            }
             if h.status == 204 || h.status == 205 {
                 let why = "${if b.tab(id) is .Some(t) && !b.is_told(t, h.url) { joined_site(h.url) } else { start_of(h.url) }} answered without a new page (${h.status})"
                 driver.note(mut b, number, h.url, .Fails(why.clone()))
                 b.give_up(id)
                 return b.stay(id, why, false)
+            }
+            // What comes in the place of a file that isn't there is no file to keep.
+            if h.status >= 400 && is_download(h) {
+                b.net.abort(number, 0)
+                return b.arrive(number, .Failed { id: 0, message: "The server answered ${h.status} and sent no page" })
             }
             if is_download(h) {
                 // The page never saw a thing of it. What comes for its number is for the file now.
