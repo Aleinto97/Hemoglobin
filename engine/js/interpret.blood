@@ -285,9 +285,16 @@ priv fn hop(mut pc: u64, w: Word, mut fuel: u64) -> bool {
 @inline(never)
 @overflow(wrap)
 priv fn interpret(mut p: page.Page, commons: Option<view Commons>) -> Halt fails { Throw } {
+    let has_native = p.vm.exec.machine.is_on()
     loop {
         let (pc, base) = (p.vm.exec.pc.to_u64(), p.vm.exec.base.to_u64())
-        while run_quick(mut p.vm, commons, mut pc, mut base) { if p.vm.debt >= p.vm.debt_limit && rest(mut p, pc) { return .Paused } }
+        if has_native { loop {
+            let why = run_native(mut p, commons, mut pc, mut base)
+            if why == jit.NOT_DONE { break }
+            if why == jit.THREW { fail Throw { value: p.vm.exec.machine.threw } }
+            if why == jit.ENDED { return .Done }
+            if p.vm.debt >= p.vm.debt_limit && rest(mut p, pc) { return .Paused }
+        } } else { while run_quick(mut p.vm, commons, mut pc, mut base, false, false) { if p.vm.debt >= p.vm.debt_limit && rest(mut p, pc) { return .Paused } } }
         let w = p.vm.exec.code[pc]
         let from = (pc + 1).to_u32()
         p.vm.exec.pc = from
@@ -316,17 +323,175 @@ priv fn interpret(mut p: page.Page, commons: Option<view Commons>) -> Halt fails
     }
 }
 
+/// So often a function is called, or goes back in a loop, before it is worth the time that it takes to make machine code of it.
+const HOT: u16 = 30
+priv const HOT_LOOP: u64 = 1000
+
+/// `run_quick` where functions have machine code, or get some once they are worth it. Answers why it stops at `pc`: `jit.NOT_DONE` and those beside it.
+@inline(never)
+@overflow(wrap)
+priv fn run_native(mut p: page.Page, commons: Option<view Commons>, mut pc: u64, mut base: u64) -> u64 {
+    let is_there = p.vm.exec.machine.place(pc) != 0
+    if !is_there {
+        // Machine code called it, or came back to it, or something came in it that isn't quick. For each of these the way here takes longer than most instructions.
+        let code = p.vm.exec.called().code
+        if p.vm.exec.codes[code].heat < HOT {
+            p.vm.exec.codes[code].heat += 1
+            if p.vm.exec.codes[code].heat == HOT { p.vm.exec.machine.wanted = code + 1 }
+        }
+    }
+    if p.vm.exec.machine.wanted != 0 {
+        let code = std.mem.replace(mut p.vm.exec.machine.wanted, 0) - 1
+        jit.compile(mut p.vm.exec, code)
+        is_there = p.vm.exec.machine.place(pc) != 0
+    }
+    if is_there {
+        p.vm.exec.pc = pc.to_u32()
+        let why = jit.run(mut p, commons, helpers())
+        pc = p.vm.exec.pc.to_u64()
+        base = p.vm.exec.base.to_u64()
+        return why
+    }
+    // A loop that goes round so often has the function in it get some.
+    let spare = p.vm.exec.fuel.saturating_sub(HOT_LOOP)
+    p.vm.exec.fuel -= spare
+    let more = run_quick(mut p.vm, commons, mut pc, mut base, false, true)
+    let is_out = p.vm.exec.fuel <= 1
+    p.vm.exec.fuel += spare
+    if more { return jit.LOOK }
+    if !is_out || spare == 0 { return jit.NOT_DONE }
+    let code = p.vm.exec.called().code
+    if p.vm.exec.codes[code].heat < HOT { p.vm.exec.machine.wanted = code + 1 }
+    p.vm.exec.codes[code].heat = HOT
+    jit.LOOK
+}
+
+// --- What machine code has Blood do -------------------------------------------------------------
+
+/// In the order of their numbers in `jit`.
+@inline(always)
+priv fn helpers() -> [jit.Helper; 9] {
+    [
+        jit.Helper { go: help }, jit.Helper { go: help_call }, jit.Helper { go: help_return }, jit.Helper { go: help_getter }, jit.Helper { go: help_closure }, jit.Helper { go: help_object }, jit.Helper { go: help_scope },
+        jit.Helper { go: help_array }, jit.Helper { go: help_empty },
+    ]
+}
+
+/// Does any instruction, as `interpret` does it.
+@inline(never)
+@overflow(wrap)
+priv fn help(mut p: page.Page, commons: Option<view Commons>, at: u64) -> u64 {
+    let (pc, base) = (at, p.vm.exec.base.to_u64())
+    if run_quick(mut p.vm, commons, mut pc, mut base, true, true) { return pc }
+    let w = p.vm.exec.code[pc]
+    // It may have to look at the time, or somebody else gets the answer.
+    if p.vm.exec.fuel <= 1 || p.vm.debt >= p.vm.debt_limit || w.kind() is .Return | .Each { return jit.because(jit.NOT_DONE, pc) }
+    let from = (pc + 1).to_u32()
+    p.vm.exec.pc = from
+    let r: Result<bool, Throw> = try {
+        if w.kind() == .Call {
+            p.vm.exec.fuel -= 1
+            start_call(mut p, w)?
+            false
+        } else {
+            let is_over = if w.op.to_u64() & 0xFF < Op.index(.NewObject) { interpret_more(mut p, w)? } else { interpret_rest(mut p, w)? }
+            if p.vm.exec.pc < from { p.vm.exec.fuel -= 1 }
+            is_over
+        }
+    }
+    let to = p.vm.exec.pc.to_u64()
+    match r {
+        .Ok(is_over) => if is_over { jit.because(jit.ENDED, to) } else { to }
+        .Err(e) => {
+            p.vm.exec.machine.threw = e.value
+            jit.because(jit.THREW, to)
+        }
+    }
+}
+
+/// `Call` of what isn't a function of a script here. The arguments are in place.
+@inline(never)
+@overflow(wrap)
+priv fn help_call(mut p: page.Page, commons: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base.to_u64())
+    let first = base + w.b.to_u64()
+    let f = p.vm.exec.stack[first]
+    let quick = if f.is_obj() { p.vm.objs[f.index()].quick } else { Quick.None }
+    if quick != .None && quick != .Script && p.vm.call_quick(quick, first, w.c.to_u64(), base + w.a.to_u64()) { return at + if w.op & WITH != 0 { 2 } else { 1 } }
+    help(mut p, commons, at)
+}
+
+/// `Return`, where the call isn't one from a script. Most are of what an array does with each of its elements, and that goes round.
+@inline(never)
+@overflow(wrap)
+priv fn help_return(mut p: page.Page, commons: Option<view Commons>, at: u64) -> u64 {
+    let w = p.vm.exec.code[at]
+    if p.vm.exec.fuel > 1 && p.vm.goes_round(if w.op & OF_SPECIAL == 0 { p.vm.exec.stack[p.vm.exec.base + w.a.to_u32()] } else { constant_of(w) }) {
+        p.vm.exec.fuel -= 1
+        return p.vm.exec.pc.to_u64()
+    }
+    help(mut p, commons, at)
+}
+
+@inline(never)
+priv fn help_getter(mut p: page.Page, commons: Option<view Commons>, at: u64) -> u64 {
+    let to = p.vm.call_getter(at, p.vm.exec.base.to_u64())
+    if to == NOWHERE { help(mut p, commons, at) } else { to.to_u64() }
+}
+
+@inline(never)
+priv fn help_closure(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base)
+    let (scope, home) = (p.vm.exec.stack[base + w.b.to_u32()].as_obj(), if w.c == 0 { NO_OBJECT } else { p.vm.exec.stack[base + w.c.to_u32()].as_obj() })
+    p.vm.exec.stack[base + w.a.to_u32()] = p.vm.new_function(p.vm.exec.code[at + 1].low(), scope, home).value()
+    at + 2
+}
+
+@inline(never)
+priv fn help_object(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base)
+    p.vm.exec.stack[base + w.a.to_u32()] = p.vm.make_object(p.vm.exec.code[at + 1].bits(), base + w.b.to_u32()).value()
+    at + 2
+}
+
+@inline(never)
+priv fn help_scope(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    let (w, base, more) = (p.vm.exec.code[at], p.vm.exec.base, p.vm.exec.code[at + 1].bits())
+    p.vm.exec.stack[base + w.a.to_u32()] = p.vm.new_scope(p.vm.exec.stack[base + w.b.to_u32()].as_obj(), more.to_u32(), more.to_u32() - w.c.to_u32(), (more >> 32).to_u32()).value()
+    at + 2
+}
+
+@inline(never)
+priv fn help_array(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base.to_u64())
+    let items = p.vm.take_from_stack(base + w.b.to_u64(), w.c.to_u64())
+    p.vm.exec.stack[base + w.a.to_u64()] = p.vm.new_array(move items).value()
+    at + 1
+}
+
+@inline(never)
+priv fn help_empty(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base)
+    p.vm.exec.stack[base + w.a.to_u32()] = p.vm.new_object().value()
+    at + 1
+}
+
 /// Runs what is quick, up to the first instruction that isn't, which is then the one at `pc`. Or up to one that got the whole `vm`: then the
 /// answer is true, and this goes on at `pc` once somebody has looked whether there is too much by now. As far as the compiler knows, such a
 /// one may have moved the code and the stack. `registers` always has the same length, which is as many as an operand can name, so no
-/// register needs a check.
+/// register needs a check. `once`: only one instruction. `has_native`: functions can have machine code, and before it goes to one that has it answers true.
 @inline(always)
 @overflow(wrap)
-priv fn run_quick(mut vm: Vm, commons: Option<view Commons>, mut pc: u64, mut base: u64) -> bool {
+priv fn run_quick(mut vm: Vm, commons: Option<view Commons>, mut pc: u64, mut base: u64, once: bool, has_native: bool) -> bool {
     let code: [Word] = vm.exec.code
     let calls: [Frame] = vm.exec.frames.slice_mut(0, CALLS)
     let registers: [Value] = vm.exec.stack.slice_mut(base, base + WINDOW)
+    let is_first = true
     loop {
+        if once {
+            if !is_first { return true }
+            is_first = false
+        }
         let w: view Word = code[pc]
         match w.kind() {
             .Load => {
@@ -1004,6 +1169,16 @@ priv fn run_quick(mut vm: Vm, commons: Option<view Commons>, mut pc: u64, mut ba
                 registers = vm.exec.stack.slice_mut(base, base + WINDOW)
                 // Arguments that are missing, and variables.
                 if c.flags & CODE_FILLED != 0 || count < c.params.to_u64() { for i in (FIRST_PARAMETER.to_u64() + std.num.min(count, c.params.to_u64()))..c.filled.to_u64() { registers[i & 0xFFFF] = UNDEFINED } }
+                if has_native {
+                    if c.is_native { return true }
+                    if c.heat < HOT {
+                        vm.exec.codes[g.code].heat = c.heat + 1
+                        if c.heat + 1 == HOT {
+                            vm.exec.machine.wanted = g.code + 1
+                            return true
+                        }
+                    }
+                }
                 continue
             }
             .Return | .GetPropReturn => {
@@ -1037,6 +1212,7 @@ priv fn run_quick(mut vm: Vm, commons: Option<view Commons>, mut pc: u64, mut ba
                 base = f.base.to_u64()
                 registers = vm.exec.stack.slice_mut(base, base + WINDOW)
                 registers[f.to & 0xFFFF] = v
+                if has_native && vm.exec.machine.place(pc) != 0 { return true }
                 continue
             }
             .CoerceThis => if !registers[THIS_REGISTER].is_obj() {
