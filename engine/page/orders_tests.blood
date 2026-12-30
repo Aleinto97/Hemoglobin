@@ -62,3 +62,47 @@ test "what scrolls the page paints by itself" {
         assert "$script: ${l.wrong_pixels()}" == "$script: 0"
     }
 }
+
+/// The page does one thing.
+priv fn Lab.step(mut l: Lab) {
+    let _ = l.p.work(l.now)
+    l.hear()
+    l.now += 0.05
+}
+
+test "another thread draws what scripts want on a canvas, and one that reads it waits for that" {
+    let page = """
+        <!DOCTYPE html><style>body { margin: 0; font: 20px sans-serif }</style><p>Words</p><canvas id=c width=300 height=200></canvas><script>
+        const x = c.getContext('2d'), read = () => { const all = x.getImageData(0, 0, 300, 200).data; let sum = 7; for (const v of all) sum = (sum * 31 + v) % 1000003; return sum }
+        const draw = n => { x.reset(); for (let i = 0; i < 60; i++) { x.fillStyle = `hsl(${i * n} 80% 50%)`; x.fillRect(i * 5, i, 40, 90) }; x.font = '30px sans-serif'; x.fillText('Text ' + n, 20, 90); x.save(); x.beginPath(); x.rect(10, 10, 100, 100); x.clip(); x.save(); x.translate(9, 9) }
+        const more = () => { x.fillStyle = 'red'; x.fillRect(0, 0, 60, 300); x.restore(); x.restore(); x.fillRect(200, 0, 9, 9) }
+        </script>
+        """
+    let right = ordering(page)
+    let want = [right.eval("draw($n); more(); read() + ''") for n in 1..4u64]
+    let (ordered, drawn): (std.sync.Channel<Vec<Order>>, std.sync.Channel<Option<Vec<Order>>>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
+    let l = ordering(page)
+    l.p.near.studio = new_studio(ordered, drawn)
+    for how in 0..3u64 {
+        let _ = l.eval("draw(${how + 1}); setTimeout(() => { more(); console.log(read()) }, 40); 0", 0.0)
+        l.said.clear()
+        // Nobody but this here has what is ordered.
+        while l.p.near.orders.is_empty() { l.step() }
+        assert l.p.near.orders.any({ o => o.sketch.is_some() })
+        // The script comes before anybody took that, when it is done, or when whoever paints has just ended.
+        if how > 0 {
+            let all = l.p.take_orders()
+            if how == 1 {
+                for i in 0..all.len() { paint_order(mut all, i) }
+                assert drawn.try_send(.Some(move all)).is_ok()
+            } else { assert drawn.try_send(.None).is_ok() && ordered.try_send(move all).is_ok() }
+        }
+        while !l.said.any({ x => x.starts_with("log: ") }) { l.step() }
+        assert "$how: \"${l.log()}\"" == "$how: ${want[how]}"
+        l.run(300.0)
+        assert "$how: ${l.wrong_pixels()}" == "$how: 0"
+    }
+    drop_studio(l.p.near.studio)
+    ordered.release()
+    drawn.release()
+}
