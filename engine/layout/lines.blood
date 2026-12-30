@@ -479,6 +479,8 @@ priv struct Words {
     priv list: Vec<Ended>
     /// An element comes after the last one, even if there is nothing in it.
     priv followed: bool
+    /// As in `in_64ths`.
+    priv scale: f32
 }
 
 /// Widths from the first word on: up to the end of this one, and up to where the next begins.
@@ -504,7 +506,7 @@ priv fn Words.start(s: Words, i: u64) -> f32 { if i == 0 { 0.0 } else { s.list[i
 priv fn Words.width(s: Words, i: u64, j: u64) -> f32 { s.list[j].end - s.start(i) }
 
 /// The same as Chrome counts it to find the cheapest lines: from one whole 64th of a pixel to another. tools/hyphen_costs.html shows that, too.
-priv fn Words.steps(s: Words, i: u64, j: u64) -> f32 { in_64ths(s.list[j].end) - in_64ths(s.start(i)) }
+priv fn Words.steps(s: Words, i: u64, j: u64) -> f32 { in_64ths(s.list[j].end, s.scale) - in_64ths(s.start(i), s.scale) }
 
 /// `text-wrap`: from which places on lines are filled less than they could be, and up to where, from `left` on. The rules
 /// are those that Chrome turned out to have, as tools/hyphen_costs.html shows: the squares of what lines leave free have the smallest sum. Where fewer or more
@@ -571,7 +573,7 @@ priv fn Work.plan_lines(mut w: Work, b: BoxId, p: Passage, f: Flow, left: f32, r
         if how == .Pretty && most > 0 && planned > most { return out }
         let pretty = how == .Pretty
         let in_row = pretty && count > 1 && s.goes_on(begins[count - 1]) && s.goes_on(begins[count - 2])
-        if count > 1 && (!pretty || in_row || !s.followed && begins[count - 1] == n - 1 && w.up_to_64ths(s.width(n - 1, n - 1)) < (rooms[count - 1].1 * 64.0 / 3.0).floor() / 64.0 && !w.turns_apart(p, s, begins[count - 2], rooms[count - 2].1 + slack)) {
+        if count > 1 && (!pretty || in_row || !s.followed && begins[count - 1] == n - 1 && w.up_to_64ths(s.width(n - 1, n - 1)) < cut_share(rooms[count - 1].1, 1.0, 3.0, w.fonts.grid) && !w.turns_apart(p, s, begins[count - 2], rooms[count - 2].1 + slack)) {
             let k = if pretty { count.saturating_sub(PRETTY_LINES) } else { 0 }
             let (full, wide) = (begins.slice(k, count), rooms.slice(k, count))
             if divides { w.divide_words(p, mut s, mut full) }
@@ -696,7 +698,7 @@ priv fn Passage.floats_first(p: Passage) -> bool {
 /// the first word. `stop`: as if it ended there in the text of `p`.
 priv fn Work.words_from(mut w: Work, p: Passage, from: Spot, parts: Option<f32> = .None, one: bool = false, stop: u32 = std.u32.MAX) -> Option<Words> {
     if !p.rubies.is_empty() { return .None }
-    let out = Words { from, list: [], followed: false }
+    let out = Words { from, list: [], followed: false, scale: w.fonts.grid }
     // As in `fill_line`. `late`: something out of the flow came last, which only counts if more follows.
     let (x, hang, any, begun, hyphen, late) = (0.0f32, 0.0f32, false, false, false, false)
     let (mark, mark_x) = (from, 0.0f32)
@@ -902,7 +904,7 @@ fn Work.aligned(w: Work, style: u32, rtl: bool, l: f32, r: f32, indent: f32, wid
         .Left | .WebkitLeft => if rtl { l } else { start }
         .Right | .WebkitRight => if rtl { start } else { start + free }
         .End => if rtl { l } else { start + free }
-        .Center | .WebkitCenter => (if rtl { l } else { start }) + in_64ths(free / 2.0)
+        .Center | .WebkitCenter => (if rtl { l } else { start }) + w.half(free)
         _ => start
     }
 }
@@ -1458,7 +1460,7 @@ priv fn Indents.after(x: Indents, last: Stop) -> f32 { if last.forced { x.broken
 
 fn Work.indents(w: Work, b: BoxId, style: u32, basis: f32) -> Indents {
     let s: view css.Style = w.c.styles[style]
-    let by = in_64ths(w.px(s.text_indent, basis))
+    let by = w.px(s.text_indent, basis)
     let (begun, rest) = if s.indents & css.HANGING != 0 { (0.0f32, by) } else { (by, 0.0f32) }
     Indents { first: if by == 0.0 || w.starts_text(b) { begun } else { rest }, broken: if s.indents & css.EACH_LINE != 0 { begun } else { rest }, wrapped: rest }
 }
@@ -1656,7 +1658,7 @@ priv fn Work.plain_strut(mut w: Work, style: u32) -> Strut {
 fn said_line(h: css.LineHeight, size: f32, k: f32) -> Option<f32> {
     match h {
         .Normal => .None
-        .Number(times) => .Some(by_ratio(times * (size * k * 64.0).round() / 64.0) / k)
+        .Number(times) => .Some(by_ratio(times * (size * k * 64.0).round() / 64.0, 1.0) / k)
         .Px(px) => .Some(bounded((px * k * 64.0).round() / 64.0) / k)
     }
 }
@@ -1870,7 +1872,7 @@ priv fn Work.add_level(mut w: Work, b: BoxId, up: u32, grows: bool, middle: bool
 
 /// How much of the room that a line has besides its letters is above them, or how far they stick out there: whole pixels of half of it, which loses less than a 64th
 /// first.
-fn half_leading(rest: f32, k: f32) -> f32 { (if k == 1.0 { in_64ths(rest / 2.0) } else { rest * k / 2.0 + 0.001 }).floor() / k }
+fn half_leading(rest: f32, k: f32) -> f32 { (if k == 1.0 { half_of(rest, k) } else { rest * k / 2.0 + 0.001 }).floor() / k }
 
 /// Where `vertical-align` puts something in the element around it. `opens`: more comes in it, which has a say in that as in Chrome.
 priv fn Work.raise(mut w: Work, style: u32, s: Strut, up: u32, opens: bool) -> Level {
@@ -1899,10 +1901,10 @@ priv fn Work.raise(mut w: Work, style: u32, s: Strut, up: u32, opens: bool) -> L
 /// How far down something goes that reaches so far above its baseline and below it, to stand by its middle or an edge beside the letters around.
 priv fn stands_by(how: css.VerticalAlign, above: f32, below: f32, around: Strut) -> f32 {
     match how {
-        .Middle => in_64ths((above - below) / 2.0) - around.middle
+        .Middle => half_of(above - below, around.grid) - around.middle
         .TextTop => above - around.ascent
         .TextBottom => around.descent - below
-        _ => in_64ths((above - below) / 2.0)
+        _ => half_of(above - below, around.grid)
     }
 }
 
