@@ -262,6 +262,11 @@ pub struct Machine {
     pub inner_made: u64 = 0
     /// For the text of each script, by its hash, a bit for each of its functions that was worth it. The next page that brings the same text has them made at once.
     worth: Map<u64, Vec<u64>> = Map.new()
+    /// The same for those that got a second look, and all that these were wrong about: how far each instruction is from the first one of its script, and `strikes`.
+    keen_worth: Map<u64, Vec<u64>> = Map.new()
+    lessons: Map<u64, Vec<(u32, u8)>> = Map.new()
+    /// The functions that did last time, by their numbers now: they get it sooner.
+    known: Set<u32> = Set.new()
     /// How many functions there are, how many of them got too large, and how often the room was full.
     pub made: u64 = 0
     pub refused: u64 = 0
@@ -306,7 +311,6 @@ pub fn open(mut p: page.Page, door: Door, size: u32) {
 pub fn Machine.forget(mut m: Machine, mut codes: Vec<js.Code>) {
     if m.ranges.is_empty() { return }
     m.keens.clear()
-    m.strikes.clear()
     m.doors = Map.new()
     for (from, to) in m.ranges { for i in from..to { m.places[i].store(0, .Relaxed) } }
     m.ranges.clear()
@@ -339,19 +343,44 @@ priv fn Machine.reach(mut m: Machine, to: u64) {
     m.places = move more
 }
 
+/// `Machine.warm` for a function of which it is known that it is worth a second look: until then its instructions have seen most of what comes.
+const WARM_AGAIN: u16 = 40
+
 /// So many scripts are known by the hash of their text.
 const MOST_KNOWN: u64 = 256
 
 /// Notes that a function was worth it.
 priv fn note_worth(mut x: js.Exec, code: u32) {
     let s: view js.Source = x.sources[x.codes[code].source]
-    if s.print == 0 { return }
-    let i = code.to_u64() - s.before.codes
-    if !x.machine.worth.contains(s.print) && x.machine.worth.len() >= MOST_KNOWN { x.machine.worth = Map.new() }
-    let bits: Vec<u64> = x.machine.worth.remove(s.print) ?? []
+    if s.print != 0 { note_in(mut x.machine.worth, s.print, code.to_u64() - s.before.codes) }
+}
+
+priv fn note_in(mut all: Map<u64, Vec<u64>>, print: u64, i: u64) {
+    if !all.contains(print) && all.len() >= MOST_KNOWN { all = Map.new() }
+    let bits: Vec<u64> = all.remove(print) ?? []
     while bits.len() <= i / 64 { bits.push(0) }
     bits[i / 64] |= 1u64 << (i % 64).to_u32()
-    x.machine.worth.insert(s.print, bits)
+    all.insert(print, bits)
+}
+
+/// Notes that a function got a second look.
+fn note_keen(mut x: js.Exec, code: u32) {
+    let s: view js.Source = x.sources[x.codes[code].source]
+    if s.print != 0 { note_in(mut x.machine.keen_worth, s.print, code.to_u64() - s.before.codes) }
+}
+
+/// Such code was wrong about what comes to an instruction of the function `code`, so much more often.
+fn note_strike(mut x: js.Exec, code: u32, pc: u32, more: u8) {
+    let n = (x.machine.strikes.get_cloned(pc) ?? 0).saturating_add(more)
+    x.machine.strikes.insert(pc, n)
+    let s: view js.Source = x.sources[x.codes[code].source]
+    let (print, from) = (s.print, s.before.code)
+    if print == 0 || pc.to_u64() < from { return }
+    let at = (pc.to_u64() - from).to_u32()
+    if !x.machine.lessons.contains(print) && x.machine.lessons.len() >= MOST_KNOWN { x.machine.lessons = Map.new() }
+    let all: Vec<(u32, u8)> = x.machine.lessons.remove(print) ?? []
+    if all.find_index({ l => l.0 == at }) is .Some(i) { all[i] = (at, n) } else { all.push((at, n)) }
+    x.machine.lessons.insert(print, all)
 }
 
 /// The last script came. If its text did before, the functions that were worth it then get their machine code when somebody calls them.
@@ -362,6 +391,9 @@ pub fn recall(mut x: js.Exec) {
     for i in 0..std.num.min(bits.len() * 64, x.codes.len() - from) {
         if bits[i / 64] >> (i % 64).to_u32() & 1 != 0 && x.machine.hot > 1 { x.codes[from + i].heat = x.machine.hot - 1 }
     }
+    let keen = x.machine.keen_worth.get_cloned(s.print) ?? return
+    for i in 0..std.num.min(keen.len() * 64, x.codes.len() - from) { if keen[i / 64] >> (i % 64).to_u32() & 1 != 0 { let _ = x.machine.known.insert((from + i).to_u32()) } }
+    for (at, n) in x.machine.lessons.get_cloned(s.print) ?? [] { x.machine.strikes.insert((s.before.code + at.to_u64()).to_u32(), n) }
 }
 
 /// The largest function that gets machine code, in words, so that nothing waits long for it.
@@ -399,7 +431,7 @@ pub fn compile(mut x: js.Exec, code: u32) {
         x.machine.used += n
         x.machine.made += 1
         x.codes[code].is_native = true
-        x.codes[code].heat = std.num.max(x.machine.warm, 1)
+        x.codes[code].heat = if x.machine.known.contains(code) { std.num.clamp(x.machine.warm, 1, WARM_AGAIN) } else { std.num.max(x.machine.warm, 1) }
         note_worth(mut x, code)
     }
     x.machine.maker = move maker
