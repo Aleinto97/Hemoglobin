@@ -1,0 +1,227 @@
+/// Machine code does what the interpreter does. Here it runs one instruction after the other, with a look at each step whether it may do that: see `engine/jit/mimic.blood`.
+namespace js
+
+priv fn pick(mut r: std.rand.Rng, all: [str]) -> str { all[r.below(all.len)].clone() }
+
+/// A value that is no longer than what a call gets, so that nothing doubles in a loop.
+priv fn short_value(mut r: std.rand.Rng) -> str {
+    pick(mut r, [
+        "0", "1", "-1", "7", "0.5", "-0", "NaN", "1e10", "4294967295", "-2147483648", "2147483648", "1 / 0", "null", "undefined", "true", "false", "''", "'x'", "'12'", "'p'", "3n",
+        "b", "c", "n", "b", "c", "n", "i", "cut(x0)", "cut(x1)", "cut(a)", "cut(o.p)", "cut(l[n])", "g0", "K",
+    ])
+}
+
+/// What stands in a function with the arguments `a`, `b` and `c`, the variables `x0` to `x3`, `n` and `i`, an object `o` and an array `l`. `k`: its number. It only calls those behind it.
+priv fn some_value(mut r: std.rand.Rng, depth: u64, k: u64) -> str {
+    if depth == 0 || r.below(6) == 0 {
+        return if r.below(3) == 0 { short_value(mut r) } else { pick(mut r, ["a", "x0", "x1", "x2", "x3", "o", "l", "o.p", "o.q", "o.r", "l[n]", "l[0]", "l[2]", "l.length", "this", "g0", "o.g", "o.up", "a?.length", "a.p"]) }
+    }
+    let (x, y) = (some_value(mut r, depth - 1, k), short_value(mut r))
+    match r.below(24) {
+        0 | 1 => "($x + $y)"
+        2 | 3 | 4 => "($x ${pick(mut r, ["-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"])} $y)"
+        5 => "($y ${pick(mut r, ["-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"])} $x)"
+        6 | 7 | 8 => "($x ${pick(mut r, ["<", "<=", ">", ">=", "==", "!=", "===", "!=="])} $y)"
+        9 => "($x ${pick(mut r, ["&&", "||", "??"])} ${some_value(mut r, depth - 1, k)})"
+        10 => "(${pick(mut r, ["!", "-", "+", "~", "typeof", "void"])} $x)"
+        11 => "($x ? ${some_value(mut r, depth - 1, k)} : $y)"
+        12 => pick(mut r, ["x0++", "--x1", "o.p++", "l[n]--", "(o.q += 1)", "(l[1] ||= 5)"])
+        13 => "(x${r.below(4)} = $x)"
+        14 => "($x)${pick(mut r, [".p", ".length", "?.q", "[0]", "[n]", "['r']", "?.[1]"])}"
+        15 => "o[$x]"
+        16 => "l[$x]"
+        17 | 18 => if k < 3 { "f${k + 1}($x, $y${pick(mut r, ["", ", 1", ", b, 2"])})" } else { "f4($x)" }
+        19 => "[$y, ${short_value(mut r)}]"
+        20 => "({ p: $y, q: ${short_value(mut r)} })"
+        21 => "(() => $x)()"
+        22 => pick(mut r, ["o.m($y)", "o.m(...[n, 2])", "String($y)", "Math.floor($y)", "Math.max($y, n)", "Math.round($y)", "Math.min($y, x0)", "l.push($y)", "o.hasOwnProperty($y)", "Array.isArray($y)", "isFinite($y)", "Math.sqrt($y)", "Math.abs($y)", "l.indexOf($y)", "l.map(v => v ?? $y)", "'text'.charAt($y)", "'text'.charCodeAt($y)", "'a-b'.split($y)", "new Made($y)", "isNaN($y)", "l.at($y)", "'text'[$y]"])
+            .replace("$y", y)
+        _ => "($x === ${some_value(mut r, depth - 1, k)})"
+    }
+}
+
+/// Some statements of such a function.
+priv fn some_statements(mut r: std.rand.Rng, depth: u64, k: u64) -> str {
+    let out = ""
+    for _ in 0..r.below(4) + 1 {
+        let (x, value, to) = ("x${r.below(4)}", some_value(mut r, 2, k), pick(mut r, ["o.p", "o.q", "o.r", "o.t", "o.up", "l[n]", "l[0]", "l[1]", "l[l.length]", "o[c]", "this.p"]))
+        out.push(match r.below(if depth == 0 { 13 } else { 22 }) {
+            0 | 1 | 2 => "$x = $value;"
+            3 => "$x ${pick(mut r, ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>", "&&", "||", "??"])}= ${short_value(mut r)};"
+            4 | 5 => "$to = $value;"
+            6 => "log.push(show($value));"
+            7 => "if ($value) return ${some_value(mut r, 1, k)};"
+            8 => "$x = () => $value;"
+            9 => "log.push(show(typeof $x === 'function' ? $x() : ${short_value(mut r)}));"
+            10 => pick(mut r, [
+                "delete o.q;", "o = Object.create(o);", "Object.freeze(o);", "l = [4, , 'x', 0.5];", "o = { q: 2, p: 1 };", "l.push(n);", "l.length = 1;", "Object.freeze(l);", "l = 'text';", "g0 = n;", "o = null;", "({ p: x0, q: x1 = 3 } = o);", "[x0, x1] = l;", ";",
+                "o = new Made(n);", "o = new Made(o);", "Object.defineProperty(Made.prototype, 'g', { get() { return $x; }, configurable: true });",
+                "l = new Float32Array([1, 2.5, n, -0]);", "l = new Uint8Array([250, 3, n]);", "l = new Int16Array(new ArrayBuffer(8), 2, 2);", "l = new Uint8ClampedArray([1, 300]);", "l = new Float64Array([NaN, 1e300, 2]);",
+                "l = new Int32Array(new ArrayBuffer(16, { maxByteLength: 32 }));", "l = new BigInt64Array(2);", "l = new Int8Array([200, 1]);", "l = new Uint32Array([-1, 7]);", "l = new Float64Array(new Uint32Array([1, 0xFFFD0001, 5, 0xFFF90003]).buffer);", "l.buffer.transfer();",
+            ])
+            11 => "if ($value) throw $value;"
+            12 => "$x${pick(mut r, ["++", "--"])};"
+            13 | 14 => "if ($value) { ${some_statements(mut r, depth - 1, k)} } else { ${some_statements(mut r, depth - 1, k)} }"
+            15 => "for (let i = 0; i < ${r.below(4)}; i++) { tick(); ${some_statements(mut r, depth - 1, k)} }"
+            16 => "for (const i of ${pick(mut r, ["l", "l", "[1, 'x', n]", "'ab'", "o"])}) { tick(); ${some_statements(mut r, depth - 1, k)} ${pick(mut r, ["", "", "break;", "if (i === n) continue;"])} }"
+            17 => "for (const i in ${pick(mut r, ["o", "l", "a"])}) { tick(); ${some_statements(mut r, depth - 1, k)} }"
+            18 => "switch ($value) { case ${short_value(mut r)}: ${some_statements(mut r, depth - 1, k)} case 1: ${some_statements(mut r, 0, k)} break; case 'x': case 7: $x = 5; ${pick(mut r, ["", "break;"])} default: ${some_statements(mut r, 0, k)} }"
+            19 | 20 => "try { ${some_statements(mut r, depth - 1, k)} } catch (e) { log.push(show(e?.message ?? e)); } ${pick(mut r, ["", "", "finally { $x = 1; }".replace("$x", x)])}"
+            _ => "{ let i = 3; while (i-- > 0) { tick(); ${some_statements(mut r, depth - 1, k)} } }"
+        })
+        out.push(" ")
+    }
+    out
+}
+
+priv fn some_program(mut r: std.rand.Rng) -> str {
+    let functions = "function f4(v) { return v; } "
+    for j in 0..4u64 {
+        let k = 3 - j
+        // Some keep their variables in registers, others in a scope that a function in them sees.
+        let keeps = if r.below(2) == 0 { "" } else { "const tell = () => [x0, x1, x2, x3, a].length; " }
+        functions.push("function f$k(a, b, c${pick(mut r, ["", "", " = 7"])}) { tick(); let x0 = b, x1 = 2, x2 = 'three', x3, n = 1, i = 0, o = shared, l = list; $keeps${some_statements(mut r, 2, k)} return ${some_value(mut r, 2, k)}; } ")
+    }
+    "(() => { ${pick(mut r, ["", "'use strict'; "])}const log = [], K = 6; let steps = 0, g0 = 1, shared, list; const tick = () => { if (++steps > 3000) throw 'enough'; }; class Made { constructor(v) { this.p = v; } get g() { return this.p; } get up() { return [this.q, this.t]; } } const cut = v => typeof v === 'string' ? v.slice(0, 9) : typeof v === 'object' && v || typeof v === 'function' ? 3 : v; const show = (v, d = 2) => Object.is(v, -0) ? '-0' : typeof v === 'string' ? '\"' + v.slice(0, 40) + '\"' : typeof v === 'function' ? 'f' : typeof v === 'bigint' ? v + 'n' : typeof v !== 'object' || !v ? String(v) : !d ? '..' : Array.isArray(v) ? '[' + Array.from(v.slice(0, 9), e => show(e, d - 1)) + ']' : '{' + Object.keys(v).slice(0, 9).map(e => e + ':' + show(v[e], d - 1)) + '}'; $functions const given = [1, 'x', 2.5, null, { p: 3, length: 2 }, [1, 2, 3], undefined, -1, 'p', true, () => 4]; for (let i = 0; i < 70; i++) { steps = 0; shared = { p: i % 3, q: 'two', r: [i], get g() { return this.p; }, set up(v) { this.p = v; }, get up() { return 8; }, m(v) { return v; }, valueOf() { return 9; } }; list = [i, 1.5, 'x', shared]; try { log.push(show(f0.call(given[i % 5], given[i % 11], given[i % 7], given[i % 3]))); } catch (e) { log.push('!' + show(e?.message ?? e)); } if (i % 9 === 8) log.push(show(shared), show(list)); } return log.join(';').slice(0, 20000) })()"
+}
+
+/// What a script gives, however long that text is.
+priv fn eval_all(mut p: page.Page, source: str) -> str {
+    let f = try compile_script(mut p, source, "test.js", 1)
+    let outcome: Outcome = match f {
+        .Ok(f) => run(mut p, f, UNDEFINED, [])
+        .Err(e) => .Threw(e.value)
+    }
+    while run_job(mut p).is_some() {}
+    match outcome {
+        .Done(v) => if v.is_str() { p.vm.text(v.as_str()) } else { value_text(mut p, v) }
+        .Threw(v) => "Uncaught ${value_text(mut p, v)}"
+        .Paused => "paused"
+    }
+}
+
+test "no bits that a script writes become another value" {
+    let p = page.Page.new()
+    jit.open_mimic(mut p)
+    // As an object, a text, `true` and a hole, and as fractions of 32 bits.
+    let script = "(() => { const all = new Float64Array(new Uint32Array([1, 0xFFFD0000, 1, 0xFFFA0000, 3, 0xFFF90000, 4, 0xFFF90000]).buffer), short = new Float32Array(new Uint32Array([0xFFFFFFFF, 0x7F800001]).buffer); let out = ''; for (let i = 0; i < 200; i++) out = typeof all[i & 3] + all[i & 3] + short[i & 1] + Object.is(all[i & 3], NaN); return out })()"
+    assert eval_text(mut p, script) == "numberNaNNaNtrue" && p.vm.exec.machine.made > 0
+}
+
+test "builtins do the same in machine code, whatever they get" {
+    let script = """
+        (() => {
+            const values = [0, -0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 0.49999999999999994, -0.2, 3, -7, 1e300, 4503599627370495.5, 1 / 0, -1 / 0, NaN, '3', '', 'p', null, undefined, true, {}, [], [1], () => 1, 3n], out = []
+            const show = v => Object.is(v, -0) ? '-0' : typeof v === 'object' && v ? 'o' + (v.length ?? '') : String(v)
+            const one = { abs: x => Math.abs(x), ceil: x => Math.ceil(x), floor: x => Math.floor(x), trunc: x => Math.trunc(x), round: x => Math.round(x), sqrt: x => Math.sqrt(x), nan: x => isNaN(x), finite: x => isFinite(x), its: x => Number.isFinite(x),
+                array: x => Array.isArray(x), number: x => Number(x), max: x => Math.max(x), min: x => Math.min(x), own: x => ({ p: 1, 3: 2 }).hasOwnProperty(x), none: () => Math.max(), called: x => Math.floor.call(null, x) }
+            const two = { max: (x, y) => Math.max(x, y), min: (x, y) => Math.min(x, y), more: (x, y) => Math.max(x, y, 1), push: (x, y) => { const l = [y]; l.push(x); l.push(y, x); return l.push(l.length) }, imul: (x, y) => Math.imul(x, y) }
+            const ask = (f, x, y) => { try { return show(f(x, y)) } catch (e) { return e.name } }
+            for (let i = 0; i < 3; i++) for (const k in one) for (const x of values) out.push(ask(one[k], x))
+            for (const k in two) for (const x of values) for (const y of values) out.push(ask(two[k], x, y))
+            const lists = [[1], Object.freeze([1]), Object.preventExtensions([1]), Object.defineProperty([1], 'length', { writable: false }), Array.prototype, new Proxy([1], {}), { length: 1, push: Array.prototype.push }, new (class extends Array {})(1, 2)]
+            for (const l of lists) for (let i = 0; i < 40; i++) out.push(ask(x => l.push(x), i))
+            const inherits = [1]; Object.setPrototypeOf(inherits, Object.create(Array.prototype, { 5: { set(v) { out.push('set' + v) } } }))
+            for (let i = 0; i < 20; i++) out.push(ask(x => inherits.push(x), i))
+            Array.prototype.length = 0
+            const own = [{ a: 1 }, Object.create({ a: 1 }), [1], 'text', { get a() { return 1 } }, Object.freeze({ b: 1 })]
+            for (let i = 0; i < 9; i++) for (const o of own) for (const k of ['a', 'b', 'length', '0', 'toString', Symbol.iterator]) out.push(ask((o, k) => Object.prototype.hasOwnProperty.call(o, k), o, k))
+            return out.join()
+        })()
+        """
+    let (quick, slow) = (page.Page.new(), page.Page.new())
+    jit.open_mimic(mut quick)
+    let (want, got) = (eval_all(mut slow, script).split(","), eval_all(mut quick, script).split(","))
+    assert want.len() == got.len() && want.len() > 5000 && quick.vm.exec.machine.made > 10
+    for i in 0..want.len() { assert "$i: ${got[i]}" == "$i: ${want[i]}" }
+}
+
+test "getters do the same in machine code, whatever they are and whatever has them" {
+    let script = """
+        (() => {
+            const out = [], show = v => Object.is(v, -0) ? '-0' : typeof v === 'object' && v ? 'o' + (v.length ?? '') : typeof v === 'function' ? 'f' : String(v)
+            class A {
+                #h = 4
+                constructor(v) { this.v = v }
+                get one() { return this.v }
+                get two() { return this.one + 2 }
+                get hidden() { return this.#h }
+                get me() { return this }
+                get fails() { throw this.v }
+                get many() { const [a, b, c = 3] = [this.v, 2]; return (() => a + b + c)() }
+                get deep() { return this.v-- > 0 ? this.deep : 'end' }
+                get endless() { return this.endless + 1 }
+                get count() { return arguments.length + typeof arguments[0] }
+                static get one() { return 5 }
+            }
+            class B extends A { get one() { return super.one + 'b' } get two() { return super.two + this.hidden } }
+            const define = (o, name, get) => Object.defineProperty(o, name, { get, configurable: true }), odd = {}
+            define(odd, 'one', function (a = 3, b, ...rest) { return a + b + rest.length + arguments.length })
+            define(odd, 'two', class {})
+            define(odd, 'me', Function.prototype.call)
+            define(odd, 'fails', (function () { return this.x }).bind({ x: 'bound' }))
+            define(odd, 'many', function* () { yield 1 })
+            define(odd, 'deep', undefined)
+            define(odd, 'count', Math.max)
+            define(odd, 'hidden', async () => 1)
+            define(Number.prototype, 'one', function () { 'use strict'; return typeof this })
+            define(Number.prototype, 'two', function () { return typeof this })
+            define(String.prototype, 'one', function () { return this.length })
+            const all = [new A(3), new B(4), odd, Object.create(odd), Object.create(new B(-0)), A, B, 5, 'text', null, undefined, [1, 2], new Proxy(new A(1), {}), new Proxy({}, { get: (o, k) => 'p' + k }), new Map([[1, 2]]), new Uint8Array(3), () => 1, { one: 1, two: 2 }, Object.create(null)]
+            const names = ['one', 'two', 'hidden', 'me', 'fails', 'many', 'deep', 'endless', 'count', 'size', 'byteLength', 'length', '__proto__'], read = {}
+            // Each name has three places of its own that read it: one sees a single kind of object, one sees two, and one sees them all.
+            for (const n of names) read[n] = [0, 1, 2].map(i => eval('(o => { const before = ' + i + ', v = o.' + n + '; return before === ' + i + ' ? v : "lost" })'))
+            const ask = (f, o) => { try { out.push(show(f(o))) } catch (e) { out.push('!' + (e instanceof Error ? e.name : show(e))) } }
+            const round = () => {
+                for (const n of names) {
+                    for (let i = 0; i < 5; i++) ask(read[n][0], all[0])
+                    for (let i = 0; i < 9; i++) ask(read[n][1], all[i & 1])
+                    for (const o of all) for (let i = 0; i < 3; i++) ask(read[n][2], o)
+                }
+            }
+            round()
+            // Another getter in its place, a value, one of the object itself, nothing at all, and another prototype.
+            define(A.prototype, 'one', function () { return 'new' + this.v }); round()
+            Object.defineProperty(A.prototype, 'two', { value: 'plain', configurable: true }); round()
+            define(all[0], 'hidden', () => 'its own'); all[1].many = 1; round()
+            for (const o of [A.prototype, B.prototype]) Reflect.deleteProperty(o, 'one')
+            round()
+            Object.setPrototypeOf(all[0], odd); Object.setPrototypeOf(B.prototype, odd); round()
+            return out.join()
+        })()
+        """
+    let (quick, slow) = (page.Page.new(), page.Page.new())
+    jit.open_mimic(mut quick)
+    let (want, got) = (eval_all(mut slow, script).split(","), eval_all(mut quick, script).split(","))
+    assert want.len() == got.len() && want.len() > 5000 && quick.vm.exec.machine.made > 10
+    for i in 0..want.len() { assert "$i: ${got[i]}" == "$i: ${want[i]}" }
+}
+
+test "a large function gets machine code, too, and one that uses variables far behind the others" {
+    let steps = std.text.join(["if (x % ${i + 3} === 1) x = y[$i & 7] + x * 2 % 1000; else if (typeof x !== 'number') return x;" for i in 0..700], "\n")
+    let names = std.text.join(["v$i = $i" for i in 0..5000], ", ")
+    for script in [
+        "(() => { const f = (x, y) => { $steps return x }; let all = 0; for (let i = 0; i < 40; i++) all += f(i, [1, 2, 3, 4, 5, 6, 7, 8]); return String(all) })()",
+        "(() => { var $names; const f = x => { v4999 += x; return v4095 + v4096 + v4999 + (() => v4998)() }; let all = 0; for (let i = 0; i < 100; i++) all += f(i); return all + ' ' + eval('v4999') })()",
+    ] {
+        let (quick, slow) = (page.Page.new(), page.Page.new())
+        jit.open_mimic(mut quick)
+        let want = eval_text(mut slow, script)
+        assert "${eval_text(mut quick, script)} ${quick.vm.exec.machine.refused}" == "$want 0"
+        assert quick.vm.exec.machine.made > 0
+    }
+}
+
+test "a script does the same in machine code" (seed: u64) {
+    let (r, quick, slow) = (std.rand.seeded(seed), page.Page.new(), page.Page.new())
+    jit.open_mimic(mut quick)
+    for _ in 0..6 {
+        let script = some_program(mut r)
+        let (want, got) = (eval_all(mut slow, script), eval_all(mut quick, script))
+        if want == got { continue }
+        let (a, b) = (want.split(";"), got.split(";"))
+        for i in 0..std.num.min(a.len(), b.len()) { assert "$script\n$i: ${b[i]}" == "$script\n$i: ${a[i]}" }
+        assert "$script\n${b.len()}" == "$script\n${a.len()}"
+    }
+    assert quick.vm.exec.machine.made > 0
+}

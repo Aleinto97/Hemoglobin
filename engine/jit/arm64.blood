@@ -26,6 +26,8 @@ pub struct Asm {
     /// Where each label is, or `NOWHERE`.
     priv places: Vec<u32> = []
     priv jumps: Vec<Jump> = []
+    /// Jumps to what all functions share: where each is, and which of these.
+    priv outs: Vec<(u32, u32)> = []
     /// Something didn't fit into an instruction. Then all of it is of no use.
     pub fails: bool = false
 }
@@ -36,6 +38,7 @@ pub fn Asm.clear(mut a: Asm) {
     a.words.clear()
     a.places.clear()
     a.jumps.clear()
+    a.outs.clear()
     a.fails = false
 }
 
@@ -43,6 +46,12 @@ pub fn Asm.len(a: Asm) -> u32 { a.words.len().to_u32() }
 
 pub fn Asm.label(mut a: Asm) -> Label {
     a.places.push(NOWHERE)
+    Label { i: a.places.len().to_u32() - 1 }
+}
+
+/// One for the very first instruction.
+fn Asm.place_first(mut a: Asm) -> Label {
+    a.places.push(0)
     Label { i: a.places.len().to_u32() - 1 }
 }
 
@@ -62,7 +71,7 @@ pub fn Asm.finish(mut a: Asm) -> bool {
         let most = 1i64 << (j.bits - 1).to_i64()
         if to == NOWHERE || way >= most || way < -most { return false }
         let bits = (way & (2 * most - 1)).to_u64().to_u32()
-        a.words[j.at] |= if j.bits == 26 { bits } else { bits << 5 }
+        a.words[j.at] |= if j.bits == 26 { bits } else if j.bits == ADDRESS { (bits & 0x7FFFF) << 5 } else { bits << 5 }
     }
     a.jumps.clear()
     !a.fails
@@ -74,6 +83,17 @@ priv fn Asm.put(mut a: Asm, word: u32) { a.words.push(word) }
 priv fn Asm.jump(mut a: Asm, word: u32, to: Label, bits: u32) {
     a.jumps.push(Jump { at: a.words.len().to_u32(), to: to.i, bits })
     a.put(word)
+}
+
+/// Goes to one of the things that all functions share, by its number, and with `bl` comes back.
+pub fn Asm.go(mut a: Asm, to: u32) { a.outs.push((a.words.len().to_u32(), to)); a.put(0x1400_0000) }
+pub fn Asm.ask(mut a: Asm, to: u32) { a.outs.push((a.words.len().to_u32(), to)); a.put(0x9400_0000) }
+
+/// Gives those their way, once it is known where this begins and where these are.
+@overflow(wrap)
+pub fn Asm.link(mut a: Asm, at: u32, places: [u32]) {
+    for (i, to) in a.outs { a.words[i] = a.words[i] & 0xFC00_0000 | (places[to] - at - i) & 0x03FF_FFFF }
+    a.outs.clear()
 }
 
 /// A number that goes into so many bits of an instruction, after `size` divides it.
@@ -96,7 +116,10 @@ pub fn Asm.cbnz32(mut a: Asm, r: u32, to: Label) { a.jump(0x3500_0000 | r, to, 1
 pub fn Asm.tbz(mut a: Asm, r: u32, bit: u32, to: Label) { a.jump(0x3600_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | r, to, 14) }
 pub fn Asm.tbnz(mut a: Asm, r: u32, bit: u32, to: Label) { a.jump(0x3700_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | r, to, 14) }
 pub fn Asm.br(mut a: Asm, r: u32) { a.put(0xD61F_0000 | r << 5) }
+pub fn Asm.call(mut a: Asm, r: u32) { a.put(0xD63F_0000 | r << 5) }
 pub fn Asm.ret(mut a: Asm) { a.put(0xD65F_03C0) }
+/// Goes where `br` would go, and says that this is the way back from a call: the processor expects the place behind the last `bl` that nobody came back to.
+pub fn Asm.ret_to(mut a: Asm, r: u32) { a.put(0xD65F_0000 | r << 5) }
 /// Stops the process: nothing ever comes here.
 pub fn Asm.never(mut a: Asm) { a.put(0xD420_0000) }
 
@@ -239,6 +262,15 @@ pub fn Asm.neg_f(mut a: Asm, to: u32, x: u32) { a.put(0x1E61_4000 | x << 5 | to)
 pub fn Asm.mov_f(mut a: Asm, to: u32, x: u32) { a.put(0x1E60_4000 | x << 5 | to) }
 pub fn Asm.cmp_f(mut a: Asm, x: u32, y: u32) { a.put(0x1E60_2000 | y << 16 | x << 5) }
 pub fn Asm.cmp_f_zero(mut a: Asm, x: u32) { a.put(0x1E60_2008 | x << 5) }
+pub fn Asm.abs_f(mut a: Asm, to: u32, x: u32) { a.put(0x1E60_C000 | x << 5 | to) }
+pub fn Asm.sqrt_f(mut a: Asm, to: u32, x: u32) { a.put(0x1E61_C000 | x << 5 | to) }
+/// To a whole number upwards, downwards, and towards 0.
+pub fn Asm.ceil_f(mut a: Asm, to: u32, x: u32) { a.put(0x1E64_C000 | x << 5 | to) }
+pub fn Asm.floor_f(mut a: Asm, to: u32, x: u32) { a.put(0x1E65_4000 | x << 5 | to) }
+pub fn Asm.trunc_f(mut a: Asm, to: u32, x: u32) { a.put(0x1E65_C000 | x << 5 | to) }
+/// Of two zeros 0 is the larger one, and -0 the smaller one.
+pub fn Asm.max_f(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x1E60_4800 | y << 16 | x << 5 | to) }
+pub fn Asm.min_f(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x1E60_5800 | y << 16 | x << 5 | to) }
 /// The same bits as a whole number, and back.
 pub fn Asm.bits_from_f(mut a: Asm, to: u32, x: u32) { a.put(0x9E66_0000 | x << 5 | to) }
 pub fn Asm.f_from_bits(mut a: Asm, to: u32, x: u32) { a.put(0x9E67_0000 | x << 5 | to) }
@@ -268,3 +300,34 @@ pub fn Asm.set_f(mut a: Asm, to: u32, v: f64, room: u32) {
     a.set(room, v.to_bits())
     a.f_from_bits(to, room)
 }
+
+// --- What only the code that all functions share needs ------------------------------------------
+
+pub fn Asm.mul32(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x1B00_7C00 | y << 16 | x << 5 | to) }
+pub fn Asm.div32(mut a: Asm, to: u32, x: u32, y: u32) { a.put(0x1AC0_0800 | y << 16 | x << 5 | to) }
+/// `z - x * y`
+pub fn Asm.mul_sub32(mut a: Asm, to: u32, x: u32, y: u32, z: u32) { a.put(0x1B00_8000 | y << 16 | z << 10 | x << 5 | to) }
+/// By what is in the lowest six bits of `by`.
+pub fn Asm.left_by(mut a: Asm, to: u32, x: u32, by: u32) { a.put(0x9AC0_2000 | by << 16 | x << 5 | to) }
+pub fn Asm.right_by(mut a: Asm, to: u32, x: u32, by: u32) { a.put(0x9AC0_2400 | by << 16 | x << 5 | to) }
+pub fn Asm.store16(mut a: Asm, x: u32, at: u32, n: u32 = 0) { let i = a.fit(n, 2, 12); a.put(0x7900_0000 | i << 10 | at << 5 | x) }
+/// Fractions of 32 bits: to and from memory, and to and from one of 64 bits.
+pub fn Asm.load_short_f(mut a: Asm, to: u32, at: u32) { a.put(0xBD40_0000 | at << 5 | to) }
+pub fn Asm.store_short_f(mut a: Asm, x: u32, at: u32) { a.put(0xBD00_0000 | at << 5 | x) }
+pub fn Asm.f_from_short(mut a: Asm, to: u32, x: u32) { a.put(0x1E22_C000 | x << 5 | to) }
+pub fn Asm.short_from_f(mut a: Asm, to: u32, x: u32) { a.put(0x1E62_4000 | x << 5 | to) }
+/// All 64 bits of a fraction without what is behind the point.
+pub fn Asm.whole(mut a: Asm, to: u32, x: u32) { a.put(0x9E78_0000 | x << 5 | to) }
+/// The eight bytes at a label, and its address, up to 1 MB away.
+pub fn Asm.load_here(mut a: Asm, to: u32, from: Label) { a.jump(0x5800_0000 | to, from, 19) }
+pub fn Asm.address(mut a: Asm, to: u32, of: Label) { a.jump(0x1000_0000 | to, of, ADDRESS) }
+/// Eight bytes of data.
+pub fn Asm.data(mut a: Asm, n: u64) { a.put(n.to_u32()); a.put((n >> 32).to_u32()) }
+/// What was written here has to get out of one cache, and what lay there before out of the other, before it can run.
+pub fn Asm.clean(mut a: Asm, at: u32) { a.put(0xD50B_7B20 | at) }
+pub fn Asm.drop(mut a: Asm, at: u32) { a.put(0xD50B_7520 | at) }
+pub fn Asm.await_caches(mut a: Asm) { a.put(0xD503_3B9F) }
+pub fn Asm.start_over(mut a: Asm) { a.put(0xD503_3FDF) }
+
+/// For `Jump.bits`: an address is counted in bytes, and has its two lowest bits elsewhere.
+priv const ADDRESS: u32 = 21
