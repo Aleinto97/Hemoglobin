@@ -17,7 +17,8 @@ pub struct Notes {
     priv held: u64 = 0
     /// Something can't be written down, or takes too much room.
     pub fails: bool = false
-    pub grid: Grid = Grid {}
+    /// `Canvas.grid` as whoever plays them has it by then, if that is known.
+    priv grid: Option<Grid> = .Some(Grid {})
 }
 
 /// One thing that somebody asked for: what the function of that name does.
@@ -33,6 +34,7 @@ priv enum Note {
     ClipGrown { path: Path, rule: FillRule, by: f32, outside: bool }
     Clear(css.Color)
     LayOn(css.Color)
+    Grid(Grid)
     /// The mask with this key, if the canvas still has it. Then it goes on from that place in `Notes.all`, behind what draws it.
     Recall(u64, u64)
     Wipe
@@ -83,10 +85,7 @@ pub fn Canvas.for_notes(width: u32, height: u32, move last: Notes) -> Canvas {
 }
 
 /// What it has written down.
-pub fn Canvas.take_notes(mut c: Canvas) -> Notes {
-    c.notes.grid = c.grid
-    std.mem.replace(mut c.notes, Notes {})
-}
+pub fn Canvas.take_notes(mut c: Canvas) -> Notes { std.mem.replace(mut c.notes, Notes {}) }
 
 /// Writes something down that shows, if the clip leaves room for anything.
 fn Canvas.note(mut c: Canvas, move n: Note) {
@@ -105,6 +104,13 @@ fn Canvas.note_all(mut c: Canvas, move n: Note) {
 
 /// The same for what only counts for others.
 fn Canvas.note_way(mut c: Canvas, move n: Note) { c.notes.add(move n) }
+
+/// Whoever draws sets the grid directly, and only letters and layers go by it. One of these has to follow.
+priv fn Canvas.note_grid(mut c: Canvas) {
+    if c.notes.grid == .Some(c.grid) { return }
+    c.notes.grid = .Some(c.grid)
+    c.notes.add(.Grid(c.grid))
+}
 
 fn Canvas.note_save(mut c: Canvas) {
     c.notes.open.push(c.notes.all.len())
@@ -129,9 +135,9 @@ fn Canvas.note_shape(mut c: Canvas, path: Path, rule: FillRule, brush: Brush, ow
     c.note(.Shape { path: path.clone(), rule, brush: brush.clone(), own, pen: move pen, flat, crisp })
 }
 
-/// The place of a picture among the others, all of it.
+/// The place of a picture among the others, all of it. Each is there only once: whoever paints one with an `order` has it only once as well.
 fn Canvas.hold(mut c: Canvas, image: Bitmap) -> u32 {
-    if image.stamp != 0 && c.notes.pictures.find_index({ x => x.stamp == image.stamp }) is .Some(i) { return i.to_u32() }
+    if (image.stamp != 0 || image.order != 0) && c.notes.pictures.find_index({ x => x.stamp == image.stamp && x.order == image.order }) is .Some(i) { return i.to_u32() }
     c.notes.held += image.pixels.len()
     if c.notes.held > MANY_HELD { c.notes.fails = true } else { c.notes.pictures.push(image.clone()) }
     c.notes.pictures.len().to_u32() - 1
@@ -175,6 +181,7 @@ fn Canvas.note_letters(mut c: Canvas, glyphs: [font.Glyph], size: f32, x: f32, y
         let (at, far) = (m.f + m.d * y, ((2.0 * size + width) * m.d.abs()).min(1.0e6))
         if at + far < clip.y0.to_f32() - far || at - far > clip.y1.to_f32() + far { return }
     }
+    c.note_grid()
     let from = c.notes.letters.len()
     for g in glyphs { c.notes.letters.push(g) }
     c.note(.Letters { from, to: from + glyphs.len, size, x, y, width, color, flat })
@@ -189,6 +196,7 @@ fn Canvas.note_layer(mut c: Canvas, opacity: f32, move effects: Vec<Effect>, pla
     let below = std.mem.replace(mut c.bitmap, Bitmap { width: size_at(area.width(), k).to_u32(), height: size_at(area.height(), k).to_u32(), pixels: [], opaque: false })
     c.layers.push(Layer { below: move below, drawn: NO_AREA, opacity, effects: [], x: area.x0, y: area.y0, k, place, saved: c.saved.len(), group: false, picture: .None, ground, filled: false })
     c.now = State { matrix: into_layer(area, k).after(m), clip: c.bitmap.area(), masked: false, masks: 0 }
+    c.note_grid()
     // What ends a layer has to find it, also if there is nothing in it.
     c.notes.open.push(c.notes.all.len())
     c.notes.add(.Layer { opacity, effects: move effects, place, ground })
@@ -209,6 +217,8 @@ fn Canvas.note_end(mut c: Canvas, move how: Note) {
             i -= 1
             if c.notes.all[i] is .Recall(k, 0) && k == key {
                 c.notes.all[i] = .Recall(key, c.notes.all.len() + 1)
+                // What is written down in between may be skipped.
+                c.notes.grid = .None
                 break
             }
         }
@@ -218,7 +228,7 @@ fn Canvas.note_end(mut c: Canvas, move how: Note) {
 
 /// Does all that was written down.
 pub fn Canvas.play(mut c: Canvas, n: Notes, mut fonts: font.Fonts) {
-    c.grid = n.grid
+    c.grid = Grid {}
     let i: u64 = 0
     while i < n.all.len() {
         i += 1
@@ -234,6 +244,7 @@ pub fn Canvas.play(mut c: Canvas, n: Notes, mut fonts: font.Fonts) {
             .ClipGrown { path, rule, by, outside } => c.clip_grown(path, rule, by, outside)
             .Clear(color) => c.clear(color)
             .LayOn(color) => c.lay_on(color)
+            .Grid(g) => { c.grid = g }
             .Wipe => c.wipe()
             .Hollow(r, ground) => c.hollow(r, ground)
             .Rect(r, brush) => c.fill_rect(r, brush)
