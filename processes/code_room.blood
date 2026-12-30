@@ -1,0 +1,66 @@
+/// Where machine code of scripts lies: `engine/jit/room.blood`. The memory for it is there twice, in one place to write and in another to run, and there is none that can do both. The process of a page
+/// makes it before it is locked in: after that the kernel gives it no memory that can run, whoever asks.
+namespace hemo
+
+/// How large it is, in bytes. What nobody wrote to takes no memory.
+priv const CODE_ROOM: u64 = 32 << 20
+
+/// Set for a page's process whose scripts may have machine code.
+// shortcut: it is a trial, and only whoever starts the browser with it gets that. Make it a setting once people decided about it.
+const MAKES_CODE: str = "HEMO_CODE"
+
+/// Makes room for the machine code of this page, if there is any for this processor. Without that its scripts run as they always did.
+fn open_code_room(mut p: page.Page) needs { Paper, std.Unsafe, std.os.Libc, std.sys.Process } {
+    if std.os.target() is .Linux {
+        if !(std.os.host_cpu() is .Aarch64) { return }
+        let code = jit.door_code()
+        let (close_on_exec, shared, to_write, to_run) = (1u32, 1i32, 3i32, 5i32)
+        let fd = Paper.memfd_create(c"code", close_on_exec) catch { std.os.Errno { .. } => return }
+        let has_room = (try Paper.ftruncate(fd, CODE_ROOM.to_i64())).is_ok()
+        let write = if has_room { Paper.mmap(0, CODE_ROOM, to_write, shared, fd, 0) } else { std.u64.MAX }
+        let run = if write == std.u64.MAX { write } else { Paper.mmap(0, CODE_ROOM, to_run, shared, fd, 0) }
+        std.sys.close_raw(fd)
+        if run == std.u64.MAX || code.words.is_empty() { return }
+        let n = code.words.len()
+        for i in 0..n { std.ffi.MutPtr.from_raw<u32>(write + i * 4).write(code.words[i]) }
+        std.ffi.MutPtr.from_raw<u64>(write + code.address.to_u64() * 4).write(write)
+        Paper.clear_cache(run, run + n * 4)
+        // A function value is an address, and one of what goes with it. These have nothing, and are gone from here again as soon as there is other code.
+        let desk = write + (n * 4 + 15) / 16 * 16
+        std.ffi.MutPtr.from_raw<jit.Ways>(desk).write(jit.ways_in())
+        let ways = [std.ffi.Ptr.from_raw<u64>(desk + i * 16).read() for i in 0..2u64]
+        if !lead(ways[0], run + code.enter.to_u64() * 4) || !lead(ways[1], run + code.put.to_u64() * 4) { return }
+        for i in 0..code.starts.len {
+            std.ffi.MutPtr.from_raw<u64>(desk + i * 16).write(run + code.starts[i].to_u64() * 4)
+            std.ffi.MutPtr.from_raw<u64>(desk + i * 16 + 8).write(0)
+        }
+        jit.open(mut p, std.ffi.Ptr.from_raw<jit.Door>(desk).read(), (CODE_ROOM / 4).to_u32())
+    }
+}
+
+/// From now on whoever calls the function at this address gets there: it begins with a jump. Answers whether the kernel allowed that.
+priv fn lead(function: u64, to: u64) -> bool needs { Paper, std.Unsafe, std.sys.Process } {
+    if std.os.target() is .Linux {
+        let from = function
+        // Where a value was made of it there may be nothing but a jump to the function itself.
+        for _ in 0..3 {
+            let first = std.ffi.Ptr.from_raw<u32>(from).read()
+            if first >> 26 != 5 { break }
+            from = from.wrapping_add(((first << 6).to_i32() >> 4).to_i64().to_u64())
+        }
+        // Only for this moment it may do both: what runs here now could lie beside it. Nothing of a website is there yet.
+        let (page, to_do_both, to_run, size) = (Paper.getpagesize().to_u64(), 7i32, 5i32, 16u64)
+        let begin = from / page * page
+        let end = (from + size + page - 1) / page * page
+        if Paper.mprotect(begin, end - begin, to_do_both) != 0 { return false }
+        // Loads the address behind it, and jumps there.
+        std.ffi.MutPtr.from_raw<u32>(from).write(0x5800_0050)
+        std.ffi.MutPtr.from_raw<u32>(from + 4).write(0xD61F_0200)
+        std.ffi.MutPtr.from_raw<u32>(from + 8).write(to.to_u32())
+        std.ffi.MutPtr.from_raw<u32>(from + 12).write((to >> 32).to_u32())
+        Paper.clear_cache(from, from + size)
+        if Paper.mprotect(begin, end - begin, to_run) != 0 { std.sys.Process.exit(1) }
+        return true
+    }
+    false
+}

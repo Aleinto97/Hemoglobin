@@ -1,0 +1,716 @@
+/// What all functions share: the way in and out, calls, and what takes more than a few instructions. See `room.blood` for what the registers hold.
+///
+/// Such a piece gets and gives everything in registers that its comment names, and may use 8 to 17 for itself unless that says more.
+namespace jit
+
+/// Their numbers. `Stubs` has where each begins, counted in words from the beginning of the room.
+const LEAVE: u32 = 0
+const PROP: u32 = 1
+const SET: u32 = 2
+const GLOBAL: u32 = 3
+const TRUTH: u32 = 4
+const SAME: u32 = 5
+const EQUAL: u32 = 6
+const TYPE: u32 = 7
+const CALL: u32 = 8
+const GIVE: u32 = 9
+const ENTER: u32 = 10
+const HELP: u32 = 11
+const TRY: u32 = 12
+const STUBS: u64 = 13
+
+/// The stack, where an instruction reads that.
+priv const SP: u32 = 31
+
+/// Where the parts of these lie, in bytes: `@repr(C)` says so.
+priv const SITE: u32 = 40
+priv const LAST: u32 = 4
+priv const BEFORE: u32 = 20
+priv const MISSES: u32 = 36
+
+/// The address of the cell of the object `v`.
+fn Asm.cell(mut a: Asm, to: u32, v: u32) {
+    a.half_left(to, v, 6)
+    a.add(to, OBJS, to)
+}
+
+/// Notes for the collector that the object in 9 refers to something else now. Uses 8, 12 and 14.
+fn Asm.note(mut a: Asm, lay: Layout) {
+    a.load(8, VM, lay.of_vm.kept)
+    a.right32(12, 9, 6)
+    a.add_half(8, 8, 12, 3)
+    a.load(12, 8)
+    a.set(14, 1)
+    a.left_by(14, 14, 9)
+    a.or(12, 12, 14)
+    a.store(12, 8)
+}
+
+/// Goes on with the machine code for the instruction whose number is in `pc`, or leaves if there is none. Uses 8 and 14.
+priv fn Asm.go_on(mut a: Asm, pc: u32, room: Label, leave: Label) {
+    let cold = a.label()
+    a.load32_at(14, PLACES, pc)
+    a.cbz32(14, cold)
+    a.address(8, room)
+    a.add_half(8, 8, 14, 2)
+    a.br(8)
+    a.place(cold)
+    a.mov32(9, pc)
+    a.set(0, LOOK)
+    a.b(leave)
+}
+
+/// The answer of a piece that may not know: `Equal` if it does.
+priv fn Asm.knows(mut a: Asm) { a.cmp(VM, VM); a.ret() }
+priv fn Asm.knows_not(mut a: Asm) { a.cmp_n(VM, 0); a.ret() }
+
+/// Writes down where the script is, at the instruction with the number in 9. Uses 8.
+priv fn Asm.save(mut a: Asm, x: InVm) {
+    a.store32(9, VM, x.pc)
+    a.load(8, VM, x.stack)
+    a.sub(8, REGS, 8)
+    a.right(8, 8, 3)
+    a.store32(8, VM, x.base)
+    a.store(FUEL, VM, x.fuel)
+}
+
+/// Reads that again, and where all lists are. Uses 8.
+priv fn Asm.reload(mut a: Asm, x: InVm) {
+    a.load(8, VM, x.stack)
+    a.load32(REGS, VM, x.base)
+    a.add(REGS, 8, REGS, 3)
+    a.load(OBJS, VM, x.objs)
+    a.load(SLOTS, VM, x.slots)
+    a.load(CODE, VM, x.words)
+    a.load(SITES, VM, x.sites)
+    a.load(FUEL, VM, x.fuel)
+}
+
+// What lies on the stack while machine code runs, in bytes: the registers that others want back, and what it got.
+priv const COMMONS: u32 = 96
+priv const HELPERS: u32 = 104
+priv const PAGE: u32 = 112
+priv const ROOM: u32 = 128
+
+pub fn door_code() -> DoorCode {
+    let a = Asm {}
+    let (room, address, starts) = (a.label(), a.label(), [0u32; 14])
+    a.place(room)
+    // `enter`: a list comes with its length behind it, and then the place where that begins.
+    a.address(8, room)
+    a.add(8, 8, 4, 2)
+    a.br(8)
+    // `put`: the place, the words, how many there are.
+    let put = a.len()
+    let (more, written, cleans, cleaned, drops, dropped) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    a.load_here(3, address)
+    a.address(4, room)
+    a.add(3, 3, 0, 2)
+    a.add(4, 4, 0, 2)
+    a.add(5, 3, 2, 2)
+    a.mov(6, 3)
+    a.place(more)
+    a.cmp(6, 5)
+    a.b_if(.NotLower, written)
+    a.load32(7, 1)
+    a.store32(7, 6)
+    a.add_n(1, 1, 4)
+    a.add_n(6, 6, 4)
+    a.b(more)
+    a.place(written)
+    // Lines are at least this long.
+    a.and_n(6, 3, 0xFFFF_FFFF_FFFF_FFC0)
+    a.place(cleans)
+    a.cmp(6, 5)
+    a.b_if(.NotLower, cleaned)
+    a.clean(6)
+    a.add_n(6, 6, 64)
+    a.b(cleans)
+    a.place(cleaned)
+    a.await_caches()
+    a.and_n(6, 4, 0xFFFF_FFFF_FFFF_FFC0)
+    a.add(5, 4, 2, 2)
+    a.place(drops)
+    a.cmp(6, 5)
+    a.b_if(.NotLower, dropped)
+    a.drop(6)
+    a.add_n(6, 6, 64)
+    a.b(drops)
+    a.place(dropped)
+    a.await_caches()
+    a.start_over()
+    a.set(0, IS_THERE)
+    a.ret()
+    // `Door`: what lies there, and what comes in is an address already.
+    starts[0] = a.len()
+    a.load(0, 0)
+    a.ret()
+    for i in 1..starts.len { starts[i] = a.len() }
+    a.ret()
+    if a.len() % 2 == 1 { a.never() }
+    a.place(address)
+    let at = a.len()
+    a.data(0)
+    let fits = a.finish()
+    DoorCode { words: if fits { a.words.clone() } else { [] }, starts, enter: 0, put, address: at }
+}
+
+/// All of these, for `at` words from the beginning of the room on, and where each of them is there then.
+fn shared_code(lay: Layout, at: u32) -> (Vec<u32>, Vec<u32>) {
+    let (a, out): (Asm, Vec<u32>) = (Asm {}, [])
+    // So that addresses are right: what lies before is left out at the end.
+    for _ in 0..at { a.never() }
+    let (room, leave, help) = (a.place_first(), a.label(), a.label())
+    let labels = [a.label() for _ in 0..STUBS]
+    labels[LEAVE] = leave
+    labels[HELP] = help
+    let x = lay.of_vm
+
+    // The way in, for `Door.enter` with the same arguments.
+    a.place(labels[ENTER])
+    a.sub_n(SP, SP, ROOM)
+    a.store_two(29, LINK, SP)
+    a.add_n(29, SP, 0)
+    for i in 0..5u32 { a.store_two(19 + 2 * i, 20 + 2 * i, SP, 16 + 16 * i) }
+    a.store_two(1, 2, SP, COMMONS)
+    a.store(0, SP, PAGE)
+    a.add_far(VM, 0, x.itself)
+    a.set(TAG, js.OBJECT)
+    a.set(YES, js.TRUE.bits)
+    a.reload(x)
+    a.load(PLACES, VM, x.places)
+    a.load32(9, VM, x.pc)
+    a.go_on(9, room, leave)
+
+    // For `open`.
+    a.place(labels[TRY])
+    a.set(0, IS_THERE)
+    a.ret()
+
+    // Back to the interpreter. In: 9, the instruction that it goes on with, and why in 0.
+    a.place(leave)
+    a.save(x)
+    for i in 0..5u32 { a.load_two(19 + 2 * i, 20 + 2 * i, SP, 16 + 16 * i) }
+    a.load_two(29, LINK, SP)
+    a.add_n(SP, SP, ROOM)
+    a.ret()
+
+    // Has Blood do an instruction. In: that in 9, and where the `Helper` is in the list, in bytes, in 10.
+    let late = a.label()
+    a.place(help)
+    a.save(x)
+    a.load(8, SP, HELPERS)
+    a.add(8, 8, 10)
+    a.load_two(16, 3, 8)
+    a.load(0, SP, PAGE)
+    a.load(1, SP, COMMONS)
+    a.mov32(2, 9)
+    a.call(16)
+    a.reload(x)
+    a.mov32(9, 0)
+    a.right(0, 0, 32)
+    a.cbnz(0, leave)
+    a.load(8, VM, x.debt)
+    a.load(10, VM, x.limit)
+    a.cmp(8, 10)
+    a.b_if(.NotLower, late)
+    a.go_on(9, room, leave)
+    a.place(late)
+    a.set(0, LOOK)
+    a.b(leave)
+
+    a.place(labels[PROP])
+    prop(mut a, lay)
+    a.place(labels[SET])
+    set_prop(mut a, lay)
+    a.place(labels[GLOBAL])
+    global(mut a, lay)
+    a.place(labels[TRUTH])
+    truth(mut a, lay)
+    a.place(labels[SAME])
+    same(mut a, lay)
+    a.place(labels[EQUAL])
+    equal(mut a, labels[SAME])
+    a.place(labels[TYPE])
+    type_of(mut a, lay)
+    a.place(labels[CALL])
+    call(mut a, lay, room, leave, help)
+    a.place(labels[GIVE])
+    give(mut a, lay, room, leave, help)
+    for l in labels { out.push(a.place_of(l)) }
+    if !a.finish() { return ([], out) }
+    (a.words[at.to_u64()..].to_vec(), out)
+}
+
+/// The place of the site with the number in the lower half of 10. Uses 8.
+priv fn Asm.site(mut a: Asm, to: u32) {
+    a.mov32(8, 10)
+    a.add(8, 8, 8, 2)
+    a.add(to, SITES, 8, 3)
+}
+
+/// `js.known_prop`, where the shape isn't the one in the instruction. In: the value in 9, the second word in 10, and `c` in 14. Out: 9, if it knows. Leaves 15 alone.
+priv fn prop(mut a: Asm, lay: Layout) {
+    let (no, have, found, held, other, text, many, round, plain, up, nothing, exotic, yes) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    a.set(8, js.HAS_SITE.to_u64())
+    a.cmp32(14, 8)
+    a.b_if(.NotEqual, no)
+    a.cmp(9, TAG)
+    a.b_if(.Lower, text)
+    a.cell(11, 9)
+    a.load32_two(12, 13, 11, lay.shape)
+    a.place(have)
+    a.site(16)
+    a.load32(8, 16, LAST)
+    a.cmp32(8, 12)
+    a.b_if(.NotEqual, other)
+    a.add_n(16, 16, LAST)
+    // A `Cache`: the shape, the slot, who has it, and the epoch.
+    a.place(found)
+    a.load32_two(14, 8, 16, 4)
+    a.cbnz32(8, held)
+    a.cbz(11, no)
+    a.add32(13, 13, 14)
+    a.load_at(9, SLOTS, 13)
+    a.knows()
+    a.place(held)
+    a.load32(8, 16, 12)
+    a.load32(12, VM, lay.of_vm.epoch)
+    a.cmp32(8, 12)
+    a.b_if(.NotEqual, no)
+    a.load_at(9, SLOTS, 14)
+    a.knows()
+    a.place(other)
+    a.load32(8, 16, BEFORE)
+    a.cmp32(8, 12)
+    a.b_if(.NotEqual, many)
+    a.add_n(16, 16, BEFORE)
+    a.b(found)
+    a.place(text)
+    a.right(8, 9, 48)
+    a.set(11, js.STRING >> 48)
+    a.cmp32(8, 11)
+    a.b_if(.NotEqual, no)
+    a.set(12, (js.PRIMITIVE_SHAPES + js.STRING_INDEX).to_u64())
+    a.mov(11, ZERO)
+    a.b(have)
+
+    // `js.seen_prop`: 14 is the name, 10 how many more prototypes it looks at.
+    a.place(many)
+    a.load32(8, 16, MISSES)
+    a.cmp32_n(8, js.MANY)
+    a.b_if(.Lower, no)
+    a.cbz(11, no)
+    a.load32(14, 16)
+    a.set(10, 8)
+    a.place(round)
+    a.set(8, 0x9E37_79B1)
+    a.mul32(8, 12, 8)
+    a.set(16, 0x85EB_CA77)
+    a.mul32(16, 14, 16)
+    a.xor32(8, 8, 16)
+    a.right32(8, 8, 20)
+    a.load(16, VM, lay.of_vm.lookups)
+    a.add(8, 8, 8, 1)
+    a.add(16, 16, 8, 2)
+    a.load32(8, 16)
+    a.cmp32(8, 12)
+    a.b_if(.NotEqual, no)
+    a.load32(8, 16, 4)
+    a.cmp32(8, 14)
+    a.b_if(.NotEqual, no)
+    a.load8(8, 11, lay.flags)
+    a.tbnz(8, 2, exotic)
+    a.place(plain)
+    a.load32(8, 16, 8)
+    a.add32_n(16, 8, 1)
+    a.cbz32(16, up)
+    a.add32(13, 13, 8)
+    a.load_at(9, SLOTS, 13)
+    a.cmp(9, TAG)
+    a.b_if(.Lower, yes)
+    a.cell(16, 9)
+    a.load8(16, 16, lay.kind)
+    a.cmp32_n(16, lay.accessor)
+    a.b_if(.Equal, no)
+    a.place(yes)
+    a.knows()
+    a.place(up)
+    a.load(16, VM, lay.of_vm.shapes)
+    a.set(8, lay.form.to_u64())
+    a.mul32(8, 12, 8)
+    a.add_half(16, 16, 8, 0)
+    a.load32(8, 16, lay.proto)
+    a.cbz32(8, nothing)
+    a.sub32_n(10, 10, 1)
+    a.cbz32(10, no)
+    a.cell(11, 8)
+    a.load32_two(12, 13, 11, lay.shape)
+    a.b(round)
+    a.place(nothing)
+    a.sub_n(9, YES, 3)
+    a.knows()
+    a.place(exotic)
+    a.load8(8, 11, lay.kind)
+    a.cmp32_n(8, lay.array)
+    a.b_if(.NotEqual, no)
+    a.tbnz(14, 31, no)
+    a.set(8, js.Name.Length.key().bits.to_u64())
+    a.cmp32(8, 14)
+    a.b_if(.NotEqual, plain)
+    a.place(no)
+    a.knows_not()
+}
+
+/// `js.set_known`, where the shape isn't the one in the instruction. In: the object in 9, its cell in 11, its shape in 12 and its first slot in 13, the second word in 10, `c` in 14, and what
+/// it gets in 15. Says whether it did that.
+priv fn set_prop(mut a: Asm, lay: Layout) {
+    let (no, first, store) = (a.label(), a.label(), a.label())
+    a.set(8, js.HAS_SITE.to_u64())
+    a.cmp32(14, 8)
+    a.b_if(.NotEqual, no)
+    a.site(16)
+    a.load32(8, 16, LAST)
+    a.cmp32(8, 12)
+    a.b_if(.Equal, first)
+    a.load32(8, 16, BEFORE)
+    a.cmp32(8, 12)
+    a.b_if(.NotEqual, no)
+    a.add_n(16, 16, BEFORE - LAST)
+    a.place(first)
+    a.load32_two(14, 8, 16, LAST + 4)
+    a.cbz32(8, store)
+    // A new property, if there is room for it: 8 is the next shape.
+    a.load32(10, 16, LAST + 12)
+    a.load32(12, VM, lay.of_vm.epoch)
+    a.cmp32(10, 12)
+    a.b_if(.NotEqual, no)
+    a.load8(10, 11, lay.flags)
+    a.tbz(10, 0, no)
+    a.tbnz(10, 1, no)
+    a.tbnz(10, 3, no)
+    a.load8(10, 11, lay.class)
+    a.cbz32(10, no)
+    a.set(12, 2)
+    a.left32_by(12, 12, 10)
+    a.cmp32(14, 12)
+    a.b_if(.NotLower, no)
+    a.store32(8, 11, lay.shape)
+    a.place(store)
+    a.add32(13, 13, 14)
+    a.store_at(15, SLOTS, 13)
+    a.note(lay)
+    a.knows()
+    a.place(no)
+    a.knows_not()
+}
+
+/// `js.known_global`. In: the second word in 10, and `c` in 14. Out: 9, if it knows.
+priv fn global(mut a: Asm, lay: Layout) {
+    let no = a.label()
+    a.set(8, js.HAS_SITE.to_u64())
+    a.cmp32(14, 8)
+    a.b_if(.NotEqual, no)
+    a.site(16)
+    a.load32_two(12, 14, 16, LAST)
+    a.load32_two(9, 10, 16, LAST + 8)
+    a.cell(11, 9)
+    a.load32_two(8, 13, 11, lay.shape)
+    a.cmp32(8, 12)
+    a.b_if(.NotEqual, no)
+    a.load(8, VM, lay.of_vm.globals)
+    a.cmp32(8, 10)
+    a.b_if(.NotEqual, no)
+    a.add32(13, 13, 14)
+    a.load_at(9, SLOTS, 13)
+    a.add_n(8, YES, 1)
+    a.cmp(9, 8)
+    a.b_if(.Equal, no)
+    a.knows()
+    a.place(no)
+    a.knows_not()
+}
+
+/// `js.truth`. In: a value in 9. Out: 1 or 0 in 8, or 2 if somebody else has to find out. Uses 0 and 1 of the fractions, too.
+priv fn truth(mut a: Asm, lay: Layout) {
+    let (special, object, text, not) = (a.label(), a.label(), a.label(), a.label())
+    a.cmp(9, TAG)
+    a.b_if(.NotLower, object)
+    a.right(8, 9, 48)
+    a.set(10, js.SPECIAL >> 48)
+    a.cmp32(8, 10)
+    a.b_if(.Equal, special)
+    a.b_if(.Higher, text)
+    a.f_from_bits(0, 9)
+    a.cmp_f_zero(0)
+    a.b_if(.Unordered, not)
+    a.is(8, .NotEqual)
+    a.ret()
+    a.place(not)
+    a.mov(8, ZERO)
+    a.ret()
+    a.place(special)
+    a.cmp(9, YES)
+    a.is(8, .Equal)
+    a.ret()
+    a.place(object)
+    a.cell(11, 9)
+    a.load8(8, 11, lay.flags)
+    a.right32(8, 8, 7)
+    a.cmp32_n(8, 0)
+    a.is(8, .Equal)
+    a.ret()
+    a.place(text)
+    let other = a.label()
+    a.sub32(8, 8, 10)
+    a.cmp32_n(8, 1)
+    a.b_if(.NotEqual, other)
+    a.text(11, 9, lay)
+    a.load32(8, 11, lay.text_len)
+    a.cmp32_n(8, 0)
+    a.is(8, .NotEqual)
+    a.ret()
+    // A symbol, or a BigInt.
+    a.place(other)
+    a.sub32_n(8, 8, 1)
+    a.ret()
+}
+
+/// The address of the cell of the text `v`. Uses 8.
+fn Asm.text(mut a: Asm, to: u32, v: u32, lay: Layout) {
+    a.set(8, lay.text.to_u64())
+    a.mul32(8, v, 8)
+    a.load(to, VM, lay.of_vm.strs)
+    a.add_half(to, to, 8, 0)
+}
+
+/// Whether `x === y` where they aren't both numbers. In: the two in 9 and 10. Out: 1 or 0 in 8, or 2 if somebody else has to find out.
+priv fn same(mut a: Asm, lay: Layout) {
+    let (twice, not, unknown, texts) = (a.label(), a.label(), a.label(), a.label())
+    a.cmp(9, 10)
+    a.b_if(.Equal, twice)
+    a.right(8, 9, 48)
+    a.right(11, 10, 48)
+    a.cmp32(8, 11)
+    a.b_if(.NotEqual, not)
+    a.set(11, js.STRING >> 48)
+    a.cmp32(8, 11)
+    a.b_if(.Equal, texts)
+    a.set(11, js.BIGINT >> 48)
+    a.cmp32(8, 11)
+    a.b_if(.Equal, unknown)
+    a.place(not)
+    a.mov(8, ZERO)
+    a.ret()
+    a.place(twice)
+    // All but NaN, which is a number.
+    a.sub_n(8, YES, 3)
+    a.cmp(9, 8)
+    a.is(8, .NotLower)
+    a.ret()
+    a.place(texts)
+    a.text(11, 9, lay)
+    a.text(12, 10, lay)
+    a.load32(13, 11, lay.text_len)
+    a.load32(14, 12, lay.text_len)
+    a.cmp32(13, 14)
+    a.b_if(.NotEqual, not)
+    a.load32(13, 11, lay.text_key)
+    a.load32(14, 12, lay.text_key)
+    a.cbz32(13, unknown)
+    a.cbz32(14, unknown)
+    a.cmp32(13, 14)
+    a.is(8, .Equal)
+    a.ret()
+    a.place(unknown)
+    a.set(8, 2)
+    a.ret()
+}
+
+/// The same for `x == y`.
+priv fn equal(mut a: Asm, same: Label) {
+    let (unknown, not) = (a.label(), a.label())
+    a.right(8, 9, 48)
+    a.right(11, 10, 48)
+    a.cmp32(8, 11)
+    a.b_if(.NotEqual, unknown)
+    a.set(11, js.SPECIAL >> 48)
+    a.cmp32(8, 11)
+    a.b_if(.NotEqual, same)
+    a.cmp(9, 10)
+    a.b_if(.Equal, same)
+    // `undefined` and `null`: both are below that.
+    a.sub_n(8, YES, 2)
+    a.cmp(9, 8)
+    a.b_if(.Higher, not)
+    a.cmp(10, 8)
+    a.is(8, .LowerOrSame)
+    a.ret()
+    a.place(not)
+    a.mov(8, ZERO)
+    a.ret()
+    a.place(unknown)
+    a.set(8, 2)
+    a.ret()
+}
+
+/// `js.type_of`. In: a value in 9. Out: the number of a `TypeName` in 8.
+priv fn type_of(mut a: Asm, lay: Layout) {
+    let (object, special, number, function, undefined) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    let is: fn(js.TypeName) -> u64 = { t => js.TypeName.index(t) }
+    a.cmp(9, TAG)
+    a.b_if(.NotLower, object)
+    a.right(8, 9, 48)
+    a.set(10, js.SPECIAL >> 48)
+    a.cmp32(8, 10)
+    a.b_if(.Lower, number)
+    a.b_if(.Equal, special)
+    // A text, a symbol, a BigInt, in that order.
+    a.sub32(10, 8, 10)
+    a.set(8, is(.String))
+    a.set(11, is(.Symbol))
+    a.set(12, is(.Bigint))
+    a.cmp32_n(10, 2)
+    a.choose(8, .Equal, 11, 8)
+    a.choose(8, .Higher, 12, 8)
+    a.ret()
+    a.place(number)
+    a.set(8, is(.Number))
+    a.ret()
+    a.place(special)
+    a.sub(10, YES, 9)
+    a.cmp_n(10, 3)
+    a.b_if(.Equal, undefined)
+    a.set(8, is(.Boolean))
+    a.set(11, is(.Object))
+    a.cmp_n(10, 2)
+    a.choose(8, .Equal, 11, 8)
+    a.ret()
+    a.place(undefined)
+    a.set(8, is(.Undefined))
+    a.ret()
+    a.place(object)
+    a.cell(11, 9)
+    a.load8(8, 11, lay.flags)
+    a.tbnz(8, 7, undefined)
+    a.load8(10, 11, lay.kind)
+    for k in [lay.function, lay.native, lay.bound] {
+        a.cmp32_n(10, k)
+        a.b_if(.Equal, function)
+    }
+    // A proxy that can be called.
+    a.cmp32_n(10, lay.proxy)
+    a.right32(8, 8, 4)
+    a.set(10, 0)
+    a.choose(8, .Equal, 8, 10)
+    a.tbnz(8, 0, function)
+    a.set(8, is(.Object))
+    a.ret()
+    a.place(function)
+    a.set(8, is(.Function))
+    a.ret()
+}
+
+/// Calls a function of a script. In: that in 9, the address of its first register in 10, how many arguments it gets in 11, the instruction that the caller goes on with in 12, the register
+/// for the result in 13, and the call itself in 14, which Blood does if this can't be done. Uses 7, too.
+priv fn call(mut a: Asm, lay: Layout, room: Label, leave: Label, help: Label) {
+    let (no, fill, more, entered) = (a.label(), a.label(), a.label(), a.label())
+    let (x, t, stack) = (lay.of_vm, 17u32, 7u32)
+    a.cmp(9, TAG)
+    a.b_if(.Lower, no)
+    a.cell(t, 9)
+    a.load8(8, t, lay.kind)
+    a.cmp32_n(8, lay.function)
+    a.b_if(.NotEqual, no)
+    a.load8(8, t, lay.realm)
+    a.load8(15, VM, x.realm)
+    a.cmp32(8, 15)
+    a.b_if(.NotEqual, no)
+    a.cmp_n(FUEL, 1)
+    a.b_if(.LowerOrSame, no)
+    a.load32(15, t, lay.code)
+    a.load32(16, t, lay.scope)
+    a.load(t, VM, x.depth)
+    a.set(8, js.MAX_FRAMES)
+    a.cmp(t, 8)
+    a.b_if(.NotLower, no)
+    // Nobody looks at the frame before `Exec.depth` counts it. It lies as `js.Frame` says.
+    a.load(8, VM, x.frames)
+    a.add(8, 8, t, 5)
+    a.store32_two(15, 9, 8, 0)
+    a.store32_two(12, 13, 8, 8)
+    a.load(stack, VM, x.stack)
+    a.sub(12, REGS, stack)
+    a.right(12, 12, 3)
+    a.load32(13, VM, x.top)
+    a.store32_two(12, 13, 8, 16)
+    a.store32(11, 8, 24)
+    a.load8(12, VM, x.realm)
+    a.left32(12, 12, 8)
+    a.add32_n(12, 12, lay.near)
+    a.store16(12, 8, 28)
+    // As `js.Code` says: where it starts, how many registers it has, how many are for arguments, and up to where they begin as `undefined`.
+    a.load(12, VM, x.codes)
+    a.half_left(13, 15, 6)
+    a.add(12, 12, 13)
+    a.load32_two(13, 15, 12, 0)
+    a.sub(8, 10, stack)
+    a.right(8, 8, 3)
+    a.add32(15, 8, 15)
+    a.set(8, js.STACK_SIZE - js.STACK_RESERVE.to_u64())
+    a.cmp32(15, 8)
+    a.b_if(.Higher, no)
+    a.load32(8, 12, 16)
+    for flag in [js.CODE_CLASS, js.CODE_UNUSED, js.CODE_READER, js.CODE_TABLE] { a.tbnz(8, flag.trailing_zeros(), no) }
+    a.add_n(t, t, 1)
+    a.store(t, VM, x.depth)
+    a.sub_n(FUEL, FUEL, 1)
+    a.store32(15, VM, x.top)
+    a.mov(REGS, 10)
+    a.or(9, TAG, 16)
+    a.store(9, REGS)
+    a.load32_two(9, 10, 12, 8)
+    a.cmp32(11, 9)
+    a.choose(11, .Lower, 11, 9)
+    a.b_if(.Lower, fill)
+    a.tbnz(8, js.CODE_FILLED.trailing_zeros(), fill)
+    a.place(entered)
+    a.go_on(13, room, leave)
+    a.place(fill)
+    a.sub_n(16, YES, 3)
+    a.add32_n(11, 11, js.FIRST_PARAMETER)
+    a.place(more)
+    a.cmp32(11, 10)
+    a.b_if(.NotLower, entered)
+    a.store_at(16, REGS, 11)
+    a.add32_n(11, 11, 1)
+    a.b(more)
+    a.place(no)
+    a.mov32(9, 14)
+    a.set(10, CALLS.to_u64() * 16)
+    a.b(help)
+}
+
+/// Ends a call. In: what it gives in 9, and the instruction in 14, which Blood does if this can't be done.
+priv fn give(mut a: Asm, lay: Layout, room: Label, leave: Label, help: Label) {
+    let (no, x) = (a.label(), lay.of_vm)
+    a.load(10, VM, x.depth)
+    a.sub_n(10, 10, 1)
+    a.load(8, VM, x.frames)
+    a.add(8, 8, 10, 5)
+    a.load8(11, 8, 28)
+    a.cmp32_n(11, lay.near)
+    a.b_if(.NotEqual, no)
+    a.store(10, VM, x.depth)
+    a.load32_two(11, 12, 8, 16)
+    a.store32(12, VM, x.top)
+    a.load(13, VM, x.stack)
+    a.add(REGS, 13, 11, 3)
+    a.load32_two(12, 13, 8, 8)
+    a.store_at(9, REGS, 13)
+    a.go_on(12, room, leave)
+    a.place(no)
+    a.mov32(9, 14)
+    a.set(10, RETURNS.to_u64() * 16)
+    a.b(help)
+}
