@@ -1,0 +1,1 @@
+sh .github/diag.sh; time blood test engine/page --timeout 100 -k 'an object shows a picture or a document' -k 'object and embed are as large' -k 'and so are those of other random pages' -k 'scrollbars go along when an animation' 2>&1 | tee lab-out/test.txt | tail -150
