@@ -208,9 +208,11 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - For an `http:` link to a public website the window tries `https:` first. It goes back to `http:` if that fails, but never when the site asked for HTTPS only: the profile remembers that even after a restart.
+- An address that you type without `http:` or `https:` opens over `https:`. If its server has none, as with some printers and routers, the page that says so has a button to open it without encryption. That holds for this name and port until you quit.
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
 - The interface of the window is itself a page, drawn by the engine.
 - The usual user agent is that of Chrome with `Hemoglobin/` and its version in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name.
+- A website learns less about your computer than in Chrome 159, beside which we looked at all of it. It doesn't see which graphics card you have, as the processor draws and WebGL says the same everywhere. It doesn't hear how much memory you have, how fast your network is, where the window stands or whether there is a second screen. Only a page that shares memory between Workers hears how many processors you have, up to 16. As in Chrome it can find out the size of your screen, your time zone, your languages and which of its fonts you have.
 
 ## What it lacks
 

@@ -196,6 +196,9 @@ pub struct Browser {
     cleared: u64 = 0
     /// Tabs that were, the one that closed last at the end, and where each was in the strip: `past.blood`.
     closed: Vec<(PastTab, u64)> = []
+    /// Addresses that somebody typed without a scheme, and the names, with their ports, for which they chose to go without encryption: `with_scheme`.
+    no_scheme: Vec<str> = []
+    plain: Vec<str> = []
 }
 
 /// A picture goes so many device pixels to the right and down, all but these parts. What comes in changes, too.
@@ -388,8 +391,9 @@ struct Page {
     is_open: bool = false
     /// How large its view was before it said how large it is by itself: `Out.Drawn`.
     bare: Option<(f32, f32)> = .None
-    /// That is one of ours, which says why there is none.
+    /// That is one of ours, which says why there is none. `plain`: where the user may go from there without encryption.
     is_error: bool = false
+    plain: str = ""
     /// Only a GET, and after failure only one lost while this computer was offline.
     try_online: bool = false
     /// It is a PDF.
@@ -2217,7 +2221,9 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
             b.pages[i].storage = ""
             // Tests and agents alone have nobody to ask.
             let print: Option<str> = if message.contains("its certificate") && !is_form && b.is_seen(b.pages[i].number) && !b.is_driven { b.net.doubted_at(url) } else { .None }
-            b.pages[i].send_error(url, b.why_none(url, message), !is_form, print, !b.net.has_proxy())
+            let plain = if !is_form && b.no_scheme.contains(url) { b.net.plain_way(url, message) } else { "" }
+            b.pages[i].plain = plain.clone()
+            b.pages[i].send_error(url, b.why_none(url, message), !is_form, print, !b.net.has_proxy(), plain != "")
         }
         _ => {}
     }
@@ -2240,6 +2246,12 @@ fn Browser.begin_page(mut b: Browser, number: u32, move h: page.Head) {
 priv fn Page.empty_error(mut p: Page, h: page.Head) {
     p.origin = "null"
     p.storage = ""
+    if h.status == 401 {
+        let ways = net.challenges(net.header(h.headers, "www-authenticate") ?? "")
+        if !ways.is_empty() && ways.all({ x => std.text.lower(x.0) is "negotiate" | "ntlm" }) {
+            return p.send_error(h.url, "This website needs your work or school sign-in (401)", true)
+        }
+    }
     p.send_error(h.url, "The server answered ${h.status} and said nothing else", true)
 }
 
@@ -2272,13 +2284,14 @@ fn text_head(url: str, media_type: str) -> page.Head {
 }
 
 /// Shows why there is no document. `again`: whether a link can ask for it once more. `print`: the fingerprint of a device at home that the user may
-/// let in. `direct`: the page of a tab without a proxy.
-fn Page.send_error(mut p: Page, url: str, message: str, again: bool, print: Option<str> = .None, direct: bool = false) {
+/// let in. `direct`: the page of a tab without a proxy. `plain`: whether the user may go on without
+/// encryption.
+fn Page.send_error(mut p: Page, url: str, message: str, again: bool, print: Option<str> = .None, direct: bool = false, plain: bool = false) {
     p.is_error = true
     p.send(.Head(page.Head {
         id: 0, url: url.clone(), redirected: false, status: 0, status_text: "", headers: [("content-type", "text/html;charset=utf-8")], visibility: .Basic,
     }))
-    p.send(.Body { id: 0, data: std.bytes.of_str(error_page(url, message, again, print, direct)), done: true })
+    p.send(.Body { id: 0, data: std.bytes.of_str(error_page(url, message, again, print, direct, plain)), done: true })
 }
 
 /// The four drops of `brand/mark.svg`, 512 wide and high.
@@ -2299,7 +2312,7 @@ priv fn may_need_wifi(address: str, message: str, problem: Option<(str, str)>) -
 }
 
 /// The page that says why there is none, in the colours of the interface.
-priv fn error_page(url: str, message: str, again: bool, print: Option<str> = .None, direct: bool = false) -> str {
+priv fn error_page(url: str, message: str, again: bool, print: Option<str> = .None, direct: bool = false, plain: bool = false) -> str {
     let u = page.escaped(url)
     let problem = net.certificate_problem(message)
     let (heading, what, hint) = if problem is .Some((host, reason)) {
@@ -2307,6 +2320,7 @@ priv fn error_page(url: str, message: str, again: bool, print: Option<str> = .No
         ("This connection isn't safe", why, help)
     } else { ("This page can't be opened", message.clone(), advice(message)) }
     let link = if again && url.starts_with("http") { "<p><a href=\"$u\">Try again</a>" } else { "" }
+    if plain { link.push(" <a class=second href=\"$GO_PLAIN\">Open without encryption</a>") }
     if print is .Some(x) {
         hint = "Routers and printers often make their own certificates. Compare this code with the one on your device. Choose “Open it anyway” only if they match. Hemoglobin will remember your choice until you quit."
         link = "<p class=soft>${page.escaped(x)}$link <a class=second href=\"$LET_IN\">Open it anyway</a>"
@@ -2334,6 +2348,20 @@ priv fn error_page(url: str, message: str, again: bool, print: Option<str> = .No
 
 /// Where the link of an error page leads that lets a device in. Nobody else gets there.
 const LET_IN: str = "hemo:let-in"
+/// Where the one leads that goes on without encryption.
+const GO_PLAIN: str = "hemo:plain"
+
+/// Where an address leads that somebody typed without a scheme: over `https:`, unless they chose to go on without encryption since the browser began, for that name and port.
+pub fn Browser.with_scheme(mut b: Browser, address: str) -> str {
+    if (try url.parse(address, .None)) is .Ok(u) && b.plain.contains(u.authority()) { return "http${address["https".len()..]}" }
+    if !b.no_scheme.contains(address) {
+        if b.no_scheme.len() >= MOST_NO_SCHEME { let _ = b.no_scheme.try_remove(0) }
+        b.no_scheme.push(address.clone())
+    }
+    address.clone()
+}
+
+priv const MOST_NO_SCHEME: u64 = 100
 
 // shortcut: give the actual name or date once tls.io returns it with the error
 priv fn certificate_advice(host: str, reason: str) -> (str, str) {
@@ -2358,6 +2386,7 @@ priv fn certificate_advice(host: str, reason: str) -> (str, str) {
 /// What a person can do about it.
 priv fn advice(why: str) -> str {
     if why.contains(BY_SCRIPT) { return "Ask whoever looks after your network for the address of the proxy, and enter it in the settings of this computer." }
+    if !std.os.windows() && why.contains("work or school sign-in") { return "Hemoglobin can use this kind of sign-in only on Windows. Ask whoever looks after your network which browser to use." }
     for (words, hint) in [
         ("needs a client certificate", "Ask whoever runs the website which browser and certificate to use."),
         ("refused", "Is the server running, and is the port right?"),
@@ -2376,6 +2405,7 @@ test "why there is no page, and what to do about it" {
     let site = "https://trip.example.org/"
     let why = "Could not connect to trip.example.org: connection refused"
     assert error_page(site, why, true, .None, true).contains("is the port right?<p class=soft>On public Wi-Fi")
+    assert error_page(site, why, true, .None, true, true).contains("Try again</a> <a class=second href=\"$GO_PLAIN\">Open without encryption</a>") && !error_page(site, why, true, .None, true).contains(GO_PLAIN)
     let wrong = "Could not connect to trip.example.org: its certificate is for another name"
     assert error_page(site, wrong, true, .None, true).contains("don't sign in or pay here.<p class=soft>On public Wi-Fi")
     assert !error_page(site, wrong, true, .None, false).contains("Wi-Fi")
