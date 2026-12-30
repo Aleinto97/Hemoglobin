@@ -967,7 +967,11 @@ priv fn clean_up(mut p: page.Page, root: dom.NodeId, at: dom.Point) -> dom.Point
         place.at = 0
     }
     if is_hollow(p, place.node) { place = drop_hollow(mut p, root, place.node) }
-    keep_open(mut p, block_of(p, place.node, root), root)
+    let block = block_of(p, place.node, root)
+    let was = p.dom.nodes[block.i].last
+    keep_open(mut p, block, root)
+    // The caret is in front of what opens the line.
+    if place.node == block && p.dom.nodes[block.i].last != was { return dom.Point { node: block, at: p.dom.length(block) - 1 } }
     // The line behind a line break needs another one to show when it is empty.
     let last = if place.at > 0 && p.dom.is_element(place.node) { p.dom.child_at(place.node, place.at - 1) } else { dom.NONE }
     while last.is_some() && p.dom.is_element(last) && !is_block(p, last) && !is_object(p, last) && p.dom.nodes[last.i].last.is_some() { last = p.dom.nodes[last.i].last }
@@ -1228,13 +1232,14 @@ priv fn split_block(mut p: page.Page, root: dom.NodeId, at: dom.Point) -> dom.Po
         block = item
     }
     let list = p.dom.nodes[block.i].parent
-    if p.dom.is_tag(block, .Li) && list != root && is_list(p.dom, list) && p.dom.is_inside(list, root) && is_open_line(p, block) {
+    let is_empty = is_open_line(p, block) && flatten(p, block).text == ""
+    if p.dom.is_tag(block, .Li) && list != root && is_list(p.dom, list) && p.dom.is_inside(list, root) && is_empty {
         // Enter on an empty item leaves the list.
         let line = lift(mut p, root, block)
         keep_open(mut p, line, root)
         return dom.Point { node: line, at: 0 }
     }
-    if block != root && is_open_line(p, block) && !(p.dom.nodes[block.i].tag is .H1 | .H2 | .H3 | .H4 | .H5 | .H6) && p.dom.nodes[block.i].first.is_some() && !p.dom.is_tag(item, .Li) {
+    if block != root && is_empty && !(p.dom.nodes[block.i].tag is .H1 | .H2 | .H3 | .H4 | .H5 | .H6) && p.dom.nodes[block.i].first.is_some() && !p.dom.is_tag(item, .Li) {
         // An empty line with its formatting is there twice then.
         let made = p.dom.clone_node(block, true, dom.DOCUMENT)
         p.dom.remove_attr(made, "id")
@@ -1251,10 +1256,17 @@ priv fn split_block(mut p: page.Page, root: dom.NodeId, at: dom.Point) -> dom.Po
     }
     if block == root && !is_open_line(p, root) && next_in_line(p, at, true) == .Edge {
         // In front of text without a block of its own comes an empty line.
-        let made = p.dom.new_element(p.web.input.separator)
-        p.dom.append(made, p.dom.new_element("br"))
-        let _ = put_node(mut p, at, made)
-        return if p.dom.kind(at.node) == .Text { at } else { dom.Point { node: at.node, at: at.at + 1 } }
+        let (made, inner, x) = (p.dom.new_element(p.web.input.separator), p.dom.new_element("br"), if p.dom.is_element(at.node) { at.node } else { p.dom.parent_element(at.node) })
+        // It goes in front of the formatting there, and has its own.
+        while x != root {
+            let shell = shell_of(mut p, x)
+            p.dom.append(shell, inner)
+            inner = shell
+            x = p.dom.nodes[x.i].parent
+        }
+        p.dom.append(made, inner)
+        let _ = put_node(mut p, split_inline(mut p, root, at), made)
+        return if at.node == root { dom.Point { node: root, at: at.at + 1 } } else { at }
     }
     // Text right inside of the host only goes on up to the next block.
     let end = dom.Point { node: block, at: p.dom.length(block) }
