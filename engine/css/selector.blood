@@ -1108,6 +1108,12 @@ pub struct Matcher {
     /// The element that is being matched, and what the answers had to do with where it stands: `BY_PREV` and the like.
     subject: dom.NodeId = dom.NONE
     place: u8 = 0
+    /// For `alike.blood`, if `writes`: what was asked about it that its name, ids, classes and attributes don't say, or about the one `before` it, and what came out. `odd`: it went by something
+    /// else as well.
+    asks: Vec<(Question, bool)> = []
+    writes: bool = false
+    odd: bool = false
+    before: dom.NodeId = dom.NONE
     /// Whether some element before a node matches the selector from a part on or, for `:has()`, some
     /// element after it the one up to a part. By part, `anchor` and node.
     pub beside: Map<(u32, u32, u32), bool>
@@ -1176,6 +1182,7 @@ pub fn Selectors.any(s: Selectors, d: dom.Dom, mut m: Matcher, list: u32, n: dom
     let key = (list, m.host.i, n.i)
     if !m.known.is_empty() && m.known.get_cloned(key) is .Some(known) {
         m.goes_by(n, BY_ANY)
+        m.odd = m.odd || m.writes && n == m.subject
         return known
     }
     let before = m.steps
@@ -1242,20 +1249,41 @@ priv fn Selectors.climb(s: Selectors, d: dom.Dom, mut m: Matcher, p: Span, n: do
                     continue
                 }
                 .Next => {
-                    if m.subject.is_some() && d.nodes[at.i].parent == d.nodes[m.subject.i].parent { m.place |= if at == m.subject { BY_PREV } else { BY_THOSE_BEFORE } }
+                    let is_first = at == m.subject
+                    if m.subject.is_some() && d.nodes[at.i].parent == d.nodes[m.subject.i].parent {
+                        m.place |= if is_first { BY_PREV } else { BY_THOSE_BEFORE }
+                        m.odd = m.odd || m.writes && !is_first
+                    }
                     at = if at == m.host { dom.NONE } else { d.prev_element(at) }
+                    if is_first && m.writes {
+                        m.before = at
+                        m.write(.HasPrev, at.is_some())
+                    }
                     if at.is_some() { continue }
                 }
                 .Later => {
-                    if m.subject.is_some() && d.nodes[at.i].parent == d.nodes[m.subject.i].parent { m.place |= BY_THOSE_BEFORE }
-                    if s.any_before(d, mut m, Span { from: i, to: p.to }, at) { return true }
+                    if m.subject.is_some() && d.nodes[at.i].parent == d.nodes[m.subject.i].parent {
+                        m.place |= BY_THOSE_BEFORE
+                        if m.writes && at == m.subject && m.anchor.is_none() {
+                            let rest = Span { from: i, to: p.to }
+                            m.writes = false
+                            let found = s.any_before(d, mut m, rest, at)
+                            m.writes = true
+                            m.write(.Later(rest), found)
+                            if found { return true }
+                            i = p.to
+                        } else { m.odd = m.odd || m.writes }
+                    }
+                    if i < p.to && s.any_before(d, mut m, Span { from: i, to: p.to }, at) { return true }
                 }
                 .Slot => {
+                    m.odd = m.odd || m.writes
                     at = slot_in(d, m, at)
                     if at.is_none() { return false }
                     continue
                 }
                 .Shadow => {
+                    m.odd = m.odd || m.writes
                     // Up to the tree of the selector, since parts can be exported from trees inside of others.
                     at = d.nodes[d.root(at).i].host
                     while at.is_some() && at != m.host && d.nodes[d.root(at).i].host != m.host { at = d.nodes[d.root(at).i].host }
@@ -1263,6 +1291,7 @@ priv fn Selectors.climb(s: Selectors, d: dom.Dom, mut m: Matcher, p: Span, n: do
                     continue
                 }
                 .Cue => {
+                    m.odd = m.odd || m.writes
                     let film = d.nodes[d.root(at).i].host
                     if !d.is_tag(film, .Video) { return false }
                     if film != m.host {
@@ -1323,7 +1352,7 @@ priv fn slot_in(d: dom.Dom, m: Matcher, n: dom.NodeId) -> dom.NodeId {
 }
 
 /// Whether an element before `n` matches `p`.
-priv fn Selectors.any_before(s: Selectors, d: dom.Dom, mut m: Matcher, p: Span, n: dom.NodeId) -> bool {
+fn Selectors.any_before(s: Selectors, d: dom.Dom, mut m: Matcher, p: Span, n: dom.NodeId) -> bool {
     if n == m.host || m.depth > NESTING { return false }
     m.depth += 1
     let found = false
@@ -1357,7 +1386,34 @@ pub fn Selectors.name_of(s: Selectors, d: dom.Dom, e: dom.Node) -> dom.Word {
 }
 
 /// Whether `n` fits one simple selector.
+@inline
 priv fn Selectors.fits(s: Selectors, d: dom.Dom, mut m: Matcher, p: Part, n: dom.NodeId) -> bool {
+    if m.writes && (n == m.subject || n == m.before) { return s.fits_known(d, mut m, p, n) }
+    s.part_fits(d, mut m, p, n)
+}
+
+/// The same for the one that is matched, or the one before it, if somebody wants to know what the answer went by.
+priv fn Selectors.fits_known(s: Selectors, d: dom.Dom, mut m: Matcher, p: Part, n: dom.NodeId) -> bool {
+    if n == m.subject {
+        let found = s.part_fits(d, mut m, p, n)
+        if !(p is .Class(_) | .Type { .. } | .In { .. } | .Id(_) | .Attr(_) | .Is(_) | .Not(_) | .Join(_) | .Never) { m.write(.Fits(p), found) }
+        return found
+    }
+    // What is in a list is part of that.
+    m.writes = false
+    let found = s.part_fits(d, mut m, p, n)
+    m.writes = true
+    m.write(.PrevFits(p), found)
+    found
+}
+
+priv fn Matcher.write(mut m: Matcher, a: Question, found: bool) {
+    if a is .Fits(p) | .PrevFits(p) && p is .Host(_) | .HostContext(_) | .Named(_) | .Cue { .. } | .Cast(_) | .Turning(_) | .Stands(_) | .OnPart(_) { m.odd = true }
+    if m.odd || m.asks.any({ x => x.0 == a }) { return }
+    if m.asks.len() < MOST_ASKS { m.asks.push((a, found)) } else { m.odd = true }
+}
+
+fn Selectors.part_fits(s: Selectors, d: dom.Dom, mut m: Matcher, p: Part, n: dom.NodeId) -> bool {
     let e: view dom.Node = d.nodes[n.i]
     // See `about_host`.
     if n == m.host && !(p is .Host(_) | .HostContext(_) | .Is(_) | .Not(_) | .Has(_)) { return false }
