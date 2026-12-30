@@ -995,8 +995,56 @@ priv fn Maker.has_code(mut m: Maker, first: u32, code: u32) -> u32 {
 
 /// Calls a function whose code is known: `call` in `stubs.blood` with all that is the same each time worked out already.
 priv fn Maker.keen_call(mut m: Maker, vm: js.Vm, w: js.Word, code: u32) {
-    let (c, count, first, x) = (vm.exec.codes[code], w.c.to_u32(), w.b.to_u32(), m.lay.of_vm)
-    let (out, f) = (m.out(), m.has_code(first, code))
+    let f = m.has_code(w.b.to_u32(), code)
+    m.enter_known(vm, w, code, f, m.lay.near)
+}
+
+/// `new F(..)`, where `F` is a function or a class of a script whose code is known, and so is what its objects inherit from. Answers whether that can be done here.
+priv fn Maker.keen_construct(mut m: Maker, vm: js.Vm, w: js.Word) -> bool {
+    let (first, guess) = (w.b.to_u32(), m.guess(w.b.to_u32()))
+    if !guess.is_obj() || guess.index() >= vm.objs.len() { return false }
+    let cell: view js.ObjCell = vm.objs[guess.index()]
+    let .Function(g) = cell.kind else { return false }
+    let c = vm.exec.codes[g.code]
+    if c.flags & (js.CODE_UNUSED | js.CODE_READER | js.CODE_TABLE | js.CODE_ASYNC | js.CODE_GENERATOR) != 0 || c.filled > 40 || cell.flags & js.CONSTRUCTOR == 0 { return false }
+    let is_derived = c.flags & js.CODE_DERIVED != 0
+    // Of a class that inherits, `super` makes the object.
+    let (slot, proto, shape) = if is_derived { (0u32, js.NO_OBJECT, 0u32) } else {
+        let (key, props) = (js.Name.Prototype.key(), vm.props_of(cell.shape))
+        if cell.flags & js.LAZY != 0 { return false }
+        let i = props.find_index({ p => p.key == key }) ?? return false
+        let o = vm.slots[cell.base.to_u64() + i].obj_or_none()
+        if props[i].flags & js.ACCESSOR != 0 || o.is_none() { return false }
+        (i.to_u32(), o, root_of(vm, o))
+    }
+    if !is_derived && shape == 0 || c.room > 4 { return false }
+    let (out, f) = (m.out(), m.has_code(first, g.code))
+    if is_derived {
+        // That is no value yet.
+        m.a.add_n(9, YES, 1)
+        m.a.store(9, REGS, first * 8 + 8)
+    } else {
+        m.a.load32_two(12, 13, 17, m.lay.shape)
+        m.must_be(12, cell.shape)
+        m.a.add32_n(8, 13, slot)
+        m.a.load_at(9, SLOTS, 8)
+        m.a.set(8, proto.value().bits)
+        m.a.cmp(9, 8)
+        m.a.b_if(.NotEqual, out)
+        m.keen_make(vm, shape, if c.room == 0 { 0 } else { 2u32 << c.room.to_u32() }, js.EXTENSIBLE.to_u32())
+        m.a.set(8, m.lay.plain.to_u64())
+        m.a.store8(8, 11, m.lay.kind)
+        m.a.store(9, REGS, first * 8 + 8)
+        m.a.cell(17, f)
+        m.a.realm(14, m.lay.of_vm)
+    }
+    m.enter_known(vm, w, g.code, f, m.lay.construct)
+    true
+}
+
+/// Goes to the first instruction of a function that is in `f`, with its cell in 17 and the realm in 14.
+priv fn Maker.enter_known(mut m: Maker, vm: js.Vm, w: js.Word, code: u32, f: u32, kind: u32) {
+    let (c, count, first, x, out) = (vm.exec.codes[code], w.c.to_u32(), w.b.to_u32(), m.lay.of_vm, m.out())
     m.look.reach = std.num.max(m.look.reach, end_of(vm.exec, code))
     m.a.cmp_n(FUEL, 1)
     m.a.b_if(.LowerOrSame, out)
@@ -1012,6 +1060,7 @@ priv fn Maker.keen_call(mut m: Maker, vm: js.Vm, w: js.Word, code: u32) {
     m.a.cmp32(13, 8)
     m.a.b_if(.Higher, out)
     // From here on it is under way.
+    if kind == m.lay.construct { m.a.store(f, VM, x.new_target) }
     m.a.load(8, VM, x.frames)
     m.a.add(8, 8, 16, 5)
     m.a.set(9, code.to_u64())
@@ -1024,7 +1073,7 @@ priv fn Maker.keen_call(mut m: Maker, vm: js.Vm, w: js.Word, code: u32) {
     m.a.set(9, count.to_u64())
     m.a.store32(9, 8, 24)
     m.a.left32(9, 14, 8)
-    m.a.add32_n(9, 9, m.lay.near)
+    m.a.add32_n(9, 9, kind)
     m.a.store16(9, 8, 28)
     m.a.add_n(16, 16, 1)
     m.a.store(16, VM, x.depth)
@@ -1361,6 +1410,11 @@ priv fn Maker.keen_one(mut m: Maker, vm: js.Vm, w: js.Word, more: js.Word, all_s
                 m.or_help(CALLS)
                 m.a.ask(CALL)
             }
+            m.know_nothing()
+            m.back_here()
+        }
+        .New if strikes == 0 && m.look.inner.is_none() => {
+            if !m.keen_construct(vm, w) { return m.plainly(vm, w, more) }
             m.know_nothing()
             m.back_here()
         }

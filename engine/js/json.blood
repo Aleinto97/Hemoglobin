@@ -115,6 +115,17 @@ priv trait JsonText {
     /// The number there, which is well formed.
     fn number(t: Self, from: u64, to: u64) -> f64
     fn is_end(t: Self, at: u64) -> bool
+    /// How far a string goes on from `from` on before a quote, a backslash or something that may not be in it, and all bits of what it has until then.
+    fn plain(t: Self, from: u64) -> (u64, u32)
+}
+
+/// Which of the 16 units from `at` on JSON has something to say about: a bit for each, the first one the lowest. `halves`: also those that stand for a letter only in pairs.
+@inline(always)
+priv fn json_stops(units: [u16], at: u64, halves: bool) -> u32 {
+    let v = std.simd.u16x16.load_slice(units, at)
+    let stops = (v == std.simd.u16x16.splat('"')) | (v == std.simd.u16x16.splat('\\')) | (v < std.simd.u16x16.splat(' '))
+    if halves { stops = stops | ((v & std.simd.u16x16.splat(0xF800)) == std.simd.u16x16.splat(0xD800)) }
+    std.simd.boolx16.bitmask(stops)
 }
 
 impl JsonText for Vec<u8> {
@@ -131,7 +142,14 @@ impl JsonText for Vec<u8> {
     }
 
     fn is_end(t: Vec<u8>, at: u64) -> bool { at + 1 == t.len() }
+
+    // All of it is ASCII.
+    @inline(always)
+    fn plain(t: Vec<u8>, from: u64) -> (u64, u32) { (std.bytes.find_stop_nibble(t, from, t.len(), STOPS.0, STOPS.1), 0) }
 }
+
+/// For `std.bytes.find_stop_nibble`: each byte is looked up by its two halves. What is below a space, `"` and `\\`.
+priv const STOPS: ([u8; 16], [u8; 16]) = ([1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 5, 1, 1, 1], [1, 1, 2, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
 
 impl JsonText for Vec<u16> {
     @inline(always)
@@ -158,6 +176,24 @@ impl JsonText for Vec<u16> {
     }
 
     fn is_end(t: Vec<u16>, at: u64) -> bool { at + 1 == t.len() }
+
+    @inline(always)
+    fn plain(t: Vec<u16>, from: u64) -> (u64, u32) {
+        let (units, at, all): ([u16], u64, u16) = (t, from, 0)
+        while at + 16 <= units.len {
+            let stops = json_stops(units, at, false)
+            let n = if stops == 0 { 16u64 } else { stops.trailing_zeros().to_u64() }
+            for u in units[at..at + n] { all |= u }
+            at += n
+            if stops != 0 { return (at, all.to_u32()) }
+        }
+        // The 0 behind the end is one of those.
+        while units[at] >= ' ' && units[at] != '"' && units[at] != '\\' {
+            all |= units[at]
+            at += 1
+        }
+        (at, all.to_u32())
+    }
 }
 
 priv const SHORT_STRING: u64 = 64
@@ -374,16 +410,10 @@ priv fn json_name<T: JsonText>(mut r: JsonReader, mut vm: Vm, t: T, missing: str
 /// Reads the string that starts at `r.at`.
 priv fn json_string<T: JsonText>(mut r: JsonReader, mut vm: Vm, t: T) -> Str fails { JsonProblem } {
     let from = r.at + 1
-    let (at, all) = (from, 0u32)
-    loop {
-        let c = t.at(at)
-        if c == '"' {
-            r.at = at + 1
-            return json_cut(mut vm, t, from, at, all < 128)
-        }
-        if c == '\\' || c < ' ' { break }
-        all |= c
-        at += 1
+    let (at, all) = t.plain(from)
+    if t.at(at) == '"' {
+        r.at = at + 1
+        return json_cut(mut vm, t, from, at, all < 128)
     }
     let units: Vec<u16> = [t.at(i).to_u16() for i in from..at]
     loop {
@@ -786,14 +816,17 @@ pub fn json_quote(mut out: TextBuilder, mut vm: Vm, s: Str) {
 priv fn Vm.json_plain_end(vm: Vm, s: Str, from: u64) -> u64 {
     let i = from
     match vm.strs[s.id].chars {
-        .Ascii(text) => {
-            // Each byte is looked up by its two halves: what is below a space, `"` and `\\`.
-            let low: [u8; 16] = [1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 5, 1, 1, 1]
-            let high: [u8; 16] = [1, 1, 2, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-            return std.bytes.find_stop_nibble(text, from, text.len(), low, high)
-        }
+        .Ascii(text) => { return std.bytes.find_stop_nibble(text, from, text.len(), STOPS.0, STOPS.1) }
         .Wide(units) => {
             while i < units.len() && units[i] >= ' ' && units[i] != '"' && units[i] != '\\' {
+                // Most have nothing of that kind, and the processor looks at many at once.
+                if i + 16 <= units.len() {
+                    let stops = json_stops(units, i, true)
+                    if stops & 1 == 0 {
+                        i += if stops == 0 { 16 } else { stops.trailing_zeros().to_u64() }
+                        continue
+                    }
+                }
                 if units[i] >= 0xD800 && units[i] < 0xE000 {
                     // Only whole pairs can be printed.
                     if units[i] >= 0xDC00 || i + 1 == units.len() || units[i + 1] < 0xDC00 || units[i + 1] >= 0xE000 { break }
