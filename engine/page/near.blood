@@ -45,6 +45,9 @@ pub struct Near {
     airs: f64 = std.f64.INFINITY
     aired: f64 = 0.0
     is_aired: bool = false
+    /// The page that was at work last stays when there is nothing more to do, as the next thing is most likely for that. Whoever runs all of them does so and asks for the first one where it
+    /// means that.
+    pub stays: bool = false
     /// Whether another thread unpacks films, what goes there, and how many rounds that has seen: `aside.blood`.
     pub has_hands: bool = false
     /// How many threads can paint at once: `bands.blood`. And how many processors there are, 16 at the most.
@@ -612,6 +615,19 @@ pub fn Page.hear(mut p: Page, move m: In, now: f64) {
         p.near.seats[i].rests = 0.0
         return
     }
+    // Most of what comes is for the page that was at work last, and changing places takes longer than most of that.
+    if p.near.stays && p.near.hearing != 0 && !(m is .Sleep(_) | .HasSheet | .LiesBelow(_) | .Drop | .Start { .. }) {
+        let i = p.near.seat_of(p.near.hearing) ?? return
+        // What nobody has taken yet says itself whose it is, and what comes now is of this page.
+        if p.realm != 0 { p.near.sent.append_move(std.mem.take(mut p.out)) }
+        js.turn(mut p, i.to_u8())
+        p.hear_own(move m, now)
+        if p.realm != 0 && !p.out.is_empty() {
+            p.near.sent.push(.From(p.near.seats[p.realm].number))
+            p.near.sent.append_move(std.mem.take(mut p.out))
+        }
+        return
+    }
     js.turn(mut p, 0)
     if m is .Sleep(on) { return p.sleep(on, now) }
     if m is .HasSheet {
@@ -741,7 +757,7 @@ pub fn Page.work(mut p: Page, now: f64) -> Status {
     let status = if p.near.asleep.is_some() { .Idle(.None) } else if p.near.seats.len() == 1 { p.work_in(0, now) } else { p.work_near(now) }
     if status is .Idle(_) && p.near.asleep.is_none() && !p.paused && p.near.paused.is_none() && (p.clean_up() || p.wake_idle()) { status = .Busy }
     // As long as there is something to do, the page stays that did the last thing: most likely the next is its own, too.
-    if status is .Idle(_) || !p.is_known(p.realm) { js.turn(mut p, 0) }
+    if status is .Idle(_) && !p.near.stays || !p.is_known(p.realm) { js.turn(mut p, 0) }
     if p.realm != 0 && !p.out.is_empty() {
         p.near.sent.push(.From(p.near.seats[p.realm].number))
         p.near.sent.append_move(std.mem.take(mut p.out))
@@ -766,7 +782,7 @@ priv fn Page.tidy(mut p: Page, status: Status, now: f64) -> Status {
         p.near.worth = WORTH.max(20.0 * p.near.worked)
         p.near.worked = 0.0
     }
-    let is_here = p.ready == .Complete || p.opening.kind == .Worker || now > p.started + TIDY_EVERY
+    let is_here = p.of_realm(0).ready == .Complete || p.of_realm(0).opening.kind == .Worker || now > p.of_realm(0).started + TIDY_EVERY
     if !is_here || p.near.tidies == 0.0 || has_frame(p.out) { p.near.tidies = p.near.tidies.max(now + SETTLES) }
     let .Idle(due) = status else { return status }
     if is_here { p.air(now) }
@@ -778,6 +794,7 @@ priv fn Page.tidy(mut p: Page, status: Status, now: f64) -> Status {
     let is_held = (p.paused || p.near.paused.is_some()) && p.vm.stands_until() <= now
     if p.near.worked < p.near.worth || is_held { return .Idle(if at.is_finite() { .Some(at) } else { .None }) }
     if now < p.near.tidies { return .Idle(.Some(p.near.tidies.min(at))) }
+    js.turn(mut p, 0)
     if p.vm.exec.pack() || p.vm.exec.pack_code() { return .Busy }
     // Such a look only begins here, and `clean_up` ends it.
     let (looks, collects) = (std.mem.replace(mut p.near.looks, false), p.vm.debt > p.vm.live / 8)
@@ -920,7 +937,7 @@ priv fn Page.wake_idle(mut p: Page) -> bool {
         js.turn(mut p, i.to_u8())
         let next = web.take_idle(mut p)
         if next is .Some((f, end)) { p.later(.Call { f, this: js.UNDEFINED, args: [js.Value.num(end)] }) }
-        js.turn(mut p, 0)
+        if !p.near.stays { js.turn(mut p, 0) }
         if next.is_some() { return true }
     }
     false
@@ -934,7 +951,7 @@ priv fn Page.work_near(mut p: Page, now: f64) -> Status {
     let next = if only is .Some(realm) {
         match p.work_in(realm, now) { .Busy => return .Busy, .Idle(at) => at ?? std.f64.INFINITY }
     } else { p.work_round(mut idle, now) ?? return .Busy }
-    p.leave_idle(idle, 0)
+    p.leave_idle(idle, if p.near.stays { p.realm } else { 0 })
     // One page may have left another something to report.
     for i in 0..p.near.seats.len() { if p.near.seats[i].held && p.vm.has_rejections(i.to_u8()) { return .Busy } }
     // Frames left the others their share of the time, and nobody wants it.
