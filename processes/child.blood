@@ -148,7 +148,8 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
     let events: Vec<std.sys.PollEvent> = []
     let (ticks, goes_first, has_places): (Ticks, Option<(bool, bool)>, bool) = (Ticks {}, .None, !is_first)
     scope {
-        let (hands, painters, others, wakers, readers, drawers): (Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear())
+        let (hands, painters, others, wakers, readers): (Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear())
+        let drawers: Vec<Hand> = Vec.new_linear()
         let (has_calls, has_tapes, is_read) = (false, false, !is_first)
         let is_heard = true
         while is_heard {
@@ -219,9 +220,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
             while read.try_recv() is .Ok(made) {
                 if move made is .Some(x) { p.has_read(move x) } else if move (try readers.pop_linear()).ok() is .Some(h) { h.join() }
             }
-            while drawn.try_recv() is .Ok(made) {
-                if move made is .Some(x) { p.orders_done(move x) } else if move (try drawers.pop_linear()).ok() is .Some(h) { h.join() }
-            }
+            if take_drawn(mut p, drawn) && move (try drawers.pop_linear()).ok() is .Some(h) { h.join() }
             // The next one begins before the page goes on with what came first.
             for x in move std.mem.take(mut p.near.unread) { let _ = unread.try_send(move x) }
             if readers.len_linear() == 0 && unread.len() > 0 {
@@ -248,8 +247,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
                     status = .Busy
                 }
                 is_heard = is_heard && tell_browser(mut p, mut sheet, number, ahead, pen)
-                let orders = p.take_orders()
-                if !orders.is_empty() { let _ = ordered.try_send(move orders) }
+                hand_on_orders(mut p, ordered)
                 if p.near.take_tidied() {
                     give_back(p.vm)
                     if is_first {
@@ -350,12 +348,12 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
         glimpses.close()
         // That thread may wait for a browser that says nonsense, and those of Workers may be in the middle of something. There is nothing left to do.
         if is_first && (has_reader || crew.has_begun) { std.sys.Process.exit(0) }
-        for h in move hands { h.join() }
-        for h in move painters { h.join() }
-        for h in move others { h.join() }
-        for h in move wakers { h.join() }
-        for h in move readers { h.join() }
-        for h in move drawers { h.join() }
+        join_all(move hands)
+        join_all(move painters)
+        join_all(move others)
+        join_all(move wakers)
+        join_all(move readers)
+        join_all(move drawers)
     }
     packed.release()
     unpacked.release()
@@ -692,6 +690,8 @@ priv fn Hand.join(move h: Hand) needs { std.tasks.Tasks } {
     std.tasks.Task.join_ok(move task)
 }
 
+priv fn join_all(move hands: Vec<Hand>) needs { std.tasks.Tasks } { for h in move hands { h.join() } }
+
 /// After so long without a sample the threads end, in nanoseconds.
 priv const IDLE_FILMS: u64 = 100_000_000
 
@@ -957,6 +957,17 @@ priv fn share<T: std.Portable>(mut items: [T], size: u64, many: bool, f: |u64, m
     if many { return std.tasks.par_for_chunks_mut(mut items, size, f) }
     let n = items.len
     for k in 0..(n + size - 1) / size { f(k, mut items[k * size..std.num.min(k * size + size, n)]) }
+}
+
+priv fn hand_on_orders(mut p: page.Page, ordered: std.sync.Channel<Vec<page.Order>>) {
+    let orders = p.take_orders()
+    if !orders.is_empty() { let _ = ordered.try_send(move orders) }
+}
+
+/// What is painted by now. Answers whether the thread that did it has ended.
+priv fn take_drawn(mut p: page.Page, drawn: std.sync.Channel<Option<Vec<page.Order>>>) -> bool {
+    while drawn.try_recv() is .Ok(made) { if move made is .Some(all) { p.orders_done(move all) } else { return true } }
+    false
 }
 
 /// For so many nanoseconds it waits for another picture to paint. Then this thread ends, since with it the page looks once a second whether that goes on.
