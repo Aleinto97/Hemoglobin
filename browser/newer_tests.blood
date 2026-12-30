@@ -274,19 +274,16 @@ test "a newer program takes the place of the old one once it has shown that it r
         let folder = "/tmp/hemo-newer-${std.sys.Clock.wall().ns}"
         let path = "$folder/hemo"
         std.sys.Fs.create_dir_mode(folder, 0o700) ?? ()
-        let script = "#!/bin/sh\n# ${"long ".repeat(110)}\n[ $1 = --version ] || exit 1\necho hemo 1.2.3\n"
-        let other = "#!/bin/sh\n[ $1 = --version ] || exit 1\necho hemo 1.2.4\n"
+        let script = "#!/bin/sh\n# ${"long ".repeat(110)}\n[ $1 = --version ]\n"
         std.sys.Fs.write_atomic(path, std.bytes.of_str("old")) ?? ()
         for (file, is_image, why) in [
             (packed("#!/bin/sh\nexit 1\n"), false, "it doesn't run on this system"), (std.compress.gzip.compress(Vec.zeroed_u8(1024)), false, "there is no program in it"),
             (std.bytes.of_str("<html>"), false, "it is broken"), (std.bytes.of_str("<html>"), true, "it doesn't run on this system"),
         ] {
-            assert put_in_place(path, file, is_image, "1.2.3") == why && (std.sys.Fs.read_text(path) ?? "") == "old" && (try std.sys.Fs.stat("$path.new")).is_err()
+            assert put_in_place(path, file, is_image) == why && (std.sys.Fs.read_text(path) ?? "") == "old" && (try std.sys.Fs.stat("$path.new")).is_err()
         }
-        // The version that it says of itself has to be the one that was announced.
-        assert put_in_place(path, packed(other), false, "1.2.3") == "it doesn't run on this system" && (std.sys.Fs.read_text(path) ?? "") == "old" && (try std.sys.Fs.stat("$path.new")).is_err()
-        assert put_in_place(path, packed(script), false, "1.2.3") == "" && (std.sys.Fs.read_text(path) ?? "") == script && runs(path) && runs(path, "1.2.3") && !runs(path, "1.2.4")
-        assert put_in_place("$folder/none/hemo", packed(script), false, "1.2.3") != ""
+        assert put_in_place(path, packed(script), false) == "" && (std.sys.Fs.read_text(path) ?? "") == script && runs(path)
+        assert put_in_place("$folder/none/hemo", packed(script), false) != ""
         std.sys.Fs.remove_tree(folder) ?? ()
     }
 }
@@ -334,6 +331,12 @@ test "a newer program comes beside the old one on Windows, which may still run" 
         // One is for terminals and the other one isn't. Nothing old stays.
         let (a, b) = (std.sys.Fs.read("$at\\hemo.exe")?, std.sys.Fs.read("$at\\Hemoglobin.exe")?)
         assert a.len() == b.len() && [i for i in 0..a.len() if a[i] != b[i]].len() == 1 && std.sys.Fs.list(at)?.len() == 5
+        // Two updates in a row leave only the three files, also with an old one of a browser that has ended.
+        let twice = "$folder\\twice"
+        std.sys.Fs.make_dir_all(twice)?
+        for name in names { std.sys.Fs.write("$twice\\$name", std.bytes.of_str("old"))? }
+        std.sys.Fs.write("$twice\\0123456789abcdef0123456789abcdef.old", std.bytes.of_str("old"))?
+        assert put_beside(twice, good) == "" && put_beside(twice, good) == "" && std.sys.Fs.list(twice)?.len() == 3
         std.sys.Fs.remove_tree(folder) ?? ()
     }
 }
@@ -343,13 +346,15 @@ test "a newer app takes the place of the old one on a Mac" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets } {
         let folder = "/tmp/hemo-app-${std.sys.Clock.wall().ns}"
         // The old one, and one that runs and one that doesn't.
-        let make = r##"at=Hemoglobin.app/Contents/MacOS; mkdir -p $1/$at $1/0/$at $1/1/$at && cd $1 && echo old > $at/hemo && printf '#!/bin/sh\necho hemo 1.2.3\n' > 0/$at/hemo && chmod +x 0/$at/hemo && printf '#!/bin/sh\nexit 1\n' > 1/$at/hemo && chmod +x 1/$at/hemo && for x in 0 1; do ditto -c -k --keepParent $x/Hemoglobin.app $x.zip || exit 1; done"##
+        let make = r##"at=Hemoglobin.app/Contents/MacOS; mkdir -p $1/$at $1/0/$at $1/1/$at && cd $1 && echo old > $at/hemo && for x in 0 1; do printf '#!/bin/sh\nexit %s\n' $x > $x/$at/hemo; chmod +x $x/$at/hemo; ditto -c -k --keepParent $x/Hemoglobin.app $x.zip || exit 1; done"##
         assert ends_well("/bin/sh", ["sh", "-c", make, "sh", folder.clone()])
         let (app, good, bad) = ("$folder/Hemoglobin.app", std.sys.Fs.read("$folder/0.zip") ?? [], std.sys.Fs.read("$folder/1.zip") ?? [])
-        let script = "#!/bin/sh\necho hemo 1.2.3\n"
-        for (file, version, why, now) in [(std.bytes.of_str("<html>"), "1.2.3", "it is broken", "old\n"), (bad, "1.2.3", "it doesn't run on this system", "old\n"), (good.clone(), "2.0.0", "it doesn't run on this system", "old\n"), (good, "1.2.3", "", script)] {
-            assert put_app(app, file, version) == why && (std.sys.Fs.read_text(program_in(app)) ?? "") == now && (try std.sys.Fs.stat("$app.new")).is_err()
+        for (file, why, now) in [(std.bytes.of_str("<html>"), "it is broken", "old\n"), (bad, "it doesn't run on this system", "old\n"), (good.clone(), "", "#!/bin/sh\nexit 0\n")] {
+            assert put_app(app, file, "$folder/1") == why && (std.sys.Fs.read_text(program_in(app)) ?? "") == now && (try std.sys.Fs.stat("$app.new")).is_err()
         }
+        // The program that runs keeps its file. Without a place for that the old one goes.
+        assert (std.sys.Fs.read_text(program_in("$folder/1/old")) ?? "") == "old\n"
+        assert put_app(app, good, "$folder/none") == "" && (try std.sys.Fs.stat("$app.new")).is_err()
         std.sys.Fs.remove_tree(folder) ?? ()
     }
 }
@@ -431,7 +436,7 @@ test "an update changes the program only after both signed files and its own sum
             std.sys.Env.TestControl.set("APPIMAGE", image)
             let (seed_a, seed_b) = (update_seed("a"), update_seed("b"))
             let keys = [std.crypto.ed25519_public(seed_a), std.crypto.ed25519_public(seed_b)]
-            let script = "#!/bin/sh\n[ $1 = --version ] || exit 1\necho hemo 99.0.0\n"
+            let script = "#!/bin/sh\n[ $1 = --version ]\n"
             let archive = std.bytes.of_str(script)
             // Missing list of sums.
             assert b.start_update(keys)
