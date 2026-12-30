@@ -1,0 +1,1 @@
+sed -i 's/^const DOUBTS: bool = false/const DOUBTS: bool = true/' engine/css/cascade.blood; export BLOOD_TEST_TIMEOUT_MS=120000; time timeout 5000 blood test engine/page engine/html engine/dom 2>&1 | tee lab-out/test3.txt | tail -60
