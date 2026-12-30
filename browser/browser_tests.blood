@@ -3484,3 +3484,143 @@ test "a failed serving is removed by its own number after another worker took it
         }
     } }
 }
+
+test "a page that leads a tab stays with it when it goes again, and when it was stopped before anything came" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (id, src) = b.pretend_tab("https://a.example/start")
+            assert b.net.place(src, "https://a.example/start", .Public, .None, b.who_at(src))
+            let to = typed("data:application/zip,PK")
+            b.say(src, .Navigate(to.clone()))
+            let t = b.tab(id) ?? 0
+            let first = if b.tabs[t].going is .Some(g) { g.page } else { 0 }
+            assert b.tabs[t].going is .Some(g) && g.by_page
+            b.arrive(first, .Failed { id: 0, message: "nobody there" })
+            b.reload(id)
+            assert b.tabs[t].going is .Some(g) && g.by_page && g.url == to.url
+            b.stop(id)
+            // A tab that was stopped before anything came has only its goal.
+            let (_, other) = b.pretend_tab("https://s.example/start")
+            assert b.net.place(other, "https://s.example/start", .Public, .None, b.who_at(other))
+            b.say(other, .Navigate(page.Navigation { new_tab: true, ..to.clone() }))
+            let opened = b.last_tab
+            let ot = b.tab(opened) ?? 0
+            assert b.tabs[ot].visits.is_empty() && b.tabs[ot].going is .Some(g) && g.by_page
+            b.reload(opened)
+            assert b.tabs[ot].going is .Some(g) && g.by_page && g.url == to.url
+        }
+    } }
+}
+
+test "the page that led a history entry stays with it in back, copies, reopened tabs and another space" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (_, s) = b.pretend_tab("https://s.example/")
+            assert b.net.place(s, "https://s.example/", .Public, .None, b.who_at(s))
+            let from_s = b.initiator_of(s) ?? return
+            let (id, a) = b.pretend_tab("https://a.example/start")
+            let t = b.tab(id) ?? 0
+            b.tabs[t].visits[0].from = .Some(from_s.clone())
+            assert b.net.place(a, "https://a.example/start", .Public, .None, b.who_at(a))
+            b.load(id, .Some(a), typed("https://b.example/next"), .Push)
+            let on_b = if b.tabs[t].going is .Some(g) { g.page } else { 0 }
+            assert b.net.place(on_b, "https://b.example/next", .Public, .None, b.who_at(on_b))
+            b.arrive(on_b, .Head(text_head("https://b.example/next", "text/html")))
+            assert b.tabs[t].visits[b.tabs[t].at].from is .Some(x) && x.url == "https://a.example/start"
+            // A copy.
+            b.duplicate(id)
+            let copy = b.active()
+            b.wake(copy)
+            assert b.tabs[b.tab(copy) ?? 0].going is .Some(g) && g.by_page && g.url == "https://b.example/next"
+            b.close_tab(copy)
+            // Closed and opened again.
+            b.close_tab(id)
+            let before = [x.id for x in b.tabs]
+            b.reopen()
+            let again_at = b.tabs.find_index({ x => !before.contains(x.id) }) ?? return
+            let again = b.tabs[again_at].id
+            b.wake(again)
+            assert b.tabs[b.tab(again) ?? 0].going is .Some(g) && g.by_page && g.url == "https://b.example/next"
+            b.stop(again)
+            // Another space with sign-ins of its own makes the tab from its past.
+            let window = b.front()
+            b.add_space(window, "Work", "sky", true)
+            let known = [x.id for x in b.tabs]
+            b.move_to_space(again, 1)
+            let moved_at = b.tabs.find_index({ x => !known.contains(x.id) }) ?? return
+            let moved = b.tabs[moved_at].id
+            b.wake(moved)
+            assert b.tabs[b.tab(moved) ?? 0].going is .Some(g) && g.by_page && g.url == "https://b.example/next"
+            b.stop(moved)
+            let mt = b.tab(moved) ?? 0
+            // Back to the first entry, and forward to the second.
+            b.go(moved, -1)
+            assert b.tabs[mt].going is .Some(g) && g.by_page && g.url == "https://a.example/start" && g.via is .Some(v) && v.url == "https://s.example/"
+            let back = if b.tabs[mt].going is .Some(g) { g.page } else { 0 }
+            b.arrive(back, .Head(text_head("https://a.example/start", "text/html")))
+            b.go(moved, 1)
+            assert b.tabs[mt].going is .Some(g) && g.by_page && g.url == "https://b.example/next" && g.via is .Some(v) && v.url == "https://a.example/start"
+        }
+    } }
+}
+
+test "an error page that asks once more keeps the page that led to it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let words: [page.Out; 2] = [.Navigate(typed("file:///etc/passwd")), .History { url: "https://a.example/start", state: .None, replace: true, key: "", id: "", from: "" }]
+            for said in words {
+                let (id, top) = b.pretend_tab("https://a.example/start")
+                assert b.net.place(top, "https://a.example/start", .Public, .None, b.who_at(top))
+                let to = typed("data:application/zip,PK")
+                b.say(top, .Navigate(to.clone()))
+                let t = b.tab(id) ?? 0
+                let first = if b.tabs[t].going is .Some(g) { g.page } else { 0 }
+                b.arrive(first, .Failed { id: 0, message: "nobody there" })
+                assert b.tabs[t].is_failed()
+                b.say(first, said.clone())
+                assert b.tabs[t].going is .Some(g) && g.by_page && g.via is .Some(v) && v.url == "https://a.example/start"
+            }
+            // A frame's error page remembers the page that was in the frame.
+            let (_, top) = b.pretend_tab("https://a.example/outer")
+            assert b.net.place(top, "https://a.example/outer", .Public, .None, b.who_at(top))
+            b.say(top, .Child(page.Child { id: 5, kind: .Frame, url: "https://b.example/old", source: .None, module: false, sandbox: .None, name: "", view: DEFAULT_VIEW }))
+            let child = b.pages.find_index({ p => p.role == .Child(top) && p.child == 5 }) ?? return
+            let child_num = b.pages[child].number
+            assert b.net.place(child_num, "https://b.example/old", .Public, .Some(top), b.who_at(child_num))
+            b.arrive_child(child_num, .Head(text_head("https://b.example/old", "text/html")))
+            b.say(child_num, .Navigate(typed("https://c.example/fail")))
+            let next = b.pages.find_index({ p => p.role == .Child(top) && p.child == 5 && p.number != child_num }) ?? return
+            let failing = b.pages[next].number
+            b.arrive_child(failing, .Failed { id: 0, message: "nobody there" })
+            b.say(failing, .Navigate(typed("https://c.example/fail")))
+            let retry = b.pages.find({ p => p.role == .Child(top) && p.child == 5 && p.number != failing && p.number != child_num }) ?? return
+            assert retry.made_at == "https://b.example/old" && retry.initiator is .Some(x) && x.url == "https://b.example/old"
+        }
+    } }
+}
+
+test "a page that leads a tab or a file keeps its address and space with it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (_, src) = b.pretend_tab("file:///a/b.html")
+            assert b.net.place(src, "file:///a/b.html", .Local, .None, b.who_at(src))
+            let via = b.initiator_of(src) ?? return
+            let id = b.open_tab("https://c.example/next", true, 0, 0, 0, .Some(via.clone()))
+            let t = b.tab(id) ?? 0
+            assert b.tabs[t].going is .Some(g) && g.by_page && g.via is .Some(x) && x.space is .Local
+            let (id2, _) = b.pretend_tab("https://d.example/")
+            b.visit(id2, "https://e.example/", .Some(via.clone()))
+            let t2 = b.tab(id2) ?? 0
+            assert b.tabs[t2].going is .Some(g) && g.by_page && g.via is .Some(x) && x.url == "file:///a/b.html"
+            // A file asked for once more keeps who led to it.
+            b.fetch_file(id2, .Some(src), "f.bin", typed("https://a.example/f.bin"))
+            let k = b.downloads.len() - 1
+            assert b.downloads[k].lead is .Some(x) && x.url == "file:///a/b.html" && x.space is .Local
+            let did = b.downloads[k].id
+            b.stop_download(did)
+            b.retry_download(did)
+            let nk = b.downloads.len() - 1
+            assert b.downloads[nk].lead is .Some(x) && x.url == "file:///a/b.html" && x.space is .Local
+        }
+    } }
+}
