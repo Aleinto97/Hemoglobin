@@ -1907,15 +1907,15 @@ priv const FRAMES: [str; 19] = [
     "border-right-color", "border-bottom-color", "border-left-color",
 ]
 
-/// The colour behind the text of an element: those of all that it is in, up to `end`, on something that has the colour `paper`.
-priv fn ground_behind(p: page.Page, n: dom.NodeId, end: dom.NodeId, paper: css.Color) -> css.Color {
+/// The colour behind the text of an element: those of all that it is in.
+priv fn ground_behind(p: page.Page, n: dom.NodeId) -> css.Color {
     let all: Vec<css.Color> = []
     let x = n
-    while x.is_some() && x != end {
+    while x.is_some() {
         all.push(p.css.style(x).background_color)
         x = css.flat_parent(p.dom, x)
     }
-    let out = paper.exact()
+    let out = layout.paper_color(p.dom, p.css).exact()
     while (try all.pop()) is .Ok(c) {
         let (over, share) = (c.exact(), (c.rgba & 255).to_f32() / 255.0)
         for i in 0..3u64 { out[i] += (over[i] - out[i]) * share }
@@ -1923,15 +1923,33 @@ priv fn ground_behind(p: page.Page, n: dom.NodeId, end: dom.NodeId, paper: css.C
     css.Color.near(out)
 }
 
+/// What that is in a copy: the ground of the nearest that has one and goes along, or white paper. `end`: what is around all that is copied.
+priv fn paper_under(p: page.Page, n: dom.NodeId, end: dom.NodeId) -> css.Color {
+    let x = n
+    while x.is_some() && x != end {
+        if p.css.style(x).background_color.rgba & 255 != 0 { return ground_behind(p, x) }
+        x = css.flat_parent(p.dom, x)
+    }
+    css.WHITE
+}
+
+/// How an element looks, for a copy. Its ground is what one sees there, or nothing if it has none: LibreOffice takes each colour that lets something through for nearly black, and
+/// many websites say of their links that they have no ground.
+priv fn look_text(p: page.Page, n: dom.NodeId, prop: css.Prop) -> str {
+    let s = p.css.style(n)
+    let through = s.background_color.rgba & 255
+    if prop != .BackgroundColor || through == 255 { p.css.value_text(p.fonts, s, prop) } else if through == 0 { "" } else { css.color_text(ground_behind(p, n)) }
+}
+
 /// Whether a copy says which colour the text of an element has. Elsewhere it stands on white. Light text there needs its dark ground, and if that stays behind, the colour does, too. If
-/// only the ground goes along, so does the colour. `said`: a rule of the page gives it. `end`: what is around all that is copied.
+/// only the ground goes along, so does the colour. `said`: a rule of the page gives it.
 priv fn takes_ink(p: page.Page, n: dom.NodeId, said: bool, end: dom.NodeId) -> bool {
     let s = p.css.style(n)
     if !said && s.background_color.rgba & 255 == 0 { return false }
-    let paper = ground_behind(p, n, end, css.WHITE)
+    let paper = paper_under(p, n, end)
     let there = layout.contrast(s.color, paper)
     // WCAG wants 3 at least, for large text. What is as pale on the page was meant to be.
-    if said { there >= 3.0 || there >= layout.contrast(s.color, ground_behind(p, n, dom.NONE, layout.paper_color(p.dom, p.css))) } else { there >= 3.0 && layout.contrast(css.BLACK, paper) < 3.0 }
+    if said { there >= 3.0 || there >= layout.contrast(s.color, ground_behind(p, n)) } else { there >= 3.0 && layout.contrast(css.BLACK, paper) < 3.0 }
 }
 
 /// Writes how an element looks into the `style` attribute of a copy of it.
@@ -1943,7 +1961,8 @@ priv fn write_look(mut p: page.Page, n: dom.NodeId, copy: dom.NodeId, end: dom.N
         let prop = p.css.find_prop(name) ?? continue
         let said = p.css.cascade.who_says(n, prop) == .Some(true)
         if !(if name == "color" { takes_ink(p, n, said, end) } else { said }) || own_css(mut p, copy, name) != "" { continue }
-        all.push((name.clone(), p.css.value_text(p.fonts, p.css.style(n), prop)))
+        let value = look_text(p, n, prop)
+        if value != "" { all.push((name.clone(), value)) }
     }
     if !all.is_empty() { put_all_css(mut p, copy, all) }
 }
@@ -1958,12 +1977,12 @@ priv fn drop_looks(mut p: page.Page, all: Vec<dom.NodeId>) {
         for name in LOOKS {
             let prop = p.css.find_prop(name) ?? continue
             let own = own_css(mut p, n, name)
-            if own != "" { looks.push((n, prop, name.clone(), own, p.css.value_text(p.fonts, p.css.style(n), prop))) }
+            if own != "" { looks.push((n, prop, name.clone(), own, look_text(p, n, prop))) }
         }
     }
     for (n, _, name, _, _) in looks { put_css(mut p, n, name, "") }
     p.update_styles()
-    for (n, prop, name, own, shown) in looks { if p.css.value_text(p.fonts, p.css.style(n), prop) != shown { put_css(mut p, n, name, own) } }
+    for (n, prop, name, own, shown) in looks { if look_text(p, n, prop) != shown { put_css(mut p, n, name, own) } }
 }
 
 // --- Lines as they are laid out -----------------------------------------------------------------
