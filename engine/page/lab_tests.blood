@@ -556,6 +556,7 @@ fn Lab.hear(mut l: Lab) {
             .Zooms(by) => l.said.push("zooms $by")
             .Pulls(by) => l.said.push("pulls $by")
             .Found { count, at, .. } => l.said.push("found $at of $count")
+            .FindIn(child) => l.said.push("find in $child")
             .Child(c) => l.said.push("child ${c.id} ${c.url}${if c.source is .Some(m) { " with ${if m.type.starts_with("text/html") { "" } else { "${m.type} " }}${std.text.from_utf8_lossy(m.data)}" } else { "" }} ${c.view.width.to_u32()}x${c.view.height.to_u32()}")
             .ChildView { id, view } => l.said.push("view $id ${view.width.to_u32()}x${view.height.to_u32()}")
             .ChildInput { id, input } => l.said.push("input $id ${match unpacked(input) { .Mouse(m) => "mouse ${m.x.to_i32()} ${m.y.to_i32()}", .MouseRests { x, y } => "rests ${x.to_i32()} ${y.to_i32()}", .Focused(on) => "focus $on", .Key(k) => "key ${k.key} ${k.number}", .InView(part) => if part is .Some(g) { "in view ${g.x.to_i32()},${g.y.to_i32()},${g.width.to_i32()}x${g.height.to_i32()}${if g.is_clear { " clear" } else { "" }}" } else { "in view no" }, _ => "other" }}")
@@ -6790,6 +6791,32 @@ test "finding text goes from place to place" {
     for step in [FindStep.View, .Look] { l.p.hear(.Find { text: "fish", step }, l.now) }
     l.run(100.0)
     assert l.eval("getSelection().toString()") == "\"\""
+}
+
+test "finding text begins where somebody is, if they see that" {
+    let l = played("<p>1 fish</p><p id=a>2 fish</p><textarea id=t>3 fish 4 fish</textarea><div id=e contenteditable><p>5 fish</p><p id=b>6 fish</p></div><div id=h><i>7 fish</i></div><p style='margin-top: 2000px'>8 fish</p><iframe id=f srcdoc=x></iframe><script>h.attachShadow({ mode: 'open' }).innerHTML = '<p>7 fish</p>'; const pick = (n, from, to) => getSelection().setBaseAndExtent(n.firstChild, from, n.firstChild, to)</script>")
+    for (does, want) in [
+        ("", 1u32), ("pick(a, 0, 0)", 2), ("pick(a, 6, 2)", 2), ("pick(a, 3, 3)", 3), ("t.focus(); t.setSelectionRange(2, 2)", 3), ("t.focus(); t.setSelectionRange(3, 12)", 4),
+        ("t.focus(); t.setSelectionRange(13, 13)", 5), ("e.focus(); pick(b, 0, 0)", 6), ("e.focus(); pick(b, 6, 6)", 7), ("pick(h.shadowRoot.firstChild, 6, 6)", 8),
+        // Nobody sees the caret there any more.
+        ("pick(a, 3, 3); scrollTo(0, 1900)", 8), ("f.focus()", 0),
+    ] {
+        let _ = l.eval("document.activeElement.blur(); getSelection().removeAllRanges(); scrollTo(0, 0); $does")
+        l.said.clear()
+        for text in ["f", "fi", "fish"] { l.p.hear(.Find { text: text.clone(), step: .View }, l.now) }
+        l.run(50.0)
+        let found = [x.clone() for x in l.said if x.starts_with("found")]
+        assert "$does ${std.text.join(found, ", ")}" == "$does found $want of 8, found $want of 8, found $want of 8"
+        assert l.said.contains("find in 1") == (want == 0)
+        l.p.hear(.Find { text: "", step: .Look }, l.now)
+    }
+    // Other words go on from the last place that somebody went to.
+    let _ = l.eval("document.activeElement.blur(); pick(a, 0, 0)")
+    for (text, step) in [("fish", FindStep.View), ("fish", .Next), ("fish", .Next), ("4 f", .View)] { l.p.hear(.Find { text: text.clone(), step }, l.now) }
+    l.said.clear()
+    l.p.hear(.Find { text: "fish", step: .View }, l.now)
+    l.run(50.0)
+    assert l.said.contains("found 4 of 8")
 }
 
 test "finding text again after closing goes on from the match that stayed selected" {
