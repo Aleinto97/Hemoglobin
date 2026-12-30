@@ -473,7 +473,8 @@ priv fn Work.leading(mut w: Work, b: BoxId, width: f32) -> Margins {
     let (out, at) = (w.margin_at(b, false), b)
     loop {
         if w.is_apart(at) || w.corner(at).1 > 0.0 || w.info[at.i].passage.is_some() { return out }
-        if w.info[at.i].was.is_some() && w.info[at.i].flowed is .Some(x) { return out.join(x.top) }
+        let k = w.info[at.i].flowed
+        if w.info[at.i].was.is_some() && k != 0 { return out.join(w.flows[k - 1].top) }
         let space = w.info[at.i].last
         w.open_up(at)
         w.info[at.i].last = space
@@ -540,7 +541,8 @@ priv fn Work.flow_block(mut w: Work, c: BoxId, b: BoxId, mut f: Flow, left: f32,
     if room.height is .None && w.d.quirks && w.info[b.i].role != .TableCell { room.height = w.quirk_height(c, inner.height) }
     if !same || w.columned > 0 || !w.flow_again(c, mut f, x + to_x, room) {
         let (space, was) = (w.info[c.i].last, w.info[c.i].was)
-        let is_wider = w.info[c.i].flowed is .Some(x) && x.room.width != room.width
+        let prior = w.info[c.i].flowed
+        let is_wider = prior != 0 && w.flows[prior - 1].room.width != room.width
         w.open_up(c, is_wider)
         w.info[c.i].last = space
         if w.shallow && was.is_some() {
@@ -558,13 +560,18 @@ priv fn Work.flow_block(mut w: Work, c: BoxId, b: BoxId, mut f: Flow, left: f32,
         f.across = across
         // They are gone for good.
         if w.drops_margins(c) { f.since.top = f.since.top.hard() }
-        w.info[c.i].flowed = if f.bare { .None } else { f.done_since(room) }
-        if w.info[c.i].flowed is .Some(x) { w.info[c.i].flowed = w.note_floats(x, f, first, waits, letter, w.t.boxes[c.i].x + to_x) }
+        if !f.bare && f.done_since(room) is .Some(done) && w.note_floats(done, f, first, waits, letter, w.t.boxes[c.i].x + to_x) is .Some(now) {
+            if prior > w.old_flows { w.flows[prior - 1] = now } else {
+                w.flows.push(now)
+                w.info[c.i].flowed = w.flows.len().to_u32()
+            }
+        } else { w.info[c.i].flowed = 0 }
         w.info[c.i].baselines = NOT_ASKED
         f.since = before.and(f.since)
     }
     f.hold = hold
-    let own = w.margin_at(c, false).join(if w.info[c.i].flowed is .Some(x) { x.top } else { NO_MARGINS })
+    let k = w.info[c.i].flowed
+    let own = w.margin_at(c, false).join(if k != 0 { w.flows[k - 1].top } else { NO_MARGINS })
     w.end_block(c, mut f, depth, height, inner.height, cleared, if is_held { .Some(own) } else { .None })
 }
 
@@ -621,7 +628,9 @@ priv fn Work.sees_same(w: Work, x: Flowed, f: Flow, left: f32, y: f32, from: f32
 /// `left`: where the content of `c` begins.
 priv fn Work.flow_again(mut w: Work, c: BoxId, mut f: Flow, left: f32, room: Inner) -> bool {
     if w.info[c.i].was.is_none() || f.beside.is_some() { return false }
-    let .Some(x) = w.info[c.i].flowed else { return false }
+    let flow = w.info[c.i].flowed
+    if flow == 0 { return false }
+    let x = w.flows[flow - 1]
     // An empty list item is as high as its bullet, which only shows from inside.
     if x.room != room || f.lines_left > 0 || f.last_line.is_some() || !f.waiting.is_empty() || !x.solid && w.info[c.i].role == .ListItem { return false }
     let y = f.floor ?? f.y + f.with(x.top).sum()
@@ -652,11 +661,13 @@ priv fn Work.flow_again(mut w: Work, c: BoxId, mut f: Flow, left: f32, room: Inn
 /// Goes on behind block `c`, which has to be made in the next round, as if it came out as the last time: or all that follows would stand elsewhere until then,
 /// and beside other floats. `was`: its box in the last layout.
 priv fn Work.flow_past(mut w: Work, c: BoxId, was: BoxId, mut f: Flow, left: f32) {
-    let .Some(x) = w.info[c.i].flowed else {
+    let flow = w.info[c.i].flowed
+    if flow == 0 {
         w.settle(mut f)
         f.y += (w.old.boxes[was.i].height - w.around(c).1).max(0.0)
         return
     }
+    let x = w.flows[flow - 1]
     f.add(x.top)
     if !x.solid { return }
     w.settle(mut f)
