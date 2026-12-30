@@ -114,7 +114,7 @@ fn lab_of(files: [(str, str)], o: Opening, view: View = LAB_VIEW) -> Lab {
     let l = Lab { p: Page.new(), files: files.to_vec() }
     l.p.hear(.Start { view, seed: [1, 2, 3], picture: .Frames, around: .None }, l.now)
     let url = files[0].0.clone()
-    l.p.hear(.Open(Opening { url: url.clone(), local_shelf: "local", session_shelf: "session", ..o.clone() }), l.now)
+    l.p.hear(.Open(Opening { url: url.clone(), local_shelf: if url.starts_with("data:") { "" } else { "local" }, session_shelf: "session", ..o.clone() }), l.now)
     l.answer(Request {
         id: 0, url: move url, method: "GET", headers: [], body: [], purpose: .Document, mode: .Navigate, credentials: .Include,
         redirect: .Follow, cache: .Default, referrer: "", referrer_policy: "", integrity: "",
@@ -2068,6 +2068,8 @@ test "navigation knows the history of the window, and scripts can take over wher
     assert l.eval("[location.pathname, history.length, said.splice(0).join()].join(' ')") == "\"/x 2 push,/x,true,a,,currententrychange,works,navigatesuccess\""
     let _ = l.eval("f.submit()")
     assert l.eval("[location.pathname, said.splice(0).join()].join(' ')") == "\"/f push,/f,true,f,q,1,currententrychange,works,navigatesuccess\"" && !l.said.any({ x => x.contains("POST") })
+    // The browser takes no address that is this long, whoever does it.
+    assert l.eval("(() => { let may; n.addEventListener('navigate', e => { may = e.canIntercept; e.preventDefault() }, { once: true }); location.search = 'x'.repeat(2 ** 21); said.length = 0; return may })()") == "false"
     // What it promises, what an entry keeps, and one that is gone.
     assert l.eval("const old = n.currentEntry; let gone = 0; old.ondispose = () => gone++; n.navigate('/y', { history: 'replace', state: { a: 1 } }).finished.then(e => [e === n.currentEntry, e.getState().a, e.key === old.key, old.index, gone].join())") == "\"true,1,true,-1,1\""
     let _ = l.eval("said.length = 0; n.onnavigate = e => { if (e.navigationType === 'traverse') said.push(e.destination.key === n.entries()[1].key, e.canIntercept); e.preventDefault() }; onpopstate = () => said.push('popstate')")
@@ -5289,6 +5291,38 @@ test "a box that a script takes out and puts back begins at its start, however s
     }
 }
 
+test "the caret of a field is where the next letter goes, on the last pixel at the most, whatever hint or direction it has" {
+    let l = played("""
+        <style>body { margin: 0; font: 20px/40px sans-serif } input, textarea, div { display: block; box-sizing: border-box; width: 100px; height: 60px; margin: 0; border: 0; padding: 0 10px; font: inherit; caret-color: #00f; caret-animation: manual; outline: none; resize: none } .small::placeholder { font-size: 9px }</style>
+        <span id=s>x</span><script>const tall = s.getBoundingClientRect().height; s.remove(); const at = (x, y) => [x, y - tall / 2, x + 1, y + tall / 2].join(' '), put = html => { document.body.innerHTML = html; const e = document.body.firstChild; e.focus(); e.setSelectionRange?.(e.value.length, e.value.length) }</script>
+        """)
+    for (field, where) in [
+        ("<input>", "10, 30"), ("<input style='text-align: center'>", "50, 30"), ("<input style='text-align: center' placeholder=hint>", "50, 30"), ("<input style='text-align: right'>", "89, 30"), ("<input style='text-align: end' placeholder=hint>", "89, 30"),
+        ("<input dir=rtl>", "89, 30"), ("<input dir=rtl style='text-align: left'>", "10, 30"), ("<input style='text-indent: 20px'>", "30, 30"), ("<input class=small placeholder=hint>", "10, 30"), ("<input style='text-align: right' value=x>", "89, 30"),
+        ("<textarea></textarea>", "10, 20"), ("<textarea style='align-content: center'></textarea>", "10, 30"), ("<textarea style='align-content: end; text-align: center' placeholder=hint></textarea>", "50, 40"),
+        ("<textarea style='align-content: center; line-height: 20px'>\n\n</textarea>", "10, 40"),
+    ] {
+        let _ = l.eval("put(`$field`)")
+        l.run(100.0)
+        let want = l.eval("at($where)")
+        assert "$field $want" == "$field \"${l.blue()}\""
+    }
+    // Hebrew: at both ends it is where the line begins and ends, and between the first two letters to the left of the first.
+    for (field, places) in [
+        ("<input value='שלום'>", "[10, 10 + 3 * w, 10 + 4 * w]"), ("<input dir=rtl value='שלום'>", "[89, 90 - w, 90 - 4 * w]"), ("<div contenteditable style='display: inline-block'>שלום</div>", "[10, 10 + 3 * w, 10 + 4 * w]"),
+    ] {
+        for k in 0..3u32 {
+            let _ = l.eval("put(`$field`); { const e = document.body.firstChild, at = [0, 1, 4][$k]; if (e.value) e.setSelectionRange(at, at); else getSelection().collapse(e.firstChild, at) }")
+            l.run(100.0)
+            let want = l.eval("(() => { const e = document.body.appendChild(document.createElement('span')); e.textContent = 'שלום'; const w = e.getBoundingClientRect().width / 4; e.remove(); return Math.floor($places[$k]) })()")
+            let got = l.blue()
+            assert "$field $k $want" == "$field $k ${got[..got.find(" ") ?? 0]}"
+            // An input method shows its words there, too.
+            assert "$field $k $want" == "$field $k ${if l.p.web.input.caret is .Some(c) { c.x.floor().to_i32() } else { -1 }}"
+        }
+    }
+}
+
 test "each page of a text begins with the line of the caret" {
     let l = played("""
 <style>body { margin: 0 } textarea, div { font: 10px/20px monospace; border: 0; padding: 0; width: 200px; overflow: auto } p { margin: 0 }</style><p style="height: 300px"></p><textarea id=a style="height: 100px"></textarea><div id=b contenteditable style="height: 100px"></div>
@@ -5827,10 +5861,12 @@ test "whoever waits goes on while the page leads to the next one, and hears ther
 }
 
 test "a file has a storage, and what has no origin has none" {
-    for (address, want) in [("file:///a.html", "kept"), ("data:text/html,x", "SecurityError")] {
+    for (address, want) in [("file:///a.html", "kept,1,0,false"), ("data:text/html,x", "SecurityError,SecurityError,0,true")] {
         let l = lab_of([(address.clone(), "<p>x")], Opening { url: address.clone(), ..Opening.blank() })
         l.run(200.0)
-        assert l.eval("(() => { try { localStorage.a = 'kept'; return localStorage.a } catch (e) { return e.name } })()") == "\"$want\""
+        let _ = l.eval("var said = [() => (localStorage.a = 'kept', localStorage.a), () => indexedDB.open('x', 1) instanceof IDBRequest ? 1 : 0, () => (document.cookie = 'a=1', document.cookie.length)].map(f => { try { return f() } catch (e) { return e.name } }); navigator.storage.persisted().then(() => said.push(false), () => said.push(true)); 0")
+        l.run(200.0)
+        assert l.eval("said.join()") == "\"$want\""
     }
     // Nor does a file have a service worker, but asking for one ends no script.
     let l = lab_of([("file:///a.html", "<script>const { serviceWorker: w } = navigator; for (const x of [w.register('b.js'), w.getRegistration(), w.getRegistrations()]) x.catch(e => console.log(e.name)); w.ready</script>")], Opening { url: "file:///a.html", ..Opening.blank() })
