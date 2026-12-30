@@ -151,7 +151,7 @@ On Linux screen readers such as Orca read the pages and the window itself over A
 
 `F12` opens developer tools beside the page or below it: its elements with the CSS rules behind each, a console, and its requests with what went out and came back. "Inspect" in the menu of the right button goes to one element, and `Ctrl+Shift+C` picks one. An agent in the same tab knows what you picked: "make this one wider" is enough.
 
-Two fingers on a touchpad, or on a touch screen, bring a page as near as they go apart. It stays as it was laid out, and two fingers move over it. `Ctrl+0` goes back to your usual zoom. Under "Look" in the settings you can set it for all websites, from 50 to 200 percent. `Ctrl` with `+` or `-` changes it for one website. On a touch screen a finger scrolls and taps, one that stays opens the menu, and two quick taps zoom in on text or lead back. Pages find out that there is a touch screen and hear up to ten fingers at once.
+Two fingers on a touchpad, or on a touch screen, bring a page as near as they go apart. It stays as it was laid out, and two fingers move over it. Where nothing scrolls sideways, two fingers that go there on a touchpad lead back or forward, on macOS and with Wayland. `Ctrl+0` goes back to your usual zoom. Under "Look" in the settings you can set it for all websites, from 50 to 200 percent. `Ctrl` with `+` or `-` changes it for one website. On a touch screen a finger scrolls and taps, one that stays opens the menu, and two quick taps zoom in on text or lead back. Pages find out that there is a touch screen and hear up to ten fingers at once.
 
 ## Test with it
 

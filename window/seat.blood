@@ -34,6 +34,9 @@ struct Seat {
     /// millisecond, by the clock of the last step.
     priv strokes: Vec<(u32, f32, f32)> = []
     priv swing: Option<(f32, f32, u64)> = .None
+    /// How far they went since they came: sideways, and up or down.
+    priv across: f32 = 0.0
+    priv down: f32 = 0.0
     /// A keymap that nobody has read yet: its file, and its size.
     keymap: Option<(i32, u64)> = .None
     /// The key that is held down, when it comes again, and nanoseconds until it does that the first time and from then on.
@@ -231,7 +234,11 @@ priv fn listen_to(mut d: Display, id: u32) -> bool {
 priv fn hear_pointer(mut d: Display, mut events: Vec<Event>, what: u16, m: [u8]) {
     let (a, b, c) = (word_at(m, 8), word_at(m, 12), word_at(m, 16))
     let _ = listen_to(mut d, 0)
-    if what < 4 { d.way.seat.swing = .None }
+    if what < 4 {
+        d.way.seat.swing = .None
+        d.way.seat.across = 0.0
+        d.way.seat.down = 0.0
+    }
     // The left button is all that the shadow takes.
     if what > 2 && is_on_shade(d) {
         if what == 3 && c == 0x110 && word_at(m, 20) != 0 { pull_edge(mut d, a) }
@@ -390,12 +397,21 @@ priv fn end_roll(mut d: Display, mut events: Vec<Event>) {
     let has_clicks = r.clicks_x != 0 || r.clicks_y != 0
     let (x, y, time) = (r.x.to_f64(), r.y.to_f64(), d.time)
     let step = if r.source == 1 || r.source == 2 { (FINGER_STEP / WHEEL_STEP).to_f64() } else { 0.1 }
+    if r.source == 1 {
+        d.way.seat.across += r.x.abs()
+        d.way.seat.down += r.y.abs()
+    }
+    // Nobody goes as straight as a ruler.
+    let leads = r.source == 1 && d.way.seat.across > 2.0 * d.way.seat.down
     if has_clicks { take_roll(d, mut events, spot_of(d), r.clicks_x.to_f64() / 120.0, r.clicks_y.to_f64() / 120.0, true) }
-    else if x != 0.0 || y != 0.0 { take_roll(d, mut events, spot_of(d), x * step, y * step, false) }
+    else if x != 0.0 || y != 0.0 { take_roll(d, mut events, spot_of(d), x * step, y * step, false, leads) }
     if r.source != 1 { return }
     d.way.seat.swing = .None
     d.way.seat.strokes.retain({ s => time.wrapping_sub(s.0) <= STROKE })
     if !r.is_over { return d.way.seat.strokes.push((time, r.x, r.y)) }
+    d.way.seat.across = 0.0
+    d.way.seat.down = 0.0
+    add(d, mut events, d.way.seat.hand.over, .Lifted)
     let all = std.mem.take(mut d.way.seat.strokes)
     if all.len() < 3 { return }
     // The first one says when it began, not how fast it was.
