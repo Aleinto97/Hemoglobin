@@ -1,0 +1,219 @@
+/// What machine code has Blood do: `jit.Helper`. Each of these gets the place of an instruction, and answers where the script goes on, or `jit.because` why it can't go on there. An instruction
+/// that comes here is one that its machine code couldn't do, so what is most likely then comes first.
+namespace js
+
+/// In the order of their numbers in `jit`.
+@inline(always)
+priv fn helpers() -> [jit.Helper; 13] {
+    [
+        jit.Helper { go: help }, jit.Helper { go: help_call }, jit.Helper { go: help_return }, jit.Helper { go: help_getter }, jit.Helper { go: help_closure }, jit.Helper { go: help_object }, jit.Helper { go: help_scope },
+        jit.Helper { go: help_array }, jit.Helper { go: help_empty }, jit.Helper { go: help_item }, jit.Helper { go: help_put_item }, jit.Helper { go: help_add }, jit.Helper { go: help_switch },
+    ]
+}
+
+/// Whether it is time to look around, which is for whoever runs all of this.
+@inline(always)
+priv fn is_late(vm: Vm) -> bool { vm.exec.fuel <= 1 || vm.debt >= vm.debt_limit }
+
+/// What an instruction for `interpret_more` and its kin came to.
+@inline(always)
+priv fn went(mut p: page.Page, r: Result<bool, Throw>) -> u64 {
+    let to = p.vm.exec.pc.to_u64()
+    match r {
+        .Ok(is_over) => if is_over { jit.because(jit.ENDED, to) } else { to }
+        .Err(e) => {
+            p.vm.exec.machine.threw = e.value
+            jit.because(jit.THREW, to)
+        }
+    }
+}
+
+/// Does any instruction, as `interpret` does it.
+@inline(never)
+@overflow(wrap)
+priv fn help(mut p: page.Page, commons: Option<view Commons>, at: u64) -> u64 {
+    let (pc, base) = (at, p.vm.exec.base.to_u64())
+    if !p.vm.exec.code[at].kind().is_never_quick() && run_quick(mut p.vm, commons, mut pc, mut base, true, true) { return pc }
+    if is_late(p.vm) { return jit.because(jit.NOT_DONE, pc) }
+    help_slowly(mut p, pc)
+}
+
+/// The same for one that isn't quick.
+@inline(never)
+@overflow(wrap)
+priv fn help_slowly(mut p: page.Page, at: u64) -> u64 {
+    let w = p.vm.exec.code[at]
+    let from = (at + 1).to_u32()
+    p.vm.exec.pc = from
+    let r: Result<bool, Throw> = try {
+        match w.kind() {
+            .Call => {
+                p.vm.exec.fuel -= 1
+                start_call(mut p, w)?
+                false
+            }
+            .Return => {
+                p.vm.exec.fuel -= 1
+                end_call(mut p, if w.op & OF_SPECIAL == 0 { p.vm.exec.stack[p.vm.exec.base + w.a.to_u32()] } else { constant_of(w) })?
+            }
+            .Each => begin_each(mut p)?
+            _ => {
+                let is_over = if w.op.to_u64() & 0xFF < Op.index(.NewObject) { interpret_more(mut p, w)? } else { interpret_rest(mut p, w)? }
+                if p.vm.exec.pc < from { p.vm.exec.fuel -= 1 }
+                is_over
+            }
+        }
+    }
+    went(mut p, r)
+}
+
+/// Whether `run_quick` never does these, of those that are frequent.
+@inline(always)
+priv fn Op.is_never_quick(op: Op) -> bool { op is .New | .CallBuiltin | .Each | .Names | .Home | .PutItem | .Callee | .ReturnThis | .NewTarget | .SetOuter | .InitFields | .GetSuper | .SuperCall | .MakeRegExp }
+
+/// `Call` of what isn't a function of a script here. The arguments are in place.
+@inline(never)
+@overflow(wrap)
+priv fn help_call(mut p: page.Page, commons: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base.to_u64())
+    let first = base + w.b.to_u64()
+    let f = p.vm.exec.stack[first]
+    if f.is_obj() {
+        let (quick, next) = (p.vm.objs[f.index()].quick, at + if w.op & WITH != 0 { 2 } else { 1 })
+        if !(quick is .None | .Script | .Special) && p.vm.call_quick(quick, first, w.c.to_u64(), base + w.a.to_u64()) { return next }
+        if !(quick is .Special | .Call) && p.vm.objs[f.index()].kind is .Native(g) && !is_late(p.vm) {
+            p.vm.exec.pc = next.to_u32()
+            p.vm.exec.fuel -= 1
+            let r: Result<bool, Throw> = try {
+                call_builtin(mut p, f, g.call, g.data, first.to_u32(), w.c.to_u32(), w.a.to_u32())?
+                false
+            }
+            return went(mut p, r)
+        }
+    }
+    help(mut p, commons, at)
+}
+
+/// `Return`, where the call isn't one from a script. Most are of what an array does with each of its elements, and that goes round, or of `new`.
+@inline(never)
+@overflow(wrap)
+priv fn help_return(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    if is_late(p.vm) { return jit.because(jit.NOT_DONE, at) }
+    let w = p.vm.exec.code[at]
+    let (v, n) = (if w.op & OF_SPECIAL == 0 { p.vm.exec.stack[p.vm.exec.base + w.a.to_u32()] } else { constant_of(w) }, p.vm.exec.depth - 1)
+    let (kind, to) = (p.vm.exec.frames[n].kind, p.vm.exec.frames[n].to)
+    if kind == .Each && p.vm.goes_round(v) {
+        p.vm.exec.fuel -= 1
+        return p.vm.exec.pc.to_u64()
+    }
+    if kind is .Plain | .Construct && to != NOWHERE && p.vm.exec.frames[n].realm == p.vm.realm {
+        if kind == .Construct && !v.is_obj() {
+            v = p.vm.exec.stack[p.vm.exec.base + THIS_REGISTER]
+            learn_room(p.vm.objs, mut p.vm.exec.codes, p.vm.exec.frames[n].code, v)
+        }
+        p.vm.exec.depth = n
+        p.vm.exec.base = p.vm.exec.frames[n].base
+        p.vm.exec.top = p.vm.exec.frames[n].top
+        p.vm.exec.stack[p.vm.exec.base + to] = v
+        return p.vm.exec.frames[n].pc.to_u64()
+    }
+    help_slowly(mut p, at)
+}
+
+@inline(never)
+priv fn help_getter(mut p: page.Page, commons: Option<view Commons>, at: u64) -> u64 {
+    let to = p.vm.call_getter(at, p.vm.exec.base.to_u64())
+    if to == NOWHERE { help(mut p, commons, at) } else { to.to_u64() }
+}
+
+/// `x[k]`: not an element that is there of a real array, and nothing that `Vm.lookups` knows by its name.
+@inline(never)
+@overflow(wrap)
+priv fn help_item(mut p: page.Page, commons: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base.to_u64())
+    let (x, k) = (p.vm.exec.stack[base + w.b.to_u64()], p.vm.exec.stack[base + w.c.to_u64()])
+    let v = EMPTY
+    if x.is_obj() {
+        let i = near_whole(k.as_num()).to_u32()
+        if i.to_f64() == k.as_num() {
+            let cell: view ObjCell = p.vm.objs[x.index()]
+            match cell.kind {
+                .View(s) => { v = peek_view(p.vm.buffers, s, i.to_u64()) }
+                .Array => {
+                    if i < cell.items.len() { v = cell.items[i] }
+                    if v == EMPTY && i < 0x8000_0000 && p.vm.bare_epoch == p.vm.epoch && p.vm.bare_proto == p.vm.shapes[cell.shape].proto { v = UNDEFINED }
+                }
+                .Plain if i < 0x8000_0000 => { v = seen_prop(p.vm.objs, p.vm.slots, p.vm.shapes, p.vm.lookups, x, Key.from_index(i), false) }
+                _ => {}
+            }
+        }
+    } else {
+        let u = unit_at(p.vm.strs, x, k)
+        if u < 128 { v = p.vm.ascii_strs[u].value() }
+    }
+    if v == EMPTY { return help(mut p, commons, at) }
+    p.vm.exec.stack[base + w.a.to_u64()] = v
+    at + 1
+}
+
+/// `x[k] = v`: not an element that is there of a real array.
+@inline(never)
+@overflow(wrap)
+priv fn help_put_item(mut p: page.Page, commons: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base.to_u64())
+    let (x, k, v) = (p.vm.exec.stack[base + w.a.to_u64()], p.vm.exec.stack[base + w.b.to_u64()], p.vm.exec.stack[base + w.c.to_u64()])
+    if x.is_obj() && !(p.vm.objs[x.index()].kind is .View(_)) && p.vm.write_plain(x.as_obj(), k, v) { at + 1 } else { help(mut p, commons, at) }
+}
+
+/// `x + y` where one of them is no number.
+@inline(never)
+@overflow(wrap)
+priv fn help_add(mut p: page.Page, commons: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base.to_u64())
+    let (x, y) = (p.vm.exec.stack[base + w.b.to_u64()], if w.kind() == .AddInt { Value { bits: signed(w.c).to_bits() } } else { p.vm.exec.stack[base + w.c.to_u64()] })
+    if p.vm.add_texts(x, y, base + w.a.to_u64()) { at + 1 } else { help(mut p, commons, at) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn help_switch(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    let (w, base, table) = (p.vm.exec.code[at], p.vm.exec.base.to_u64(), p.vm.exec.code[at + 1].bits())
+    if p.vm.switch_target(table, p.vm.exec.stack[base + w.a.to_u64()]) is .Some(to) { to.to_u64() } else { at + 2 }
+}
+
+@inline(never)
+priv fn help_closure(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base)
+    let (scope, home) = (p.vm.exec.stack[base + w.b.to_u32()].as_obj(), if w.c == 0 { NO_OBJECT } else { p.vm.exec.stack[base + w.c.to_u32()].as_obj() })
+    p.vm.exec.stack[base + w.a.to_u32()] = p.vm.new_function(p.vm.exec.code[at + 1].low(), scope, home).value()
+    at + 2
+}
+
+@inline(never)
+priv fn help_object(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base)
+    p.vm.exec.stack[base + w.a.to_u32()] = p.vm.make_object(p.vm.exec.code[at + 1].bits(), base + w.b.to_u32()).value()
+    at + 2
+}
+
+@inline(never)
+priv fn help_scope(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    let (w, base, more) = (p.vm.exec.code[at], p.vm.exec.base, p.vm.exec.code[at + 1].bits())
+    p.vm.exec.stack[base + w.a.to_u32()] = p.vm.new_scope(p.vm.exec.stack[base + w.b.to_u32()].as_obj(), more.to_u32(), more.to_u32() - w.c.to_u32(), (more >> 32).to_u32()).value()
+    at + 2
+}
+
+@inline(never)
+priv fn help_array(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base.to_u64())
+    let items = p.vm.take_from_stack(base + w.b.to_u64(), w.c.to_u64())
+    p.vm.exec.stack[base + w.a.to_u64()] = p.vm.new_array(move items).value()
+    at + 1
+}
+
+@inline(never)
+priv fn help_empty(mut p: page.Page, _: Option<view Commons>, at: u64) -> u64 {
+    let (w, base) = (p.vm.exec.code[at], p.vm.exec.base)
+    p.vm.exec.stack[base + w.a.to_u32()] = p.vm.new_object().value()
+    at + 1
+}
