@@ -165,6 +165,22 @@ test "what a frame imports belongs to it, whoever calls the script that does" {
     assert l.checks([("f.contentWindow.get('./x.js').then(m => { heard = m.here + ' ' + m.there }, e => { heard = e.message }); 'later'", "later"), ("heard", "https://a.example/in/page.html https://a.example/in/y.js")]) == ""
 }
 
+test "an address goes by the page of the script that gives it, whichever page settled the promise that the script waited for" {
+    let l = lab_of([
+        ("https://a.example/", "<iframe id=f src=/in/page.html></iframe><script>var heard, go, wait = () => new Promise(r => { go = r }), here = () => { const d = document.body.appendChild(document.createElement('iframe')).contentDocument; d.open(); return d.URL }</script>"),
+        ("https://a.example/in/page.html", "<script>var here = parent.here, own = () => here()</script>"),
+    ], Opening.blank())
+    l.is_near = true
+    l.run(1000.0)
+    let inner = "f.contentWindow"
+    for (script, want) in [
+        ("wait().then(() => { heard = here() }); $inner.setTimeout(go)", ""), ("(async () => { await wait(); heard = here() })(); $inner.setTimeout(go)", ""), ("$inner.setTimeout(() => { heard = $inner.own() })", ""),
+        // A listener is called by nobody but the browser, also when a script of another page sends the event.
+        ("$inner.eval('onping = 0; addEventListener(`ping`, () => { parent.heard = own() })'); $inner.dispatchEvent(new Event('ping'))", "in/page.html"),
+        ("$inner.eval('Promise.resolve().then(() => { parent.heard = own() })')", "in/page.html"),
+    ] { assert l.checks([("heard = 0; $script; 'later'", "later"), ("heard", "https://a.example/$want")]) == "" }
+}
+
 test "a script that was in the empty page of a frame can still import something once the document of the frame is there" {
     let l = lab_of([
         ("https://a.example/", "<iframe id=f src=/page.html></iframe><script>var heard, doc = f.contentDocument, s = doc.createElement('script'); s.nonce = 'n'; s.text = 'var get = name => import(name)'; doc.body.append(s)</script>"),
@@ -433,6 +449,36 @@ test "all windows of a tab know at once how long its history is, and going elsew
     ]) == ""
 }
 
+test "whoever goes to the same address again while it is on its way doesn't start anew, unless a form does or it was called off" {
+    let l = lab("<form id=f action=/next></form>")
+    l.run(100.0)
+    for (does, want) in [("location.href = '/next'", 1u64), ("location.href = '/next'", 1), ("location.assign('/next')", 1), ("f.submit()", 2), ("location.href = '/other'; location.href = '/next'", 3)] {
+        let _ = l.eval(does)
+        l.run(100.0)
+        assert "$does ${l.said.count({ x => x.starts_with("GET https://a.example/next") })}" == "$does $want"
+    }
+    l.p.hear(.Stay, l.now)
+    let _ = l.eval("location.href = '/next'")
+    l.run(100.0)
+    assert l.said.count({ x => x.starts_with("GET https://a.example/next") }) == 4
+}
+
+test "a frame that leads on while it loads, or that is led on in its `load`, leaves no entry behind, whoever clicked before that" {
+    let l = lab_of([
+        ("https://a.example/", "<button id=b onclick=\"f.src = '/leads.html'\">go</button><iframe id=f src=/one.html></iframe>"),
+        ("https://a.example/one.html", "1"), ("https://a.example/one.html?", "1"), ("https://a.example/two.html", "2"), ("https://a.example/three.html", "3"), ("https://a.example/leads.html", "<script>location.href = '/there.html'</script>"),
+    ], Opening.blank())
+    l.is_near = true
+    l.run(1000.0)
+    for does in ["f.onload = () => { f.onload = null; f.src = '/two.html' }; f.src = '/one.html?'", "f.src = '/three.html'"] {
+        let _ = l.eval(does)
+        l.run(500.0)
+    }
+    let _ = l.click("#b")
+    l.run(500.0)
+    assert l.replaced == ["https://a.example/two.html", "https://a.example/there.html"]
+}
+
 test "where a frame goes in the empty page before its first document stays between them" {
     let l = lab_of([("https://a.example/", "<body>"), ("https://a.example/in.html", "<p>in")], Opening.blank())
     l.is_near = true
@@ -566,6 +612,17 @@ test "the mouse in a frame knows its place on the screen, and only pointer event
     for at in ["121,61", "150,61"] { let _ = l.ask(.Mouse { kind: .Move, target: at.clone(), button: 0 }) }
     assert l.eval("f.contentWindow.heard.join()") == "\"10.5 10.5 10.5 121 61 0,10 10 11 121 61 0,25 10.5 25 150 61 29,25 10 25 150 61 29\""
     assert l.eval("[new MouseEvent('x', { clientX: 1.7, clientY: -1.5, movementX: 3.7 }), new PointerEvent('x', { clientX: 1.7, clientY: -1.5 }), new PointerEvent('click', { clientX: 1.7, clientY: -1.5 })].map(e => [e.clientX, e.y, e.movementX].join(' ')).join()") == "\"1 -2 3,1.7 -1.5 0,1 -2 0\""
+}
+
+test "the mouse knows its place on the screen beside and below our bars, however large the page is shown" {
+    let page = "<body style='margin: 0; height: 900px'><script>var heard = []; onmousemove = e => heard.push([e.clientX, e.screenX, e.screenY, e.movementX].join(' '))</script>"
+    let l = lab_of([("https://a.example/", page)], Opening.blank(), View { inset_x: 20.0, inset_y: 80.0, left: 5.0, scale: 2.0, zoom: 2.0, ..LAB_VIEW })
+    l.run(100.0)
+    for x in [100.0f32, 110.0] {
+        l.p.hear(.Mouse(Mouse { kind: .Move, x, y: 50.0, button: 0, buttons: 0, clicks: 0, mods: 0 }), l.now)
+        l.run(100.0)
+    }
+    assert l.eval("heard.join()") == "\"100 225 180 0,110 245 180 20\""
 }
 
 test "object and embed are as large as the drawing in them" {
