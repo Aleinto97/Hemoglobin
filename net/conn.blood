@@ -12,6 +12,7 @@ struct Hand {
     tab: u64
     id: u32
     poll: std.sys.Poller
+    poll_failed: bool = false
     events: Vec<std.sys.PollEvent> = []
     /// What went out last and what came back, as those hear who watch: `watch.blood`. When it began, and the number of a
     /// question that came before the request.
@@ -108,9 +109,14 @@ priv fn tcp_option(fd: std.os.BorrowedFd, what: i32, value: i32) needs { std.os.
 /// Waits until the server is ready, but not longer than `until`. Fails once the job is stopped.
 fn Hand.wait(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys.Interest, until: u64) -> Wake
     needs { Outside } fails { Error } {
-    std.sys.Poll.register_fd(mut h.poll, server, SERVER, want) catch { e => fail io_error(e) }
-    defer std.sys.Poll.deregister_fd(mut h.poll, server) ?? ()
+    std.sys.Poll.register_fd(mut h.poll, server, SERVER, want) catch { e => { h.poll_failed = true; fail io_error(e) } }
+    defer h.unwatch(server)
     h.pause(n, until)?
+}
+
+/// A poller we couldn't empty must not go to another job, which may have the same descriptor number.
+priv fn Hand.unwatch(mut h: Hand, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    if (try std.sys.Poll.deregister_fd(mut h.poll, fd)).is_err() { h.poll_failed = true }
 }
 
 /// Fails once the job is stopped.
@@ -125,7 +131,7 @@ fn Hand.pause(mut h: Hand, n: Net, until: u64) -> Wake needs { Outside } fails {
         if now >= until { return .Late }
         let next = h.next_look(n, now, until)?
         let time: Option<u64> = if next == FOREVER { .None } else { .Some(next - now) }
-        let count = std.sys.Poll.wait(mut h.poll, mut h.events, time) catch { e => fail io_error(e) }
+        let count = std.sys.Poll.wait(mut h.poll, mut h.events, time) catch { e => { h.poll_failed = true; fail io_error(e) } }
         for i in 0..count { if h.events[i].token == SERVER { return .Ready } }
         if count > 0 {
             h.check(n)?
@@ -362,7 +368,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
                         break i
                     }
                     .Ok(.InProgress { fd }) => {
-                        std.sys.Poll.register_fd(mut h.poll, fd.borrow(), std.sys.Token { raw: RACERS + i }, std.sys.Interest.of(.Writable)) ?? ()
+                        if (try std.sys.Poll.register_fd(mut h.poll, fd.borrow(), std.sys.Token { raw: RACERS + i }, std.sys.Interest.of(.Writable))).is_err() { h.poll_failed = true }
                         open.push((i, move fd))
                     }
                     .Err(e) => trouble = e.kind
@@ -379,7 +385,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
             }
             h.check(n)?
             let late = h.next_look(n, now, if next < end { std.num.min(until, start) } else { until })?
-            let count = std.sys.Poll.wait(mut h.poll, mut h.events, .Some(late - now)) catch { e => fail io_error(e) }
+            let count = std.sys.Poll.wait(mut h.poll, mut h.events, .Some(late - now)) catch { e => { h.poll_failed = true; fail io_error(e) } }
             let first: Option<u64> = .None
             for k in 0..count {
                 let at = open.find_index({ o => o.0 + RACERS == h.events[k].token.raw }) ?? continue
@@ -401,7 +407,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
     match move won {
         .Some((i, fd)) => {
             h.spare_dial = false
-            std.sys.Poll.deregister_fd(mut h.poll, fd.borrow()) ?? ()
+            h.unwatch(fd.borrow())
             watch_over(fd)
             (fd, i)
         }
@@ -413,7 +419,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
 }
 
 priv fn Hand.let_go(mut h: Hand, move fd: std.os.Fd) needs { Outside } {
-    std.sys.Poll.deregister_fd(mut h.poll, fd.borrow()) ?? ()
+    h.unwatch(fd.borrow())
     std.sys.Net.close(move fd) ?? ()
 }
 

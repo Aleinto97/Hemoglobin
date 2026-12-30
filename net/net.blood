@@ -69,6 +69,8 @@ struct State {
     awake: u64 = 0
     /// Connections that wait for another request.
     idle: Vec<Conn>
+    /// With their wake channels. On Windows each would otherwise leave a pair of local ports behind for every request.
+    pollers: Vec<std.sys.Poller> = []
     /// Those that take many at once.
     trunks: Vec<Trunk>
     /// What is known of hosts: `names.blood`.
@@ -290,6 +292,8 @@ const MAX_WATCHED: u64 = 5000
 /// after they started.
 const MAX_WORKING: u64 = 80
 const MAX_LASTING: u64 = 120
+/// A whole burst on Windows, where ports linger. Elsewhere file descriptors are scarcer.
+const MAX_POLLERS: u64 = if std.os.windows() { MAX_WORKING } else { 1 }
 /// Of one page, so that others get their turn.
 const MAX_PAGE_WORKING: u64 = 48
 const MAX_PAGE_LASTING: u64 = 30
@@ -433,11 +437,12 @@ pub fn Net.close(move n: Net) needs { Outside } {
     std.sync.Shared.with_mutex(guide, { mut fd => std.sys.close_raw(fd) })
     std.sync.Shared.release_mutex(move guide)
     std.sync.Shared.release_mutex_with(move state, { move s =>
-        let State { jobs, idle, trunks, roots, asked, .. } = move s
+        let State { jobs, idle, trunks, roots, asked, pollers, .. } = move s
         for fd in [asked.line, asked.seeker] { std.sys.close_raw(fd) }
         for j in move jobs { j.release() }
         for c in move idle { c.close() }
         for t in move trunks { t.close() }
+        for p in move pollers { std.sys.Poll.close(mut p) ?? () }
         if move roots is .Some(r) { r.release() }
     })
     orders.release()
@@ -894,12 +899,13 @@ priv fn Net.work(n: Net, key: u64) needs { Outside } {
 }
 
 priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { Outside } {
-    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return n.lack_room(tab, id, work) }
+    let spare = std.sync.Shared.with_mutex(n.state, { mut s => (try s.pollers.pop()).ok() })
+    let poll = spare ?? (std.sys.Poll.open() catch { std.sys.IoError { .. } => return n.lack_room(tab, id, work) })
     let h = Hand { key, tab, id, poll: move poll }
+    // The same token shares the channel. A late call only makes the new job look again.
     match try h.poll.waker(CALL) {
         .Ok(w) => {
-            std.sync.Shared.with_mutex(n.state, { mut s => s.connect_waker(key, w.share()) })
-            w.release()
+            std.sync.Shared.with_mutex(n.state, { mut s => s.connect_waker(key, move w) })
             match move work {
                 .Load(q) => n.load(mut h, move q)
                 .Talk(p) => n.talk(mut h, move p)
@@ -915,9 +921,14 @@ priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { 
                 .Ways => n.ask_windows(mut h)
             }
         }
-        .Err(_) => n.lack_room(tab, id, work)
+        .Err(_) => { h.poll_failed = true; n.lack_room(tab, id, work) }
     }
-    std.sys.Poll.close(mut h.poll) ?? ()
+    let extra: Option<std.sys.Poller> = std.sync.Shared.with_mutex(n.state, { mut s =>
+        if h.poll_failed || s.pollers.len() >= MAX_POLLERS { return .Some(move h.poll) }
+        s.pollers.push(move h.poll)
+        .None
+    })
+    if move extra is .Some(p) { std.sys.Poll.close(mut p) ?? () }
 }
 
 /// The system gives us nothing more to do a job with.
