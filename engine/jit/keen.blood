@@ -74,11 +74,13 @@ struct Look {
     words: u32 = 0
     count: u32 = 0
     reach: u32 = 0
+    /// All of them, this one as well: which it is in `Exec.codes`, and from where to where its instructions are.
+    parts: Vec<(u32, u32, u32)> = []
 }
 
 /// A function that has such code, which ends in `Exec.code` before `to`, and so do all that it counts on before `reach`. Where the first code is of the instructions that lead here now, and
 /// which of them have a door there: loops of the first code go round by themselves otherwise.
-struct Keen { code: u32, to: u32, reach: u32, places: Vec<(u32, u32)>, heads: Vec<u32>, unseen: Vec<u32>, times: u32 }
+struct Keen { code: u32, to: u32, reach: u32, places: Vec<(u32, u32)>, heads: Vec<u32>, unseen: Vec<u32>, parts: Vec<(u32, u32, u32)>, times: u32 }
 
 /// A small function whose instructions stand in the middle of the one that calls it: its number in `Exec.codes`, where its registers begin and how many it has, how many arguments it got, and where
 /// the caller goes on, with what it gives in which register. Nobody writes down that it runs. Only where it goes on in the first code, that comes to be as if it had been called: `UNFOLD`.
@@ -323,6 +325,7 @@ fn Maker.make_keen(mut m: Maker, vm: js.Vm, code: u32, from: u32, to: u32, scope
     m.look.guesses = Vec.filled(vm.exec.codes[code].registers.to_u64(), 0u64)
     m.guess_is(0, scope.bits)
     m.look.roads[0] = .Bare
+    m.look.parts.push((code, from, to))
     m.find_heads(vm.exec)
     for pc in m.heads { m.look.roads[(pc - from).to_u64()] = .Bare }
     let pc = from
@@ -877,6 +880,7 @@ priv fn Maker.keen_inner(mut m: Maker, vm: js.Vm, w: js.Word, code: u32, strikes
     m.look.reach = std.num.max(m.look.reach, end)
     m.look.words += end - c.start
     m.look.count += 1
+    m.look.parts.push((code, c.start, end))
     // From here on all ways are its own.
     let (was, labels, roads) = ((m.from, m.to, m.pc, m.size), std.mem.take(mut m.labels), std.mem.take(mut m.look.roads))
     m.look.inner = .Some(Inner { code, first, registers: c.registers, count, after: m.pc + m.size, to: m.reg(w.a) })
@@ -1161,28 +1165,37 @@ priv fn Maker.back_here(mut m: Maker) {
 
 /// So many words the function may have at most, and so often it gets such a look.
 priv const MOST_KEEN: u32 = 4000
-priv const MOST_LOOKS: u32 = 5
+priv const MOST_LOOKS: u32 = 8
 
-/// The function that runs did so for the hundredth time, or left its second code for the first one once too often, at this instruction. It gets another one.
+/// The function that runs did so for the hundredth time, or an instruction left its second code for the first one once too often. It gets another one.
 @inline(never)
 pub fn look_again(mut vm: js.Vm, pc: u32) {
     let running = vm.exec.called().code
-    let code = running
-    // It may have been in the middle of the one that has just called it, as it looks now.
-    if vm.exec.codes[code].heat != 0 && vm.exec.depth > 1 { code = vm.exec.frames[vm.exec.depth - 2].code }
-    if vm.exec.codes[code].heat != 0 { return }
-    let (c, to) = (vm.exec.codes[code], end_of(vm.exec, code))
+    // The instruction may be of one that stands in the middle of this function, and now looks as if this had called it.
+    let code = vm.exec.machine.leaving / 64
+    if code != running && (vm.exec.depth < 2 || vm.exec.frames[vm.exec.depth - 2].code != code) { return }
+    vm.exec.codes[code].heat = 0xFFFF
+    let (c, to, leaves) = (vm.exec.codes[code], end_of(vm.exec, code), std.num.clamp(vm.exec.machine.leaves, 1, 200))
     let (i, times) = (vm.exec.machine.keens.find_index({ k => k.code == code }), 0u32)
     if i is .Some(i) {
         times = vm.exec.machine.keens[i].times
-        let is_new = vm.exec.machine.keens[i].unseen.contains(pc)
-        // One that still remembers nothing never will.
-        if !is_new || pc.to_u64() + 1 < vm.exec.code.len() && vm.exec.code[pc].c != js.HAS_SITE && vm.exec.code[pc + 1].high() == js.NO_SHAPE {
-            note_strike(mut vm.exec, running, pc, if is_new { 2 } else { 1 })
+        // Its first code counts as well, and that says nothing about this one.
+        if vm.exec.machine.is_left(pc) != 0 { return }
+        if times >= MOST_LOOKS { return vm.exec.machine.set_left(pc, 0xFF) }
+        // All that were wrong a few times get another code at once, and not one after the other.
+        let (parts, unseen) = (vm.exec.machine.keens[i].parts.clone(), vm.exec.machine.keens[i].unseen.clone())
+        for (which, from, end) in parts {
+            for at in from..end {
+                if vm.exec.machine.is_left(at) + std.num.max(leaves / 4, 1) > leaves && at != pc { continue }
+                vm.exec.machine.set_left(at, leaves)
+                let is_new = unseen.contains(at)
+                // One that still remembers nothing never will.
+                if is_new && !(at.to_u64() + 1 < vm.exec.code.len() && vm.exec.code[at].c != js.HAS_SITE && vm.exec.code[at + 1].high() == js.NO_SHAPE) { continue }
+                note_strike(mut vm.exec, which, at, if is_new { 2 } else { 1 })
+            }
         }
     } else { note_keen(mut vm.exec, code) }
-    vm.exec.codes[code].heat = 0xFFFF
-    if !c.is_native || times >= MOST_LOOKS || to <= c.start || to - c.start > MOST_KEEN || c.flags & (js.CODE_ASYNC | js.CODE_GENERATOR) != 0 { return }
+    if !c.is_native || to <= c.start || to - c.start > MOST_KEEN || c.flags & (js.CODE_ASYNC | js.CODE_GENERATOR) != 0 { return }
     if i is .Some(i) {
         for (pc, first) in vm.exec.machine.keens[i].places { vm.exec.machine.places[pc].store(first, .Relaxed) }
         let _ = try vm.exec.machine.keens.swap_remove(i)
@@ -1191,14 +1204,13 @@ pub fn look_again(mut vm: js.Vm, pc: u32) {
     // The scope around the function, as the call has it that is under way.
     let scope = if code == vm.exec.called().code { vm.exec.stack[vm.exec.base] } else { vm.exec.stack[vm.exec.frames[vm.exec.depth - 1].base] }
     maker.make_keen(vm, code, c.start, to, scope, vm.exec.machine.strikes)
-    vm.exec.codes[code].heat = std.num.min(vm.exec.machine.leaves << (2 * times), 0xFFFF).to_u16()
-    if !vm.exec.machine.install(mut maker, code, to, times + 1) { vm.exec.machine.refused += 1 }
+    if !vm.exec.machine.install(mut maker, code, to, times + 1, leaves) { vm.exec.machine.refused += 1 }
     vm.exec.machine.maker = move maker
 }
 
 /// Puts that where it runs, and has everybody go there.
 @overflow(wrap)
-priv fn Machine.install(mut m: Machine, mut maker: Maker, code: u32, to: u32, times: u32) -> bool {
+priv fn Machine.install(mut m: Machine, mut maker: Maker, code: u32, to: u32, times: u32, leaves: u32) -> bool {
     let (at, n) = (m.used, maker.a.words.len().to_u32())
     if maker.fails || !maker.a.finish() || at + n > m.size { return false }
     maker.a.link(at, m.stubs)
@@ -1206,7 +1218,8 @@ priv fn Machine.install(mut m: Machine, mut maker: Maker, code: u32, to: u32, ti
     m.used += n
     m.keen_made += 1
     m.inner_made += maker.look.count.to_u64()
-    let k = Keen { code, to, reach: std.num.max(to, maker.look.reach), places: [], heads: maker.heads.clone(), unseen: std.mem.take(mut maker.look.unseen), times }
+    let k = Keen { code, to, reach: std.num.max(to, maker.look.reach), places: [], heads: maker.heads.clone(), unseen: std.mem.take(mut maker.look.unseen), parts: std.mem.take(mut maker.look.parts), times }
+    for (_, from, end) in k.parts { for pc in from..end { m.set_left(pc, leaves) } }
     for (pc, place) in maker.starts {
         k.places.push((pc, m.place(pc.to_u64())))
         m.places[pc].store(at + place, .Relaxed)

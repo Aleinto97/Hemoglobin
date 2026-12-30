@@ -219,6 +219,9 @@ struct InVm {
     silent_proto: u32 = 0
     silent_epoch: u32 = 0
     new_target: u32 = 0
+    /// `Machine.left` and `Machine.leaving`
+    left: u32 = 0
+    leaving: u32 = 0
     /// `Machine.globals`
     globals: u32 = 0
     realm: u32 = 0
@@ -250,8 +253,12 @@ pub struct Machine {
     pub hot_loop: u64 = 1000
     /// And so many of both, once it has machine code, are worth a second look: `keen.blood`. 0: nothing is.
     pub warm: u16 = 300
-    /// This often that code may go on in the first one before it gets another look, and four times as often after each.
-    pub leaves: u32 = 60
+    /// This often an instruction there may go on in the first code before the function gets another look, up to 200.
+    pub leaves: u32 = 30
+    /// How often that still may happen to each instruction: a byte for each word of `Exec.code`.
+    left: Vec<u64> = []
+    /// The function that asks for a look, by its place in `Exec.codes`, in bytes.
+    leaving: u32 = 0
     keens: Vec<Keen> = []
     /// For each instruction where a loop begins, a word at the beginning of its first machine code that is there for a jump to other code.
     doors: Map<u32, u32> = Map.new()
@@ -291,10 +298,12 @@ pub fn Machine.place(m: Machine, pc: u64) -> u32 { if pc < m.places.len() { m.pl
 /// Opens the room for the scripts of a page. `size`: how many words have room. Without a door that fits everything goes on as before.
 pub fn open(mut p: page.Page, door: Door, size: u32) {
     p.vm.exec.machine.places = Vec.zeroed_atomic_u32(1 << 16)
+    p.vm.exec.machine.left = Vec.filled(1 << 13, 0u64)
     let found = look(door, mut p)
     let from = door_code().words.len().to_u32()
     let (words, stubs): (Vec<u32>, Vec<u32>) = if found is .Some(lay) { shared_code(lay, from) } else { ([], []) }
     let m = std.mem.replace(mut p.vm.exec.machine, Machine {})
+    m.leaving = 0
     if found is .Some(lay) && !words.is_empty() && from + words.len().to_u32() < size && put(from.to_u64(), words) == IS_THERE {
         m.lay = lay
         m.size = size
@@ -341,6 +350,14 @@ priv fn Machine.reach(mut m: Machine, to: u64) {
     let more: Vec<std.sync.Atomic<u32>> = Vec.zeroed_atomic_u32(n)
     for (from, end) in m.ranges { for i in from..end { more[i].store(m.places[i].load(.Relaxed), .Relaxed) } }
     m.places = move more
+    while m.left.len() < n / 8 { m.left.push(0) }
+}
+
+/// `left` for one instruction.
+fn Machine.is_left(m: Machine, pc: u32) -> u32 { (m.left[(pc / 8).to_u64()] >> (pc % 8 * 8) & 0xFF).to_u32() }
+fn Machine.set_left(mut m: Machine, pc: u32, n: u32) {
+    let (i, at) = ((pc / 8).to_u64(), pc % 8 * 8)
+    m.left[i] = m.left[i] & ~(0xFFu64 << at) | n.to_u64() << at
 }
 
 /// `Machine.warm` for a function of which it is known that it is worth a second look: until then its instructions have seen most of what comes.
@@ -521,6 +538,7 @@ priv fn look_vm(d: Door, mut p: page.Page, mut x: InVm) -> bool {
     let was = (p.vm.exec.pc, p.vm.exec.base, p.vm.exec.top, p.vm.exec.depth, p.vm.exec.fuel, p.vm.epoch, p.vm.debt, p.vm.debt_limit, p.vm.realm)
     let (bare, silent, target) = ((p.vm.bare_proto, p.vm.bare_epoch), (p.vm.silent_proto, p.vm.silent_epoch), p.vm.exec.new_target)
     p.vm.exec.new_target = js.Value { bits: 0x1617_1813_1617_1814 }
+    p.vm.exec.machine.leaving = 0x1617_1815
     p.vm.silent_proto = js.Object { id: 0x1617_1811 }
     p.vm.silent_epoch = 0x1617_1812
     p.vm.bare_proto = js.Object { id: 0x1617_180F }
@@ -554,13 +572,13 @@ priv fn look_vm(d: Door, mut p: page.Page, mut x: InVm) -> bool {
     p.vm.exec.new_target = target
     let (of_values, of_words, of_lookups, of_numbers, of_places, of_vm, of_page) = (d.values, d.words, d.lookups, d.numbers, d.places, d.vm, d.page)
     let (of_cells, of_texts, of_shapes, of_frames, of_codes, of_sites, of_buffers) = (d.cells, d.texts, d.shapes, d.frames, d.codes, d.sites, d.buffers)
-    let found: [Option<u32>; 27] = [
+    let found: [Option<u32>; 29] = [
         find64(bytes, of_cells(p.vm.objs)), find64(bytes, of_values(p.vm.slots)), find64(bytes, of_texts(p.vm.strs)), find64(bytes, of_shapes(p.vm.shapes)), find64(bytes, of_lookups(p.vm.lookups)),
         find64(bytes, of_numbers(p.vm.kept.changed.words)), find64(bytes, of_values(p.vm.exec.stack)), find64(bytes, of_frames(p.vm.exec.frames)), find64(bytes, of_words(p.vm.exec.code)),
         find64(bytes, of_codes(p.vm.exec.codes)), find64(bytes, of_sites(p.vm.exec.sites)), find64(bytes, of_places(p.vm.exec.machine.places)),
         find32(bytes, 0x1617_1801), find32(bytes, 0x1617_1802), find32(bytes, 0x1617_1803), find32(bytes, 0x1617_1804), find64(bytes, 0x1617_1805_1617_1806), find64(bytes, 0x1617_1807_1617_1808),
         find64(bytes, 0x1617_1809_1617_180A), find64(bytes, 0x1617_180B_1617_180C), find64(bytes, 0x1617_180D_1617_180E), find64(bytes, of_buffers(p.vm.buffers.cells)),
-        find32(bytes, 0x1617_180F), find32(bytes, 0x1617_1810), find32(bytes, 0x1617_1811), find32(bytes, 0x1617_1812), find64(bytes, 0x1617_1813_1617_1814),
+        find32(bytes, 0x1617_180F), find32(bytes, 0x1617_1810), find32(bytes, 0x1617_1811), find32(bytes, 0x1617_1812), find64(bytes, 0x1617_1813_1617_1814), find64(bytes, of_numbers(p.vm.exec.machine.left)), find32(bytes, 0x1617_1815),
     ]
     p.vm.buffers.cells.truncate(buffers)
     p.vm.exec.code.truncate(words)
@@ -571,7 +589,7 @@ priv fn look_vm(d: Door, mut p: page.Page, mut x: InVm) -> bool {
     x = InVm {
         objs: at[0], slots: at[1], strs: at[2], shapes: at[3], lookups: at[4], kept: at[5], stack: at[6], frames: at[7], words: at[8], codes: at[9], sites: at[10], places: at[11],
         pc: at[12], base: at[13], top: at[14], epoch: at[15], depth: at[16], fuel: at[17], debt: at[18], limit: at[19], globals: at[20], buffers: at[21], bare_proto: at[22], bare_epoch: at[23],
-        silent_proto: at[24], silent_epoch: at[25], new_target: at[26],
+        silent_proto: at[24], silent_epoch: at[25], new_target: at[26], left: at[27], leaving: at[28],
         itself: (of_vm(p.vm) - of_page(p)).to_u32(),
     }
     let is_found = false

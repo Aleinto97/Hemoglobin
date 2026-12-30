@@ -24,6 +24,7 @@ priv const IN_ROOM: u64 = 17
 priv const IN_BUFFERS: u64 = 19
 priv const IN_BYTES: u64 = 20
 priv const IN_LETTERS: u64 = 21
+priv const IN_LEFT: u64 = 22
 /// Where a call comes back to that began it all.
 priv const AT_END: u64 = 18
 
@@ -34,14 +35,14 @@ priv const MIMICKED: Layout = Layout {
     text: 48, text_len: 32, text_key: 36, letters: 8, ascii: 1, wide: 2, part: 4, form: 56, proto: 24, names: 28, near: 1, each: 2, construct: 3, heat: 58, room: 56,
     of_vm: InVm {
         objs: 0, slots: 8, strs: 16, shapes: 24, lookups: 32, kept: 40, stack: 48, frames: 56, words: 64, codes: 72, sites: 80, pc: 96, base: 100, top: 104, epoch: 108, depth: 112, fuel: 120,
-        debt: 128, limit: 136, globals: 144, realm: 152, places: 160, buffers: 176, bare_proto: 184, bare_epoch: 188, silent_proto: 192, silent_epoch: 196, new_target: 200, itself: 0x5008,
+        debt: 128, limit: 136, globals: 144, realm: 152, places: 160, buffers: 176, bare_proto: 184, bare_epoch: 188, silent_proto: 192, silent_epoch: 196, new_target: 200, left: 208, leaving: 216, itself: 0x5008,
     },
 }
 
 /// Has the scripts of this page run in machine code that nobody but `mimic` ever runs.
 pub fn open_mimic(mut p: page.Page) {
     let lay = Layout { singles: p.vm.ascii_strs[0].id, types: names_of_types(p.vm), ..MIMICKED }
-    let m = Machine { places: Vec.zeroed_atomic_u32(1 << 16), lay, size: 1 << 20, mimics: true }
+    let m = Machine { places: Vec.zeroed_atomic_u32(1 << 16), left: Vec.filled(1 << 13, 0u64), lay, size: 1 << 20, mimics: true }
     let (words, stubs) = shared_code(lay, 2)
     m.stubs = move stubs
     m.first = 2 + words.len().to_u32()
@@ -518,6 +519,7 @@ priv fn Chip.load(mut c: Chip, p: page.Page, at: u64, size: u64) -> u64 {
         IN_PLACES => x.machine.place(only(place_in(at, size, x.machine.places.len() * 4), size, 4, at)).to_u64()
         IN_OWN => c.own[only(place_in(at, size, 256), size, 8, at)]
         IN_ROOM => x.machine.room[only(place_in(at, size, x.machine.room.len() * 4), size, 4, at)].to_u64()
+        IN_LEFT => x.machine.is_left(only(place_in(at, size, x.machine.left.len() * 8), size, 1, at).to_u32()).to_u64()
         IN_HELPERS => {
             let i = only(place_in(at, size, 16 * HELPS), size, 8, at)
             if i % 2 == 0 { IN_HELPERS << 48 | i / 2 } else { 0 }
@@ -551,6 +553,7 @@ priv fn load_vm(vm: js.Vm, at: u64, size: u64) -> u64 {
         (192, 4) => vm.silent_proto.id.to_u64()
         (196, 4) => vm.silent_epoch.to_u64()
         (200, 8) => vm.exec.new_target.bits
+        (208, 8) => IN_LEFT << 48
         (88, 8) => vm.exec.sites.len()
         (96, 4) => vm.exec.pc.to_u64()
         (100, 4) => vm.exec.base.to_u64()
@@ -575,6 +578,7 @@ priv fn Chip.store(mut c: Chip, mut p: page.Page, at: u64, size: u64, v: u64) {
             (112, 8) => { p.vm.exec.depth = v }
             (120, 8) => { p.vm.exec.fuel = v }
             (128, 8) => { p.vm.debt = v }
+            (216, 4) => { p.vm.exec.machine.leaving = v.to_u32() }
             _ => wrong("it writes to", at)
         }
         IN_STACK => { p.vm.exec.stack[only(place_in(at, size, p.vm.exec.stack.len() * 8), size, 8, at)] = js.Value { bits: v } }
@@ -595,6 +599,7 @@ priv fn Chip.store(mut c: Chip, mut p: page.Page, at: u64, size: u64, v: u64) {
             if k == p.vm.objs[o].items.len() && k < p.vm.objs[o].items.cap() { p.vm.objs[o].items.push(js.Value { bits: v }) } else { p.vm.objs[o].items[k] = js.Value { bits: v } }
         }
         IN_KEPT => { p.vm.kept.changed.words[only(place_in(at, size, p.vm.kept.changed.words.len() * 8), size, 8, at)] = v }
+        IN_LEFT => p.vm.exec.machine.set_left(only(place_in(at, size, p.vm.exec.machine.left.len() * 8), size, 1, at).to_u32(), (v & 0xFF).to_u32())
         IN_CODES => {
             let i = place_in(at, size, p.vm.exec.codes.len() * 64)
             if i % 64 != 58 || size != 2 { wrong("it writes to", at) }
