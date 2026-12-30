@@ -663,7 +663,7 @@ priv fn edit_host(mut p: page.Page, n: dom.NodeId, type: str, data: str) -> bool
     if from == to && ends(p) is .Some(s) && p.dom.is_element(s.1.node) && s.1.at > 0 && is_object(p, p.dom.child_at(s.1.node, s.1.at - 1)) { at = s.1 }
     if from != to {
         // A link goes with its text, unless other text takes that place and only that.
-        let before = if first is .Some(x) { look_around(mut p, n, x.node, !is_delete) } else { [] }
+        let before = if first is .Some(x) { look_around(mut p, n, x.node, !is_delete && !(type is "insertParagraph" | "insertLineBreak")) } else { [] }
         let there = point_in(f, p.dom, to).node
         before.retain { y => !p.dom.is_tag(y, .A) || p.dom.is_inside(there, y) }
         let (left, right) = (from > 0 && f.text.byte(from - 1) == ' ', to < f.text.len() && f.text.byte(to) == ' ')
@@ -781,7 +781,13 @@ priv fn delete_between(mut p: page.Page, root: dom.NodeId, from: dom.Point, to: 
     // Formatting that began in what is gone and has nothing left goes, too.
     let end = if p.dom.is_inside(to.node, root) && to.node != at.node { drop_hollow(mut p, root, to.node) } else { dom.Point { node: root, at: 0 } }
     if !p.dom.is_inside(at.node, root) { at = end }
-    clean_up(mut p, root, join_spaces(mut p, at, left, right, only))
+    let place = clean_up(mut p, root, join_spaces(mut p, at, left, right, only))
+    // A space that showed behind the first word of a line still does without that, also in another element.
+    if only && right && p.dom.is_element(place.node) && !(next_in_line(p, place, true) is .Letter(_, _, _) | .Thing(_)) {
+        let before = if place.at == 0 { place.node } else { p.dom.deepest_last(p.dom.child_at(place.node, place.at - 1)) }
+        hold_next(mut p, before, block_of(p, place.node, root))
+    }
+    place
 }
 
 /// Takes out `n` and the formatting around it as long as nothing is in there. Answers with the place where that was.
@@ -954,7 +960,12 @@ priv fn clean_up(mut p: page.Page, root: dom.NodeId, at: dom.Point) -> dom.Point
     keep_open(mut p, block_of(p, place.node, root), root)
     // The line behind a line break needs another one to show when it is empty.
     let last = if place.at > 0 && p.dom.is_element(place.node) { p.dom.child_at(place.node, place.at - 1) } else { dom.NONE }
-    if last.is_some() && p.dom.is_tag(last, .Br) && ends_block(p, last, root) { p.dom.insert(place.node, p.dom.new_element("br"), p.dom.child_at(place.node, place.at)) }
+    while last.is_some() && p.dom.is_element(last) && !is_block(p, last) && !is_object(p, last) && p.dom.nodes[last.i].last.is_some() { last = p.dom.nodes[last.i].last }
+    if last.is_some() && p.dom.is_tag(last, .Br) && ends_block(p, last, root) {
+        let br = p.dom.new_element("br")
+        p.dom.insert(p.dom.nodes[last.i].parent, br, p.dom.nodes[last.i].next)
+        place = dom.Point { node: p.dom.nodes[br.i].parent, at: p.dom.index_of(br) }
+    }
     place
 }
 
@@ -1128,6 +1139,7 @@ priv fn hold_spaces(mut p: page.Page, at: dom.Point, goes_on: bool = false) {
 
 /// `insertLineBreak`
 priv fn break_line(mut p: page.Page, root: dom.NodeId, at: dom.Point) -> dom.Point {
+    let at = beside_link(p, root, at)
     let around = if p.dom.is_element(at.node) { at.node } else { p.dom.parent_element(at.node) }
     let block = block_of(p, at.node, root)
     if keeps_feeds(p, around) && (!p.dom.is_tag(block, .Pre) || is_plain_only(p.dom, root)) {
