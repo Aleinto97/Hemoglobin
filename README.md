@@ -69,13 +69,13 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
 | The program on the disk | 41 MB | 481 MB |
-| Start, read a page, end | 76 ms | 336 ms |
-| Memory with one page open | 44 MiB | 345 MiB |
-| Read a website of 597 pages in 4 tabs | 8.4 s | 25.1 s |
-| Most memory for that | 566 MiB | 1,757 MiB |
-| Speedometer 3.1, more is better | 21.7 | 29.1 |
+| Start, read a page, end | 81 ms | 334 ms |
+| Memory with one page open | 44 MiB | 347 MiB |
+| Read a website of 597 pages in 4 tabs | 8.7 s | 25.5 s |
+| Most memory for that | 580 MiB | 1,849 MiB |
+| Speedometer 3.1, more is better | 21.1 | 28.3 |
 
-On 31 December 2026 Hemoglobin 0.7.5 and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub, with an AMD EPYC 9V45. Each number is the middle of three runs. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
+On 31 December 2026 Hemoglobin 0.8.0 and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub, with an AMD EPYC 9V45. Each number is the middle of three runs. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
 
 | For agents | `hemo mcp` | Playwright MCP |
 |---|---:|---:|
@@ -143,7 +143,7 @@ Hemoglobin leaves out what websites want from companies that show ads or follow 
 
 When you sign in somewhere, it asks whether to save the password. From then on a click into the field offers it, at exactly that site; nothing fills itself in. Where you sign up, it offers a new password and keeps it. Passwords lie encrypted on your disk, with their key in the keyring of your desktop. The menu lists them and takes in the files of other browsers, and no agent gets at them. Passkeys are kept the same way, behind a PIN that you make up for them, and on Linux security keys on USB work, too. Windows asks for either one itself. Names and addresses that you sent with a form are offered in the next one that asks for them, with all that it would get.
 
-On Windows, Narrator and NVDA read pages, tell you which fields in a form are required and say what's wrong if you leave one empty. When a website asks for your location, they read the question. On reaching it with `F6`, Narrator may say just "group". `Tab` reads out your choices. On a Mac, VoiceOver goes into a page when it opens and follows a link to a heading. It says what you type, delete and select in forms and editors, and names the buttons in the window as you go from one to the next with `Tab`.
+On Windows, Narrator and NVDA read pages, tell you which fields in a form are required and say what's wrong if you leave one empty. With Narrator, press `Narrator+Space` in a page once, and the arrow keys read it. When a website asks for your location, they read the question. On reaching it with `F6`, Narrator may say just "group". `Tab` reads out your choices. On a Mac, VoiceOver goes into a page when it opens and follows a link to a heading. It says what you type, delete and select in forms and editors, and names the buttons in the window as you go from one to the next with `Tab`.
 
 On Linux, Orca reads the window and the page. In browse mode `H` finds the next heading, `K` the next link and `T` the next table. Move from cell to cell with `Alt+Shift` and the arrows. For these keys and to hear messages such as "Tickets sent" without leaving your place, save [Hemoglobin.py](packaging/Hemoglobin.py) and restart Orca:
 
@@ -258,15 +258,15 @@ You need Git. On Linux you also need `curl` and Clang 16 or newer. On a Mac run 
     blood build hemo.main --lto thin -o ./hemo
     ./hemo --once open "data:text/html,Hello"
 
-The last line prints `Hello` and exits. Run `./hemo` by itself for a window. On 30 December 2026 the build took about 9 minutes and 14 GiB of memory on GitHub's Ubuntu 24.04 with four processors.
+The last line prints `Hello` and exits. Run `./hemo` by itself for a window. On 31 December 2026 the build of 0.8.0 took about 13 minutes and 15 GiB of memory on GitHub's Ubuntu 24.04 with four processors.
 
 `tools/pack.py` makes what others download. That also runs on older systems, and it is quicker: it brings its built-in scripts compiled, which each page of the build above does for itself, and it was built with a profile of what runs most. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R G-man3207/Hemoglobin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
 
-A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.7.5 and compare it with the list that we published:
+A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.8.0 and compare it with the list that we published:
 
-    git clone -b v0.7.5 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
+    git clone -b v0.8.0 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
     PATH=/usr/lib/llvm-20/bin:$PATH tools/pack.py out && cd out
-    curl -fsSL https://github.com/G-man3207/Hemoglobin/releases/download/v0.7.5/SHA256SUMS | sha256sum -c --ignore-missing
+    curl -fsSL https://github.com/G-man3207/Hemoglobin/releases/download/v0.8.0/SHA256SUMS | sha256sum -c --ignore-missing
 
 They end with `OK` for the archive and the AppImage of your processor. The packages have to be those of the day of the release: once Ubuntu has newer ones, take an older image and `apt-get --snapshot`.
 
