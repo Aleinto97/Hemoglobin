@@ -78,9 +78,9 @@ pub struct Pen {
     dashes: Vec<f32>
     dash_offset: f32
     shadow: css.Shadow
-    /// `filter` as it was given, and what it means.
+    /// `filter` as it was given, and what it does.
     filter: str
-    filters: Vec<css.Filter>
+    effects: Vec<paint.Effect>
     /// `font` the way it reads back, and what it means.
     font: str
     size: f32
@@ -284,7 +284,7 @@ priv fn Pen.new() -> Pen {
         matrix: paint.IDENTITY, fill: .Color(css.BLACK), stroke: .Color(css.BLACK), said: ("", "", ""), alpha: 1.0, mix: 0, width: 1.0, cap: 0, join: 0,
         miter: 10.0, dashes: [], dash_offset: 0.0,
         shadow: css.Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: css.TRANSPARENT, inset: false }, filter: "none",
-        filters: [], font: "10px sans-serif", size: 10.0, query: font.Query { families: 0, weight: 400, italic: false },
+        effects: [], font: "10px sans-serif", size: 10.0, query: font.Query { families: 0, weight: 400, italic: false },
         spacing_text: ("0px", "0px"), spacing: (0.0, 0.0), plain: [0; 4], lang: "inherit", language: UNKNOWN, align: 0, baseline: 0, direction: 2, smooth: true,
         quality: 0, clips: [],
     }
@@ -636,8 +636,15 @@ priv fn board_set(mut p: page.Page, x: BoardProp, this: js.Value, v: js.Value) f
             let text = js.to_text(mut p, v)?
             let .Some(made) = style_with(mut p, .Some(id), .Filter, text) else { return }
             let filters = p.css.filters[made.s.filter].clone()
+            let n = p.web.api.drawing.boards.cells[id].node
+            if n.is_none() || !p.dom.is_connected(n) { n = p.dom.html() }
+            // shortcut: what the `<filter>` of an address does now, look again with each drawing once pages change it afterwards
+            if filters.any({ f => f is .Url(_) }) { p.update_styles() }
+            let all = p.web.api.drawing.boards.cells[id].canvas.bitmap.area_rect()
+            // Without its pictures: one of another site could be read from the canvas.
+            let effects = paint.effects_of(p.dom, p.css, mut p.fonts, Map.new(), .None, n, filters, paint.Units { box: all, view: all })
             p.web.api.drawing.boards.cells[id].pen.filter = move text
-            p.web.api.drawing.boards.cells[id].pen.filters = move filters
+            p.web.api.drawing.boards.cells[id].pen.effects = move effects
         }
         .Font => {
             let text = js.to_text(mut p, v)?
@@ -1265,7 +1272,7 @@ pub fn join_rows(mut p: page.Page, id: u32, all: Vec<page.Band>) {
 }
 
 /// Whether drawing does no more than to put colours on top of what is there.
-priv fn Pen.is_plain(x: Pen) -> bool { x.mix == 0 && !x.has_shadow() && x.filters.is_empty() }
+priv fn Pen.is_plain(x: Pen) -> bool { x.mix == 0 && !x.has_shadow() && x.effects.is_empty() }
 
 priv fn Pen.stroke_style(x: Pen) -> paint.Stroke {
     paint.Stroke {
@@ -1305,12 +1312,12 @@ priv fn Board.canvas_aside(mut b: Board, x: Round) -> Option<paint.Canvas> {
         }
         .Shape => {}
     }
-    if !b.pen.filters.is_empty() { b.canvas.push_layer(1.0, b.pen.filters) }
+    if !b.pen.effects.is_empty() { b.canvas.push_effects(1.0, b.pen.effects.clone()) }
     aside
 }
 
 priv fn Board.canvas_back(mut b: Board, x: Round, move aside: Option<paint.Canvas>) {
-    if !b.pen.filters.is_empty() { b.canvas.pop_layer() }
+    if !b.pen.effects.is_empty() { b.canvas.pop_layer() }
     if x != .Shape { b.canvas.pop_layer() }
     b.canvas.restore()
     let part = b.canvas.take_drawn()
@@ -1517,8 +1524,8 @@ priv fn Board.fill_pattern(mut b: Board, p: page.Page, o: js.Object, path: paint
         } else {
             b.canvas.draw_bitmap(sheet, whole, paint.Rect { x: x0, y: y0, ..whole }, b.pen.alpha, !b.pen.smooth)
         }
+        b.canvas.restore()
     }
-    b.canvas.restore()
 }
 
 priv fn paint.Bitmap.area_rect(b: paint.Bitmap) -> paint.Rect { paint.Rect { x: 0.0, y: 0.0, w: b.width.to_f32(), h: b.height.to_f32() } }
