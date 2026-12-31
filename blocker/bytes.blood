@@ -2,7 +2,7 @@
 namespace blocker
 
 /// Files from another version of this are made again.
-priv const VERSION: u32 = 1
+priv const VERSION: u32 = 2
 
 priv fn put_list(mut out: Vec<u8>, all: Vec<u32>) {
     out.push_u32_le(all.len().to_u32())
@@ -116,19 +116,23 @@ pub fn General.to_bytes(g: General) -> Vec<u8> {
     put_list(mut out, [x.to_u32() for x in g.heads])
     put_list(mut out, g.names)
     put_text(mut out, std.bytes.of_str(g.others))
+    put_text(mut out, std.bytes.of_str(g.keyed))
+    put_text(mut out, std.bytes.of_str(std.text.join(g.links, "\n")))
     sealed(move out)
 }
 
 pub fn General.from_bytes(bytes: [u8]) -> Option<General> {
     let r = opened(bytes)?
-    let (heads, names, others) = (r.list(), r.list(), r.text())
+    let (heads, names, others, keyed, links) = (r.list(), r.list(), r.text(), r.text(), r.text())
     if r.fails || r.at != r.end || !heads.is_empty() && (heads.len() != (1u64 << NAME_BITS) + 1 || heads.any({ x => x > names.len() })) { return .None }
-    .Some(General { heads: [x.to_u16() for x in heads], names: move names, others: std.text.from_utf8_lossy(others).clone() })
+    let g = General { heads: [x.to_u16() for x in heads], names: move names, others: std.text.from_utf8_lossy(others).clone(), keyed: std.text.from_utf8_lossy(keyed).clone(), links: [x.clone() for x in std.text.from_utf8_lossy(links).lines()] }
+    g.index()
+    .Some(move g)
 }
 
 test "rules survive a file, and nothing else is taken for them" {
     let p = Packer.new()
-    p.read("||ads.test^\n/ads/*$$script,domain=a.test|~b.a.test\n@@||ads.test/ok^\n||x.test/a.js$$redirect=noopjs\n##.ad\n##div > .x")
+    p.read("||ads.test^\n/ads/*$$script,domain=a.test|~b.a.test\n@@||ads.test/ok^\n||x.test/a.js$$redirect=noopjs\n##.ad\n##div > .x\n##ad-box\n##a[href^=\"https://ads.test/go/\"]")
     let hides = std.mem.take(mut p.hides)
     let r = p.pack()
     let bytes = r.to_bytes()
@@ -139,7 +143,7 @@ test "rules survive a file, and nothing else is taken for them" {
     }
     let (g, _) = pack_hides(hides)
     let Some(h) = General.from_bytes(g.to_bytes()) else { assert false; return }
-    assert h.has(name_hash('.', "ad")) && !h.has(name_hash('#', "ad")) && h.others == "div > .x"
+    assert h.has(name_hash('.', "ad")) && !h.has(name_hash('#', "ad")) && h.others == "ad-box" && h.with(name_hash('.', "x")) == .Some("div > .x") && h.with(name_hash('#', "x")).is_none() && h.links == ["https://ads.test/go/"]
     for i in 0..40u64 {
         let wrong = bytes.clone()
         wrong[i * (bytes.len() - 1) / 39] ^= 1

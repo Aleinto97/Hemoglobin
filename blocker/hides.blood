@@ -10,6 +10,12 @@ pub struct General {
     /// Classes and ids by the highest bits of their hashes, and the 32 bits behind those.
     priv heads: Vec<u16> = []
     priv names: Vec<u32> = []
+    /// Those that only count where some class or id is: that, a tab, and the selector, one in each line, and the same by the hash of the name. Most pages have none of these names, so
+    /// nobody has to ask their elements about it.
+    priv keyed: str = ""
+    priv by_name: Map<u64, str> = Map.new()
+    /// How links begin that are hidden everywhere, in order. None is the beginning of another one.
+    pub links: Vec<str> = []
     /// The others, one in each line.
     pub others: str = ""
 }
@@ -22,6 +28,54 @@ pub fn General.has(g: General, hash: u64) -> bool {
     let (place, x) = (hash >> (64 - NAME_BITS), (hash >> (32 - NAME_BITS)).to_u32())
     for i in g.heads[place].to_u64()..g.heads[place + 1].to_u64() { if g.names[i] == x { return true } }
     false
+}
+
+/// The selectors that count now that something has this class or id, one in each line.
+pub fn General.with(g: General, hash: u64) -> Option<str> { g.by_name.get_cloned(hash) }
+
+fn General.index(mut g: General) {
+    g.by_name = Map.new()
+    let lines = g.keyed.clone()
+    for line in lines.lines() {
+        let tab = line.find("\t") ?? continue
+        if tab < 2 { continue }
+        let hash = name_hash(line.byte(0), line[1..tab])
+        let all = g.by_name.remove(hash) ?? ""
+        if all != "" { all.push("\n") }
+        all.push(line[tab + 1..])
+        g.by_name.insert(hash, move all)
+    }
+}
+
+/// A class or an id that something has to have for this selector to mean it, with its sign: the last one that stands by itself.
+priv fn name_for(selector: str) -> Option<str> {
+    let b: [u8] = selector
+    let (at, depth, out): (u64, u64, Option<str>) = (0, 0, .None)
+    while at < b.len {
+        let c = b[at]
+        if c == '\\' || c == ',' && depth == 0 { return .None }
+        if c == '"' || c == '\'' {
+            at = std.bytes.find_byte(b, at + 1, b.len, c) + 1
+            continue
+        }
+        if c is '(' | '[' { depth += 1 } else if c is ')' | ']' { depth = depth.saturating_sub(1) }
+        else if c is '.' | '#' && depth == 0 {
+            let end = at + 1
+            while end < b.len && (std.text.is_ascii_alnum(b[end]) || b[end] is '-' | '_' || b[end] >= 128) { end += 1 }
+            if end > at + 1 && !(b[at + 1] >= '0' && b[at + 1] <= '9') { out = .Some(selector[at..end].clone()) }
+            at = std.num.max(end, at + 1)
+            continue
+        }
+        at += 1
+    }
+    out
+}
+
+/// How a link begins that this selector is about, if it says nothing else: `a[href^="https://ads.example/"]`.
+priv fn link_in(selector: str) -> Option<str> {
+    if !(selector.starts_with("a[href^=\"") && selector.ends_with("\"]")) || selector.len() < 20 { return .None }
+    let x = selector[9..selector.len() - 2].clone()
+    if x.contains("\"") || x.contains("\\") { .None } else { .Some(x) }
 }
 
 pub fn General.none() -> General { General {} }
@@ -74,7 +128,13 @@ pub fn pack_hides(all: Vec<Hide>) -> (General, Vec<u8>) {
     }
     names.sort()
     names.dedup()
-    let g = General { others: std.text.join(others, "\n") }
+    let (keyed, links, loose): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for x in others { if link_in(x) is .Some(link) { links.push(link) } else if name_for(x) is .Some(name) { keyed.push("$name\t$x") } else { loose.push(x.clone()) } }
+    links.sort()
+    let least: Vec<str> = []
+    for x in links { if least.is_empty() || !x.starts_with(least[least.len() - 1]) { least.push(x.clone()) } }
+    let g = General { others: std.text.join(loose, "\n"), keyed: std.text.join(keyed, "\n"), links: move least }
+    g.index()
     for hash in names {
         while g.heads.len() <= hash >> (64 - NAME_BITS) { g.heads.push(g.names.len().to_u16()) }
         g.names.push((hash >> (32 - NAME_BITS)).to_u32())
