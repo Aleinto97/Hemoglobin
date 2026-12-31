@@ -1976,6 +1976,19 @@ test "a picture that comes along in its address is there for the next script" {
     assert l.log() == "70 true\n70\nload"
 }
 
+test "a picture that can't load says so once each time it is tried, and those with the same address that gave up before say nothing" {
+    let l = played("<body>")
+    for address in ["none.png", "data:image/png;base64,AAAA"] {
+        let _ = l.eval("""
+            var heard = [], all = [0, 1, 2].map(i => { const x = new Image; x.onerror = () => heard.push(i); document.body.append(x); return x })
+            for (let i = 0; i < 4; i++) setTimeout(() => all[i % 3].src = '${address}', i * 50)
+            0
+            """)
+        l.run(400.0)
+        assert l.eval("heard.join()") == "\"0,1,2,0\""
+    }
+}
+
 test "a picture file that says nothing of its size has the shape that its style gives it, and takes the room there is" {
     let l = played("<div style='display: flex; width: 360px'><img id=a style='aspect-ratio: 3' src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E\"></div>")
     assert l.eval("a.offsetWidth + ' ' + a.offsetHeight") == "\"360 120\""
@@ -4091,6 +4104,29 @@ test "promises of an animation come before its events" {
     assert l.log() == "ready\nstarted\nfinished\nended"
 }
 
+test "nothing comes between the promise of an animation that is over and its event, also when a script saw the end in the middle of a frame" {
+    let l = played("<style>@keyframes x { to { opacity: .9 } } .a, .b { animation: x 50ms }</style><div id=box></div>")
+    let _ = l.eval("""
+        var starts = 0, over = 0, frames = 0
+        // Frames take longer than the screen gives them, and each callback looks at styles as they are by then.
+        const loop = () => { if (over < 30 && frames++ < 60) for (let i = 0; i < 400; i++) requestAnimationFrame(i < 399 ? () => getComputedStyle(box).opacity : loop) }
+        loop()
+        for (let i = 0; i < 30; i++) {
+          const e = document.createElement('p')
+          e.style.animationDuration = 30 + i * 2.3 + 'ms'
+          e.className = 'a'
+          box.append(e)
+          e.getAnimations()[0].finished.then(() => e.classList.remove('a'))
+          // The same animation as before, so it doesn't run again: site/js/samename.html
+          e.addEventListener('animationstart', () => starts++)
+          e.addEventListener('animationend', () => { e.classList.add('b'); over++ })
+        }
+        0
+        """)
+    l.run(900.0)
+    assert l.eval("over + ' ' + starts") == "\"30 30\""
+}
+
 test "what ends together keeps its promises together, and then has its events one by one" {
     for (makes, ends) in [("(x.className = 'on', x.getAnimations()[0])", "end,-,end,-,"), ("x.animate({ opacity: 0 }, 20)", "")] {
         let l = played("""
@@ -5540,6 +5576,26 @@ test "what Space holds down is pressed when that comes up, also if Shift came up
         l.p.hear(.Key(KeyPress { down, key: key.clone(), code: "", text: if down && key == " " { " " } else { "" }, mods: if down { SHIFT } else { 0 }, repeat: false }), l.now)
     }
     assert l.eval("c.checked") == "true"
+}
+
+// What Chrome does: .work/exp/tools/js-keys/repeat.mjs
+test "a key that is held down presses a button again and again, a checkbox once it comes up, and a link once" {
+    for (field, key, held, came) in [
+        ("<input type=checkbox id=t>", " ", "down press down* press* down* press* up click", "down* press* up click"), ("<button id=t>x</button>", " ", "down press down* press* down* press* up click", "down* press* up click"),
+        ("<button id=t>x</button>", "Enter", "down press click down* press* click down* press* click up", "down* press* click up"),
+        ("<a id=t href='#x'>x</a>", "Enter", "down click down* press* down* press* up", "down* press* up"),
+    ] {
+        let l = played("<input id=before>$field")
+        let _ = l.eval("var log = []; for (const e of ['keydown', 'keypress', 'keyup', 'click']) t.addEventListener(e, v => { log.push(e.replace('key', '') + (v.repeat ? '*' : '')) }); t.focus()")
+        for (down, repeat) in [(true, false), (true, true), (true, true), (false, false)] { l.p.hear(.Key(KeyPress { down, key: key.clone(), code: "", text: if key == " " { " " } else { "" }, mods: 0, repeat }), l.now) }
+        assert l.eval("log.join(' ')") == "\"$held\""
+        // The focus comes while it is down already.
+        let _ = l.eval("log = []; before.focus()")
+        l.p.hear(.Key(KeyPress { down: true, key: key.clone(), code: "", text: "", mods: 0, repeat: false }), l.now)
+        let _ = l.eval("t.focus()")
+        for (down, repeat) in [(true, true), (false, false)] { l.p.hear(.Key(KeyPress { down, key: key.clone(), code: "", text: if key == " " { " " } else { "" }, mods: 0, repeat }), l.now) }
+        assert l.eval("log.join(' ')") == "\"$came\""
+    }
 }
 
 test "a page goes to what its address names whatever its scripts scrolled before that" {
@@ -7317,6 +7373,36 @@ test "observers hear the last size of a box, nothing twice, and nothing of what 
     </script>"##)
     l.run(300.0)
     assert l.eval("heard.join('; ')") == "\"first; sizes bundefined20; ended cundefined20; sights c20undefined; sizes bundefined50\""
+}
+
+test "an element shows nothing of its own once it has a shadow tree" {
+    let l = played("<div id=h><p>text</p></div>")
+    assert l.eval("const before = h.offsetHeight > 0; h.attachShadow({ mode: 'open' }); [before, h.offsetHeight].join()") == "\"true,0\""
+}
+
+test "what a script gives a slot shows at once, also in another order or in another slot" {
+    let l = played("<div id=h><p id=a>a</p><p id=b>b</p></div>")
+    let _ = l.eval("""
+        const root = h.attachShadow({ mode: 'open', slotAssignment: 'manual' })
+        root.innerHTML = '<div style="color: red"><slot></slot></div><div style="color: blue"><slot></slot></div>'
+        const [one, two] = root.querySelectorAll('slot')
+        const say = () => [a, b].filter(x => x.offsetHeight).sort((x, y) => x.getBoundingClientRect().top - y.getBoundingClientRect().top).map(x => x.id + getComputedStyle(x).color.slice(4, -1).split(', ')).join(' ')
+        const does = (slot, ...all) => { slot.assign(...all); return say() }
+        0
+        """)
+    assert l.eval("[say(), does(one, a, b), does(one, b, a), does(two, b), does(two)].join('; ')") == "\"; a255,0,0 b255,0,0; b255,0,0 a255,0,0; a255,0,0 b0,0,255; a255,0,0\""
+}
+
+test "what the callback of an observer puts off runs before the next observer hears of its sizes, also when it throws" {
+    let l = played("<p id=a>text</p>")
+    let _ = l.eval("""
+        const heard = [], put = x => { heard.push(x); Promise.resolve().then(() => { heard.push(x + ' job'); setTimeout(() => heard.push(x + ' timer')) }) }
+        new ResizeObserver(() => { put('x'); throw 1 }).observe(a)
+        new ResizeObserver(() => { put('y'); a.onclick = () => put('click'); a.click(); heard.push('y end') }).observe(a)
+        0
+        """)
+    l.run(100.0)
+    assert l.eval("heard.join()") == "\"x,x job,y,click,y end,y job,click job,x timer,y timer,click timer\""
 }
 
 test "observers stay with their elements but don't keep them" {
