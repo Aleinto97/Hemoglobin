@@ -261,4 +261,4 @@ They end with `OK` for the archive and the AppImage of your processor. The packa
 
 Hemoglobin is free software under the [GNU General Public License, version 3](LICENSE).
 
-Its data about characters and languages comes from Unicode, under the [Unicode License](UNICODE-LICENSE.txt), and the patterns that divide words from TeX and LibreOffice, under [licenses of their own](HYPHENS-LICENSE.txt).
+Its data about characters and languages comes from Unicode, under the [Unicode License](UNICODE-LICENSE.txt), the patterns that divide words from TeX and LibreOffice, and the words of Chinese from jieba, under [licenses of their own](HYPHENS-LICENSE.txt).
