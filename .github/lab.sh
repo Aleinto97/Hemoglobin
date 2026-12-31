@@ -1,0 +1,1 @@
+export BLOOD_TEST_TIMEOUT_MS=200000; blood test 'page.nothing comes between the promise of an animation that is over and its event, also when a script saw the end in the middle of a frame' 2>&1 | tail -30; for w in animation transition motion; do blood test engine/page engine/web -k $w 2>&1 | tail -12; done
