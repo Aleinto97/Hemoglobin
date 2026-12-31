@@ -92,7 +92,7 @@ def built(folder, cpu=CPU):
     clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
     for_arm = ['--target', 'aarch64-pc-windows-msvc'] if WINDOWS and cpu == 'aarch64' else []
     with scripts_compiled(HERE):
-        build = subprocess.Popen(['blood', 'build', 'hemo.main', *for_arm, '--lto', 'thin', *trained(folder, cpu), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+        build = subprocess.Popen(['blood', 'build', 'hemo.main', *for_arm, '--lto', 'thin', '--opt', '3', *trained(folder, cpu), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
         said = b''
         for line in build.stdout:
             sys.stdout.buffer.write(line)
