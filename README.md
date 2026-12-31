@@ -156,6 +156,8 @@ On GNOME, turn on Zoom in Accessibility. The magnifier follows `Tab` from one pl
 
 `F6` takes you from the page to its address, on to the tabs if they are visible, and back. On a Mac hold `fn` as you press it. While a website waits for an answer, such as whether it may know where you are, or the browser asks to save a password, it leads to the question first. The page goes on meanwhile. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
 
+In Settings under Look, turn on “Home button” and choose an address for `Alt+Home` (`⇧⌘H` on a Mac), or leave it empty for a new tab.
+
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` a bar of them, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data, `Ctrl+,` settings, `F12` developer tools.
 
 `F12` opens developer tools beside the page or below it: its elements with the CSS rules behind each, a console, and its requests with what went out and came back. "Inspect" in the menu of the right button goes to one element, and `Ctrl+Shift+C` picks one. An agent in the same tab knows what you picked: "make this one wider" is enough.
