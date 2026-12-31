@@ -69,13 +69,13 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
 | The program on the disk | 41 MB | 481 MB |
-| Start, read a page, end | 76 ms | 336 ms |
-| Memory with one page open | 44 MiB | 345 MiB |
-| Read a website of 597 pages in 4 tabs | 8.4 s | 25.1 s |
-| Most memory for that | 566 MiB | 1,757 MiB |
-| Speedometer 3.1, more is better | 21.7 | 29.1 |
+| Start, read a page, end | 81 ms | 334 ms |
+| Memory with one page open | 44 MiB | 347 MiB |
+| Read a website of 597 pages in 4 tabs | 8.7 s | 25.5 s |
+| Most memory for that | 580 MiB | 1,849 MiB |
+| Speedometer 3.1, more is better | 21.1 | 28.3 |
 
-On 31 December 2026 Hemoglobin 0.7.5 and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub, with an AMD EPYC 9V45. Each number is the middle of three runs. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
+On 31 December 2026 Hemoglobin 0.8.0 and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub, with an AMD EPYC 9V45. Each number is the middle of three runs. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
 
 | For agents | `hemo mcp` | Playwright MCP |
 |---|---:|---:|
