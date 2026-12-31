@@ -47,6 +47,9 @@ priv struct Desktop {
     plugin: Option<hemo.PluginCopy> = .None
     /// The right of the next window to come to the front.
     token: str = ""
+    /// The last one of several windows that come together is the one that the user was in: until then it asks for the front when another one gets the keyboard, `comes_before_last`.
+    comes: hemo.window.Window = hemo.window.Window { id: 0 }
+    comes_until: u64 = 0
     /// The app goes on without any window, as they do on a Mac. Or it is that of another browser, and this one only has a private window there.
     stays: bool = false
     is_guest: bool = false
@@ -79,6 +82,8 @@ priv struct Shell {
     page_full: bool = false
     /// Until then the next picture may wait for all that belongs in there: `waits_for_rest`.
     whole_by: u64
+    /// The one that it came together with shows first.
+    after: hemo.window.Window = hemo.window.Window { id: 0 }
     /// And until then what was in the place of the page stays there while the tab that somebody went to has nothing to show: `lacks_page`.
     page_by: u64 = 0
     /// The interface didn't paint since its bar has another height.
@@ -341,6 +346,10 @@ const FOR_PAGE: u64 = 500_000_000
 /// A browser that lasted for so long may begin anew by itself.
 const LONG_ENOUGH: u64 = 20_000_000_000
 
+/// How long windows that come together may take on a slow machine, and how soon after the last one got the keyboard another one can only have it by accident.
+const TOGETHER: u64 = 5_000_000_000
+const SETTLED: u64 = 200_000_000
+
 /// For so long the mouse stays the user's.
 const FREE: u64 = 1_250_000_000
 
@@ -422,6 +431,14 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
     if goes_on { .Some(move restart) } else { .None }
 }
 
+/// Whether this window got the keyboard, though it belongs to the last one of those that came together. GNOME 48 and Plasma have the one in front that shows last,
+/// GNOME 50 the first one, and Cinnamon gives the keyboard to one after the other.
+priv fn comes_before_last(mut d: Desktop, w: hemo.window.Window) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if w.id == d.comes.id { d.comes_until = std.num.min(d.comes_until, now + SETTLED) }
+    w.id != d.comes.id && now < d.comes_until
+}
+
 /// Goes over to the display that has the small window, or back to that of the others.
 priv fn Desktop.turn(mut d: Desktop, is_little: bool) {
     if d.is_beside == is_little { return }
@@ -493,6 +510,11 @@ priv fn go_on(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, has_a
             }
             let s = open_shell(mut d, has_agents, b.size_of(id), b.is_apart(id))
             s.first = std.mem.take(mut d.first)
+            if !shells.is_empty() && shells[shells.len() - 1].whole_by > std.sys.Clock.now() {
+                s.after = shells[shells.len() - 1].w
+                d.comes = s.w
+                d.comes_until = std.sys.Clock.now() + TOGETHER
+            }
             // The user did something for that, so it may come to the front.
             d.display.raise(s.w, std.mem.take(mut d.token))
             s.find_method(d)
@@ -2392,6 +2414,7 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, e: hemo.wi
         .Focused(on) => {
             s.is_focused = on
             if on {
+                if comes_before_last(mut d, s.w) { d.display.raise(d.comes, "") }
                 b.use_front(s.id)
                 b.look_at_zone()
                 s.note_shape(mut d, b)
@@ -3695,7 +3718,7 @@ priv fn Shell.draws_empty(s: Shell, d: Desktop, b: hemo.Browser) -> bool needs {
 priv fn Shell.waits_for_rest(s: Shell, d: Desktop, b: hemo.Browser) -> bool needs { Desk } {
     if std.sys.Clock.now() >= s.whole_by { return false }
     if !(if s.is_empty { s.draws_empty(d, b) } else { s.shown == 0 || b.has_picture(s.shown) }) { return true }
-    if d.display.is_unseen(s.w) { return s.little.is_none() && !s.filled.any({ row => row.0 < row.1 }) }
+    if d.display.is_unseen(s.w) { return d.display.is_unseen(s.after) || s.little.is_none() && !s.filled.any({ row => row.0 < row.1 }) }
     d.display.keeps_last() && (s.lacks_bar || !b.is_as_large(s.shown) || !b.is_as_large(s.face) || s.beside.any({ p => !b.is_as_large(p.page) }))
 }
 
