@@ -129,7 +129,9 @@ The star or `Ctrl+D` bookmarks the page at once. Press it again to change the na
 
 With `Tab` you reach this bar just after the menu button, even when it is empty. `Shift+F10` lets you make a folder or bookmark the page there. Move along the bar with the arrows and open a bookmark or folder with `Enter`. Rest the mouse on a folder marked `›` to open it beside the menu, or click or press `→` to open it at once. `←` takes you back one folder.
 
-Drag a bookmark or folder between two rows, onto a folder or back to the bar. Hold it over a folder to open it, also with the tabs at the side. Or press `Shift+F10` on a row in the menu and choose "Move up" or "Move down".
+Drag a bookmark or folder between two rows, onto a folder or back to the bar. Hold it over a folder to open it, also with the tabs at the side. Or press `Shift+F10` on a row in the menu and choose "Move up", "Move down" or "Move to".
+
+Click a folder with the middle button, or with `Ctrl` held down, to open its bookmarks in tabs behind this one. This leaves out the folders in it. For more than 15 tabs Hemoglobin asks first.
 
 The window is dark or light as your system is, or as you choose in the settings, and so are websites that have both looks. With "Dark for websites without such a look, too" all others get a dark one as well when the window is dark: light grounds turn dark and text light, blue stays blue, and photos, films and what a website draws itself stay as they are. The button at the front of the address says for a single website that it is always dark, or always light. Websites don't notice, and what you print and what agents see is the page as it was made.
 
