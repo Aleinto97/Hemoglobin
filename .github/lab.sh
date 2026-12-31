@@ -1,0 +1,1 @@
+export BLOOD_TEST_TIMEOUT_MS=200000; blood test 'page.nothing comes between the promise of an animation that is over and its event, also when a script saw the end in the middle of a frame' 2>&1 | tail -30; blood test 'js.a large function gets machine code, too, and one that uses variables far behind the others' 2>&1 | tail -5
