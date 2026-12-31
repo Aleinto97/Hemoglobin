@@ -195,7 +195,7 @@ fn Maker.or_help(mut m: Maker, how: u32) { m.a.set(14, m.pc.to_u64() | (how * 16
 // --- Registers of the script --------------------------------------------------------------------
 
 /// Whether what is known of them goes on from one instruction to the next.
-priv fn Maker.keeps(m: Maker) -> bool { m.keen && !m.look.plainly }
+fn Maker.keeps(m: Maker) -> bool { m.keen && !m.look.plainly }
 
 priv fn Maker.get(mut m: Maker, to: u32, r: u16) {
     if m.keeps() {
@@ -218,7 +218,7 @@ priv fn Maker.get_f(mut m: Maker, to: u32, r: u16) {
 }
 priv fn Maker.put_f(mut m: Maker, x: u32, r: u16) {
     if m.keeps() {
-        let to = m.take_f()
+        let to = m.room_f(m.reg(r))
         m.a.mov_f(to, x)
         m.give_f(m.reg(r), to)
     } else { m.a.store_f(x, REGS, r.to_u32() * 8) }
@@ -273,6 +273,12 @@ fn Maker.go_to(mut m: Maker, to: u32) {
         m.a.cbz(8, out)
         m.a.mov(FUEL, 8)
         if !m.keen { m.count(to) }
+        if m.round_at(to) is .Some(k) {
+            // Only whoever goes there has all of that in its place.
+            let known = m.look.now
+            m.settle(k)
+            m.look.now = known
+        }
     }
     m.a.b(l)
 }
@@ -348,6 +354,17 @@ priv fn Maker.give_number(mut m: Maker, r: u16) {
 
 /// The 32 bits of a register that `&` and its kin work with. Leaves if it is no number, or a very large one. Uses 8 and 1 of the fractions.
 priv fn Maker.bits(mut m: Maker, to: u32, r: u16) {
+    if m.keeps() && m.lay.converts {
+        let at = m.reg(r)
+        let (is_number, f) = (m.sort_of(at) == .Number, m.value_f(at))
+        if !is_number {
+            let out = m.out()
+            m.a.cmp_f(f, f)
+            m.a.b_if(.Unordered, out)
+            m.sort_is(at, .Number)
+        }
+        return m.a.whole32_js(to, f)
+    }
     let out = m.out()
     m.get(to, r)
     // The exponent of NaN is the largest one.
@@ -359,6 +376,11 @@ priv fn Maker.bits(mut m: Maker, to: u32, r: u16) {
 }
 
 priv fn Maker.give_whole(mut m: Maker, x: u32, r: u16) {
+    if m.keeps() {
+        let f = m.room_f(m.reg(r))
+        m.a.f_from_whole32(f, x)
+        return m.give_f(m.reg(r), f)
+    }
     m.a.f_from_whole32(0, x)
     m.put_f(0, r)
 }
@@ -624,8 +646,19 @@ fn Maker.one(mut m: Maker, x: js.Exec, w: js.Word, more: js.Word) {
         }
         .BitAndInt | .BitOrInt | .ShlInt | .ShrInt | .UShrInt => {
             m.bits(9, w.b)
-            m.a.set(10, w.c.to_i16().to_i32().to_u32().to_u64())
-            m.mix(match w.kind() { .BitAndInt => .And, .BitOrInt => .Or, .ShlInt => .Left, .ShrInt => .Right, _ => .RightUnsigned }, w.a)
+            let n = w.c.to_i16().to_i32().to_u32()
+            match w.kind() {
+                .BitAndInt if run_of(n.to_u64(), 32) is .Some(_) => m.a.and32_n(9, 9, n)
+                // `x | 0`
+                .BitOrInt if n == 0 => {}
+                .ShlInt => m.a.left32(9, 9, n % 32)
+                .ShrInt => m.a.right32_signed(9, 9, n % 32)
+                _ => {
+                    m.a.set(10, n.to_u64())
+                    return m.mix(match w.kind() { .BitAndInt => .And, .BitOrInt => .Or, _ => .RightUnsigned }, w.a)
+                }
+            }
+            m.give_whole(9, w.a)
         }
         .BitNot => {
             m.bits(9, w.b)
