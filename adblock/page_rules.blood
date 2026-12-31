@@ -2,9 +2,9 @@
 /// left out. So before the first script of such a page runs one of ours, which has the rules for that website, and changes what the others get to see. We wrote it from what the rules are said to do.
 namespace hemo
 
-/// The script for a page with these rules, each as it stands in the list, or nothing.
-fn page_script(rules: [str]) -> str {
-    let all: Vec<str> = []
+/// The script for a page with these rules, each as it stands in the list, or nothing. `by_hand`: what is to be hidden and no selector says: `:has-text(Ad)`.
+fn page_script(rules: [str], by_hand: Vec<str>) -> str {
+    let all: Vec<str> = if by_hand.is_empty() { [] } else { ["[\"hides\",${std.text.join([js_text(x) for x in by_hand], ",")}]"] }
     for x in rules {
         let words = rule_words(x)
         if !words.is_empty() { all.push("[${std.text.join([js_text(w) for w in words], ",")}]") }
@@ -59,7 +59,7 @@ test "the words of a rule" {
     for (rule, words) in [
         ("+js(set, a.b, undefined)", "set|a.b|undefined"), ("+js(nobab)", "nobab"), ("+js(no-xhr-if, /a{1\\,3}/ method:POST)", "no-xhr-if|/a{1,3}/ method:POST"), ("+js(json-prune, a b, , x)", "json-prune|a b||x"), (".ad", ""), ("+js()", ""),
     ] { assert std.text.join(rule_words(rule), "|") == words }
-    assert js_text("a\"b\\c</script>") == "\"a\\\"b\\\\c\\x3c/script>\"" && page_script([]) == "" && page_script(["+js(set, a, 1)"]).ends_with("([[\"set\",\"a\",\"1\"]])")
+    assert js_text("a\"b\\c</script>") == "\"a\\\"b\\\\c\\x3c/script>\"" && page_script([], []) == "" && page_script(["+js(set, a, 1)"], [".a:has-text(b)"]).ends_with("([[\"hides\",\".a:has-text(b)\"],[\"set\",\"a\",\"1\"]])")
 }
 
 priv const PAGE_RULES: str = r##"(rules => {
@@ -243,6 +243,69 @@ priv const PAGE_RULES: str = r##"(rules => {
   const moment = text => text.replace(/\$now\$/g, Date.now()).replace(/\$currentDate\$/g, Date()).replace(/\$currentISODate\$/g, new Date().toISOString())
   const keep = (shelf, key, value) => { try { if (value === '$remove$') { const fits = pattern(key); for (const k of Object.keys(shelf)) if (fits ? fits.test(k) : k === key) shelf.removeItem(k) } else shelf.setItem(key, value === 'undefined' ? 'undefined' : moment(value.replace(/^(['"])(.*)\1$/s, '$2'))) } catch {} }
 
+  // --- What no selector can say
+
+  // `div:has-text(Ad):upward(2)`: selectors, and between them steps that go by texts, styles or whoever is around. The last step may say what becomes of what is found.
+  const STEPS = /^:(has-text|contains|-abp-contains|upward|nth-ancestor|xpath|matches-css(?:-before|-after)?|matches-path|matches-attr|matches-media|min-text-length|remove-attr|remove-class|remove|style|watch-attrs?|has|not|is|-abp-has)\(/
+  const has_step = text => /:(has-text|contains|-abp-contains|upward|nth-ancestor|xpath|matches-css|matches-path|matches-attr|matches-media|min-text-length|remove|style|watch-attr)/.test(text)
+  // Where the parenthesis that is open at `i` ends.
+  const end_of = (text, i) => { let depth = 0, quote = ''; for (; i < text.length; i++) { const c = text[i]; if (c === '\\') { i++; continue } if (quote) { if (c === quote) quote = ''; continue } if (c === '"' || c === "'") { if (text.indexOf(c, i + 1) > 0) quote = c } else if (c === '(') depth++; else if (c === ')' && !--depth) return i } return -1 }
+  const steps_of = text => {
+    const out = []
+    let css = ''
+    for (let i = 0; i < text.length;) {
+      const m = STEPS.exec(text.slice(i))
+      if (!m) { if (text[i] === '[') { const e = text.indexOf(']', i); if (e > 0) { css += text.slice(i, e + 1); i = e + 1; continue } } css += text[i++]; continue }
+      const open = i + m[0].length - 1, end = end_of(text, open)
+      if (end < 0) return null
+      const arg = text.slice(open + 1, end), name = m[1]
+      if ((name === 'has' || name === 'not' || name === 'is') && !has_step(arg)) css += text.slice(i, end + 1)
+      else { if (css) out.push(['css', css]); css = ''; out.push([name, name === 'has' || name === '-abp-has' || name === 'not' ? steps_of(arg) : arg]) }
+      i = end + 1
+    }
+    if (css) out.push(['css', css])
+    return out
+  }
+  const siblings = (n, css, all) => { const out = []; for (let x = n.nextElementSibling; x; x = x.nextElementSibling) { if (x.matches(css)) out.push(x); if (!all) break } return out }
+  const fits_value = text => { const m = /^([^:=]+)[:=]\s*(.*)$/s.exec(text); return m && [m[1].trim().replace(/^"|"$/g, ''), sign(m[2].trim().replace(/^"(.*)"$/s, '$1'), true), m[2]] }
+  const STEP = {
+    css(nodes, css) {
+      if (nodes[0] === document && nodes.length === 1) return [...document.querySelectorAll(css)]
+      const m = /^\s*([>+~])?\s*(.*)$/s.exec(css), first = m[2].split(/(?=[\s>+~])/)[0]
+      if (m[1] === '+' || m[1] === '~') return nodes.flatMap(n => siblings(n, first, m[1] === '~').flatMap(x => m[2] === first ? [x] : [...x.querySelectorAll(`:scope${m[2].slice(first.length)}`)]))
+      if (m[1] || /^\s/.test(css)) return nodes.flatMap(n => [...n.querySelectorAll(`:scope${css}`)])
+      return nodes.filter(n => n.matches(css))
+    },
+    'has-text'(nodes, text) { const fits = sign(text.replace(/^(['"])(.*)\1$/s, '$2'), true); return nodes.filter(n => fits(n.textContent)) },
+    upward(nodes, x) { return nodes.map(n => { if (/^\d+$/.test(x)) { for (let i = +x; i > 0 && n; i--) n = n.parentElement; return n } return n.parentElement?.closest(x) }).filter(Boolean) },
+    xpath(nodes, x) { return nodes.flatMap(n => { const out = [], r = document.evaluate(x, n, null, 7, null); for (let i = 0; i < r.snapshotLength; i++) if (r.snapshotItem(i).nodeType === 1) out.push(r.snapshotItem(i)); return out }) },
+    'matches-path'(nodes, text) { return sign(text, true)(location.pathname + location.search) ? nodes : [] }, 'matches-media'(nodes, text) { return matchMedia(text).matches ? nodes : [] },
+    'matches-attr'(nodes, text) { const m = /^"?(.+?)"?(?:="?(.*?)"?)?$/s.exec(text), name = sign(m[1], true), exact = !pattern(m[1]), value = m[2] === undefined ? () => true : sign(m[2], true); return nodes.filter(n => [...n.attributes].some(a => (exact ? a.name === m[1] : name(a.name)) && value(a.value))) },
+    'min-text-length'(nodes, x) { return nodes.filter(n => n.textContent.length >= +x) },
+    has(nodes, steps) { return nodes.filter(n => steps && found_by(steps, [n], true).length) }, not(nodes, steps) { return nodes.filter(n => steps && !found_by(steps, [n], true, true).length) }, 'watch-attr': nodes => nodes,
+  }
+  for (const [k, pseudo] of [['matches-css', null], ['matches-css-before', '::before'], ['matches-css-after', '::after']]) STEP[k] = (nodes, text) => { const x = fits_value(text); return x ? nodes.filter(n => { const v = getComputedStyle(n, pseudo).getPropertyValue(x[0]) || getComputedStyle(n, pseudo)[x[0]]; return pattern(x[2]) ? x[1](v) : v === x[2] }) : [] }
+  Object.assign(STEP, { contains: STEP['has-text'], '-abp-contains': STEP['has-text'], 'nth-ancestor': STEP.upward, '-abp-has': STEP.has, 'watch-attrs': STEP['watch-attr'] })
+  // `inside`: from one element on, as in `:has(> b)`. `is_same`: it goes by that element itself, as in `:not(.a)`.
+  const found_by = (steps, nodes, inside, is_same) => {
+    steps.forEach(([name, arg], i) => {
+      if (!nodes.length) return
+      if (name === 'css' && inside && !is_same && i === 0) nodes = nodes.flatMap(n => { const x = arg.trim(); return x[0] === '+' || x[0] === '~' ? STEP.css([n], x) : [...n.querySelectorAll(x[0] === '>' ? `:scope ${x}` : x)] })
+      else nodes = STEP[name](nodes, arg)
+    })
+    return [...new Set(nodes)]
+  }
+  const HOW = { remove: n => n.remove(), 'remove-attr': (n, x) => { for (const a of [...n.attributes]) if (pattern(x) ? pattern(x).test(a.name) : a.name === x) n.removeAttribute(a.name) }, 'remove-class': (n, x) => n.classList.remove(x), style: (n, x) => { for (const d of x.split(';')) { const i = d.indexOf(':'); if (i > 0) n.style.setProperty(d.slice(0, i).trim(), d.slice(i + 1).replace(/!\s*important\s*$/i, '').trim(), 'important') } }, hide: n => n.style.setProperty('display', 'none', 'important') }
+  const hides = all => {
+    const rules = all.map(text => { const steps = steps_of(text); if (!steps?.length) return null; const last = steps.at(-1), how = Object.hasOwn(HOW, last[0]) ? steps.pop() : ['hide', '']; if (steps[0]?.[0] !== 'css') steps.unshift(['css', '*']); return { steps, how } }).filter(Boolean)
+    let waits = false, watch
+    const run = () => { waits = false; for (const x of rules) try { for (const n of found_by(x.steps, [document], false)) HOW[x.how[0]](n, x.how[1]) } catch {} watch?.takeRecords() }
+    // Looking at texts takes a while, so a page that changes all the time has it done a few times in a second.
+    const soon = () => { if (!waits) { waits = true; later(run, 120) } }
+    const begin = () => { run(); watch = new MutationObserver(soon); watch.observe(document, { childList: true, subtree: true, characterData: true }) }
+    document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', begin, { once: true }) : begin()
+  }
+
   // --- The rules
 
   const set = (chain, text) => {
@@ -270,6 +333,7 @@ priv const PAGE_RULES: str = r##"(rules => {
   const off_class = (n, x) => n.classList.contains(x) && n.classList.remove(x); off_class.all = all => all.map(x => `.${CSS.escape(x)}`).join()
   const opened = new Proxy(function () {}, { get: (t, k) => k === 'closed' ? false : k === Symbol.toPrimitive || k === 'then' ? undefined : k === 'location' ? { href: 'about:blank', replace: nothing, assign: nothing } : opened, apply: () => undefined, set: () => true })
   const DO = {
+    hides: (...all) => hides(all),
     set, 'set-constant': set, 'trusted-set': set, 'trusted-set-constant': set,
     aopr: chain => guard(chain, stop, stop), aopw: chain => guard(chain, null, stop),
     acs(chain, needle = '', context = '') {
