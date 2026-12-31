@@ -1,0 +1,41 @@
+namespace hemo
+
+priv const EASY: str = "[Adblock Plus 2.0]\n! Title: some\n||ads.example^\n||count.example/js/$$script,redirect=noopjs\n@@||ads.example/player.js$$script,domain=films.example\n||pops.example^$$popup\n##.ad-box\n##.long > .rule\nnews.example###top-ad\nnews.example#@#.ad-box\nnews.example##+js(set, a.b, 1)\n"
+
+test "lists that came are packed, and read again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.os.Libc } {
+        assert take_lists("/lists", []).rules.is_none()
+        let made = take_lists("/lists", [("easylist", std.bytes.of_str(EASY))])
+        assert made.rules is .Some(_) && !made.general.is_empty() && made.good_for == GOOD_FOR
+        for name in ["easylist", "rules", "general", "hides"] { assert std.sys.Fs.exists("/lists/$name")? }
+        let known = take_lists("/lists", [])
+        assert known.rules is .Some(r) && r.count == 5 && known.general == made.general
+        // What a disk or somebody spoiled is made again.
+        std.sys.write_text("/lists/rules", "nonsense")?
+        let again = take_lists("/lists", [])
+        assert again.rules is .Some(r) && r.count == 5 && again.good_for == 0
+    }
+}
+
+test "the end of a host that nobody has for themselves" {
+    for (host, n) in [("www.example.com", 3u64), ("a.example.co.uk", 5), ("example.it", 2), ("localhost", 0), ("127.0.0.1", 0), ("[::1]", 0), ("", 0)] { assert "$host ${ending_of(host)}" == "$host $n" }
+}
+
+test "a page asks, and the lists say what is left out" {
+    let p = blocker.Packer.new()
+    p.read(EASY)
+    let s = Shield { rules: .Some(p.pack()) }
+    for (address, by, type, is_stopped, other) in [
+        ("https://ads.example/a.js", "https://news.example/", blocker.SCRIPT, true, ""), ("https://ads.example/player.js", "https://films.example/", blocker.SCRIPT, false, ""), ("https://count.example/js/x.js", "https://news.example/", blocker.SCRIPT, true, "noopjs"),
+        ("https://count.example/js/x.js", "https://news.example/", blocker.IMAGE, false, ""), ("https://pops.example/", "https://news.example/", blocker.POPUP, true, ""), ("https://pops.example/", "https://news.example/", blocker.FRAME, false, ""), ("data:text/plain,ads.example", "https://news.example/", blocker.IMAGE, false, ""),
+    ] {
+        let a = s.answer(address, by, "GET", type)
+        assert a is .Some(x) && x.is_stopped == is_stopped && x.stand_in == other
+    }
+    assert Shield {}.answer("https://ads.example/", "https://news.example/", "GET", blocker.SCRIPT).is_none()
+}
+
+test "what stands in for something is what a page can read" {
+    for name in ["noopjs", "nooptext", "noopcss", "1x1.gif", "google-ima.js", "googletagservices_gpt.js", "noopmp3-0.1s", "noopvast-3.0"] { assert stand_in(name).is_some() }
+    assert stand_in("noopmp4-1s").is_none() && stand_in("").is_none() && stand_in("noopmp3-0.1s") is .Some((type, data)) && type == "audio/wav" && data.len() == 844
+}
