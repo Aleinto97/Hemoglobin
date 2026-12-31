@@ -9,6 +9,8 @@ struct Lab {
     files: Vec<(str, str)>
     /// What the page told the browser, one line each.
     said: Vec<str> = []
+    /// How many times the page said `Out.Wrote`.
+    wrote: u32 = 0
     /// Its picture, as the browser has it.
     picture: paint.Bitmap = paint.Bitmap { width: 0, height: 0, pixels: [], opaque: true }
     /// How many pictures were painted in bands.
@@ -462,6 +464,7 @@ fn Lab.hear(mut l: Lab) {
             .Link(to) => l.said.push("link $to")
             .Icon(address) => l.icons.push(address.clone())
             .Typed(all) => { l.typed = all }
+            .Wrote => l.wrote += 1
             .Locate { on, stays } => l.said.push("locate $on $stays")
             .CutOpener(id) => l.said.push("cut the opener of $id by $by")
             .Navigate(n) => {
@@ -6945,6 +6948,80 @@ test "the window asks for a date, and the page hears of what comes" {
         l.run(50.0)
         assert l.said.contains("choose date 2026-12-24 from 2026-01-01 to , 2026-12-31 the end")
     }
+}
+
+test "a checkbox by mouse and a select by arrow tell the browser that somebody wrote there" {
+    let l = played("<input type=checkbox id=c>")
+    assert l.wrote == 0
+    let _ = l.click("#c")
+    assert l.eval("c.checked") == "true" && l.wrote == 1
+    let l = played("<select id=s><option value=a>A<option value=b>B</select>")
+    let _ = l.eval("s.focus()")
+    let _ = l.ask(.Press { key: "ArrowDown" })
+    assert l.eval("s.value") == "\"b\"" && l.wrote == 1
+}
+
+test "a chosen file, a date and a colour tell the browser that somebody wrote there" {
+    let l = played("<input id=f type=file>")
+    let _ = l.click("#f")
+    assert l.wrote == 0
+    l.p.hear(.Picked([]), l.now)
+    l.run(100.0)
+    assert l.wrote == 0
+    let _ = l.click("#f")
+    l.p.hear(.Picked([Upload { name: "a.txt", media_type: "text/plain", data: [1] }]), l.now)
+    l.run(100.0)
+    assert l.eval("f.files.length") == "1" && l.wrote == 1
+    let l = played(r##"<style>input { position: fixed; left: 0; top: 0; width: 100px; height: 30px; border: 0; padding: 0 }</style><input id=d type=date value=2026-12-24>"##)
+    let mouse = Mouse { kind: .Move, x: 90.0, y: 15.0, button: 0, buttons: 0, clicks: 1, mods: 0 }
+    for m in [mouse, Mouse { kind: .Down, buttons: 1, ..mouse }, Mouse { kind: .Up, ..mouse }] { l.p.hear(.Mouse(m), l.now) }
+    l.run(100.0)
+    assert l.said.any({ x => x.starts_with("choose date 2026-12-24 ") }) && l.wrote == 0
+    l.p.hear(.Chosen { value: "2026-12-25", done: true }, l.now)
+    l.run(100.0)
+    assert l.eval("d.value") == "\"2026-12-25\"" && l.wrote == 1
+    let l = played(r##"<style>input { position: fixed; left: 0; top: 0; width: 100px; height: 30px; border: 0; padding: 0 }</style><input id=c type=color value=#ff0000>"##)
+    let _ = l.click("#c")
+    assert l.said.any({ x => x.starts_with("choose color #ff0000 ") }) && l.wrote == 0
+    l.p.hear(.Chosen { value: "#00ff00", done: true }, l.now)
+    l.run(100.0)
+    assert l.eval("c.value") == "\"#00ff00\"" && l.wrote == 1
+}
+
+test "text in an editor and what a screen reader writes tell the browser that somebody wrote there" {
+    let l = played("<div id=e contenteditable>old</div>")
+    let _ = l.ask(.Fill { target: "#e", text: "new" })
+    assert l.eval("e.textContent") == "\"new\"" && l.wrote == 1
+    let l = played("<input id=i value=old>")
+    let item = item_of(l.p.dom, l.p.dom.by_id("i", dom.DOCUMENT))
+    l.p.hear(.Access(.Watch(true)), l.now)
+    l.p.hear(.Access(.Fill { item, text: "new" }), l.now)
+    l.run(100.0)
+    assert l.eval("i.value") == "\"new\"" && l.wrote == 1
+}
+
+test "the page says that somebody wrote once for each document, and only for what the user did" {
+    let l = played("<input id=a><input type=checkbox id=c>")
+    let _ = l.eval("a.dispatchEvent(new Event('input', { bubbles: true })); a.dispatchEvent(new Event('change', { bubbles: true }))")
+    l.run(50.0)
+    assert l.wrote == 0
+    let _ = l.ask(.Fill { target: "#a", text: "one" })
+    assert l.wrote == 1
+    let _ = l.click("#c")
+    assert l.eval("c.checked") == "true" && l.wrote == 1
+}
+
+test "a frame in a page tells the browser that somebody wrote there" {
+    let l = lab_with([
+        ("https://a.example/", "<iframe id=f src='/in'></iframe>"),
+        ("https://a.example/in", "<input type=checkbox id=c>"),
+    ])
+    l.is_near = true
+    l.run(1000.0)
+    assert l.wrote == 0
+    let _ = l.eval("f.contentDocument.getElementById('c').click()")
+    l.run(100.0)
+    assert l.eval("f.contentDocument.getElementById('c').checked") == "true" && l.wrote == 1
 }
 
 test "a page gets the mouse for itself" {
