@@ -272,23 +272,30 @@ pub fn send_motion(mut p: page.Page, is_first: bool = false) {
         fire_later(mut p, target, e.type, js.UNDEFINED, is_first)
     }
     let events = p.css.take_motion_events(is_first)
+    // What is over has its event right after its promise, whoever found that out. If a frame came in between, an animation that a script goes on with under the same name would run once more.
+    // Only of what also began just now everything comes in its turn.
+    let begun = [e.id for e in events if e.kind is .TransitionRun | .TransitionStart | .AnimationStart]
+    let soon = [is_first || e.kind is .TransitionEnd | .AnimationEnd && !begun.contains(e.id) for e in events]
     // Promises come before the events, and those of all that is over together.
     let stopped = p.web.hooks[Hook.index(.Stopped)]
     let over: Vec<js.Value> = [js.TRUE]
+    let late: Vec<js.Value> = [js.TRUE]
     let gone: Vec<js.Value> = [js.FALSE]
-    for e in events {
+    for i in 0..events.len() {
+        let e = events[i]
         if e.is_scripted || stopped.is_undefined() { continue }
         let id = js.Value.int(e.id.to_u64())
-        if e.kind is .TransitionEnd | .AnimationEnd { over.push(id) } else if e.kind is .TransitionCancel | .AnimationCancel { gone.push(id) }
+        if e.kind is .TransitionEnd | .AnimationEnd { if soon[i] { over.push(id) } else { late.push(id) } } else if e.kind is .TransitionCancel | .AnimationCancel { gone.push(id) }
     }
-    let told = [over, gone]
-    for args in move told {
+    let told = [(over, true), (late, is_first), (gone, is_first)]
+    for (args, first) in move told {
         if args.len() == 1 { continue }
         let t = page.Task.Call { f: stopped, this: js.UNDEFINED, args }
-        if is_first { p.first.push_back(move t) } else { p.later(move t) }
+        if first { p.first.push_back(move t) } else { p.later(move t) }
     }
     let is_told = false
-    for e in events {
+    for i in 0..events.len() {
+        let e = events[i]
         let is_over = e.kind is .TransitionEnd | .AnimationEnd
         // Those of scripts are up to `script/animate.blood`, and most pages never listen to the others.
         if e.is_scripted {
@@ -304,6 +311,6 @@ pub fn send_motion(mut p: page.Page, is_first: bool = false) {
         let elapsed = js.Value.num((e.elapsed.to_f64() * 1000000.0).round() / 1000000.0)
         let init = make_record(mut p, [(part, name), ("elapsedTime", elapsed), ("pseudoElement", pseudo), ("animation", js.Value.int(e.id.to_u64()))])
         let target = wrap(mut p, n)
-        fire_later(mut p, target, type, init, is_first)
+        fire_later(mut p, target, type, init, soon[i])
     }
 }
