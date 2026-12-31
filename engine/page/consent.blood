@@ -27,8 +27,8 @@ struct Consent {
     /// Since when it is gone after an answer.
     gone: f64 = std.f64.INFINITY
     shows: BoxShows = .Always
-    /// And then the page can scroll: some keep it from that.
-    unlocks: bool = false
+    /// And then the page can scroll: what some do to keep it from that is undone by these rules.
+    unlocks: str = ""
 }
 
 /// How boxes look: as the website has them, not at all while they are being answered, or they are gone for good.
@@ -146,7 +146,6 @@ priv const MOST_PRESSES: u32 = 5
 const ANSWERED: str = ":-internal-asks { opacity: 0 !important; pointer-events: none !important; transition: none !important }\n"
 /// Or that it is gone, and the page scrolls again.
 const GONE: str = ":-internal-asks { display: none !important }\n"
-const UNLOCKED: str = "html { overflow: auto !important; height: auto !important; position: static !important } body { overflow: visible !important; height: auto !important; position: static !important }\n"
 
 /// By name, which of `BOXES` that is.
 fn box_names() -> Map<str, u64> {
@@ -229,7 +228,7 @@ fn Page.answer_box(mut p: Page) -> bool {
         // It takes no no.
         if p.reads_well() {
             p.consent.shows = .Never
-            p.consent.unlocks = p.is_locked()
+            p.consent.unlocks = p.unlocking()
             p.draw_rules()
         } else if since >= 4.0 * BOX_WAITS { p.show_boxes() }
         return false
@@ -277,7 +276,7 @@ priv fn Page.held_around(p: Page, n: dom.NodeId) -> dom.NodeId {
 priv fn Page.take_away(mut p: Page, n: dom.NodeId) -> bool {
     let style: str = p.dom.attr_or_empty(n, "style").clone()
     p.dom.set_attr(n, "style", "$style; display: none !important")
-    p.consent.unlocks = p.is_locked()
+    p.consent.unlocks = p.unlocking()
     p.consent.shows = .Never
     p.draw_rules()
     true
@@ -308,9 +307,15 @@ priv fn Page.is_in_box(p: Page, n: dom.NodeId) -> bool {
     false
 }
 
-/// Whether the page keeps the user from scrolling.
-priv fn Page.is_locked(p: Page) -> bool {
-    [p.dom.html(), p.dom.body()].any({ n => n.is_some() && (p.css.style(n).overflow_y is .Hidden | .Clip || p.css.style(n).position == .Fixed) })
+/// The rules that let the user scroll, if the page keeps them from that.
+priv fn Page.unlocking(p: Page) -> str {
+    let out: str = ""
+    for (n, name, flows) in [(p.dom.html(), "html", "auto"), (p.dom.body(), "body", "visible")] {
+        if n.is_none() { continue }
+        if p.css.style(n).overflow_y is .Hidden | .Clip { out.push("$name { overflow: $flows !important }\n") }
+        if p.css.style(n).position == .Fixed { out.push("$name { position: static !important }\n") }
+    }
+    out
 }
 
 /// What shows of these elements, and what they have in their shadows.
@@ -320,10 +325,32 @@ priv fn Page.shown(mut p: Page, selector: str) -> Vec<dom.NodeId> {
     for n in found {
         let shadow = p.dom.nodes[n.i].shadow
         if shadow.is_some() { out.push(shadow) }
-        // What it has in it may be somewhere else on the screen, so its own size says nothing.
-        if p.css.style(n).display != .None { out.push(n) }
+        // Many stay in the page with nothing in them. And what it has in it may be somewhere else on the screen, so its own size says nothing.
+        if p.shows_something(n) || shadow.is_some() && p.shows_something(shadow) { out.push(n) } else if shadow.is_some() { let _ = out.try_pop() }
     }
     out
+}
+
+/// Whether anything in there, or that itself, could be seen if it wasn't being answered.
+priv fn Page.shows_something(mut p: Page, n: dom.NodeId) -> bool {
+    let (rest, met): (Vec<dom.NodeId>, u64) = ([n], 0)
+    while rest.try_pop() is .Some(at) {
+        met += 1
+        if met > 400 { return false }
+        if p.dom.is_element(at) {
+            if p.css.style(at).display == .None { continue }
+            if p.css.style(at).visibility == .Visible {
+                let r = web.bounds(mut p, at)
+                if r.w >= 40.0 && r.h >= 10.0 { return true }
+            }
+        }
+        let child = p.dom.nodes[at.i].first
+        while child.is_some() {
+            if p.dom.is_element(child) { rest.push(child) }
+            child = p.dom.nodes[child.i].next
+        }
+    }
+    false
 }
 
 priv fn Page.box_around(mut p: Page, b: Box) -> Vec<dom.NodeId> {
