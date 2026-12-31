@@ -83,6 +83,9 @@ struct Look {
     parts: Vec<(u32, u32, u32)> = []
     /// Where an object gets more room for its properties.
     grows: Vec<Grow> = []
+    /// Functions that this code knows by their numbers, and where it looks at others that have the same instructions.
+    holds: Vec<u32> = []
+    others: Vec<Other> = []
     /// The loops that keep numbers from round to round, and the registers of the script with a home, the first of which is `HOMES`.
     rounds: Vec<Round> = []
     homes: Vec<u32> = []
@@ -92,9 +95,13 @@ struct Look {
 @derive(Copy)
 struct Grow { at: Label, back: Label, out: Label, x: u32, slots: u32, count: u32 }
 
+/// What a call does if the function in `f` isn't the one from the last time: it may have the same instructions and only another scope. Its scope goes into 15. This stands behind the others.
+@derive(Copy)
+struct Other { at: Label, back: Label, out: Label, f: u32, code: u32, realm: u32 }
+
 /// A function that has such code, which ends in `Exec.code` before `to`, and so do all that it counts on before `reach`. Where the first code is of the instructions that lead here now, and
-/// which of them have a door there: loops of the first code go round by themselves otherwise.
-struct Keen { code: u32, to: u32, reach: u32, places: Vec<(u32, u32)>, heads: Vec<u32>, unseen: Vec<u32>, parts: Vec<(u32, u32, u32)>, times: u32 }
+/// which of them have a door there: loops of the first code go round by themselves otherwise. Once one of the functions in `holds` is gone, another may get its number.
+struct Keen { code: u32, to: u32, reach: u32, places: Vec<(u32, u32)>, heads: Vec<u32>, unseen: Vec<u32>, parts: Vec<(u32, u32, u32)>, times: u32, holds: Vec<u32> }
 
 /// A small function whose instructions stand in the middle of the one that calls it: its number in `Exec.codes`, where its registers begin and how many it has, how many arguments it got, and where
 /// the caller goes on, with what it gives in which register. Nobody writes down that it runs. Only where it goes on in the first code, that comes to be as if it had been called: `UNFOLD`.
@@ -402,6 +409,23 @@ fn Maker.make_keen(mut m: Maker, vm: js.Vm, code: u32, from: u32, to: u32, first
         m.a.load32(13, 11, m.lay.shape + 4)
         m.a.add_half(g.slots, SLOTS, 13, 3)
         m.a.b(g.back)
+    }
+    for o in m.look.others {
+        m.a.place(o.at)
+        m.a.cmp(o.f, TAG)
+        m.a.b_if(.Lower, o.out)
+        m.a.cell(17, o.f)
+        m.a.load8(8, 17, m.lay.kind)
+        m.a.cmp32_n(8, m.lay.function)
+        m.a.b_if(.NotEqual, o.out)
+        m.a.load32(9, 17, m.lay.code)
+        m.a.cmp32_to(9, o.code, 8)
+        m.a.b_if(.NotEqual, o.out)
+        m.a.load8(9, 17, m.lay.realm)
+        m.a.cmp32_n(9, o.realm)
+        m.a.b_if(.NotEqual, o.out)
+        m.scope_of_17()
+        m.a.b(o.back)
     }
     m.finish_pieces(vm.exec.machine)
     m.keen = false
@@ -1044,8 +1068,31 @@ priv fn Maker.has_code(mut m: Maker, first: u32, code: u32) -> u32 {
 
 /// Calls a function whose code is known: `call` in `stubs.blood` with all that is the same each time worked out already.
 priv fn Maker.keen_call(mut m: Maker, vm: js.Vm, w: js.Word, code: u32) {
-    let f = m.has_code(w.b.to_u32(), code)
+    let (first, guess) = (w.b.to_u32(), m.guess(w.b.to_u32()))
+    if vm.objs[guess.index()].realm != vm.realm || !(vm.objs[guess.index()].kind is .Function(_)) {
+        let f = m.has_code(first, code)
+        m.scope_of_17()
+        return m.enter_known(vm, w, code, f, m.lay.near)
+    }
+    // Most likely it is the very same function. Then nothing has to be read of it: what is called one after the other would wait for that each time, as each one finds the next in its scope.
+    let .Function(g) = vm.objs[guess.index()].kind else { return }
+    m.same_realm(vm)
+    let (out, f, at, back) = (m.out(), m.value(first), m.a.label(), m.a.label())
+    m.a.set(8, guess.bits)
+    m.a.cmp(f, 8)
+    m.a.b_if(.NotEqual, at)
+    m.a.set(15, g.scope.value().bits)
+    m.a.place(back)
+    m.look.others.push(Other { at, back, out, f, code, realm: vm.realm.to_u32() })
+    m.look.holds.push(guess.index())
+    m.a.set(14, vm.realm.to_u64())
     m.enter_known(vm, w, code, f, m.lay.near)
+}
+
+/// The scope around the function whose cell is in 17 goes into 15.
+priv fn Maker.scope_of_17(mut m: Maker) {
+    m.a.load32(15, 17, m.lay.scope)
+    m.a.or(15, TAG, 15)
 }
 
 /// `new F(..)`, where `F` is a function or a class of a script whose code is known, and so is what its objects inherit from. Answers whether that can be done here.
@@ -1087,11 +1134,12 @@ priv fn Maker.keen_construct(mut m: Maker, vm: js.Vm, w: js.Word) -> bool {
         m.a.cell(17, f)
         m.a.realm(14, m.lay.of_vm)
     }
+    m.scope_of_17()
     m.enter_known(vm, w, g.code, f, m.lay.construct)
     true
 }
 
-/// Goes to the first instruction of a function that is in `f`, with its cell in 17 and the realm in 14.
+/// Goes to the first instruction of a function that is in `f`, with the scope around it in 15 and the realm in 14.
 priv fn Maker.enter_known(mut m: Maker, vm: js.Vm, w: js.Word, code: u32, f: u32, kind: u32) {
     let (c, count, first, x, out) = (vm.exec.codes[code], w.c.to_u32(), w.b.to_u32(), m.lay.of_vm, m.out())
     m.look.reach = std.num.max(m.look.reach, end_of(vm.exec, code))
@@ -1124,10 +1172,8 @@ priv fn Maker.enter_known(mut m: Maker, vm: js.Vm, w: js.Word, code: u32, f: u32
     m.a.add_n(FRAME, FRAME, 32)
     m.a.sub_n(FUEL, FUEL, 1)
     m.a.store32(13, VM, x.top)
-    m.a.load32(9, 17, m.lay.scope)
-    m.a.or(9, TAG, 9)
     if first != 0 { m.a.add_far(REGS, REGS, first * 8) }
-    m.a.store(9, REGS)
+    m.a.store(15, REGS)
     let from = js.FIRST_PARAMETER + std.num.min(count, c.params)
     if count < c.params || c.flags & js.CODE_FILLED != 0 {
         m.special(9, 0)
@@ -1556,7 +1602,11 @@ priv fn Machine.install(mut m: Machine, mut maker: Maker, code: u32, to: u32, ti
     m.keen_made += 1
     m.inner_made += maker.look.count.to_u64()
     m.rounds_made += maker.look.rounds.len()
-    let k = Keen { code, to, reach: std.num.max(to, maker.look.reach), places: [], heads: maker.heads.clone(), unseen: std.mem.take(mut maker.look.unseen), parts: std.mem.take(mut maker.look.parts), times }
+    let k = Keen {
+        code, to, reach: std.num.max(to, maker.look.reach), places: [], heads: maker.heads.clone(), unseen: std.mem.take(mut maker.look.unseen), parts: std.mem.take(mut maker.look.parts), times,
+        holds: std.mem.take(mut maker.look.holds),
+    }
+    for o in k.holds { let _ = m.held.insert(o) }
     for (_, from, end) in k.parts { for pc in from..end { m.set_left(pc, leaves) } }
     for (pc, place) in maker.starts {
         k.places.push((pc, m.place(pc.to_u64())))
@@ -1568,6 +1618,13 @@ priv fn Machine.install(mut m: Machine, mut maker: Maker, code: u32, to: u32, ti
     }
     m.keens.push(move k)
     true
+}
+
+/// The function with this number is gone. Whatever knew it by that goes, too, before another one gets it.
+pub fn Machine.let_go(mut m: Machine, mut codes: Vec<js.Code>, o: u32) {
+    if !m.held.remove(o) { return }
+    let all = std.mem.take(mut m.keens)
+    for k in move all { if k.holds.contains(o) { m.drop_keen(mut codes, k) } else { m.keens.push(move k) } }
 }
 
 /// Shapes get other numbers, so what this code took for certain isn't any more. It comes again once a function is worth it.
