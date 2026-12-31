@@ -18,7 +18,7 @@ test "shortcuts on a Mac" {
     for (key, code, mods, want) in [
         ("t", "KeyT", command, "new tab"), ("t", "KeyT", command | shift, "reopen"), ("w", "KeyW", command, "close"), ("w", "KeyW", command | shift, "close window"), ("n", "KeyN", command | shift, ""), ("q", "KeyQ", command, ""),
         ("1", "Digit1", command, "tab 1"), ("9", "Digit9", command, "last tab"), ("0", "Digit0", command, "zoom reset"), ("+", "Equal", command | shift, "zoom in"), ("=", "Equal", command, "zoom in"),
-        ("[", "BracketLeft", command, "back"), ("ˆ", "KeyI", command | alt, "tools"), ("C", "KeyC", command | shift, "tools pick"), ("{", "BracketLeft", command | shift, "previous"), ("ArrowRight", "ArrowRight", command, "forward"), ("ArrowRight", "ArrowRight", command | alt, "next"),
+        ("[", "BracketLeft", command, "back"), ("ˆ", "KeyI", command | alt, "tools"), ("C", "KeyC", command | shift, "tools pick"), ("A", "KeyA", command | shift, "find tab"), ("{", "BracketLeft", command | shift, "previous"), ("ArrowRight", "ArrowRight", command, "forward"), ("ArrowRight", "ArrowRight", command | alt, "next"),
         ("Tab", "Tab", control, "next"), ("Tab", "Tab", control | shift, "previous"), ("f", "KeyF", command | control, "full screen"), ("f", "KeyF", command, "find"),
         ("F6", "F6", 0, "onward"), ("F6", "F6", shift, "onward"), ("F6", "F6", control, ""), ("PageDown", "PageDown", control, "next"), ("PageUp", "PageUp", control | shift, "tab left"), ("y", "KeyY", command, "history"), ("J", "KeyJ", command | shift, "downloads"), (".", "Period", command, "stop"), (",", "Comma", command, "settings"), ("е", "KeyT", command, "new tab"),
         // These are for text, or for nobody.
@@ -72,7 +72,7 @@ test "the page may take these shortcuts first, as when changing editors with Ctr
     let (ctrl, shift, alt) = (page.CONTROL, page.SHIFT, page.ALT)
     let (cs, ca) = (ctrl | shift, ctrl | alt)
     for (key, mods, want) in [
-        ("F3", 0u8, "find next"), ("F3", shift, "find before"), ("F5", 0, "reload"), ("F5", shift, "reload all"), ("F6", 0, "onward"), ("F6", shift, "onward"), ("F10", 0, "more"), ("F11", 0, "full screen"), ("F12", 0, "tools"), ("C", cs, "tools pick"),
+        ("F3", 0u8, "find next"), ("F3", shift, "find before"), ("F5", 0, "reload"), ("F5", shift, "reload all"), ("F6", 0, "onward"), ("F6", shift, "onward"), ("F10", 0, "more"), ("F11", 0, "full screen"), ("F12", 0, "tools"), ("C", cs, "tools pick"), ("A", cs, "find tab"),
         ("ArrowLeft", alt, "back"), ("ArrowRight", alt, "forward"), ("d", alt, "address"), ("f", alt, "more"), ("e", alt, "more"), ("s", ca, "picture"), ("ArrowLeft", ca, "space left"), ("ArrowRight", ca, "space right"),
         ("PageUp", ca, "space left"), ("PageDown", ca, "space right"), ("PageUp", cs, "tab left"), ("PageDown", cs, "tab right"), ("l", ctrl, "address"), ("k", ctrl, "address"), ("e", ctrl, "address"),
         ("r", ctrl, "reload"), ("R", cs, "reload all"), ("F5", ctrl, "reload all"), ("f", ctrl, "find"), ("g", ctrl, "find next"), ("G", cs, "find before"), ("=", ctrl, "zoom in"), ("+", cs, "zoom in"), ("-", ctrl, "zoom out"), ("_", cs, "zoom out"),
@@ -1324,6 +1324,29 @@ test "with the tabs at the side one types in the middle of the window where to g
     for (typed, is_over) in [("x", true), ("x\u{1b}", false)] {
         let (asked, wrong, _) = interface_told([there[0].clone(), there[1].clone(), "{\"name\":\"address\",\"data\":true}"], answers, [], 1000.0, typed)
         assert wrong == "" && (last_cover(asked)?.get("rects")?.len() == 1) == is_over && !asked.any({ x => x.contains("ui.open") || x.contains("\"select\"") })
+    }
+}
+
+test "one of many tabs is found by its title or address, wherever the tabs are" {
+    let tabs = [hemo.Tab { id, page: 1, live: 1, url: "https://$id.example/", title: "T$id", session: Map.new(), told: Set.new() } for id in 1..=3u32]
+    let there = [describe_place(hemo.Suggestion { url: "https://$id.example/", title: "T$id", tab: id }) for id in [3u32, 2]]
+    let answers = [("\"text\":\"t2\"", "[${there[1]}]"), ("\"text\":\"t9\"", "[]"), ("\"ui.tabs\"", "[${std.text.join(there, ",")}]")]
+    for is_side in [false, true] {
+        let news: Vec<str> = if is_side { ["{\"name\":\"side\",\"data\":null}"] } else { [] }
+        news.push("{\"name\":\"state\",\"data\":${describe(0, tabs, [], 1, false, false, false, [])}}")
+        news.push("{\"name\":\"find tab\",\"data\":false}")
+        // The one that they left last is the first, so that the keys and Enter go back and forth. Without any that fits nothing happens, and no search engine hears of it.
+        for (typed, to) in [("\n", 3u32), ("\t\n", 2), ("t2\n", 2), ("t9\n", 0), ("\u{1b}\n", 0)] {
+            let (asked, wrong, _) = interface_told(news, answers, [], 1000.0, typed)
+            let did = asked.count({ x => x.contains("\"select\"") || x.contains("ui.open") || x.contains("ui.guess") })
+            assert "$is_side $typed $wrong $did" == "$is_side $typed  ${if to == 0 { 0u64 } else { 1 }}"
+            assert to == 0 || asked.any({ x => x.contains("\"select\",\"params\":{\"tab\":$to}") })
+        }
+        // The address is where it was before, and leads somewhere again.
+        news.push("{\"name\":\"find tab\",\"data\":false}")
+        news.push("{\"name\":\"address\",\"data\":false}")
+        let (asked, wrong, _) = interface_told(news, [("\"ui.suggest\"", "{\"go\":null,\"found\":[],\"last\":[]}"), ("\"ui.open\"", "\"\"")], [], 1000.0, "b.example\n")
+        assert "$is_side $wrong ${asked.any({ x => x.contains("\"ui.open\",\"params\":{\"url\":\"b.example\"") })}" == "$is_side  true"
     }
 }
 

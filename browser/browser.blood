@@ -2771,6 +2771,9 @@ fn safety_of(address: str) -> Safety {
     if u.scheme == "https" { .Https } else if u.scheme != "http" || net.is_here(u.host ?? "") { .Local } else { .Http }
 }
 
+/// So many open tabs come before what the history knows.
+const MOST_OPEN: u64 = 5
+
 /// What to go to for a text in the address bar, best first: open tabs, then the history.
 pub fn Browser.suggest(b: Browser, text: str, most: u64) -> Vec<Suggestion> needs { std.sys.Clock, std.sys.Fs } {
     if text.trim() == "" && !b.profile.lists_places { return [] }
@@ -2780,7 +2783,27 @@ pub fn Browser.suggest(b: Browser, text: str, most: u64) -> Vec<Suggestion> need
         let there = [i for i in 0..b.tabs.len() if b.tabs[i].url == s.url && b.tabs[i].is_own()]
         if !there.is_empty() { s.tab = b.tabs[there.find({ i => b.is_here(i) }) ?? there[0]].id }
     }
-    out
+    if text.trim() == "" { return out }
+    // The history knows what somebody often went to. It leaves out most of what is open as soon as many places fit.
+    let (open, rest): (Vec<Suggestion>, Vec<Suggestion>) = ([], [])
+    for s in move out { if s.tab != 0 { open.push(s) } else { rest.push(s) } }
+    for t in move b.open_tabs(text) { if open.len() < MOST_OPEN && !open.any({ s => s.url == t.url }) { open.push(t) } }
+    open.append_move(rest)
+    open
+}
+
+/// The tabs of the user that have each of these words in their title or address, in whichever window: the one that they left last comes first, and behind all others the one that shows.
+pub fn Browser.open_tabs(b: Browser, text: str) -> Vec<Suggestion> needs { std.sys.Fs } {
+    let words = [x.clone() for x in text.lower().split(" ") if x != ""]
+    let found: Vec<(u64, Suggestion)> = []
+    for t in b.tabs {
+        let name = "${t.name()} ${t.url}".lower()
+        if !t.is_own() || t.is_drawn() || !words.all({ w => name.contains(w) }) { continue }
+        let left = if b.is_up(t.id) { 0 } else if b.page(t.live) is .Some(i) { b.pages[i].left_at } else { 1 }
+        found.push((left, Suggestion { url: t.url.clone(), title: t.name(), tab: t.id, icon: b.profile.icon(site_of(t.url)) }))
+    }
+    js.sort_by(mut found, { a, b => b.0.cmp(a.0) })
+    [x.1.clone() for x in found]
 }
 
 /// What is missing of the host that somebody begins to type, and its address, if they often go there.
