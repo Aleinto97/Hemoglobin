@@ -130,7 +130,7 @@ priv const REFUSALS: str = "|rifiuta|rifiuta tutto|rifiuta tutti|rifiuta tutti i
 priv const ACCEPTS: str = "|accetta|accetta tutto|accetta tutti|accetta tutti i cookie|accetta i cookie|accetta e chiudi|accetta e continua|accetto|ho capito|va bene|chiudi|accept|accept all|accept cookies|accept all cookies|accept & close|accept and close|accept and continue|i accept|agree|i agree|yes, i agree|agree and close|got it|ok, got it|okay|understood|i understand|allow all|allow all cookies|allow cookies|close|dismiss|accepter|tout accepter|accepter et fermer|j'accepte|j'ai compris|akzeptieren|alle akzeptieren|alle cookies akzeptieren|zustimmen|einverstanden|verstanden|aceptar|aceptar todo|aceptar todas|aceptar cookies|entendido|aceitar|aceitar tudo|entendi|accepteren|alles accepteren|akkoord|begrepen|akceptuję|zgadzam się|rozumiem|acceptera|godkänn|accepter alle|godta|"
 
 /// After so many milliseconds each time it looks again, from when there was something to look for. A script needs a moment until it hears its own button.
-priv const LOOKS: [f64; 13] = [0.0, 60.0, 150.0, 300.0, 500.0, 800.0, 1200.0, 1800.0, 2600.0, 3600.0, 5000.0, 8000.0, 12_000.0]
+priv const LOOKS: [f64; 18] = [0.0, 60.0, 150.0, 300.0, 500.0, 800.0, 1200.0, 1800.0, 2600.0, 3400.0, 4200.0, 5000.0, 6000.0, 7000.0, 8000.0, 10_000.0, 12_000.0, 15_000.0]
 /// So long a box has for its buttons, or for going once one is pressed. The user can't do anything on such a page meanwhile. And with fewer letters than this behind it there is nothing to read.
 priv const BOX_WAITS: f64 = 700.0
 priv const SOME_TEXT: u64 = 1500
@@ -222,7 +222,12 @@ fn Page.answer_box(mut p: Page) -> bool {
         }
     }
     if (p.consent.is_hinted || is_there) && p.consent.presses < MOST_PRESSES && p.press_by_words() { return true }
-    if p.consent.shows != .NotYet { return false }
+    if p.consent.shows == .Always { return false }
+    if p.consent.shows == .Never {
+        // Some have a bar of their own besides.
+        if p.consent.is_hinted { let _ = p.finds_wall() }
+        return false
+    }
     if !is_there && (p.consent.is_hinted && since >= BOX_WAITS || p.consent.presses > 0) && p.finds_wall() { return false }
     if is_there && (is_wall || since >= BOX_WAITS) {
         // It takes no no.
@@ -255,9 +260,10 @@ priv fn Page.finds_wall(mut p: Page) -> bool {
     }
     if p.consent.presses > 0 { return false }
     for n in p.buttons() {
-        if p.dom.text_content(n).len() > 200 || !is_said(p.dom.text_content(n), ACCEPTS) || !p.is_about_cookies(n) { continue }
+        let text = p.said_on(n)
+        if text.len() > 200 || !is_said(text, ACCEPTS) || !p.is_about_cookies(n) { continue }
         let bar = p.held_around(n)
-        if bar.is_some() && p.dom.text_content(bar).len() < 6000 && p.can_press(n) && p.reads_well() { return p.take_away(bar) }
+        if bar.is_some() && p.dom.text_content(bar).len() < 6000 && web.bounds(mut p, n).h >= 2.0 && p.reads_well() { return p.take_away(bar) }
     }
     false
 }
@@ -267,7 +273,7 @@ priv fn Page.held_around(p: Page, n: dom.NodeId) -> dom.NodeId {
     let (at, found) = (n, dom.NONE)
     while at.is_some() && !(p.dom.is_tag(at, .Body) || p.dom.is_tag(at, .Html)) {
         if p.css.style(at).position is .Fixed | .Sticky { found = at }
-        at = p.dom.parent_element(at)
+        at = p.outside(at)
     }
     found
 }
@@ -276,7 +282,7 @@ priv fn Page.held_around(p: Page, n: dom.NodeId) -> dom.NodeId {
 priv fn Page.take_away(mut p: Page, n: dom.NodeId) -> bool {
     let style: str = p.dom.attr_or_empty(n, "style").clone()
     p.dom.set_attr(n, "style", "$style; display: none !important")
-    p.consent.unlocks = p.unlocking()
+    if p.consent.shows != .Never { p.consent.unlocks = p.unlocking() }
     p.consent.shows = .Never
     p.draw_rules()
     true
@@ -390,11 +396,25 @@ priv fn Page.press(mut p: Page, n: dom.NodeId) -> bool {
 priv fn Page.press_by_words(mut p: Page) -> bool {
     for n in p.buttons() {
         if p.dom.is_tag(n, .A) && leads_away(p.dom.attr(n, "href") ?? "") { continue }
-        let text: str = if p.dom.is_tag(n, .Input) { (p.dom.attr(n, "value") ?? "").to_owned() } else { p.dom.text_content(n) }
+        let text = p.said_on(n)
         if text.len() > 200 || !refuses(text) || !p.is_about_cookies(n) || !p.can_press(n) { continue }
         return p.press(n)
     }
     false
+}
+
+/// What stands on a button. In one that a website made itself that can come from around it.
+priv fn Page.said_on(p: Page, n: dom.NodeId) -> str {
+    if p.dom.is_tag(n, .Input) { return (p.dom.attr(n, "value") ?? "").to_owned() }
+    let text = p.dom.text_content(n)
+    let host = p.dom.nodes[p.dom.root(n).i].host
+    if text.trim() == "" && host.is_some() { p.dom.text_content(host) } else { text }
+}
+
+/// The element around this one, also if it is in the shadow of that.
+priv fn Page.outside(p: Page, n: dom.NodeId) -> dom.NodeId {
+    let up = p.dom.parent_element(n)
+    if up.is_some() { up } else { p.dom.nodes[p.dom.root(n).i].host }
 }
 
 /// Everything that looks like a button, also in the shadows of elements that websites made themselves.
@@ -431,13 +451,13 @@ priv fn is_said(text: str, list: str) -> bool {
 
 /// Whether what is around it, and is no whole page, tells of cookies.
 priv fn Page.is_about_cookies(p: Page, n: dom.NodeId) -> bool {
-    let at = p.dom.parent_element(n)
-    for _ in 0..14 {
+    let at = p.outside(n)
+    for _ in 0..20 {
         if at.is_none() || p.dom.is_tag(at, .Body) && p.opening.kind != .Frame { return false }
         let text = p.dom.text_content(at)
         if text.len() > 20_000 { return false }
         if ["cookie", "Cookie", "COOKIE", "traccia", "tracking", "クッキー"].any({ x => text.contains(x) }) { return true }
-        at = p.dom.parent_element(at)
+        at = p.outside(at)
     }
     false
 }
