@@ -234,10 +234,11 @@ priv struct Shell {
     kept_at: u64 = 0
     framed: str = ""
     icons: Map<u32, Vec<u8>>
-    /// How many downloads it knows of, how many of them run, and since when.
+    /// How many downloads it knows of, how many run and when to show progress again.
     files: u64 = 0
     running: u64 = 0
     files_at: u64 = 0
+    files_wait: bool = false
     /// The user wanted to quit while files were on their way, and heard of them.
     warned_at: u64 = 0
     /// What the user looks for in the page.
@@ -755,13 +756,14 @@ priv fn Shell.due(s: Shell, d: Desktop, b: hemo.Browser) -> u64 needs { Desk } {
     let whole_due = if s.lacks_page(d, b) { s.page_by } else if s.waits_for_rest(d, b) { s.whole_by } else { std.u64.MAX }
     let hope_due = if s.hope is .Some((_, _, at)) { at } else { std.u64.MAX }
     let due = s.access.due()
-    for at in [s.hint_at, answer_due, beat_due, whole_due, hope_due] { due = std.num.min(due, at) }
+    for at in [s.hint_at, answer_due, beat_due, whole_due, hope_due, files_due(s)] { due = std.num.min(due, at) }
     due
 }
 
 /// Does that, and draws what changed.
 priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
     let now = std.sys.Clock.now()
+    if now >= files_due(s) { s.tell_files(mut d, mut b) }
     if s.picking != 0 && s.picking < OPEN && b.window_of(s.picking) != s.id {
         end_files(mut d.choosers, mut b, s.id, mut s.picking)
         s.tell(mut b, "pick", "null")
@@ -1985,14 +1987,18 @@ priv fn Shell.do_file(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, id: u32
     }
 }
 
+/// A server may fall silent after the last few bytes of a burst.
+priv fn files_due(s: Shell) -> u64 { if s.files_wait { s.files_at } else { std.u64.MAX } }
+
 /// Tells the interface how the downloads are, but not more often than somebody could read it.
 priv fn Shell.tell_files(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
     let now = std.sys.Clock.now()
     let (files, running) = (b.downloads.count({ x => x.is_users() }), b.downloads.count({ x => x.is_users() && x.is_running() && !x.ready }))
-    if files == s.files && running == s.running && running > 0 && now < s.files_at + FILES_PAUSE { return }
+    if files == s.files && running == s.running && running > 0 && now < s.files_at { s.files_wait = true; return }
+    s.files_wait = false
     s.files = files
     s.running = running
-    s.files_at = now
+    s.files_at = now + FILES_PAUSE
     s.tell(mut b, "files", describe_files(b.downloads))
     let (got, of) = hemo.how_far(b.downloads)
     d.display.show_loads(s.w, got, of)
