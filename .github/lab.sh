@@ -1,0 +1,1 @@
+sed -i 's/^priv fn wrong(what: str, n: u64) { /priv fn wrong(what: str, n: u64) { let _ = dbg("$what ${std.text.fmt_hex_u64(n, 1)}"); /' engine/jit/mimic.blood; grep -n 'fn wrong' engine/jit/mimic.blood; export BLOOD_TEST_TIMEOUT_MS=300000; blood test engine/js/native_tests.blood 2>&1 | tee lab-out/t1.txt | tail -120
