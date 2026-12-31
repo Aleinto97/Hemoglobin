@@ -1,6 +1,6 @@
 /// Boxes that ask whether a website may keep more than it needs, and follow who reads it: "Accept all cookies?" The user never wants that. So nobody has to see one: it doesn't show from the first moment
-/// on, and what says no to all that isn't needed is pressed for the user as soon as it is there. Nothing here ever says yes. Where a website only takes a yes, or money, the box shows, as before, and the
-/// user decides.
+/// on, and what says no to all that isn't needed is pressed for the user as soon as it is there. Nothing here ever says yes. Where a website only takes a yes, or money, the box goes without an answer, and
+/// the page can scroll. Only if there is nothing to read behind it does it show, as before, and the user decides.
 ///
 /// Most websites have their box from one of a few dozen companies, and those are known by the names that only they give to things: `BOXES`. All others go by what is written on their buttons, in the languages
 /// of Europe. We took the names from the pages of these companies and what they tell those who use them.
@@ -18,9 +18,16 @@ struct Consent {
     /// How often something was pressed, and whether that opened the place where one can choose.
     presses: u32 = 0
     is_opened: bool = false
-    /// Nobody sees them for now.
-    is_veiled: bool = false
+    /// Whether a box is a frame of its own here.
+    is_framed: bool = false
+    shows: BoxShows = .Always
+    /// And then the page can scroll: some keep it from that.
+    unlocks: bool = false
 }
+
+/// How boxes look: as the website has them, not at all while they are being answered, or they are gone for good.
+@derive(Copy, Eq)
+enum BoxShows { Always, NotYet, Never }
 
 priv struct Box {
     /// Names of what is around it, that nothing else has.
@@ -32,7 +39,9 @@ priv struct Box {
     keeps: str = ""
 }
 
-priv const BOXES: [Box; 33] = [
+priv const BOXES: [Box; 34] = [
+    // Newspapers of RCS, which want a yes or money
+    Box { names: ".privacy-cp-wall", refuses: "" },
     // OneTrust
     Box { names: "#onetrust-consent-sdk", refuses: "#onetrust-reject-all-handler\n.ot-pc-refuse-all-handler\n#onetrust-banner-sdk .onetrust-close-btn-handler", opens: "#onetrust-pc-btn-handler", keeps: ".ot-pc-refuse-all-handler\n.save-preference-btn-handler" },
     // Cookiebot
@@ -101,6 +110,7 @@ priv const BOXES: [Box; 33] = [
 
 /// Frames of theirs have other names each time.
 priv const FRAMED: str = "sp_message_container"
+priv const FRAMED_BOXES: str = "[id^=sp_message_container]"
 /// Something is called so where people made a box of their own.
 priv const HINTS: [str; 7] = ["cookie", "consent", "gdpr", "rgpd", "dsgvo", "privacy-banner", "privacy_banner"]
 
@@ -109,13 +119,17 @@ priv const REFUSALS: str = "|rifiuta|rifiuta tutto|rifiuta tutti|rifiuta tutti i
 
 /// After so many milliseconds each time it looks again, from when there was something to look for. A script needs a moment until it hears its own button.
 priv const LOOKS: [f64; 13] = [0.0, 60.0, 150.0, 300.0, 500.0, 800.0, 1200.0, 1800.0, 2600.0, 3600.0, 5000.0, 8000.0, 12_000.0]
-/// So long nobody sees a box that has no such button. The user can't do anything on such a page meanwhile.
-priv const BOX_WAITS: f64 = 1700.0
+/// So long a box has for its buttons, or for going once one is pressed. The user can't do anything on such a page meanwhile. And with fewer letters than this behind it there is nothing to read.
+priv const BOX_WAITS: f64 = 700.0
+priv const SOME_TEXT: u64 = 1500
 /// More presses than this are none that a box understands.
 priv const MOST_PRESSES: u32 = 5
 
 /// How a box that is being answered shows: it is there, and hears its buttons.
 const ANSWERED: str = ":-internal-asks { opacity: 0 !important; pointer-events: none !important; transition: none !important }\n"
+/// Or that it is gone, and the page scrolls again.
+const GONE: str = ":-internal-asks { display: none !important }\n"
+const UNLOCKED: str = "html { overflow: auto !important; height: auto !important; position: static !important } body { overflow: visible !important; height: auto !important; position: static !important }\n"
 
 /// By name, which of `BOXES` that is.
 fn box_names() -> Map<str, u64> {
@@ -134,7 +148,10 @@ fn Page.asks_for_consent(mut p: Page, name: str) -> u8 {
         if !p.consent.known.contains(i) { p.consent.known.push(i) }
     }
     // The page around it has nothing to press. It only shows it again if that takes too long.
-    if name.starts_with(FRAMED) { mark |= dom.ASKS_ID }
+    if name.starts_with(FRAMED) {
+        mark |= dom.ASKS_ID
+        p.consent.is_framed = true
+    }
     let low = name.lower()
     let is_hint = mark == 0 && HINTS[..].any({ x => low.contains(x) })
     if mark == 0 && !is_hint { return 0 }
@@ -145,7 +162,7 @@ fn Page.asks_for_consent(mut p: Page, name: str) -> u8 {
         p.consent.looks = 0
         p.consent.at = p.now
     }
-    if p.consent.is_veiled { mark } else { 0 }
+    if p.consent.shows != .Always { mark } else { 0 }
 }
 
 /// Looks for a box and answers it. Whether that ran a script.
@@ -155,12 +172,13 @@ fn Page.answer_box(mut p: Page) -> bool {
     p.consent.at = if p.consent.looks < LOOKS.len() { p.consent.since + LOOKS[p.consent.looks] } else { std.f64.INFINITY }
     if p.paused { return false }
     p.update_layout()
-    let is_there = false
+    let (is_there, is_wall) = (p.consent.is_framed && !p.shown(FRAMED_BOXES).is_empty(), false)
     for i in p.consent.known.clone() {
         let b = BOXES[i]
         let around = p.box_around(b)
         if around.is_empty() { continue }
         is_there = true
+        is_wall = is_wall || b.refuses == ""
         if p.consent.presses >= MOST_PRESSES { break }
         if p.press_one(around, if p.consent.is_opened && b.keeps != "" { b.keeps } else { b.refuses }) { return true }
         // Its own button may come a moment later.
@@ -169,25 +187,65 @@ fn Page.answer_box(mut p: Page) -> bool {
             return true
         }
     }
-    if p.consent.is_hinted && p.consent.presses < MOST_PRESSES && p.press_by_words() { return true }
-    // It is gone, and whoever opens it again wants to see it. Or it has no such button.
-    if p.consent.is_veiled && since >= BOX_WAITS && (is_there || p.consent.presses > 0 || since >= 2.0 * BOX_WAITS) { p.lift_veil() }
-    if !is_there && p.consent.presses > 0 && !p.consent.is_hinted { p.consent.at = if p.consent.is_veiled { p.consent.since + 2.0 * BOX_WAITS } else { std.f64.INFINITY } }
+    if (p.consent.is_hinted || is_there) && p.consent.presses < MOST_PRESSES && p.press_by_words() { return true }
+    if p.consent.shows != .NotYet { return false }
+    if is_there && (is_wall || since >= BOX_WAITS) {
+        // It takes no no.
+        if p.reads_well() {
+            p.consent.shows = .Never
+            p.consent.unlocks = p.is_locked()
+            p.draw_rules()
+        } else if since >= 4.0 * BOX_WAITS { p.show_boxes() }
+    } else if !is_there && since >= 2.0 * BOX_WAITS { p.show_boxes() }
     false
 }
 
-/// What shows of it: the elements with its names, and what they have in their shadows.
+/// Whether there is something to read behind it.
+priv fn Page.reads_well(p: Page) -> bool {
+    let (body, most) = (p.dom.body(), 0u64)
+    if body.is_none() { return false }
+    let at = p.dom.following(body, body)
+    while at.is_some() {
+        let around = p.dom.nodes[at.i].parent
+        if p.dom.nodes[at.i].kind == .Text && !(p.dom.nodes[around.i].tag is .Script | .Style | .Noscript | .Template) && !p.is_in_box(around) {
+            most += p.dom.nodes[at.i].text.trim().len()
+            if most >= SOME_TEXT { return true }
+        }
+        at = p.dom.following(at, body)
+    }
+    false
+}
+
+priv fn Page.is_in_box(p: Page, n: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if p.dom.words.mark_of(p.dom.nodes[at.i].id) & dom.ASKS_ID != 0 || p.dom.nodes[at.i].classes.any({ c => p.dom.words.mark_of(c) & dom.ASKS_CLASS != 0 }) { return true }
+        at = p.dom.parent_element(at)
+    }
+    false
+}
+
+/// Whether the page keeps the user from scrolling.
+priv fn Page.is_locked(p: Page) -> bool {
+    [p.dom.html(), p.dom.body()].any({ n => n.is_some() && (p.css.style(n).overflow_y is .Hidden | .Clip || p.css.style(n).position == .Fixed) })
+}
+
+/// What shows of these elements, and what they have in their shadows.
+priv fn Page.shown(mut p: Page, selector: str) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let found = p.css.select(mut p.dom, dom.DOCUMENT, selector, false) catch { css.BadSelector { .. } => [] }
+    for n in found {
+        let shadow = p.dom.nodes[n.i].shadow
+        if shadow.is_some() { out.push(shadow) }
+        // What it has in it may be somewhere else on the screen, so its own size says nothing.
+        if p.css.style(n).display != .None { out.push(n) }
+    }
+    out
+}
+
 priv fn Page.box_around(mut p: Page, b: Box) -> Vec<dom.NodeId> {
     let out: Vec<dom.NodeId> = []
-    for name in b.names.split(" ") {
-        let found = p.css.select(mut p.dom, dom.DOCUMENT, name, false) catch { css.BadSelector { .. } => [] }
-        for n in found {
-            let shadow = p.dom.nodes[n.i].shadow
-            if shadow.is_some() { out.push(shadow) }
-            // What it has in it may be somewhere else on the screen, so its own size says nothing.
-            if p.css.style(n).display != .None { out.push(n) }
-        }
-    }
+    for name in b.names.split(" ") { out.append_move(p.shown(name)) }
     out
 }
 
@@ -255,9 +313,9 @@ priv fn Page.is_about_cookies(p: Page, n: dom.NodeId) -> bool {
     false
 }
 
-/// Boxes show again.
-priv fn Page.lift_veil(mut p: Page) {
-    p.consent.is_veiled = false
+/// Boxes show again: whoever opens one wants to see it.
+priv fn Page.show_boxes(mut p: Page) {
+    p.consent.shows = .Always
     p.draw_rules()
 }
 
