@@ -14,6 +14,10 @@ pub struct Menu {
     /// How each option of a select looks until it is marked: `option_look`.
     priv looks: Vec<str> = []
     priv marked: Option<u64> = .None
+    /// The style of the box but for its place.
+    priv look: str = ""
+    /// It hangs out of the frame, which has too little room for it: what the browser shows of it, and where that has its corner.
+    priv hangs: Option<(f32, f32, page.Small)> = .None
 }
 
 /// The control, the choice that keys went to, and the box. A suggestion shows in its row, not in the hidden `<datalist>`.
@@ -624,7 +628,6 @@ priv fn open_menu(mut p: page.Page, select: dom.NodeId) -> bool {
     if root.is_none() { root = p.dom.attach_shadow(select, dom.CLOSED) }
     let box = p.dom.new_element("div")
     if suggests { p.dom.set_attr(box, "role", "listbox"); p.dom.set_attr(box, "aria-label", "Suggestions") }
-    let (above, below) = (r.y - top, p.view.height - (r.y - top + r.h))
     let own = p.css.style(select).to_owned()
     let ground = laid_on(own.background_color, if own.scheme.dark { css.opaque(0x121212) } else { css.WHITE })
     let own_look = if suggests {
@@ -636,7 +639,6 @@ priv fn open_menu(mut p: page.Page, select: dom.NodeId) -> bool {
     let look = "zoom:${1.0 / own.zoom};position:fixed;left:${r.x - left}px;min-width:${r.w}px;box-sizing:border-box;overflow:auto;overscroll-behavior:contain;margin:0;font:inherit;font-size:${own.font_size}px;white-space:pre;cursor:default;user-select:none;$own_look"
     let start = if suggests { 0.0f32 } else { start_of_words(p, select) }
     let looks: Vec<str> = []
-    p.dom.set_attr(box, "style", "$look;top:${r.y - top + r.h}px;max-height:${below.max(60.0)}px")
     let rows: Vec<dom.NodeId> = []
     let group = dom.NONE
     for i in 0..options.len() {
@@ -669,20 +671,63 @@ priv fn open_menu(mut p: page.Page, select: dom.NodeId) -> bool {
     }
     p.dom.append(root, box)
     let chosen = options.index_of(p.dom.selected_option(select)) ?? 0
-    p.web.input.menu = Menu { select, options: options.clone(), hidden: move hidden, box, rows: move rows, looks: move looks, marked: .None }
+    p.web.input.menu = Menu { select, options: options.clone(), hidden: move hidden, box, rows: move rows, looks: move looks, look: move look }
     add_top(mut p, dom.Top { node: box, kind: .Menu, back: dom.NONE, source: select })
     // The wheel may still be with the page.
     p.web.input.rolling = (dom.NONE, 0.0)
     p.dom.touch(select, .Own)
     for i in 0..options.len() { style_row(mut p, i, false) }
-    // Where it doesn't fit below the field it goes above that, if there is more room.
-    if above > below {
-        p.update_layout()
-        if bounds(mut p, box).h + overflow_of(p, box).1 > below { p.dom.set_attr(box, "style", "$look;bottom:${p.view.height - above}px;max-height:${above.max(60.0)}px") }
+    if !place_menu(mut p, r.y - top, p.view.height - (r.y - top + r.h)) && p.opening.kind == .Frame {
+        let ((x, width), (y, height)) = (seen_part(r.x - left, r.w, 0.0, p.view.width), seen_part(r.y - top, r.h, 0.0, p.view.height))
+        p.out.push(.WantsRoom(page.ItemArea { x, y, width, height }))
     }
     // A field has its own text until somebody chooses.
     if !suggests && !options.is_empty() { mark_row(mut p, .Some(chosen)) }
     true
+}
+
+/// Puts the open list below its field or, where it doesn't fit there and there is more room, above it. Answers whether it fits.
+priv fn place_menu(mut p: page.Page, above: f32, below: f32) -> bool {
+    let (r, top) = (bounds(mut p, p.web.input.menu.select), scroll_of(p.dom, p.dom.html()).1)
+    let (box, look) = (p.web.input.menu.box, p.web.input.menu.look.clone())
+    p.dom.set_attr(box, "style", "$look;top:${r.y - top + r.h}px;max-height:${below.max(60.0)}px")
+    // Only a frame can ask for more room than its view has.
+    if above <= below && p.opening.kind != .Frame { return true }
+    p.update_layout()
+    let high = bounds(mut p, box).h + overflow_of(p, box).1
+    if high > below && above > below { p.dom.set_attr(box, "style", "$look;bottom:${p.view.height - (r.y - top)}px;max-height:${above.max(60.0)}px") }
+    high <= above.max(below)
+}
+
+/// `In.HangRoom`: the open list has too little room in this frame, so from now on the browser shows it, over everything in the window: `show_hung`.
+pub fn hang_menu(mut p: page.Page, above: f32, below: f32) {
+    if p.web.input.menu.box.is_none() { return }
+    if above <= 0.0 && below <= 0.0 { return close_menu(mut p) }
+    p.web.input.menu.hangs = .Some((0.0, 0.0, page.Small {}))
+    let _ = place_menu(mut p, above, below)
+    // In the frame it was scrolled to what is chosen, which may show at the beginning now.
+    let (box, marked) = (p.web.input.menu.box, p.web.input.menu.marked)
+    scroll_to(mut p, box, 0.0, 0.0, .Now)
+    mark_row(mut p, marked)
+}
+
+/// The box of the list that the browser shows, so that this frame doesn't.
+pub fn hung_list(p: page.Page) -> Option<layout.BoxId> {
+    let b = if p.web.input.menu.hangs.is_some() { box_of(p, p.web.input.menu.box) } else { layout.NO_BOX }
+    if b.is_some() { .Some(b) } else { .None }
+}
+
+/// Gives the browser the picture of the list that hangs out of this frame, if it is another one by now.
+pub fn show_hung(mut p: page.Page) {
+    if p.web.input.menu.hangs.is_none() { return }
+    let (box, select) = (p.web.input.menu.box, p.web.input.menu.select)
+    let (r, field, (left, top)) = (bounds(mut p, box), bounds(mut p, select), scroll_of(p.dom, p.dom.html()))
+    let (shot, b) = p.capture(box, std.f32.INFINITY, page.MOST_HELD.to_f32() - 2.0)
+    let (x, y) = (r.x - left + shot.area.left, r.y - top + shot.area.top)
+    if p.web.input.menu.hangs is .Some((at, down, was)) && at == x && down == y && was.across == b.width && was.pixels == b.pixels { return }
+    let look = page.Small { across: b.width, pixels: move b.pixels }
+    p.out.push(.Hangs { above: r.y < field.y, x, y, width: shot.area.right - shot.area.left, look: look.clone() })
+    p.web.input.menu.hangs = .Some((x, y, move look))
 }
 
 /// Whether the page hides an option, or the group around it.
@@ -699,6 +744,7 @@ pub fn close_menu(mut p: page.Page) {
     // Without slots in it, it would keep the options from having styles.
     p.dom.drop_shadow(menu.select)
     p.dom.touch(menu.select, .Own)
+    if menu.hangs.is_some() { p.out.push(.Hangs { above: false, x: 0.0, y: 0.0, width: 0.0, look: page.Small {} }) }
 }
 
 priv fn mark_row(mut p: page.Page, to: Option<u64>) {
@@ -706,7 +752,8 @@ priv fn mark_row(mut p: page.Page, to: Option<u64>) {
     if old is .Some(i) { style_row(mut p, i, false) }
     if to is .Some(i) && i < p.web.input.menu.rows.len() {
         style_row(mut p, i, true)
-        scroll_into_view(mut p, p.web.input.menu.rows[i], "nearest", "nearest", .Now)
+        // Nothing around the frame has to scroll for what hangs out of it.
+        scroll_into_view(mut p, p.web.input.menu.rows[i], "nearest", "nearest", .Now, p.web.input.menu.hangs.is_some())
     }
 }
 
