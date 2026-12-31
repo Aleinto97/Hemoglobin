@@ -20,6 +20,10 @@ struct Consent {
     is_opened: bool = false
     /// Whether a box is a frame of its own here.
     is_framed: bool = false
+    /// Whether one of those that are known is in the document right now, as far as the last look says. Its name can be there long before, in a sheet.
+    is_here: bool = false
+    /// Since when it is gone after an answer.
+    gone: f64 = std.f64.INFINITY
     shows: BoxShows = .Always
     /// And then the page can scroll: some keep it from that.
     unlocks: bool = false
@@ -123,6 +127,8 @@ priv const LOOKS: [f64; 13] = [0.0, 60.0, 150.0, 300.0, 500.0, 800.0, 1200.0, 18
 /// So long a box has for its buttons, or for going once one is pressed. The user can't do anything on such a page meanwhile. And with fewer letters than this behind it there is nothing to read.
 priv const BOX_WAITS: f64 = 700.0
 priv const SOME_TEXT: u64 = 1500
+/// After so long nobody comes back.
+priv const STAYS_GONE: f64 = 5000.0
 /// More presses than this are none that a box understands.
 priv const MOST_PRESSES: u32 = 5
 
@@ -158,12 +164,30 @@ fn Page.asks_for_consent(mut p: Page, name: str) -> u8 {
     if mark == 0 && !is_hint { return 0 }
     p.consent.is_hinted = p.consent.is_hinted || is_hint
     // What comes later is another one, unless that was answered already.
-    if p.consent.presses < MOST_PRESSES && (p.consent.looks > 1 || p.consent.at.is_infinite()) {
-        p.consent.since = p.now
-        p.consent.looks = 0
-        p.consent.at = p.now
-    }
+    if p.consent.presses < MOST_PRESSES && (p.consent.looks > 1 || p.consent.at.is_infinite()) { p.look_for_boxes() }
     if p.consent.shows != .Always { mark } else { 0 }
+}
+
+/// The document changed: one of the known boxes may have come.
+fn Page.watch_for_boxes(mut p: Page) {
+    if p.consent.is_here || p.consent.shows == .Always || p.consent.known.is_empty() && !p.consent.is_framed { return }
+    let names: Vec<str> = if p.consent.is_framed { [FRAMED_BOXES.clone()] } else { [] }
+    for i in p.consent.known { for name in BOXES[i].names.split(" ") { names.push(name.clone()) } }
+    for name in names {
+        let found = p.css.select(mut p.dom, dom.DOCUMENT, name, true) catch { css.BadSelector { .. } => [] }
+        if found.is_empty() { continue }
+        p.consent.is_here = true
+        p.consent.gone = std.f64.INFINITY
+        p.look_for_boxes()
+        return
+    }
+}
+
+/// From now on.
+priv fn Page.look_for_boxes(mut p: Page) {
+    p.consent.since = p.now
+    p.consent.looks = 0
+    p.consent.at = p.now
 }
 
 /// Looks for a box and answers it. Whether that ran a script.
@@ -197,7 +221,13 @@ fn Page.answer_box(mut p: Page) -> bool {
             p.consent.unlocks = p.is_locked()
             p.draw_rules()
         } else if since >= 4.0 * BOX_WAITS { p.show_boxes() }
-    } else if !is_there && since >= 2.0 * BOX_WAITS { p.show_boxes() }
+        return false
+    }
+    p.consent.is_here = is_there
+    if is_there || p.consent.presses == 0 { return false }
+    // It is gone, but some come back with another question.
+    p.consent.gone = p.consent.gone.min(p.now)
+    if p.now >= p.consent.gone + STAYS_GONE { p.show_boxes() } else { p.consent.at = p.consent.at.min(p.consent.gone + STAYS_GONE) }
     false
 }
 
