@@ -101,6 +101,11 @@ Give your repository the topic `hemoglobin-plugin`, so that others find it.
 
 It may do what stands in `plugin.json`, and nothing else. Each key is a sentence in the question that people read before they say yes, such as "Read and change pages on example.com and do anything you can do there".
 
+<picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/add-dark.webp">
+    <img src="assets/add-light.webp" alt="Before adding Link keys, Hemoglobin asks whether to let it read and change pages on all websites. You can read its files first.">
+</picture>
+
 | Key | |
 |---|---|
 | `pages` | Hosts whose pages it may read and change: `example.com`, `*.example.com`, or `*` for all. One with a port needs that: `localhost:8000` |
@@ -132,7 +137,7 @@ And a page:
     p.click(el), p.fill(el, text)               as a person does it
     p.film(), p.film({ rate, time, paused })    the film or song that somebody means
 
-`p.put` gives `{ show(html), remove(), on, read }`. Its HTML can have `<style>`, buttons, fields, tables and simple drawings. It loads nothing, and has no scripts, links or frames: hear of a click with `on`, and use `hemo.open`.
+`p.put` gives `{ show(html), remove(), on, read }`. Its HTML can have `<style>`, buttons, fields, tables and simple drawings. It loads nothing, and has no scripts, links or frames: hear of a click with `on`, and use `hemo.open`. Don't put it inside a text that people edit: the website would save it with the text.
 
 ## What it can't do
 
