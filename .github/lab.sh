@@ -1,0 +1,1 @@
+export BLOOD_TEST_TIMEOUT_MS=200000; blood test engine/page/consent_tests.blood engine/page/consent.blood engine/page/near.blood engine/page/near_tests.blood engine/page/orders_tests.blood 2>&1 | tee lab-out/test.txt | tail -60; time blood test engine/js/native_tests.blood 2>&1 | tee lab-out/native.txt | tail -40
