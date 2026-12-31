@@ -1014,6 +1014,14 @@ test "a frame in another website knows the window around it, and nobody above" {
     assert l.eval("[top === parent, top === window, top.closed, [1].map(x => x + 1)].join()") == "\"true,false,false,2\""
 }
 
+test "what a page in a frame of the same website writes to the page of the tab comes from itself" {
+    let l = lab_of([("https://a.example/", "<iframe id=f src=/in.html></iframe>"), ("https://a.example/in.html", "<script>top.postMessage('from in there', '*')</script>")], Opening { kind: .Frame, ..Opening.blank() })
+    l.is_near = true
+    l.run(1000.0)
+    let number = l.numbers[0].2
+    assert l.said.contains("post 0 * by $number") && l.eval("top.postMessage('from here', '*'); 0") == "0" && l.said.contains("post 0 *")
+}
+
 test "ports of one page in the hands of another, and frames that load again" {
     let l = lab_of([
         ("https://a.example/", "<iframe id=f src=/one.html></iframe><script>var heard = [], w = f.contentWindow; onmessage = e => { heard.push(e.ports.length, e.ports[0] instanceof MessagePort); e.ports[0].onmessage = x => { heard.push(x.data); x.target.postMessage('back') } }</script>"),
@@ -1402,6 +1410,8 @@ test "a tab that a script opened, and what they do in each other" {
         ("[heard, w.opener === window, w.window === w, w.document.defaultView === window, w.top === w, w.length, typeof w.setTimeout].join()", "5,true,true,false,true,0,function"),
         ("heard = []; w.addEventListener('ping', e => heard.push(e.type)); w.dispatchEvent(new w.Event('ping')); w.setTimeout(() => done('later'), 5); w.extra = 1; delete w.extra; [heard, w.extra].join()", "ping,"),
         ("heard.join()", "ping,later"),
+        // So are `w.alert()` and its kin, but those would wait here for the user.
+        ("w.cancelIdleCallback(1); 'done'", "done"),
         // What was set on its window is still there with its first document.
         ("heard = []; var x = open('/two.html'); x.kept = 1; x.onload = () => done('loaded'); x.location.href", "about:blank"),
         ("[heard, x.here, x.early, x.document.title, x.location.pathname, x.shown].join()", "hello from two,loaded,two,1,two,/two.html,true"),
@@ -1572,6 +1582,24 @@ test "the page a popup waits with goes when its first document lands in another 
     let cut_realm = cut.p.near_tab(0, cut_id) ?? 99
     cut.p.hear(.WindowGone(cut_id), cut.now)
     assert cut.eval("w.closed") == "true" && cut.p.near_tab(0, cut_id) is .None && cut.p.near.page_away(cut_realm) is .None
+}
+
+test "a window that a script opened goes on with the next page of its opener" {
+    let l = lab_of([("https://a.example/", "<script>var w = open('about:blank', 'pick')</script>")], Opening { may_open: true, ..Opening.blank() })
+    l.run(100.0)
+    let realm = l.p.near_tab(0, l.p.web.api.windows[0].id) ?? 99
+    assert l.p.near_tab(realm, OPENER) == .Some(0)
+    let number = l.p.near.number_of(realm)
+    // That comes into the same process, before the one that opened it goes.
+    l.p.hear(.For(50), l.now)
+    l.p.hear(.Start { view: LAB_VIEW, seed: [4, 5, 6], picture: .Frames, around: .None }, l.now)
+    l.p.hear(.Open(Opening { url: "https://a.example/next", ..Opening.blank() }), l.now)
+    l.p.hear(.Windows([(HANDED + 1, ("pick", "about:blank"), .Some(number)), (HANDED + 2, ("away", ""), .None)]), l.now)
+    let next = l.p.near_tab(realm, OPENER) ?? 99
+    assert next != 0 && next != 99 && l.p.near_tab(next, HANDED + 1) == .Some(realm) && l.p.near_tab(next, HANDED + 2).is_none()
+    l.p.hear(.For(0), l.now)
+    l.p.hear(.Drop, l.now)
+    assert l.p.near_tab(realm, OPENER) == .Some(next)
 }
 
 test "the page in a window that a script opened hears that this closes" {

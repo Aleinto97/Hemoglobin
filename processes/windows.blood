@@ -114,9 +114,10 @@ fn Browser.show_frames(mut b: Browser, number: u32) {
     for other in all { if b.page(other) is .Some(i) && !b.pages[i].frames.is_empty() { b.tell_frames(other, .Some(number)) } }
 }
 
-/// `postMessage` from a page to one that it calls `to`.
-fn Browser.pass_post(mut b: Browser, number: u32, to: u32, move data: Vec<u8>, target: str, ports: Vec<u32>) {
-    let i = b.page(number) ?? return
+/// `postMessage` from a page to one that it calls `to`, or from page `by` in the same process.
+fn Browser.pass_post(mut b: Browser, number: u32, to: u32, move data: Vec<u8>, target: str, ports: Vec<u32>, by: Option<u32> = .None) {
+    let sender = by ?? number
+    let i = b.page(sender) ?? return
     let origin = b.pages[i].origin.clone()
     let k = b.meant(number, to) ?? return
     if !b.pages[k].is_open {
@@ -128,7 +129,7 @@ fn Browser.pass_post(mut b: Browser, number: u32, to: u32, move data: Vec<u8>, t
     }
     if !b.fits(target, k) { return }
     let other = b.pages[k].number
-    let from = b.called(other, number)
+    let from = b.called(other, sender)
     let ports = b.land_ports(other, b.lift_ports(number, ports))
     b.pages[k].send(.Posted { from, data, origin, ports })
 }
@@ -229,12 +230,13 @@ fn Browser.pass_windows(mut b: Browser, old: u32, new: u32) {
     let (Some(o), Some(n)) = (b.page(old), b.page(new)) else { return }
     let origin = b.pages[n].origin.clone()
     if origin == "null" || b.pages[o].origin != origin || b.pages[o].coop != b.pages[n].coop { return }
-    let all: Vec<(u32, str, str)> = []
+    let all: Vec<(u32, (str, str), Option<u32>)> = []
     for t in 0..b.tabs.len() {
         if !(b.tabs[t].opener is .Some((by, _)) && by == old) || b.little(b.tabs[t].window).is_some() { continue }
         let id = page.HANDED + b.take_number() % 0x1000_0000
         b.tabs[t].opener = .Some((new, id))
-        all.push((id, b.tabs[t].window_name.clone(), if origin_of(b.tabs[t].url) == origin { b.tabs[t].url.clone() } else { "" }))
+        let near: Option<u32> = if b.page(b.tabs[t].live) is .Some(k) && b.host_of(b.tabs[t].live) == b.host_of(new) { .Some(b.pages[k].alias) } else { .None }
+        all.push((id, (b.tabs[t].window_name.clone(), if origin_of(b.tabs[t].url) == origin { b.tabs[t].url.clone() } else { "" }), near))
     }
     if !all.is_empty() { b.pages[n].send(.Windows(move all)) }
 }
@@ -337,9 +339,11 @@ pub fn Browser.leave_little(mut b: Browser, token: str) needs { Machine } {
     b.news.push(.Raise(token.clone()))
 }
 
-/// A page closes a tab that it opened, or wants it in front, which it can have after the user did something there.
+/// A page closes a tab that it opened, or wants it in front, which it can have after the user did something there. The tab that opened its own comes to the front when
+/// the page names it: by the target of a link or a form, or by `open('', 'its name')`.
 fn Browser.tend_window(mut b: Browser, number: u32, window: u32, close: bool) needs { Machine } {
-    let t = b.opened_tab(number, window) ?? return
+    let opener: Option<(u32, u32)> = if window == page.OPENER && !close && b.meant(number, window) is .Some(k) { b.top_of(b.pages[k].number) } else { .None }
+    let t = (if opener is .Some((_, tab)) { b.tab(tab) } else { b.opened_tab(number, window) }) ?? return
     let id = b.tabs[t].id
     if close { return b.shut(id) }
     if !b.is_real(number) { return }
