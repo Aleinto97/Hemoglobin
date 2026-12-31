@@ -36,7 +36,7 @@ const PUT: u32 = 28
 const STUBS: u64 = 29
 
 /// The stack, where an instruction reads that.
-priv const SP: u32 = 31
+const SP: u32 = 31
 
 /// Where the parts of these lie, in bytes: `@repr(C)` says so.
 priv const SITE: u32 = 40
@@ -87,8 +87,17 @@ priv fn Asm.go_on(mut a: Asm, x: InVm, pc: u32, back: bool, room: Label, leave: 
 priv fn Asm.knows(mut a: Asm) { a.cmp(VM, VM); a.ret() }
 priv fn Asm.knows_not(mut a: Asm) { a.cmp_n(VM, 0); a.ret() }
 
+/// Writes down how many calls there are. Uses 8.
+priv fn Asm.save_depth(mut a: Asm, x: InVm) {
+    a.load(8, VM, x.frames)
+    a.sub(8, FRAME, 8)
+    a.right(8, 8, 5)
+    a.store(8, VM, x.depth)
+}
+
 /// Writes down where the script is, at the instruction with the number in 9. Uses 8.
 priv fn Asm.save(mut a: Asm, x: InVm) {
+    a.save_depth(x)
     a.store32(9, VM, x.pc)
     a.load(8, VM, x.stack)
     a.sub(8, REGS, 8)
@@ -108,6 +117,12 @@ priv fn Asm.reload(mut a: Asm, x: InVm) {
     a.load(SITES, VM, x.sites)
     a.load(PLACES, VM, x.places)
     a.load(FUEL, VM, x.fuel)
+    a.load(8, VM, x.frames)
+    a.set(FRAME, js.MAX_FRAMES * 32)
+    a.add(FRAME, 8, FRAME)
+    a.store(FRAME, SP, LAST_FRAME)
+    a.load(FRAME, VM, x.depth)
+    a.add(FRAME, 8, FRAME, 5)
 }
 
 /// The realm at work.
@@ -125,7 +140,10 @@ priv const PAGE: u32 = 112
 priv const BACK: u32 = 120
 /// Registers whose values somebody still wants, while Blood does something that changes nothing about them: `with_all_kept`.
 priv const KEPT: u32 = 160
-priv const ROOM: u32 = 432
+/// Where the frames end, and `FRAME` while Blood does something that calls nobody.
+const LAST_FRAME: u32 = 432
+priv const THIS_FRAME: u32 = 440
+priv const ROOM: u32 = 448
 
 pub fn door_code() -> DoorCode {
     let a = Asm {}
@@ -366,11 +384,8 @@ fn shared_code(lay: Layout, at: u32) -> (Vec<u32>, Vec<u32>) {
 /// What `call` writes down of a call, for one that is under way.
 priv fn unfold(mut a: Asm, lay: Layout) {
     let x = lay.of_vm
-    a.load(0, VM, x.depth)
-    a.load(1, VM, x.frames)
-    a.add(1, 1, 0, 5)
-    a.add_n(0, 0, 1)
-    a.store(0, VM, x.depth)
+    a.mov(1, FRAME)
+    a.add_n(FRAME, FRAME, 32)
     a.right(4, 12, 32)
     a.store32_two(12, 4, 1, 8)
     a.load(2, VM, x.stack)
@@ -701,11 +716,14 @@ priv fn Asm.with_all_kept(mut a: Asm, x: InVm, how: u32, asks: fn(mut Asm)) {
     a.store_two(LINK, 15, SP, KEPT + 96)
     for i in 0..20u32 { a.store_f(fractions[i], SP, KEPT + 112 + 8 * i) }
     asks(mut a)
+    a.save_depth(x)
+    a.store(FRAME, SP, THIS_FRAME)
     a.load(8, SP, HELPERS)
     a.load_two(16, 3, 8, how * 16)
     a.load(0, SP, PAGE)
     a.load(1, SP, COMMONS)
     a.call(16)
+    a.load(FRAME, SP, THIS_FRAME)
     a.load(OBJS, VM, x.objs)
     a.mov(17, SLOTS)
     a.load(SLOTS, VM, x.slots)
@@ -1202,25 +1220,22 @@ priv fn call(mut a: Asm, lay: Layout, room: Label, leave: Label, help: Label, la
     a.b_if(.LowerOrSame, no)
     a.load32(15, t, lay.code)
     a.load32(16, t, lay.scope)
-    a.load(t, VM, x.depth)
-    a.set(8, js.MAX_FRAMES)
-    a.cmp(t, 8)
+    a.load(t, SP, LAST_FRAME)
+    a.cmp(FRAME, t)
     a.b_if(.NotLower, no)
-    // Nobody looks at the frame before `Exec.depth` counts it. It lies as `js.Frame` says.
-    a.load(8, VM, x.frames)
-    a.add(8, 8, t, 5)
-    a.store32_two(15, 9, 8, 0)
-    a.store32_two(12, 13, 8, 8)
+    // Nobody looks at the frame before it counts. It lies as `js.Frame` says.
+    a.store32_two(15, 9, FRAME, 0)
+    a.store32_two(12, 13, FRAME, 8)
     a.load(stack, VM, x.stack)
     a.sub(12, REGS, stack)
     a.right(12, 12, 3)
     a.load32(13, VM, x.top)
-    a.store32_two(12, 13, 8, 16)
-    a.store32(11, 8, 24)
+    a.store32_two(12, 13, FRAME, 16)
+    a.store32(11, FRAME, 24)
     a.realm(12, x)
     a.left32(12, 12, 8)
     a.add32_n(12, 12, lay.near)
-    a.store16(12, 8, 28)
+    a.store16(12, FRAME, 28)
     // As `js.Code` says: where it starts, how many registers it has, how many are for arguments, and up to where they begin as `undefined`.
     a.load(12, VM, x.codes)
     a.half_left(13, 15, 6)
@@ -1234,8 +1249,7 @@ priv fn call(mut a: Asm, lay: Layout, room: Label, leave: Label, help: Label, la
     a.b_if(.Higher, no)
     a.load32(8, 12, 16)
     for flag in [js.CODE_CLASS, js.CODE_UNUSED, js.CODE_READER, js.CODE_TABLE] { a.tbnz(8, flag.trailing_zeros(), no) }
-    a.add_n(t, t, 1)
-    a.store(t, VM, x.depth)
+    a.add_n(FRAME, FRAME, 32)
     a.sub_n(FUEL, FUEL, 1)
     a.store32(15, VM, x.top)
     a.mov(REGS, 10)
@@ -1613,11 +1627,14 @@ priv fn builtin(mut a: Asm, lay: Layout, no: Label, late: Label) {
     a.sub(8, 10, 8)
     a.right(8, 8, 3)
     a.or(2, 8, 11, 32)
+    a.save_depth(x)
+    a.store(FRAME, SP, THIS_FRAME)
     a.load(8, SP, HELPERS)
     a.load_two(16, 3, 8, QUICKLY * 16)
     a.load(0, SP, PAGE)
     a.load(1, SP, COMMONS)
     a.call(16)
+    a.load(FRAME, SP, THIS_FRAME)
     a.load(OBJS, VM, x.objs)
     a.load(SLOTS, VM, x.slots)
     a.load_two(LINK, 13, SP, BACK)
@@ -1672,15 +1689,12 @@ priv fn lookup(mut a: Asm, lay: Layout, no: Label) {
 /// Ends a call. In: what it gives in 9, and the instruction in 14, which Blood does if this can't be done.
 priv fn give(mut a: Asm, lay: Layout, room: Label, leave: Label, help: Label, truth: Label, late: Label) {
     let (no, other, new, ends, x) = (a.label(), a.label(), a.label(), a.label(), lay.of_vm)
-    a.load(10, VM, x.depth)
-    a.sub_n(10, 10, 1)
-    a.load(8, VM, x.frames)
-    a.add(8, 8, 10, 5)
+    a.sub_n(8, FRAME, 32)
     a.load8(11, 8, 28)
     a.cmp32_n(11, lay.near)
     a.b_if(.NotEqual, other)
     a.place(ends)
-    a.store(10, VM, x.depth)
+    a.mov(FRAME, 8)
     a.load32_two(11, 12, 8, 16)
     a.store32(12, VM, x.top)
     a.load(13, VM, x.stack)
