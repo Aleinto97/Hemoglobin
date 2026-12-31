@@ -36,6 +36,8 @@ pub struct Near {
     busy: f64 = std.f64.INFINITY
     worked: f64 = 0.0
     tidies: f64 = 0.0
+    /// And at the latest, as long as nothing large moves.
+    tidies_by: f64 = 0.0
     /// How much work makes it worth it.
     worth: f64 = WORTH
     tidied: bool = false
@@ -769,7 +771,14 @@ priv fn Page.tidy(mut p: Page, status: Status, now: f64) -> Status {
         p.near.worked = 0.0
     }
     let is_here = p.ready == .Complete || p.opening.kind == .Worker || now > p.started + TIDY_EVERY
-    if !is_here || p.near.tidies == 0.0 || has_frame(p.out) { p.near.tidies = p.near.tidies.max(now + SETTLES) }
+    let much = pixels_sent(p.out)
+    if !is_here || p.near.tidies == 0.0 || much > SMALL_FRAME {
+        p.near.tidies = p.near.tidies.max(now + SETTLES)
+        p.near.tidies_by = p.near.tidies + TIDY_EVERY
+    } else if much > 0 {
+        // Something small can go on moving for good, and doesn't hold this up as long as that.
+        p.near.tidies = p.near.tidies.max((now + SETTLES).min(p.near.tidies_by))
+    }
     let .Idle(due) = status else { return status }
     if is_here { p.air(now) }
     let trimmed = false
@@ -789,6 +798,7 @@ priv fn Page.tidy(mut p: Page, status: Status, now: f64) -> Status {
     p.near.worth = 0.0
     p.near.busy = now
     p.near.tidies = now + TIDY_EVERY
+    p.near.tidies_by = p.near.tidies + TIDY_EVERY
     p.loader.parser.let_go()
     for q in mut p.near.away { q.loader.parser.let_go() }
     if p.loader.parsing == .Over { p.loader.scout.let_go() }
@@ -856,20 +866,38 @@ pub fn Page.looks_soon(mut p: Page, now: f64) {
     p.tidying_soon(now)
 }
 
-/// The canvas goes some time after the last picture. Answers when.
+/// The canvas goes some time after the last picture. Answers when. What only several threads need goes by itself: a page can have something small that never stands still, and those would keep a
+/// hundred MB for that.
 priv fn Screen.put_away(mut s: Screen, now: f64, mut trimmed: bool) -> f64 {
-    if now < s.painted + SETTLES { return s.painted + SETTLES }
-    s.canvas = paint.Canvas.new(0, 0)
-    s.bands = []
-    s.lent = []
-    s.drafts = []
-    s.painted = std.f64.INFINITY
-    if std.mem.trim_heap() { trimmed = true }
-    s.painted
+    let had = s.lent.len()
+    s.lent.retain({ x => now < x.2 + SETTLES })
+    let (goes, next) = (s.lent.len() < had, std.f64.INFINITY)
+    for x in s.lent { next = next.min(x.2 + SETTLES) }
+    if now >= s.banded_at + SETTLES {
+        s.bands = []
+        s.banded_at = std.f64.INFINITY
+        goes = true
+    }
+    if now >= s.drafted_at + SETTLES {
+        s.drafts = []
+        s.drafted_at = std.f64.INFINITY
+        goes = true
+    }
+    if now >= s.painted + SETTLES {
+        s.canvas = paint.Canvas.new(0, 0)
+        s.notes = paint.Notes.new()
+        s.painted = std.f64.INFINITY
+        goes = true
+    }
+    if goes && std.mem.trim_heap() { trimmed = true }
+    next.min(s.painted + SETTLES).min(s.banded_at + SETTLES).min(s.drafted_at + SETTLES)
 }
 
 // Apart for the same reason as `Profile.keep_below`.
-priv fn has_frame(all: Vec<Out>) -> bool { all.any({ m => m is .Frame { .. } }) }
+priv fn pixels_sent(all: Vec<Out>) -> u64 { all.fold(0u64, { sum, m => if m is .Frame { width, height, .. } { sum + width.to_u64() * height.to_u64() } else { sum } }) }
+
+/// A picture with as many pixels as this or fewer is of something small that moves: a sign that turns.
+const SMALL_FRAME: u64 = 100_000
 
 /// With something that moves, as most news have it, a page never comes to `tidy`. What lies behind `Vm.holes` goes all the same once it has little to do: that takes some
 /// milliseconds, and was a tenth of the memory of npr.org. Only a collection brings more of it.
