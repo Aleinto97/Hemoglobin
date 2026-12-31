@@ -358,11 +358,11 @@ test "the first piece survives a crash and a file without a mark starts from zer
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>
             let (id, top) = b.pretend_tab("https://a.example/")
-            for i in 0..3u64 {
+            for i in 0..4u64 {
                 b.fetch_file(id, .Some(top), "sea$i.zip", typed("https://a.example/files/sea.zip"))
                 let number = b.downloads[i].number
-                b.hear_download(number, head(200, [("content-length", "6"), ("etag", if i == 1 { "" } else { "\"x\"" })]))
-                b.hear_download(number, .Body { id: 0, data: [1, 2], done: false })
+                b.hear_download(number, head(200, [("content-length", "70000"), ("etag", if i == 1 { "" } else { "\"x\"" })]))
+                b.hear_download(number, .Body { id: 0, data: if i == 3 { [0, 0] } else { [1, 2] }, done: false })
             }
             b.let_write()
             b.let_keep()
@@ -373,13 +373,21 @@ test "the first piece survives a crash and a file without a mark starts from zer
             // More reached the disk than the profile. Another reservation is somebody's file now.
             let (part, other) = (was.part(), b.downloads[2].path.clone())
             append(part, [3]) ?? ()
+            // After a power cut the length can be there without the last bytes.
+            assert (try append(part, Vec.zeroed_u8(65537))).is_ok()
             std.sys.Fs.write(other, [9]) ?? ()
             b.downloads = []
             b.recall_downloads()
             b.let_write()
-            assert b.downloads.len() == 2 && b.downloads[0].got == 3 && b.downloads[0].can_go_on()
+            assert b.downloads.len() == 3 && b.downloads[0].got == 3 && b.downloads[0].can_go_on()
             assert b.downloads[1].can_retry() && !b.downloads[1].can_go_on() && !is_there(b.downloads[1].part())
-            b.retry_download(b.downloads[1].id)
+            assert b.downloads[2].can_retry() && !b.downloads[2].can_go_on() && !is_there(b.downloads[2].part())
+            b.forget_downloads(0, b.downloads[2].id)
+            b.retry_download(b.downloads[0].id)
+            let rest = b.downloads[1].number
+            assert b.net.who_of(rest).extras == [("range", "bytes=3-"), ("if-range", "\"x\"")]
+            b.hear_download(rest, .Failed { id: 0, message: "cut" })
+            b.retry_download(b.downloads[0].id)
             let number = b.downloads[1].number
             assert b.downloads[1].got == 0 && b.downloads[1].is_running()
             b.hear_download(number, head(200, [("content-length", "6"), ("etag", "\"y\"")]))
@@ -402,33 +410,34 @@ test "Go on asks again where to save, even when the file is all there" {
             b.profile.ask_save = true
             let old = "${b.profile.folder}/old.zip"
             std.sys.Fs.write(old, [9]) ?? ()
-            for i in 0..2u64 {
+            // Still coming, complete but ending in zeros, and complete without a mark.
+            for i in 0..3u64 {
                 b.fetch_file(id, .Some(top), "sea$i.zip", typed("https://a.example/files/sea.zip"))
                 let number = b.downloads[i].number
-                b.hear_download(number, head(200, if i == 0 { [("content-length", "4"), ("etag", "\"x\"")] } else { [("content-length", "2")] }))
+                b.hear_download(number, head(200, if i < 2 { [("content-length", "4"), ("etag", "\"x\"")] } else { [("content-length", "2")] }))
                 if i == 0 { b.save_at(number, .Some(old.clone())) }
-                b.hear_download(number, .Body { id: 0, data: [1, 2], done: i == 1 })
+                b.hear_download(number, .Body { id: 0, data: if i == 1 { [1, 2, 0, 0] } else { [1, 2] }, done: i != 0 })
             }
             b.let_write()
             b.save_downloads()
             b.let_keep()
             b.downloads = []
             b.recall_downloads()
-            assert b.downloads.len() == 2 && b.downloads.all({ d => d.can_go_on() }) && b.next_save().is_none()
-            for i in 0..2u64 {
+            assert b.downloads.len() == 3 && b.downloads.all({ d => d.can_go_on() }) && b.next_save().is_none()
+            for i in 0..3u64 {
                 let file = b.downloads[0].id
                 b.retry_download(file)
                 assert b.asks_save() is .Some((ask, _, _, _)) && ask == file
                 let path = "${b.profile.folder}/new$i.zip"
                 b.save_at(file, .Some(path.clone()))
-                if i == 0 {
-                    let number = b.downloads[1].number
+                if i < 2 {
+                    let number = b.downloads[2].number
                     b.hear_download(number, head(206, [("content-range", "bytes 2-3/4")]))
                     b.hear_download(number, .Body { id: 0, data: [3, 4], done: true })
                     b.let_write()
                 }
                 b.let_write()
-                assert (std.sys.Fs.read(path) ?? []) == (if i == 0 { [1, 2, 3, 4] } else { [1, 2] })
+                assert (std.sys.Fs.read(path) ?? []) == (if i < 2 { [1, 2, 3, 4] } else { [1, 2] })
             }
             assert (std.sys.Fs.read(old) ?? []) == [9]
         }
@@ -452,6 +461,55 @@ test "a file that the disk doesn't take ends there, and goes on from the last pi
             b.let_write()
             assert !b.downloads[0].is_running() && b.downloads[0].can_go_on() && b.downloads[0].got == 2 && b.downloads[0].waits == 0
             assert (std.sys.Fs.read_text("$path.part") ?? "") == "ab" && (std.sys.Fs.read(path) ?? [9]).is_empty()
+        }
+    } }
+}
+
+test "the disk filled in the middle of a piece" {
+    let full = trouble(.Other { code: std.os.ENOSPC })
+    assert full == "The disk is full"
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        for how in ["go on", "remove", "stop", "restart"] {
+            with_lab(true) { mut b =>
+                let (id, top) = b.pretend_tab("https://a.example/")
+                b.fetch_file(id, .Some(top), "sea.zip", typed("https://a.example/files/sea.zip"))
+                let file = b.downloads[0].number
+                b.hear_download(file, head(200, [("content-length", "9"), ("etag", "\"x\"")]))
+                b.hear_download(file, .Body { id: 0, data: std.bytes.of_str("abc"), done: false })
+                b.let_write()
+                let path = b.downloads[0].path.clone()
+                // Of the next three bytes the writer got two onto disk before ENOSPC.
+                assert (try append("$path.part", std.bytes.of_str(if how == "restart" { "de" } else { "XX" }))).is_ok()
+                b.downloads[0].got = 6
+                b.downloads[0].waits = 3
+                let _ = b.writer.done.send((file, 3, 3, false, full.clone()))
+                b.hear_written()
+                let d = b.downloads[0]
+                assert d.got == 3 && d.can_go_on() && d.piece.is_some()
+                assert !Download { ready: true, ..d.clone() }.still_there() && !Download { size: .Some(4), ..d.clone() }.still_there()
+                if how == "remove" { b.forget_downloads(0, file) }
+                else {
+                    if how == "restart" {
+                        b.let_keep()
+                        b.downloads = []
+                        b.recall_downloads()
+                        assert b.downloads.len() == 1 && b.downloads[0].got == 5
+                    }
+                    let at = if how == "restart" { 5u64 } else { 3u64 }
+                    b.retry_download(b.downloads[0].id)
+                    assert b.downloads[0].path == path && b.downloads[0].had == at
+                    if how == "stop" { b.stop_download(file) }
+                    else {
+                        let number = b.downloads[0].number
+                        b.hear_download(number, head(206, [("content-range", "bytes $at-8/9")]))
+                        b.hear_download(number, .Body { id: 0, data: std.bytes.of_str("abcdefghi"[at..]), done: true })
+                    }
+                }
+                b.let_write()
+                assert !is_there("$path.part")
+                if how is "remove" | "stop" { assert !is_there(path) }
+                else { assert (std.sys.Fs.read_text(path) ?? "") == "abcdefghi" }
+            }
         }
     } }
 }

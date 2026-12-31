@@ -52,7 +52,23 @@ priv fn piece_at(path: str, ask: bool) -> Option<((u64, u64, u64), u64)> needs {
 
 fn Download.still_there(d: Download) -> bool needs { std.sys.Fs } {
     let was = d.piece ?? return true
-    piece_at(d.path, d.target.is_some()) is .Some((id, len)) && id == was && (len == d.got || d.waits != 0)
+    let (id, len) = piece_at(d.path, d.target.is_some()) ?? return false
+    // On a full disk part of the next piece can be there too. Go on writes it again.
+    id == was && (d.waits != 0 || len == d.got || !d.ready && len > d.got && len <= (d.size ?? std.u64.MAX))
+}
+
+/// A power cut can leave the length on disk before the bytes. Better to ask again even for real zeros.
+priv fn before_zeros(path: str, len: u64) -> Option<u64> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(part_of(path), .Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = len
+    while end != 0 && len - end < 64 * 1024 * 1024 {
+        let start = end.saturating_sub(64 * 1024)
+        let bytes = std.sys.Fs.read_exact_at(fd, start, end - start) ?? return .None
+        while end > start && bytes[end - start - 1] == 0 { end -= 1 }
+        if end != start { return .Some(end) }
+    }
+    .Some(0)
 }
 
 /// Write after the first piece, on changes to the list and with the rest of the profile, not for each packet.
@@ -103,15 +119,16 @@ fn Browser.recall_downloads(mut b: Browser) needs { Machine } {
         let d = Download { id: b.take_number(), number: 0, tab: 0, url: f.url.clone(), path: f.path.clone(), name, got: f.got, size: f.size, kind: f.kind.clone(), begun: f.begun, user: f.user, is_inside: f.is_inside, lead: f.lead.clone(), again: .Some(n), target, error: "the download was interrupted" }
         if f.part is .Some(id) && piece_at(f.path, f.ask) is .Some((now, len)) && id == now {
             // A crash can leave more (or less) than the last count. Only the disk knows where to go on.
-            if f.ready {
-                if !f.ask || len != f.got { continue }
+            if f.ready && (!f.ask || len != f.got) || f.mark != "" && len > (f.size ?? 0) { continue }
+            let got = if f.ready || f.mark != "" { before_zeros(f.path, len) ?? continue } else { 0 }
+            if f.ready && got == len {
                 d.ready = true
                 d.piece = .Some(id)
-            } else if f.mark == "" || len == 0 || f.size == .Some(len) { b.remove_files(d) }
+            } else if got == 0 || f.mark == "" || f.size == .Some(got) { b.remove_files(d) }
             else {
-                if len > (f.size ?? 0) || download_mark([("etag", f.mark.clone())]) != f.mark && download_date(f.mark).is_none() { continue }
+                if download_mark([("etag", f.mark.clone())]) != f.mark && download_date(f.mark).is_none() { continue }
                 d.piece = .Some(id)
-                d.got = len
+                d.got = got
                 d.mark = f.mark.clone()
             }
         } else if f.mark != "" || f.ready { continue }
