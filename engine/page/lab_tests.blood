@@ -556,6 +556,7 @@ fn Lab.hear(mut l: Lab) {
             .Zooms(by) => l.said.push("zooms $by")
             .Pulls(by) => l.said.push("pulls $by")
             .Found { count, at, .. } => l.said.push("found $at of $count")
+            .FindIn(child) => l.said.push("find in $child")
             .Child(c) => l.said.push("child ${c.id} ${c.url}${if c.source is .Some(m) { " with ${if m.type.starts_with("text/html") { "" } else { "${m.type} " }}${std.text.from_utf8_lossy(m.data)}" } else { "" }} ${c.view.width.to_u32()}x${c.view.height.to_u32()}")
             .ChildView { id, view } => l.said.push("view $id ${view.width.to_u32()}x${view.height.to_u32()}")
             .ChildInput { id, input } => l.said.push("input $id ${match unpacked(input) { .Mouse(m) => "mouse ${m.x.to_i32()} ${m.y.to_i32()}", .MouseRests { x, y } => "rests ${x.to_i32()} ${y.to_i32()}", .Focused(on) => "focus $on", .Key(k) => "key ${k.key} ${k.number}", .InView(part) => if part is .Some(g) { "in view ${g.x.to_i32()},${g.y.to_i32()},${g.width.to_i32()}x${g.height.to_i32()}${if g.is_clear { " clear" } else { "" }}" } else { "in view no" }, _ => "other" }}")
@@ -1010,6 +1011,9 @@ test "scripts hear how large something is that content-visibility or a closed de
     assert l.eval("t.style.display = 'none'; d.open = false; t.offsetHeight + t.getClientRects().length") == "0"
     // It would be as wide as the box is while that is closed, as in Chrome.
     assert l.eval("document.body.insertAdjacentHTML('beforeend', '<details id=f style=\"float: left\"><summary>abc</summary><p id=g>some longer text in here</p></details>'); g.offsetWidth === f.offsetWidth && g.offsetHeight > 20") == "true"
+    // With a height in percent, in what a grid asked for its size.
+    let deep = played("<div style='display: grid'><div><div style='content-visibility: hidden; height: 100%'><p id=u style='height: 30px'>x</p></div></div></div>")
+    assert deep.eval("u.offsetHeight") == "30"
 }
 
 test "a range over a space that doesn't show has the places where it would be" {
@@ -5336,6 +5340,15 @@ test "what a style sets in motion is over for scripts when it is for the eye" {
     assert l.eval("seen + ' ' + (first === document.getAnimations()[0])") == "\"0 0 true\""
 }
 
+test "what Space holds down is pressed when that comes up, also if Shift came up before it" {
+    let l = played("<input type=checkbox id=c>")
+    let _ = l.eval("c.focus()")
+    for (key, down) in [("Shift", true), (" ", true), ("Shift", false), (" ", false)] {
+        l.p.hear(.Key(KeyPress { down, key: key.clone(), code: "", text: if down && key == " " { " " } else { "" }, mods: if down { SHIFT } else { 0 }, repeat: false }), l.now)
+    }
+    assert l.eval("c.checked") == "true"
+}
+
 test "a page goes to what its address names whatever its scripts scrolled before that" {
     for script in ["", "scrollTo(0, 100)", "addEventListener('DOMContentLoaded', () => scrollTo(0, 100))", "addEventListener('DOMContentLoaded', () => Promise.resolve().then(() => scrollTo(0, 100)))"] {
         let address = "https://a.example/#b"
@@ -5902,6 +5915,15 @@ test "a snapshot leaves out what doesn't show" {
     let own = played("<details>gone <button>b</button></details><details open>shown</details>")
     let told = [x.trim() for x in own.ask(.Snapshot { target: "" }).split("\n")]
     assert told.len() == 3 && told[0].starts_with("summary \"Details\" e") && told[0].ends_with("(collapsed)") && told[1].ends_with("(expanded)") && told[2] == "shown"
+}
+
+test "a page says itself what of its details shows, open or closed" {
+    let l = played("<style>#a::details-content { content-visibility: visible } #b::details-content { display: contents } #c::details-content { content-visibility: hidden }</style>
+        <details id=a><summary>A</summary><p>one <button>in</button></p></details><details id=b><summary>B</summary><p>two</p></details><details id=c open><summary>C</summary><p>three</p></details><details id=d><summary>D</summary><p>four</p></details>")
+    assert l.eval("[...document.querySelectorAll('p')].map(p => [p.innerText, p.checkVisibility(), p.offsetHeight > 0].join()).join('|')") == "\"one in,true,true|two,true,true|,false,true|,false,true\""
+    assert l.eval("document.body.innerText") == "\"A\\n\\none in\\n\\nB\\n\\ntwo\\n\\nC\\nD\""
+    let told = l.ask(.Snapshot { target: "" })
+    for (word, is_there) in [("one", true), ("button \"in\"", true), ("two", true), ("three", false), ("four", false)] { assert told.contains(word) == is_there }
 }
 
 test "a snapshot finds what takes clicks without saying so" {
@@ -6783,6 +6805,32 @@ test "finding text goes from place to place" {
     assert l.eval("getSelection().toString()") == "\"\""
 }
 
+test "finding text begins where somebody is, if they see that" {
+    let l = played("<p>1 fish</p><p id=a>2 fish</p><textarea id=t>3 fish 4 fish</textarea><div id=e contenteditable><p>5 fish</p><p id=b>6 fish</p></div><div id=h><i>7 fish</i></div><p style='margin-top: 2000px'>8 fish</p><iframe id=f srcdoc=x></iframe><script>h.attachShadow({ mode: 'open' }).innerHTML = '<p>7 fish</p>'; const pick = (n, from, to) => getSelection().setBaseAndExtent(n.firstChild, from, n.firstChild, to)</script>")
+    for (does, want) in [
+        ("", 1u32), ("pick(a, 0, 0)", 2), ("pick(a, 6, 2)", 2), ("pick(a, 3, 3)", 3), ("t.focus(); t.setSelectionRange(2, 2)", 3), ("t.focus(); t.setSelectionRange(3, 12)", 4),
+        ("t.focus(); t.setSelectionRange(13, 13)", 5), ("e.focus(); pick(b, 0, 0)", 6), ("e.focus(); pick(b, 6, 6)", 7), ("pick(h.shadowRoot.firstChild, 6, 6)", 8),
+        // Nobody sees the caret there any more.
+        ("pick(a, 3, 3); scrollTo(0, 1900)", 8), ("f.focus()", 0),
+    ] {
+        let _ = l.eval("document.activeElement.blur(); getSelection().removeAllRanges(); scrollTo(0, 0); $does")
+        l.said.clear()
+        for text in ["f", "fi", "fish"] { l.p.hear(.Find { text: text.clone(), step: .View }, l.now) }
+        l.run(50.0)
+        let found = [x.clone() for x in l.said if x.starts_with("found")]
+        assert "$does ${std.text.join(found, ", ")}" == "$does found $want of 8, found $want of 8, found $want of 8"
+        assert l.said.contains("find in 1") == (want == 0)
+        l.p.hear(.Find { text: "", step: .Look }, l.now)
+    }
+    // Other words go on from the last place that somebody went to.
+    let _ = l.eval("document.activeElement.blur(); pick(a, 0, 0)")
+    for (text, step) in [("fish", FindStep.View), ("fish", .Next), ("fish", .Next), ("4 f", .View)] { l.p.hear(.Find { text: text.clone(), step }, l.now) }
+    l.said.clear()
+    l.p.hear(.Find { text: "fish", step: .View }, l.now)
+    l.run(50.0)
+    assert l.said.contains("found 4 of 8")
+}
+
 test "finding text again after closing goes on from the match that stayed selected" {
     let l = played("<p>Fish fish FISH</p>")
     for (step, want) in [(FindStep.View, "Fish"), (.Next, "fish"), (.Next, "FISH"), (.Before, "fish")] {
@@ -7555,6 +7603,20 @@ test "links that the user followed from here look visited, in a window of their 
     assert l.eval(looks) == "\"0,0,238l 255,0,0l 0,0,238l 0,0,0\"" && link_colors(l) == [0xEEFF, 0xFF0000FF, 0xEEFF, 0xFF]
 }
 
+// What Chrome's picture shows of ten such links (31 December 2026), and what Acid3 counts on: a frame that showed something and goes elsewhere counts, its first
+// document doesn't, nor what takes the place of one that leads on.
+test "links to where a frame of the page went look visited, to everybody" {
+    let l = lab_with([
+        ("https://a.example/", "<a id=a href=one>1</a><a id=b href=two>2</a><a id=c href=three>3</a><a id=d href=four>4</a><iframe id=f src=one></iframe><iframe id=g src=four></iframe>"),
+        ("https://a.example/one", "1"), ("https://a.example/two", "2"), ("https://a.example/three", "3"), ("https://a.example/four", "4"),
+    ])
+    l.run(1000.0)
+    assert link_colors(l) == [0xEEFF, 0xEEFF, 0xEEFF, 0xEEFF]
+    let _ = l.eval("f.src = 'two'")
+    l.run(1000.0)
+    assert link_colors(l) == [0xEEFF, 0x551A8BFF, 0xEEFF, 0xEEFF] && l.eval("getComputedStyle(b).color + b.matches(':visited')") == "\"rgb(0, 0, 238)false\""
+}
+
 /// The colours that the user sees on the links `a` to `d`.
 priv fn link_colors(l: Lab) -> Vec<u32> { [l.p.css.style(l.p.dom.by_id(id, dom.DOCUMENT)).color.rgba for id in ["a", "b", "c", "d"]] }
 
@@ -7698,6 +7760,18 @@ test "frames are pages in their own processes" {
 test "the clock of a frame goes on while a script around it waits by it" {
     let l = played("<iframe id=f></iframe><script>onload = () => { const now = f.contentWindow.performance, start = now.now(); let n = 0; while (now.now() - start < 50) n++; console.log(n > 0, n < 100000) }</script>")
     assert l.log() == "true true"
+}
+
+test "a window finds the frames of its opener, and an opener those of its window" {
+    let l = lab_of([("https://b.example/", "<p>in")], Opening { has_opener: true, ..Opening.blank() })
+    assert l.eval("opener.length") == "0"
+    l.p.hear(.Frames { window: OPENER, frames: [(FAR + 5, "auth"), (FAR + 6, "")] }, l.now)
+    assert l.eval("[opener.length, opener.frames[0] === opener.auth, opener.auth.parent === opener, opener.auth.top === opener, opener[1].closed, 'auth' in opener, 'other' in opener].join()") == "\"2,true,true,true,false,true,false\""
+    assert l.eval("[() => opener[2], () => opener.auth.location.href].map(f => { try { f() } catch (e) { return e.name } }).join()") == "\"SecurityError,SecurityError\""
+    let _ = l.eval("auth = opener.auth; auth.postMessage('7', '*'); 0")
+    assert l.said.contains("post ${FAR + 5} *")
+    l.p.hear(.WindowGone(OPENER), l.now)
+    assert l.eval("[opener, auth.closed].join()") == "\",true\""
 }
 
 test "scripts find the frames of other pages by their places and names" {
