@@ -160,28 +160,31 @@ fn Shield.answer(s: Shield, address: str, by: str, method: str, type: u32) -> Op
 
 // --- What doesn't show ---------------------------------------------------------------------------
 
-/// What doesn't show in page `number`, which opens at this address.
-fn Browser.hides_at(b: Browser, number: u32, address: str) -> page.Hides needs { std.os.Libc, std.sys.Env } {
-    page.Hides { answers: b.profile.quiet.answers && address.starts_with("http") && b.minds(number).is_some(), ..b.hides_by_lists(number, address) }
+/// What doesn't show in page `number`, which opens at this address, and the scripts that it begins with: those of plugins, and before them what the lists want changed.
+fn Browser.begins_with(b: Browser, number: u32, address: str) -> (page.Hides, Vec<str>) needs { std.os.Libc, std.sys.Env } {
+    let (hides, script) = b.hides_by_lists(number, address)
+    let scripts: Vec<str> = if script == "" { [] } else { [move script] }
+    scripts.append_move(b.scripts_for(address))
+    (page.Hides { answers: b.profile.quiet.answers && address.starts_with("http") && b.minds(number).is_some(), ..hides }, move scripts)
 }
 
-/// What the lists hide there.
-priv fn Browser.hides_by_lists(b: Browser, number: u32, address: str) -> page.Hides needs { std.os.Libc, std.sys.Env } {
+/// What the lists hide there, and the script for what they want changed.
+priv fn Browser.hides_by_lists(b: Browser, number: u32, address: str) -> (page.Hides, str) needs { std.os.Libc, std.sys.Env } {
     if b.shield.rules is .Some(rules) && b.guards(number).is_some() && address.starts_with("http") {
         let host = host_name(address)
         let ending = ending_of(host)
         let off = rules.switches(blocker.Asked.new(address, host, ending, blocker.DOCUMENT, false))
-        if off & blocker.NO_HIDING != 0 { return page.Hides {} }
+        if off & blocker.NO_HIDING != 0 { return (page.Hides {}, "") }
         let own = if off & blocker.NO_SPECIAL_HIDING != 0 { blocker.Own {} } else {
-            let map = std.os.mmap_ro("${lists_folder()}/hides") catch { std.os.Errno { .. } => return page.Hides {} }
+            let map = std.os.mmap_ro("${lists_folder()}/hides") catch { std.os.Errno { .. } => return (page.Hides {}, "") }
             let bytes = map.view_of()
             let own = if std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len, blocker.MARK.len())]) == blocker.MARK { blocker.own_rules(host, ending) { at, len => if at + len <= bytes.len { bytes[at..at + len].to_vec() } else { [] } } } else { blocker.Own {} }
             map.close() ?? ()
             move own
         }
-        return page.Hides { is_on: true, is_general: off & blocker.NO_GENERAL_HIDING == 0, own: [x.clone() for x in own.selectors if blocker.is_selector(x)], not: own.not.clone() }
+        return (page.Hides { is_on: true, is_general: off & blocker.NO_GENERAL_HIDING == 0, own: [x.clone() for x in own.selectors if blocker.is_selector(x)], not: own.not.clone() }, page_script(own.scripts))
     }
-    page.Hides {}
+    (page.Hides {}, "")
 }
 
 /// The process of a page that opens hears what is hidden everywhere, unless it knows that from the page that it began with.
