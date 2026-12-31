@@ -545,6 +545,40 @@ test "getters do the same in machine code, whatever they are and whatever has th
     for i in 0..want.len() { assert "$i: ${got[i]}" == "$i: ${want[i]}" }
 }
 
+test "getters of nodes answer the same in machine code, whatever has them and whatever comes to the tree meanwhile" {
+    let script = """
+        (() => {
+            const out = [], names = ['nodeType', 'parentNode', 'firstChild', 'lastChild', 'previousSibling', 'nextSibling', 'ownerDocument', 'nodeName', 'isConnected']
+            const known = new Map, id = n => { if (!known.has(n)) known.set(n, known.size); return n.constructor.name + known.get(n) }
+            const show = v => v && typeof v === 'object' ? id(v) : typeof v + v
+            const box = document.createElement('div'), xml = new DOMParser().parseFromString('<a><![CDATA[x]]><?go on?></a>', 'text/xml')
+            box.innerHTML = '<p>one<!--two--><b>three</b></p><svg><g/></svg><template><i>four</i></template>'
+            const all = [document, box, box.firstChild, box.firstChild.firstChild, xml, xml.documentElement.firstChild, xml.documentElement.lastChild, document.implementation.createDocumentType('html', '', ''), document.createAttribute('x'), document.createDocumentFragment(),
+                box.querySelector('template').content, box.attachShadow({ mode: 'open' }), Object.create(box), Node.prototype, {}, window, new Event('x'), 5, 'text', null, undefined, new Proxy(box, {})]
+            const read = {}
+            for (const n of names) read[n] = [0, 1].map(i => eval('(o => { const before = ' + i + ', v = o.' + n + '; return before === ' + i + ' ? v : "lost" })'))
+            const ask = (f, o) => { try { out.push(show(f(o))) } catch (e) { out.push('!' + e.name) } }
+            const round = () => { for (const n of names) { for (let i = 0; i < 5; i++) ask(read[n][0], box); for (const o of all) for (let i = 0; i < 3; i++) ask(read[n][1], o) } }
+            round()
+            box.prepend('new', box.lastChild); box.append(document.createElement('hr')); document.documentElement.append(box); round()
+            // Nodes that no script has seen before.
+            box.innerHTML = '<u>five</u><s>six</s>'; round()
+            document.adoptNode(all[5]); xml.replaceChildren(); round()
+            const old = Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild')
+            Object.defineProperty(Node.prototype, 'firstChild', { get() { return 'mine' }, configurable: true }); round()
+            Object.defineProperty(Node.prototype, 'firstChild', old); Object.defineProperty(box, 'nodeType', { value: 77 }); round()
+            // The getter of one class for something else.
+            Object.defineProperty(Object.prototype, 'lastChild', Object.getOwnPropertyDescriptor(Node.prototype, 'lastChild')); round()
+            return out.join()
+        })()
+        """
+    let (quick, slow) = (page.Page.new(), page.Page.new())
+    jit.open_mimic(mut quick)
+    let (want, got) = (eval_all(mut slow, script).split(","), eval_all(mut quick, script).split(","))
+    assert want.len() == got.len() && want.len() > 4000 && quick.vm.exec.machine.made > 10
+    for i in 0..want.len() { assert "$i: ${got[i]}" == "$i: ${want[i]}" }
+}
+
 test "a large function gets machine code, too, and one that uses variables far behind the others" {
     let steps = std.text.join(["if (x % ${i + 3} === 1) x = y[$i & 7] + x * 2 % 1000; else if (typeof x !== 'number') return x;" for i in 0..700], "\n")
     let names = std.text.join(["v$i = $i" for i in 0..5000], ", ")
