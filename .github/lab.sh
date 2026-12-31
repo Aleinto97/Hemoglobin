@@ -1,0 +1,1 @@
+export BLOOD_TEST_TIMEOUT_MS=300000; blood test engine/js/native_tests.blood engine/jit 2>&1 | tee lab-out/t1.txt | tail -60; for s in 11 12 13 14 15 16 17 18; do blood test 'js.a script does the same in machine code' --seed $s 2>&1 | tail -6; done
