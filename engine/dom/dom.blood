@@ -1085,7 +1085,8 @@ pub fn Dom.with_class(d: Dom, class: Word, root: NodeId) -> Option<Vec<NodeId>> 
 /// For `Dom.having`: the elements with an attribute.
 priv struct Having {
     name: str
-    nodes: Vec<NodeId>
+    /// Each with `mark_of` the value that it had then. If it got another one, it is here once more.
+    nodes: Vec<(NodeId, u64)>
     /// Once there are so many it is time to look which of them are gone, or there more than once.
     most: u64
 }
@@ -1100,13 +1101,18 @@ pub fn Dom.with_attr(mut d: Dom, name: str, value: Option<str>, root: NodeId) ->
     let i = d.having.find_index({ h => h.name == name }) ?? {
         if d.having.len() == ATTRS_KEPT { let _ = d.having.try_remove(0) }
         let bit = attr_bit(name)
-        let nodes = [NodeId { i: k.to_u32() } for k in 0..d.nodes.len() if d.nodes[k].named & bit != 0 && d.attr(NodeId { i: k.to_u32() }, name).is_some()]
+        let nodes: Vec<(NodeId, u64)> = []
+        for k in 0..d.nodes.len() {
+            let n = NodeId { i: k.to_u32() }
+            if d.nodes[k].named & bit != 0 && d.attr(n, name) is .Some(v) { nodes.push((n, v.hash())) }
+        }
         d.having.push(Having { name: name.clone(), most: nodes.len() * 2 + 64, nodes })
         d.having.len() - 1
     }
-    let out: Vec<NodeId> = []
+    let (out, wanted): (Vec<NodeId>, u64) = ([], if value is .Some(want) { want.hash() } else { 0 })
     for k in 0..d.having[i].nodes.len() {
-        let n = d.having[i].nodes[k]
+        let (n, mark) = d.having[i].nodes[k]
+        if value.is_some() && mark != wanted { continue }
         let .Some(v) = d.attr(n, name) else { continue }
         if value is .Some(want) && v != want || !d.is_inside(n, root) || out.contains(n) { continue }
         if out.len() == MOST_HAVING { return .None }
@@ -1119,10 +1125,11 @@ pub fn Dom.with_attr(mut d: Dom, name: str, value: Option<str>, root: NodeId) ->
 /// Makes `with_attr` find `n` by an attribute that it has now.
 priv fn Dom.note_having(mut d: Dom, n: NodeId, name: str) {
     let i = d.having.find_index({ h => h.name == name }) ?? return
-    d.having[i].nodes.push(n)
+    let mark = if d.attr(n, name) is .Some(v) { v.hash() } else { return }
+    d.having[i].nodes.push((n, mark))
     if d.having[i].nodes.len() < d.having[i].most { return }
-    let kept = [x for x in d.having[i].nodes if d.attr(x, name).is_some()]
-    kept.sort_by { a, b => a.i.cmp(b.i) }
+    let kept = [x for x in d.having[i].nodes if d.attr(x.0, name) is .Some(v) && v.hash() == x.1]
+    kept.sort_by { a, b => a.0.i.cmp(b.0.i) }
     kept.dedup()
     d.having[i].most = kept.len() * 2 + 64
     d.having[i].nodes = move kept
@@ -1654,6 +1661,7 @@ pub fn Dom.set_attr_in(mut d: Dom, n: NodeId, space: Word, name: str, move value
         }
         let was = std.mem.replace(mut d.nodes[n.i].attrs[found].value, move value)
         old = .Some(move was)
+        if !d.having.is_empty() { d.note_having(n, name) }
     } else {
         d.add_attr(n, Attr { name: name.clone(), value: move value, space })
     }
