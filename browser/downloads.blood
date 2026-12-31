@@ -9,6 +9,8 @@ pub struct Download {
     /// If the server said so.
     pub size: Option<u64> = .None
     pub done: bool = false
+    /// Once when it arrives, not on every report of another file's progress.
+    pub shows: bool = false
     /// Why there is no file, or nothing.
     pub error: str = ""
     /// Its own number, which stays.
@@ -221,9 +223,9 @@ priv fn Browser.fetch_rest(mut b: Browser, k: u64) needs { Machine } {
 }
 
 /// Forgets the downloads that are over, not their files.
-pub fn Browser.forget_downloads(mut b: Browser, since: i64 = 0) needs { std.sys.Fs } {
-    for d in b.downloads { if d.agent == 0 && d.begun >= since && d.can_go_on() { b.remove_files(d) } }
-    b.downloads.retain({ d => d.agent != 0 || d.is_running() || d.begun < since })
+pub fn Browser.forget_downloads(mut b: Browser, since: i64 = 0, only: u32 = 0) needs { Machine } {
+    for d in b.downloads { if d.is_users() && d.begun >= since && (only == 0 || d.id == only) && d.can_go_on() { b.remove_files(d) } }
+    b.downloads.retain({ d => !d.is_users() || d.is_running() || d.begun < since || only != 0 && d.id != only })
     b.tell_downloads()
 }
 
@@ -576,7 +578,10 @@ priv fn Browser.end_download(mut b: Browser, k: u64, error: str) needs { Machine
     if error != "" && path != "" && !b.downloads[k].can_go_on() { b.remove_files(b.downloads[k]) }
     let text = if b.tab(b.downloads[k].tab) is .Some(t) && !b.is_told(t, address) { "A file from ${joined_site(address)} ${if error == "" { "was saved" } else { "didn't come" }}" } else { b.downloads[k].line() }
     let (title, agent) = (b.downloads[k].title(), b.downloads[k].agent)
-    if error == "" && agent == 0 { b.news.push(.Saved(path)) }
+    if error == "" && agent == 0 {
+        b.downloads[k].shows = can_open_download(path)
+        b.news.push(.Saved(path))
+    }
     if error == "" {
         if agent == 0 { b.news.push(.Kept { id, text: if b.downloads[k].target is .Some(.Here) { "Could not ask where to save. Saved $title in Downloads." } else { "Saved $title" } }) }
     } else if error != STOPPED { b.tell_of_file(agent, "$title didn't come: $error") }
@@ -613,7 +618,7 @@ pub fn Browser.keep_file(mut b: Browser, tab: u32, name: str, data: Vec<u8>, by:
     mark_foreign(path, source_of(b, address))
     b.tell_saved(id, by, 0, address, .Some(path.clone()))
     let d = Download { url: "", path, got: data.len(), size: .Some(data.len()), done: true, id, number: 0, tab, agent: b.gets_files(tab), begun: wall_seconds() }
-    if d.is_users() { b.news.push(.Saved(d.path.clone())) }
+    if d.is_users() { d.shows = can_open_download(d.path); b.news.push(.Saved(d.path.clone())) }
     let text = d.line()
     b.add_download(move d)
     b.tell_downloads()
@@ -689,10 +694,16 @@ priv fn Browser.new_file(mut b: Browser, name: str, folder: str, is_secret: bool
     fail std.sys.io(.Exists, name)
 }
 
+/// Whether we show such a file ourselves.
+pub fn can_open_download(path: str) -> bool needs { std.sys.Fs } { can_show(net.file_type(path)) && !is_for_others(url.type_of_name(path) ?? "") }
+
 /// The address that a file says it is from. It has no password in it, and there is none in a private window.
-priv fn source_of(b: Browser, address: str) -> str {
+priv fn source_of(b: Browser, address: str) -> str { if b.is_private() { "" } else { download_address(address) } }
+
+/// For the clipboard, only at the user's request.
+pub fn download_address(address: str) -> str {
     let u = url.parse(address, .None) catch { _ => return "" }
-    if b.is_private() || !(u.scheme is "http" | "https") { "" } else { url.Url { username: "", password: "", ..u.clone() }.without_fragment() }
+    if !(u.scheme is "http" | "https") { "" } else { url.Url { username: "", password: "", ..u.clone() }.without_fragment() }
 }
 
 /// Says on a file that it is from the web. macOS and Windows look at such a program before that runs for the first time, and ask the user. `from`: what the
