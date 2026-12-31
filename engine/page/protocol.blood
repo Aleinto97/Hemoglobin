@@ -91,9 +91,10 @@ pub enum In {
     WindowAt { id: u32, url: str }
     /// It is closed; or, for `OPENER`, the page that opened this one is gone.
     WindowGone(u32)
-    /// Tabs that the page before this one opened, which was of the same origin: each with a number above `HANDED`, its name, and its address as in `WindowAt`.
-    Windows(Vec<(u32, str, str)>)
-    /// `Out.Frames` of another page of the tab. This one is `SELF` among them.
+    /// Tabs that the page before this one opened, which was of the same origin: each with a number above `HANDED`, its name with its address as in `WindowAt`, and what the
+    /// browser calls its page if that is in this process.
+    Windows(Vec<(u32, (str, str), Option<u32>)>)
+    /// `Out.Frames` of another page of the tab, of its opener or of a tab that it opened. This one is `SELF` among them.
     Frames { window: u32, frames: Vec<(u32, str)> }
     // IndexedDB. The browser keeps the databases, and one page at a time has one of them to itself.
     /// Some of what is in a database that the page wants, or of what others changed in it. When it `starts`, whatever the
@@ -123,6 +124,8 @@ pub enum In {
     Sleep(bool)
     /// The history of the tab has so many entries now.
     HistoryLength(u32)
+    /// A Worker of this page hasn't taken all of what it was sent, or now it has: `Films.waits`.
+    WorkerFull(bool)
     /// Another page changed `localStorage`, or `sessionStorage` when `session`. No key means it was cleared. `heard`: how many
     /// `Out.Store` of this process the browser had heard before.
     Stored { session: bool, key: Option<str>, old: Option<str>, new: Option<str>, url: str, heard: u64 }
@@ -213,8 +216,8 @@ pub enum In {
     ChildEnded { id: u32, why: str }
     /// What nobody caught in a Worker: `Out.Threw`.
     ChildThrew { id: u32, message: Message }
-    /// What a frame says about the focus: `Out.Focus`.
-    ChildFocus { id: u32, to: FocusMove }
+    /// What a frame says about the focus: `Out.Focus`. If `from` is not zero, only from that frame.
+    ChildFocus { id: u32, to: FocusMove, from: u32 = 0 }
     /// `Out.Caret` of this frame.
     ChildCaret { id: u32, at: Option<Caret> }
     /// `Out.Aims` of this frame.
@@ -511,6 +514,8 @@ pub enum Out {
     /// How many places `In.Find` found, and which one is selected, from 1.
     /// `at` is 0 without one, and `y` where that is in the view.
     Found { count: u32, at: u32, y: f32 }
+    /// The keyboard is in this child, so `In.Find` with `View` begins there.
+    FindIn(u32)
     /// The user wants to choose files, or all that is in a `folder`. `accept` is as in `<input accept>`.
     Pick { many: bool, accept: str, folder: bool }
     /// The user is in a field where somebody signs in, there in the view, and may want what the browser keeps for that: `In.Login`. Or it is for a new
@@ -591,6 +596,8 @@ pub enum Out {
     /// `In.Posted` named. Only a document of the origin `target` may get it, or any for `*`. `ports` are MessagePorts that go along: a number that the browser gave is that port, and a new
     /// one is that for the end that stays here.
     Post { to: u32, data: Vec<u8>, target: str, ports: Vec<u32> }
+    /// The same from page `by` of this process, by what the browser calls it, but `to` is what this one calls it. A page in a frame uses the `top` of the page around it.
+    PostBy { by: u32, to: u32, data: Vec<u8>, target: str, ports: Vec<u32> }
     /// Through a MessagePort whose other end is in another process.
     PortPost { port: u32, data: Vec<u8>, ports: Vec<u32> }
     /// Somebody listens to it, so what came for it may come.
@@ -738,8 +745,8 @@ pub struct Pad {
 /// The width and the height of a cover have at most so many pixels, and those of the picture in a notification.
 pub const MOST_COVER: u32 = 512
 pub const MOST_FACE: u32 = 256
-/// The same for what goes along with the mouse when somebody drags it.
-pub const MOST_HELD: u32 = 800
+/// The same for what goes along with the mouse when somebody drags it: also a whole row of a list on a sharp screen.
+pub const MOST_HELD: u32 = 2560
 
 /// A picture for the desktop, with so many pixels in a row, premultiplied as `0xAARRGGBB`, or none.
 @derive(bind.Pack)
@@ -795,6 +802,8 @@ pub struct Child {
     pub base: str = ""
     /// The process has made the page by itself, an empty one, and calls it this. The browser has nothing to load.
     pub near: u32 = 0
+    /// Take the place of what the frame showed in the history, as that hasn't loaded, or its `load` isn't over.
+    pub replace: bool = false
 }
 
 /// What `getUserMedia` wants. A microphone and a camera get the numbers `ear` and `eye`, which are 0 for none.
@@ -903,6 +912,11 @@ pub struct View {
     pub screen_height: f32 = 0.0
     /// The window with its bars, before page zoom. Without a window the view itself stands for one.
     pub outer: Option<(f32, f32)> = .None
+    /// Where the page begins in that, before page zoom.
+    pub inset_x: f32 = 0.0
+    pub inset_y: f32 = 0.0
+    /// A page asked for this window, and not for a tab. Then there are no bars in it, as far as pages know.
+    pub is_popup: bool = false
     /// What its element says about a frame: `scrolling=no` takes the scrollbars away, and people can't scroll it. `marginwidth`
     /// and `marginheight` are for a `<body>` without margins of its own.
     pub still: bool = false
@@ -1124,6 +1138,13 @@ pub const NOBODY: u32 = 0xFFFF_FFFC
 pub const HANDED: u32 = 0x8000_0000
 pub const FAR: u32 = 0xC000_0000
 pub const ELSEWHERE: u32 = 0xE000_0000
+
+/// What `In.Frames` calls a frame. Some hand whole settings on as a name, 15 KB at PayPal, which all pages of the tab would keep. Whoever looks for such a one asks for this, too.
+// shortcut: two of the same length that differ only in the middle are one, tell them apart once a website has some
+pub fn known_name(name: str) -> str {
+    let n = name.len()
+    if n > 1000 { "${name[..name.floor_char_boundary(900)]} $n ${name[name.floor_char_boundary(n - 90)..]}" } else { name.clone() }
+}
 
 /// Degrees north and east, and how many metres it may be off.
 @derive(Copy, Eq, bind.Pack)
@@ -1758,6 +1779,8 @@ pub struct Navigation {
     pub by_hand: bool = false
     /// A Shift-click wants a window of the usual size for it.
     pub new_window: bool = false
+    /// A script wants a window and not a tab: `window.open(url, "", "popup")`.
+    pub is_popup: bool = false
     pub reload: bool
     /// It leads to an entry of the history, and what is kept of that page will do. Only the browser says so.
     pub past: bool = false
@@ -2278,6 +2301,8 @@ pub struct Item {
     pub name: str = ""
     /// What else there is to say about it.
     pub about: str = ""
+    /// Whether ARIA says that. macOS tells it from what only shows under the mouse.
+    pub is_described: bool = false
     /// A bit for each that it has, by its number in `AtspiStateType`: those below.
     pub states: u64 = 0
     /// With a `HOLE` for each of `inside`, in this order.
@@ -2289,7 +2314,7 @@ pub struct Item {
     pub traits: Vec<(str, str)> = []
     pub value: Option<ItemValue> = .None
     pub cell: Option<ItemCell> = .None
-    /// Items that it has to do with, by the numbers of `AtspiRelationType`, and `LEADS_TO`.
+    /// Items that it has to do with, by the numbers of `AtspiRelationType`, and `LEADS_TO` and `GOES_WITH`, for which AT-SPI has none.
     pub ties: Vec<(u32, u64)> = []
     /// Where a link leads, or where a picture is.
     pub url: str = ""
@@ -2297,8 +2322,10 @@ pub struct Item {
     pub frame: Option<u32> = .None
 }
 
-/// Where a link leads that stays in its page, among `Item.ties`. AT-SPI has no number for that.
+/// Where a link leads that stays in its page, among `Item.ties`.
 pub const LEADS_TO: u32 = 100
+/// The radio buttons of its group, itself as well.
+pub const GOES_WITH: u32 = 101
 
 /// What `In.Card` and its like can be about, as `autocomplete` calls it. Nothing that is secret, and no cards to pay with.
 pub const CARD_KINDS: [str; 15] = [

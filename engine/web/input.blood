@@ -23,6 +23,8 @@ pub struct Input {
     priv fills: bool = false
     /// What gets the focus from a script shows it: until the user presses the mouse and the page lets that pass, and from the next key on.
     priv by_key: bool
+    /// What has the focus got it from a script with `focusVisible: false`. As in Chrome, no key shows it then.
+    priv hushed: bool = false
     /// `autofocus` had its chance.
     priv autofocused: bool
     pub pressed: f64
@@ -33,6 +35,10 @@ pub struct Input {
     pub owes: u32 = 0
     /// Text that is being selected with the mouse, and what it is counted in.
     priv picking: Picking
+    /// For the middle button of the mouse: `choice_now` as a button or a key went down or when that was last asked, and the hash of what it got from here last, or 0 while
+    /// nothing is selected.
+    priv before: Offered = Offered {}
+    priv offered: u64 = 0
     /// Where the caret wants to be across lines of different lengths, while it moves up and down.
     priv goal: Option<f32>
     /// A place where a line is broken, when the caret is at the end of that and not at the start of the next one.
@@ -231,6 +237,8 @@ pub enum InputHelper {
     FocusFrame
     /// `(iframe, how)`: what `Hook.WindowFocus` says, for the page in a frame.
     PassFocus
+    /// `(back)`: Tab in the page here that has the focus by now.
+    TabThere
     /// Whether the keyboard is in this page or in a frame of it. `(on)` sets that.
     HasFocus
     CanFocus
@@ -350,7 +358,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             let is_key = p.vm.arg(a, 0)
             if !is_key.is_undefined() { p.web.input.by_key = is_key == js.TRUE }
             // What has it already shows it now, too.
-            if is_key == js.TRUE { show_focus(mut p, true) }
+            if is_key == js.TRUE && !p.web.input.hushed { show_focus(mut p, true) }
             js.UNDEFINED
         }
         .Tapped => {
@@ -506,7 +514,9 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .SetFocus => {
             let v = p.vm.arg(a, 1)
             p.dom.focus_next = if n.is_none() { node_of(p, p.vm.arg(a, 2)) } else { dom.NONE }
-            set_focus(mut p, n, if v.is_undefined() { p.web.input.by_key || takes_keys(p, n) } else { p.vm.to_bool(v) }, p.vm.to_bool(p.vm.arg(a, 3)))
+            let shows = if v.is_undefined() { p.web.input.by_key || takes_keys(p, n) } else { p.vm.to_bool(v) }
+            p.web.input.hushed = !v.is_undefined() && !shows
+            set_focus(mut p, n, shows, p.vm.to_bool(p.vm.arg(a, 3)))
             js.UNDEFINED
         }
         .FocusFrame => {
@@ -524,6 +534,15 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             js.turn(mut p, realm)
             let f = part_value(mut p, "focus", "windowFocus")
             if (try js.call(mut p, f, js.UNDEFINED, [js.Value.int(how.to_u64())])) is .Err(e) { report_soon(mut p, e.value) }
+            js.turn(mut p, home)
+            js.UNDEFINED
+        }
+        .TabThere => {
+            let home = p.vm.realm
+            while p.around is .Some((realm, _)) { js.turn(mut p, realm) }
+            loop { js.turn(mut p, p.near_child(p.frame_in(p.dom.focus) ?? break) ?? break) }
+            let f = part_value(mut p, "focus", "tab")
+            if (try js.call(mut p, f, js.UNDEFINED, [p.vm.arg(a, 0)])) is .Err(e) { report_soon(mut p, e.value) }
             js.turn(mut p, home)
             js.UNDEFINED
         }
@@ -777,13 +796,13 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
 priv fn tell_changes(mut p: page.Page) { if (try changed(mut p)) is .Err(e) { report_soon(mut p, e.value) } }
 
 /// Whether the user did something a moment ago. Scripts may open tabs and use the clipboard only then.
-/// What they do in a page counts for the frames of the same website in it, too.
-pub fn user_is_active(p: page.Page) -> bool {
+/// What they do in a page counts for the frames of the same website in it, too, or only what they did there after `since`.
+pub fn user_is_active(p: page.Page, since: f64 = std.f64.NEG_INFINITY) -> bool {
     let last = p.web.input.pressed
     let up = p.around
     while up is .Some((realm, _)) {
         let outer: view page.Page = p.of_realm(realm)
-        last = last.max(outer.web.input.pressed)
+        if outer.web.input.pressed > since { last = last.max(outer.web.input.pressed) }
         up = outer.around
     }
     p.vm.now - last < ACTIVE
@@ -868,11 +887,13 @@ fn said_by(x: page.Pen) -> [(str, f64); 3] { [("pressure", x.pressure.to_f64()),
 
 /// Tells scripts what the user did, and does what follows from it. `None` for any other message.
 pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
+    if m is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(page.KeyPress { down: true, repeat: false, .. }) { p.web.input.before = choice_now(p) }
     .Some(match m {
         .Mouse(e) => {
             let kind = page.MouseKind.index(e.kind)
-            // From what is behind the glass to the screen.
-            let (far_x, far_y) = if p.opening.kind == .Frame { (e.far_x, e.far_y) } else { (p.view.left - p.phone.at.0, p.view.top - p.phone.at.1) }
+            // From what is behind the glass to the screen, which page zoom doesn't make larger. In Chrome, too: `site/js/places`.
+            let (v, more) = (p.view, p.view.zoom - 1.0)
+            let (far_x, far_y) = if p.opening.kind == .Frame { (e.far_x, e.far_y) } else { (e.x * more + v.left + v.inset_x - p.phone.at.0, e.y * more + v.top + v.inset_y - p.phone.at.1) }
             p.web.input.by_finger = e.finger != 0
             if e.finger == 0 { p.web.input.moved = p.vm.now }
             p.web.input.pen = e.pen
@@ -1004,10 +1025,10 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             let found = p.vm.new_array(move list).value()
             run_hook(mut p, .Locks, [js.Value.int(id.to_u64()), js.UNDEFINED, found])
         }
-        .ChildFocus { id, to } => {
+        .ChildFocus { id, to, from } => {
             let n = p.node_of_child(id) ?? return .None
             let frame = wrap(mut p, n)
-            run_hook(mut p, .ChildFocus, [frame, js.Value.int(page.FocusMove.index(to))])
+            run_hook(mut p, .ChildFocus, [frame, js.Value.int(page.FocusMove.index(to)), js.UNDEFINED, js.Value.int(from.to_u64())])
         }
         .ChildCaret { id, at } => {
             p.web.input.child_caret = if at is .Some(at) { .Some((id, at)) } else { .None }

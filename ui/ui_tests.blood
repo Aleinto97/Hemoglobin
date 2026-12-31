@@ -628,6 +628,16 @@ test "what is said of cleared tabs counts those that went, once all of them went
     }
 }
 
+test "a notice with a button gives time to find that, and stays while the keyboard is there" {
+    let (says, asks) = ("{\"name\":\"notice\",\"data\":\"It is saved.\"}", "{\"name\":\"popup\",\"data\":{\"url\":\"https://b.example/\",\"tab\":1,\"page\":1}}")
+    let found = INTERFACE.replace("run('ui.ready')", "run('ui.ready'); setTimeout(() => $('notice').querySelector('button').focus(), 9000)")
+    let cases: Vec<(str, str, f64, bool)> = [(says.clone(), INTERFACE, 6500.0, true), (says, INTERFACE, 7500.0, false), (asks.clone(), INTERFACE, 11500.0, true), (asks.clone(), INTERFACE, 12500.0, false), (asks, found, 40000.0, true)]
+    for (news, html, time, is_there) in cases {
+        let (_, wrong, here) = interface_told([news.clone()], [], [], time, "", 1, .None, 0, "{SIDE}", 600.0, 1.0, false, html)
+        assert wrong == "" && (here.contains("It is saved.") || here.contains("Open it")) == is_there
+    }
+}
+
 test "restart waits for a yes; Escape and the first Return cancel it" {
     let news = ["{\"name\":\"restart\",\"data\":[\"Restart with 1.2.3?\\nPrivate windows will close.\",false]}"]
     for (keys, yes) in [("\u{1b}", false), ("\n", false), ("\t\n", true)] {
@@ -855,7 +865,7 @@ test "Ctrl with Enter or a click opens a result of Bookmarks or History in a tab
     for sheet in ["bookmarks", "history"] {
         let news = [state.clone(), "{\"name\":\"$sheet\",\"data\":null}"]
         let click = Option.Some((450.0f32, 156.0f32))
-        for (keys, last, button, held, apart) in [("b", click, 0u8, page.CONTROL, true), ("b↓\n", .None, 0, 0, false), ("b↓↵", .None, 0, 0, true), ("b", click, 0, page.META, true), ("b", click, 1, 0, true), ("b", click, 0, page.CONTROL | page.SHIFT, true)] {
+        for (keys, last, button, held, apart) in [("b", click, 0u8, page.CONTROL, true), ("b↓\n", .None, 0, 0, false), ("b↓↵", .None, 0, 0, true), ("b\n", .None, 0, 0, false), ("b↵", .None, 0, 0, true), ("b", click, 0, page.META, true), ("b", click, 1, 0, true), ("b", click, 0, page.CONTROL | page.SHIFT, true)] {
             let (asked, wrong, _) = interface_told(news, answer, [], 1000.0, keys, 0, last, button, "{SIDE}", 600.0, 1.0, false, INTERFACE, 900.0, .None, held)
             let where = if apart { "\"behind\":${held & page.SHIFT == 0}" } else { "\"last\":false,\"tab\":1" }
             assert wrong == "" && asked.count({ x => x.contains("\"ui.open\",\"params\":{\"url\":\"https://b.example/\",\"new_tab\":$apart,$where}") }) == 1
@@ -878,10 +888,39 @@ test "the keyboard reaches even an empty bookmark bar and opens the menu of a fo
         let (_, wrong, here) = interface_told(news, [], [], 1000.0, "$reach\n$keys")
         assert wrong == "" && here.contains(heard)
     }
+    // The last but one deletes the folder with all that is in it, and somebody can have it back.
+    let (asked, wrong, here) = interface_told(news, [("ui.drop_folder", "2")], [], 1000.0, "$reach☰↓↓↓↓↓\n")
+    assert wrong == "" && asked.any({ x => x.contains("\"ui.drop_folder\",\"params\":{\"folder\":\"Bookmark bar/Work\"}") }) && here.contains("“Work” and its 2 bookmarks are deleted.")
     // Both a middle click and Ctrl+Enter keep the keyboard on the bookmark, in the menu or on the bar itself.
     for (keys, click, host) in [("\n↓", Option.Some((45.0f32, 97.0f32)), "a"), ("\n↓↵", .None, "a"), ("→↵", .None, "b")] {
         let (asked, wrong, here) = interface_told(news, [], [], 1000.0, "$reach$keys", 0, click, 1)
         assert wrong == "" && here.contains("$host.example") && asked.count({ x => x.contains("\"ui.open\",\"params\":{\"url\":\"https://$host.example/\",\"new_tab\":true,\"behind\":true}") }) == 1
+    }
+}
+
+test "the mouse and the keys put bookmarks and folders in order in the menu of a bookmark folder" {
+    let t = hemo.Tab { id: 1, page: 1, live: 1, url: "https://1.example/", title: "T1", session: Map.new(), told: Set.new() }
+    let (work, plans, a, b) = ("${hemo.BAR}/Work", "${hemo.BAR}/Work/Plans", "https://a.example/", "https://b.example/")
+    let there = [(work.clone(), ""), (work.clone(), a.clone()), (plans.clone(), ""), (work.clone(), b.clone())]
+    let all = [hemo.Pin { folder: folder.clone(), is_folder: url == "", url: url.clone(), title: "", icon: "", is_shut: false } for (folder, url) in there]
+    let news = ["{\"name\":\"bar\",\"data\":true}", "{\"name\":\"state\",\"data\":${describe(0, [t], [], 1, false, false, false, [])}}", "{\"name\":\"kept\",\"data\":${describe_kept(all, [hemo.Space {}])}}", "{\"name\":\"folder\",\"data\":null}"]
+    let html = INTERFACE.replace("run('ui.ready')", "run('ui.ready'); hemo.on('folder', () => setTimeout(() => $('shelf').firstElementChild.click()))")
+    let (first, folder, last) = ((40.0f32, 132.0f32), (40.0f32, 164.0f32), (40.0f32, 196.0f32))
+    let cases: Vec<(Vec<(f32, f32)>, str, str, str, str)> = [
+        ([last, (40.0, 120.0)], "", b.clone(), work.clone(), a.clone()),
+        ([first, (40.0, 206.0)], "", a.clone(), work.clone(), ""),
+        ([last, (40.0, 150.0)], "", b.clone(), work.clone(), plans.clone()),
+        ([last, folder], "", b.clone(), plans.clone(), ""),
+        ([folder, (7.0, 93.0)], "", plans.clone(), hemo.BAR.clone(), work.clone()),
+        // On Plans, Move up and Move down.
+        ([], "↓↓☰↓↓\n", plans.clone(), work.clone(), a.clone()),
+        ([], "↓↓☰↓↓↓\n", plans.clone(), work.clone(), ""),
+    ]
+    for (places, keys, what, into, before) in cases {
+        let (asked, wrong, _) = interface_told(news, [], places, 1000.0, keys, 0, .None, 0, "{SIDE}", 600.0, 1.0, false, html)
+        let from: view str = if what == plans { plans } else { work }
+        let wanted = "\"ui.pin\",\"params\":{\"what\":\"$what\",\"into\":\"$into\",\"before\":\"$before\",\"from\":\"$from\"}"
+        assert wrong == "" && asked.count({ x => x.contains(wanted) }) == 1 && !asked.any({ x => x.contains("\"ui.open\"") })
     }
 }
 
@@ -930,6 +969,12 @@ test "bookmarks below the address open with a click, what doesn't fit is behind 
     // The right button offers the folder beside it.
     let (asked, wrong, _) = interface_told(news, [], [first], 1000.0, "xx↓↓↓\n", 0, .None, 2)
     assert wrong == "" && asked.any({ x => x.contains("\"ui.pin\",\"params\":{\"what\":\"https://a.example/a\",\"into\":\"Bookmark bar/Work\",\"from\":\"Bookmark bar\"}") })
+    // The first one behind the mark, put just after the last visible one, keeps its place.
+    let html = INTERFACE.replace("run('ui.ready')", "run('ui.ready'); hemo.on('more_books', () => setTimeout(() => $('beyond').click()))")
+    let more = news.clone()
+    more.push("{\"name\":\"more_books\",\"data\":null}")
+    let (asked, wrong, _) = interface_told(more, [], [(800.0, 132.0), last], 1000.0, "", 0, .None, 0, "{SIDE}", 600.0, 1.0, false, html)
+    assert wrong == "" && asked.any({ x => x.contains("\"what\":\"https://long-name-3.example/with-more\",\"into\":\"Bookmark bar\",\"before\":\"https://long-name-4.example/with-more\"") })
     // It goes with the keys.
     news.push("{\"name\":\"bar\",\"data\":null}")
     let (asked, wrong, _) = interface_told(news, [], [])
@@ -1089,6 +1134,50 @@ test "with the tabs at the side one types in the middle of the window where to g
     }
 }
 
+test "with the tabs at the side Ctrl+L after Ctrl+T leaves the question for a new tab, as many are used to press both" {
+    for (first, then, is_new) in [(true, false, true), (false, true, true), (false, false, false)] {
+        let news: Vec<str> = [state_at("https://a.example/", false), "{\"name\":\"address\",\"data\":$first}", "{\"name\":\"address\",\"data\":$then}"]
+        let (asked, wrong, _) = interface_told(news, [("\"ui.suggest\"", "{\"go\":null,\"found\":[],\"last\":[]}")], [], 1000.0, "b.example\n", 1, .None, 0, "side 240")
+        assert wrong == "" && asked.any({ x => x.contains("\"ui.open\",\"params\":{\"url\":\"b.example\",\"new_tab\":$is_new,") })
+    }
+}
+
+test "with the tabs at the side Ctrl+W after Ctrl+T takes the question for a new tab away, and not the page below it" {
+    for (keys, closes) in [("true", false), ("false", true), ("", true)] {
+        let news: Vec<str> = [state_at("https://a.example/", false)]
+        if keys != "" { news.push("{\"name\":\"address\",\"data\":$keys}") }
+        news.push("{\"name\":\"close\",\"data\":1}")
+        let (asked, wrong, _) = interface_told(news, [], [], 1000.0, "", 1, .None, 0, "side 240")
+        assert wrong == "" && asked.any({ x => x.contains("\"ui.close\",\"params\":{\"tab\":1}") }) == closes
+        assert closes || asked.any({ x => x.contains("\"ui.focus\",\"params\":{\"to\":\"page\"") })
+    }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, hemo.Sockets, hemo.Paper, hemo.window.Memory, hemo.Jail, std.Unsafe, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        for (is_typing, how, goes) in [(true, hemo.How.Side, false), (true, .Away, false), (true, .Top, true), (false, .Side, true)] {
+            hemo.with_lab(true) { mut b =>
+                let (id, _) = b.pretend_tab("https://a.example/", 0, 1)
+                let _ = b.pretend_tab("https://b.example/", 0, 1)
+                b.select(id)
+                let (s, d) = (Shell { is_typing, ..plain_shell(1) }, Desktop { display: hemo.window.Display.new(-1), wishes: hemo.window.Wishes.open(), side: hemo.Side { how, ..hemo.Side {} } })
+                let _ = serve(mut s, mut d, mut b, "ui.key", std.json.Value.parse("{\"do\":\"close\"}") ?? .Null)
+                assert b.tabs.any({ t => t.id == id }) != goes
+            }
+        }
+    } }
+}
+
+test "with the tabs at the side Ctrl+T and Ctrl+L right after an address ask for another one, one of them with the first to go on from, and what somebody types there stays as the first page comes" {
+    for side in ["side 240", "away 240"] {
+        for (is_new, is_empty) in [(true, true), (false, true), (true, false), (false, false)] {
+            // The shortcut comes before the browser has said anything of the first address, and its page with the first letter of the second.
+            let news: Vec<str> = [state_at(if is_empty { "about:blank" } else { "https://a.example/" }, is_empty), "{\"name\":\"address\",\"data\":false}"]
+            let answers = [("\"text\":\"c\"", state_at("https://b.example/", false)), ("\"url\":\"b.example\"", "{\"name\":\"address\",\"data\":$is_new}"), ("\"ui.suggest\"", "{\"go\":null,\"found\":[],\"last\":[]}")]
+            let (asked, wrong, _) = interface_told(news, answers, [], 1000.0, "b.example\n©c.example\n", 1, .None, 0, side)
+            assert wrong == "" && asked.count({ x => x.contains("\"ui.open\"") }) == 2 && asked.any({ x => x.contains("\"ui.open\",\"params\":{\"url\":\"c.example\",\"new_tab\":$is_new,") })
+            assert asked.any({ x => x == "copies b.example" }) != is_new
+        }
+    }
+}
+
 test "an address reads as people write it, and is what it was for everybody else" {
     let base = "https://a.example/"
     // How the address goes on, and what one reads there: letters, digits and their marks. Never what separates parts, what nobody sees, what isn't
@@ -1230,6 +1319,17 @@ test "the keyboard starts inside a question or the list of downloads, but not on
         // The page below has all but the bar and the box.
         assert "$wrong${asked.any({ x => x.contains("\"ui.focus\"") && x.contains("interface") })} ${last_cover(asked)?.get("rects")?.len()}" == (if takes { "true 1" } else { "false 2" })
     }
+    // It gets the keyboard back from the bar for finding, and gives it to the page once it is answered.
+    let leaves = "{\"name\":\"state\",\"data\":${describe(0, [hemo.Tab { dialog: .Some(hemo.Dialog { kind: .Leave, message: "", initial: "" }), ..plain.clone() }], [], 1, false, false, false, [])}}"
+    for keys in ["\n", "\u{1b}\n"] {
+        let news: Vec<str> = if keys == "\n" { [leaves.clone()] } else { [leaves.clone(), "{\"name\":\"find\",\"data\":\"\"}"] }
+        let (asked, wrong, _) = interface_told(news, [], [], 1000.0, keys)
+        let to = [x.clone() for x in asked if x.contains("\"ui.focus\"")]
+        assert wrong == "" && asked.count({ x => x.contains("\"ui.answer\"") && !x.contains("\"text\":null") }) == 1 && to[to.len() - 1].contains("\"page\"")
+    }
+    // Nor does a click on the page behind it take the keyboard away.
+    let (asked, wrong, _) = interface_told([leaves], [], [(450.0, 500.0)], 1000.0, "⇐\n")
+    assert wrong == "" && asked.any({ x => x.contains("\"ui.answer\"") && !x.contains("\"text\":null") })
     // Escape in the address is about the address.
     for (news, wanted) in [("address", false), ("onward", true)] {
         let (asked, wrong, _) = interface_told([question.clone(), "{\"name\":\"$news\",\"data\":false}"], [], [], 1000.0, "\u{1b}")
@@ -1373,7 +1473,7 @@ test "a page may count on a time or a colour once the choice is over, and after 
     // The first hour or the first colour, and then Enter, Escape, or a click in the page.
     for (kind, value, keys, click, heard) in [
         ("time", "10:20", "\t\n\n", false, "00:20 false 00:20 true"), ("time", "10:20", "\t\n\u{1b}", false, "00:20 false 10:20 false"), ("time", "10:20", "\t\n", true, "00:20 false 00:20 true"), ("time", "10:20", "\n", false, ""),
-        ("color", "#ff0000", "\t→\n", false, "#ff0400 false #ff0400 true"), ("date", "2026-03-16", "↓→\n", false, "2026-03-17 true"),
+        ("color", "#ff0000", "\t→\n", false, "#ff0400 false #ff0400 true"), ("date", "2026-03-16", "↓→\n", false, "2026-03-24 true"),
     ] {
         let news = [state.clone(), "{\"name\":\"choose\",\"data\":{\"kind\":\"$kind\",\"value\":\"$value\",\"min\":\"\",\"max\":\"\",\"step\":60,\"suggested\":[],\"x\":20,\"y\":90,\"height\":20,\"width\":140}}"]
         let (asked, wrong, _) = interface_told(news, [], [], 1000.0, keys, 0, if click { .Some((700.0, 500.0)) } else { .None })
@@ -1620,6 +1720,23 @@ test "finding and the developer tools stay with their tab, and whoever was in th
             let to = [x.clone() for x in asked if x.contains("\"ui.focus\"")]
             assert "$opens $wrong${!to.is_empty() && to[to.len() - 1].contains(last)}" == "$opens true"
         }
+    }
+}
+
+test "the developer tools pick nothing in another tab when somebody leaves theirs before the page has answered" {
+    let tabs = [hemo.Tab { id, page: id, live: id, url: "https://$id.example/", title: "$id", session: Map.new(), told: Set.new() } for id in 1..=2u32]
+    let at = ["{\"name\":\"state\",\"data\":${describe(0, tabs, [], shows, false, false, false, [])}}" for shows in 1..=2u32]
+    let rows = "{\"version\":\"1.0\",\"url\":\"https://1.example/\",\"count\":1,\"from\":0,\"rows\":[{\"node\":\"3.0\",\"depth\":0,\"kind\":\"element\",\"name\":\"body\",\"attrs\":[],\"hides\":false,\"opens\":false,\"open\":false}],\"frames\":[],\"picked\":-1}"
+    let slow = TOOLS.replace("=> ask('html', tab, { frame, ...params })", "=> new Promise(go => setTimeout(go, 1500)).then(() => ask('html', tab, { frame, ...params }))")
+    assert slow != TOOLS
+    let answers = [("\"name\":\"ui.tools\",\"params\":{}", "[${quote(slow)},\"below 500 200\"]"), ("\"do\":\"at\"", quote("{\"node\":\"3.0\"}")), ("\"html\"", quote(rows)), ("\"console\"", "{\"first\":0,\"since\":0,\"all\":[]}"), ("\"network\"", "{\"turn\":0,\"all\":[]}"), ("\"ui.tools\"", "null")]
+    let html = INTERFACE.replace("run('ui.ready')", "run('ui.ready'); hemo.on('inspect', () => open_tools('elements').then(() => tools.inspect(9, 300)))")
+    for opens in ["{\"name\":\"open tools\",\"data\":\"elements\"}", "{\"name\":\"inspect\",\"data\":null}"] {
+        let (asked, wrong, _) = interface_told([at[0].clone(), opens.clone(), at[1].clone()], answers, [], 4000.0, "", 1, .None, 0, "{SIDE}", 600.0, 1.0, false, html)
+        assert "$wrong${asked.any({ x => x.contains("\"do\":\"pick\"") })}" == "false"
+        // Back there, it is the body.
+        let (asked, wrong, _) = interface_told([at[0].clone(), opens.clone(), at[1].clone(), at[0].clone()], answers, [], 20000.0, "", 1, .None, 0, "{SIDE}", 600.0, 1.0, false, html)
+        assert "$wrong${asked.any({ x => x.contains("\"do\":\"pick\"") && x.contains("\"tab\":1") })}" == "true"
     }
 }
 
