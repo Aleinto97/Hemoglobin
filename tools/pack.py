@@ -35,12 +35,12 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
 CLANG = 17 if MAC else 20
-PROFILE = 'https://github.com/Aleinto97/Hemoglobin/releases/download/profile-a2/'
+PROFILE = 'https://github.com/Aleinto97/Hemoglobin/releases/download/profile-a3/'
 PROFILES = {
     'hemo-linux-x86_64.profdata.xz': '7a27700cfde9d78428fe118f04383eab11dcff270f0568c92f5fa881ba82fe13',
     'hemo-linux-x86_64.order.xz': '55a086aea3acc67106a0bbd3b59b96eeddbcb515a7dda311e516f278a7016655',
-    'hemo-linux-aarch64.profdata.xz': 'a7be9b3ecee64d92aa0ef94f0bcf97a5dbc983c78d9367f838e98c27d47d34ae',
-    'hemo-linux-aarch64.order.xz': '4b12adc8101bea0e143fdaa929736413cfe2cd0e28e611d00c922e1feabc8e40',
+    'hemo-linux-aarch64.profdata.xz': '818821f80e5669eb74140bfdde40461294be8054833b54ff1710b840108c05bd',
+    'hemo-linux-aarch64.order.xz': '3c32dba647ea7407eb1ccd7dd2665c1700d1dc89c729d80208badfed26b72f66',
     'hemo-darwin-arm64.profdata.xz': 'd1320e0d4d8c315ada64fdfd83d2a9173064f01d58c7ef8eee775e76e0f91aee',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
