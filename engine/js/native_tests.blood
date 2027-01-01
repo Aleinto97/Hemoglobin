@@ -579,6 +579,72 @@ test "getters of nodes answer the same in machine code, whatever has them and wh
     for i in 0..want.len() { assert "$i: ${got[i]}" == "$i: ${want[i]}" }
 }
 
+test "what goes through a list behind a proxy asks its handler what the standard says, in that order, and the answers count" {
+    let script = """
+        (() => {
+            const out = [], show = v => typeof v === 'object' && v ? Array.isArray(v) ? '[' + v.map(show).join(' ') + ']' : 'o' : String(v)
+            // The methods as the standard has them, to be held against the real ones.
+            const call = (f, self, ...a) => Reflect.apply(f, self, a)
+            const own = {
+                forEach(o, f, t) { const n = o.length; for (let i = 0; i < n; i++) if (String(i) in o) call(f, t, o[i], i, o) },
+                map(o, f, t) { const n = o.length, r = []; if (Array.isArray(o)) o.constructor; for (let i = 0; i < n; i++) if (String(i) in o) r[i] = call(f, t, o[i], i, o); return r },
+                filter(o, f, t) { const n = o.length, r = []; if (Array.isArray(o)) o.constructor; for (let i = 0; i < n; i++) if (String(i) in o) { const v = o[i]; if (call(f, t, v, i, o)) r.push(v) } return r },
+                some(o, f, t) { const n = o.length; for (let i = 0; i < n; i++) if (String(i) in o && call(f, t, o[i], i, o)) return true; return false },
+                every(o, f, t) { const n = o.length; for (let i = 0; i < n; i++) if (String(i) in o && !call(f, t, o[i], i, o)) return false; return true },
+                find(o, f, t) { const n = o.length; for (let i = 0; i < n; i++) { const v = o[i]; if (call(f, t, v, i, o)) return v } },
+                findIndex(o, f, t) { const n = o.length; for (let i = 0; i < n; i++) if (call(f, t, o[i], i, o)) return i; return -1 },
+                findLast(o, f, t) { const n = o.length; for (let i = n - 1; i >= 0; i--) { const v = o[i]; if (call(f, t, v, i, o)) return v } },
+                reduce(o, f) { const n = o.length; let i = 0, has = false, r; for (; i < n; i++) if (String(i) in o) { const v = o[i]; if (has) r = f(r, v, i, o); else { r = v; has = true } } if (!has) throw new TypeError; return r },
+                reduceRight(o, f) { const n = o.length; let has = false, r; for (let i = n - 1; i >= 0; i--) if (String(i) in o) { const v = o[i]; if (has) r = f(r, v, i, o); else { r = v; has = true } } if (!has) throw new TypeError; return r },
+            }
+            const targets = { list: () => [3, 1, 4, 1, 5], holes: () => { const l = [1, , 3]; l[6] = 7; return l }, frozen: () => Object.freeze([1, 2]), fixed: () => Object.defineProperty([1, 2, 3], 1, { value: 2, configurable: false, writable: false }), plain: () => ({ length: 3, 0: 'a', 2: 'c' }), inner: () => new Proxy([1, 2, 3], {}), none: () => [] }
+            const handlers = {
+                nothing: log => ({}),
+                notes: log => ({ has(t, k) { log.push('has ' + String(k) + (this !== undefined)); return Reflect.has(t, k) }, get(t, k, r) { log.push('get ' + String(k) + arguments.length); return Reflect.get(t, k, r) } }),
+                only_get: log => ({ get(t, k) { log.push('get ' + String(k)); return t[k] } }),
+                only_has: log => ({ has(t, k) { log.push('has ' + String(k)); return k in t } }),
+                hides: log => ({ has(t, k) { log.push('has ' + String(k)); return k !== '1' }, get(t, k, r) { return Reflect.get(t, k, r) } }),
+                lies: log => ({ get(t, k, r) { return k === 'length' || typeof k === 'symbol' || k === 'constructor' ? Reflect.get(t, k, r) : 'lie' + k } }),
+                throws: log => ({ has(t, k) { if (k === '2') throw 'thrown'; log.push(k); return k in t } }),
+                changes: log => ({ has(t, k) { log.push(k); if (k === '0' && Array.isArray(t) && !Object.isFrozen(t)) { t.pop(); t.push(9, 8) } return k in t }, get(t, k, r) { return t[k] } }),
+                leaves: log => { const h = { has(t, k) { if (k === '1') delete h.has; log.push('has' + k); return k in t }, get(t, k) { if (k === '1') h.get = (t, k) => 'other' + k; return t[k] } }; return h },
+                fields: log => ({ get has() { log.push('asks has'); return (t, k) => k in t }, get get() { log.push('asks get'); return (t, k) => t[k] } }),
+                later: log => ({ has: async (t, k) => k in t, get: function* (t, k) { yield 1 } }),
+                bound: log => ({ has: function (t, k) { log.push(this.x); return k in t }.bind({ x: 'bound' }), get: Reflect.get }),
+                odd: log => ({ has: 5 }),
+            }
+            const calls = [x => x > 1, function (x, i, l) { return arguments.length + (this?.z ?? '') }, (a, b) => String(a) + show(b), x => { throw 'called' }, class {}, Math.max, 5]
+            for (let round = 0; round < 3; round++) for (const t in targets) for (const h in handlers) for (const m in own) for (const f of calls) {
+                const results = [(o, f) => own[m](o, f, { z: 1 }), (o, f) => m.startsWith('reduce') ? Array.prototype[m].call(o, f) : Array.prototype[m].call(o, f, { z: 1 })].map(run => {
+                    const log = []; let r
+                    if (typeof f !== 'function') { try { run(new Proxy(targets[t](), handlers[h](log)), f) } catch (e) { return e.name } return 'none' }
+                    try { r = show(run(new Proxy(targets[t](), handlers[h](log)), f)) } catch (e) { r = '!' + (e instanceof Error ? e.name : e) }
+                    return log.join() + ' ' + r
+                })
+                if (typeof f === 'function' && results[0] !== results[1]) out.push(t + ' ' + h + ' ' + m + ': ' + results[0] + ' | ' + results[1])
+            }
+            // One that is taken back while it is asked.
+            for (const m of ['filter', 'forEach', 'map', 'find', 'reduce']) {
+                const { proxy, revoke } = Proxy.revocable([1, 2, 3], { has(t, k) { if (k === '1') revoke(); return k in t }, get(t, k) { if (k === '1') revoke(); return t[k] } })
+                try { out.push(m + show(proxy[m](x => x))) } catch (e) { if (!(e instanceof TypeError)) out.push(m + e) }
+            }
+            // So deep that there is no room left.
+            const deep = new Proxy([1], { get(t, k, r) { return k === '0' ? r.filter(x => x) : t[k] } })
+            try { deep.forEach(x => x); out.push('no end') } catch (e) { if (!(e instanceof RangeError)) out.push('deep ' + e) }
+            return out.length + ' ' + out.slice(0, 5).join(' ; ')
+        })()
+        """
+    for quick in [false, true] {
+        let p = page.Page.new()
+        if quick {
+            jit.open_mimic(mut p)
+            p.vm.exec.machine.hot = 1
+            p.vm.exec.machine.warm = 6
+        }
+        assert eval_all(mut p, script) == "0 "
+    }
+}
+
 test "a large function gets machine code, too, and one that uses variables far behind the others" {
     let steps = std.text.join(["if (x % ${i + 3} === 1) x = y[$i & 7] + x * 2 % 1000; else if (typeof x !== 'number') return x;" for i in 0..700], "\n")
     let names = std.text.join(["v$i = $i" for i in 0..5000], ", ")
