@@ -1,0 +1,1 @@
+mkdir -p lab-out; export BLOOD_TEST_TIMEOUT_MS=300000; blood test engine/js/native_tests.blood 2>&1 | tail -60; blood test engine/js/native_tests.blood --seeds 20 2>&1 | tail -12; BLOOD_TEST_TIMEOUT_MS=60000 blood test engine/js 2>&1 | tail -60
