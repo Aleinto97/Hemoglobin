@@ -1224,6 +1224,33 @@ priv fn run_quick(mut vm: Vm, commons: Option<view Commons>, mut pc: u64, mut ba
     }
 }
 
+/// Reads `key` of the proxy `x` for the instruction that ends at `next`: calls what its handler has for that, as `call_getter` does. Answers where that begins, or `NOWHERE`, and then nobody was asked
+/// anything: only where a function of a script in this realm stands for it, and the target has nothing to say about its answer.
+@inline(never)
+@overflow(wrap)
+fn Vm.call_trap(mut vm: Vm, x: Value, key: Key, next: u32, to: u32) -> u32 {
+    let .Proxy { target, handler } = vm.objs[x.index()].kind else { return NOWHERE }
+    if target.is_none() || vm.exec.fuel <= 1 || vm.exec.depth >= MAX_FRAMES { return NOWHERE }
+    let f = seen_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, handler.value(), Name.Get.key(), false)
+    if !f.is_obj() || vm.objs[f.index()].realm != vm.realm { return NOWHERE }
+    let .Function(g) = vm.objs[f.index()].kind else { return NOWHERE }
+    let (c, at) = (vm.exec.codes[g.code], vm.exec.top)
+    let top = at + c.registers
+    if c.flags & (CODE_CLASS | CODE_UNUSED | CODE_READER) != 0 || vm.exec.is_full(top.to_u64()) || !vm.is_loose_prop(target, key) { return NOWHERE }
+    vm.exec.stack[at + 3] = vm.key_value(key)
+    vm.exec.stack[at] = Value.obj(g.scope)
+    vm.exec.stack[at + THIS_REGISTER] = handler.value()
+    vm.exec.stack[at + 2] = target.value()
+    vm.exec.stack[at + 4] = x
+    for i in (FIRST_PARAMETER + std.num.min(3, c.params))..c.filled { vm.exec.stack[at + i] = UNDEFINED }
+    let base = vm.exec.base
+    vm.exec.enter(Frame { code: g.code, f: f.as_obj(), pc: next, to, base, top: at, count: 3, kind: .Near, realm: vm.realm })
+    vm.exec.fuel -= 1
+    vm.exec.base = at
+    vm.exec.top = top
+    c.start
+}
+
 /// Calls the getter of a script that the `GetByGetter` at `pc` finds. Answers where that begins, or `NOWHERE`. If it got `pc` itself to change, the
 /// loop would have to keep that in memory.
 @inline(never)
@@ -1233,6 +1260,7 @@ fn Vm.call_getter(mut vm: Vm, pc: u64, base: u64) -> u32 {
     let x = vm.exec.stack[base + w.b.to_u64()]
     if !x.is_obj() || vm.exec.fuel <= 1 || vm.exec.depth >= MAX_FRAMES { return NOWHERE }
     vm.exec.pc = pc.to_u32() + 2
+    if vm.objs[x.index()].kind is .Proxy { .. } { return vm.call_trap(x, vm.exec.name_here(), pc.to_u32() + 2, w.a.to_u32()) }
     let f = vm.known_getter(x.as_obj())
     if f == EMPTY { f = seen_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, x, vm.exec.name_here(), true) }
     if !f.is_obj() || vm.objs[f.index()].realm != vm.realm { return NOWHERE }
